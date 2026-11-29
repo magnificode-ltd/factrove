@@ -227,14 +227,21 @@ export class ArtifactsService {
   }
 
   // Owner only. The type changes. Content, name, access, organization, and share columns do not.
+  // The write still has to match the creator, and for an API key the organization, that were read.
+  // A re-home that lands first is 404 and leaves the type unchanged.
   async updateType(request: HeaderSource, id: string, readBody: () => unknown): Promise<ArtifactDto> {
+    const actor = await this.actors.requireCurrentOrganization(request);
     const record = await this.requireOwner(request, id);
     const type = readUpdateType(readBody());
-    const updated = await this.artifacts.updateType(record.id, type);
+    const updated = await this.artifacts.updateType({
+      id: record.id,
+      type,
+      creatorUserId: record.creatorUserId,
+      ...(actor.via === "api-key" ? { organizationId: actor.organization.id } : {}),
+    });
     if (!updated) {
       throw artifactNotFound();
     }
-    const actor = await this.actors.resolve(request);
     return this.toDto(updated, this.grantIssuer(request, actor));
   }
 

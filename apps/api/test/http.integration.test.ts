@@ -1456,6 +1456,56 @@ describe("HTTP API", () => {
     expect(kept.name).toBe("Launch notes");
   });
 
+  it("returns 404 when an API key's artifact is re-homed before the type write", async () => {
+    const bytes = new TextEncoder().encode("<p>keep-html</p>");
+    const artifact = await upload(baseUrl, "rehome.html", bytes, { name: "Launch notes" });
+    const otherOrgId = "org-type-rehome";
+    await prisma.organization.create({
+      data: { id: otherOrgId, name: "Other organization", slug: "org-type-rehome", createdAt: new Date() },
+    });
+    let release = (): void => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const lock = prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM artifact WHERE id = ${artifact.id}::uuid FOR UPDATE`;
+      await held;
+      await tx.artifact.update({
+        where: { id: artifact.id },
+        data: { organizationId: otherOrgId },
+      });
+    }, { timeout: 20_000 });
+    try {
+      const pending = globalThis.fetch(`${baseUrl}/api/v1/artifacts/${artifact.id}/type`, {
+        method: "PATCH",
+        headers: {
+          authorization: `Bearer ${ownerApiKey}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ type: "tech_spec" }),
+      });
+      await waitForArtifactRowLockWaiter(prisma);
+      release();
+      const response = await pending;
+      expect(response.status).toBe(404);
+      expect(await errorOf(response)).toEqual({
+        code: "ARTIFACT_NOT_FOUND",
+        message: "Artifact was not found.",
+      });
+      const row = await prisma.artifact.findUniqueOrThrow({ where: { id: artifact.id } });
+      expect(row.type).toBe("general");
+      expect(row.organizationId).toBe(otherOrgId);
+    } finally {
+      release();
+      await lock;
+      await prisma.artifact.updateMany({
+        where: { organizationId: otherOrgId },
+        data: { organizationId: localOrganizationFixture.id },
+      });
+      await prisma.organization.deleteMany({ where: { id: otherOrgId } });
+    }
+  });
+
   it("returns a 120-emoji name from create, replace, list, get, and the public artifact", async () => {
     const emoji = "👍".repeat(120);
     const bytes = new TextEncoder().encode("<p>emoji</p>");

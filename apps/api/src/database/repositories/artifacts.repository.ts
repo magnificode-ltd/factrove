@@ -151,16 +151,38 @@ export class ArtifactsRepository {
     return this.findById(id);
   }
 
-  // Sets the artifact type only. Content, name, access, organization, and share columns stay as they are.
-  async updateType(id: string, type: ArtifactType): Promise<ArtifactRecord | null> {
-    const updated = await this.prisma.artifact.updateMany({
-      where: { id },
-      data: { type },
+  // Sets the artifact type only while the creator still matches the row that was read.
+  // An API key also requires the organization it read. The row lock is the same one a
+  // re-home takes, so a move that commits before this statement leaves the type unchanged.
+  async updateType(input: {
+    id: string;
+    type: ArtifactType;
+    creatorUserId: string;
+    organizationId?: string;
+  }): Promise<ArtifactRecord | null> {
+    return this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM artifact WHERE id = ${input.id}::uuid FOR UPDATE`;
+      const updated = await tx.artifact.updateMany({
+        where: {
+          id: input.id,
+          creatorUserId: input.creatorUserId,
+          ...(input.organizationId === undefined ? {} : { organizationId: input.organizationId }),
+        },
+        data: { type: input.type },
+      });
+      if (updated.count !== 1) {
+        return null;
+      }
+      const row = await tx.artifact.findUnique({ where: { id: input.id } });
+      if (
+        !row
+        || row.creatorUserId !== input.creatorUserId
+        || (input.organizationId !== undefined && row.organizationId !== input.organizationId)
+      ) {
+        return null;
+      }
+      return toArtifactRecord(row);
     });
-    if (updated.count !== 1) {
-      return null;
-    }
-    return this.findById(id);
   }
 
   async update(id: string, input: UpdateArtifactInput): Promise<ArtifactRecord> {
