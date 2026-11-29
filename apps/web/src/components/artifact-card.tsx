@@ -3,14 +3,14 @@
 import { useEffect, useRef, useState } from "react";
 import { MoreHorizontal } from "lucide-react";
 import { DropdownMenu } from "radix-ui";
-import type { AccessType, ArtifactDto, ContextEnvelope } from "@factrove/contracts";
+import type { AccessType, ArtifactDto, ArtifactType, ContextEnvelope } from "@factrove/contracts";
 import { ArtifactActions, type ArtifactActionHandle } from "@/components/artifact-actions";
 import { copyToClipboard, CopyButton } from "@/components/copy-button";
 import { OrgShareControl, type OrgShareHandle } from "@/components/org-share-control";
 import { ShareControl } from "@/components/share-control";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { accessLabel, artifactLabel, formatBytes, formatRelativeTime, formatUploadedAt } from "@/format";
+import { accessLabel, artifactLabel, artifactTypeLabel, formatBytes, formatRelativeTime, formatUploadedAt } from "@/format";
 import { cn } from "@/lib/utils";
 
 const menuItemClass =
@@ -29,6 +29,7 @@ export function ArtifactCard({
 }) {
   const [accessType, setAccessType] = useState<AccessType>(artifact.accessType);
   const [name, setName] = useState(artifact.name);
+  const [artifactType, setArtifactType] = useState<ArtifactType>(artifact.type);
   const [audience, setAudience] = useState(organization);
   useEffect(() => {
     setAudience(organization);
@@ -58,9 +59,11 @@ export function ArtifactCard({
           <RowMenu
             artifactId={artifact.id}
             name={name}
+            artifactType={artifactType}
             canShare={canShare}
             audience={showOrgShare ? audience : null}
             onRenamed={(next) => setName(next.name)}
+            onTypeChanged={(next) => setArtifactType(next.type)}
             onDeleted={() => {
               window.location.reload();
             }}
@@ -81,17 +84,22 @@ export function ArtifactCard({
               value={artifact.id}
             />
           </span>
-          <Badge
-            id={`artifact-access-${artifact.id}`}
-            tabIndex={-1}
-            data-testid="artifact-access"
-            data-access={accessType}
-            aria-live="polite"
-            variant={accessType === "private" ? "secondary" : "default"}
-            className="ft-meta-badge h-6 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-peri-d"
-          >
-            {accessLabel(accessType)}
-          </Badge>
+          <span className="ft-meta-badge inline-flex max-w-full flex-wrap items-center gap-1.5">
+            <span data-testid="artifact-type" data-type={artifactType} className="text-[13px] leading-5 text-ink">
+              {artifactTypeLabel(artifactType)}
+            </span>
+            <Badge
+              id={`artifact-access-${artifact.id}`}
+              tabIndex={-1}
+              data-testid="artifact-access"
+              data-access={accessType}
+              aria-live="polite"
+              variant={accessType === "private" ? "secondary" : "default"}
+              className="h-6 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-peri-d"
+            >
+              {accessLabel(accessType)}
+            </Badge>
+          </span>
           <time className="ft-meta-time truncate" dateTime={artifact.uploadedAt} title={uploaded}>
             <span className="sr-only">{uploaded}</span>
             <span aria-hidden="true">{formatRelativeTime(artifact.uploadedAt, now)}</span>
@@ -106,18 +114,22 @@ export function ArtifactCard({
 function RowMenu({
   artifactId,
   name,
+  artifactType,
   canShare,
   audience,
   onRenamed,
+  onTypeChanged,
   onDeleted,
   onShared,
   onAudienceChange
 }: {
   artifactId: string;
   name: string | null;
+  artifactType: ArtifactType;
   canShare: boolean;
   audience: ContextEnvelope["organization"];
   onRenamed: (artifact: ArtifactDto) => void;
+  onTypeChanged: (artifact: ArtifactDto) => void;
   onDeleted: () => void;
   onShared: (artifact: ArtifactDto) => void;
   onAudienceChange: (organization: ContextEnvelope["organization"]) => void;
@@ -151,6 +163,14 @@ function RowMenu({
                 onSelect={() => openFromMenu((trigger) => actionsRef.current?.openRename(trigger))}
               >
                 Rename
+              </DropdownMenu.Item>
+            ) : null}
+            {canShare ? (
+              <DropdownMenu.Item
+                className={menuItemClass}
+                onSelect={() => openFromMenu((trigger) => actionsRef.current?.openChangeType(trigger))}
+              >
+                Change type
               </DropdownMenu.Item>
             ) : null}
             <DropdownMenu.Item
@@ -190,10 +210,12 @@ function RowMenu({
           ref={actionsRef}
           artifactId={artifactId}
           name={name}
+          artifactType={artifactType}
           buttons={false}
           returnTo="/"
           onRenamed={onRenamed}
           onDeleted={onDeleted}
+          onTypeChanged={onTypeChanged}
         />
       ) : null}
       {audience ? (

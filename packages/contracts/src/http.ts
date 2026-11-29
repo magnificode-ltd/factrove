@@ -7,6 +7,7 @@ import {
   AUTH_PASSWORD_MIN_LENGTH,
   SHARE_GRANT_HEADER,
   accessTypeSchema,
+  artifactTypeSchema,
   artifactEnvelopeSchema,
   artifactListEnvelopeSchema,
   artifactViewSchema,
@@ -14,9 +15,12 @@ import {
   contextEnvelopeSchema,
   createShareRequestSchema,
   healthEnvelopeSchema,
+  ARTIFACT_TYPE_MESSAGE,
   RENAME_ARTIFACT_REQUEST_MESSAGE,
   SHARE_WITH_ORGANIZATION_REQUEST_MESSAGE,
+  UPDATE_ARTIFACT_TYPE_REQUEST_MESSAGE,
   renameArtifactRequestSchema,
+  updateArtifactTypeRequestSchema,
   shareWithOrganizationRequestSchema,
   publicArtifactEnvelopeSchema,
   publicUnlockEnvelopeSchema,
@@ -185,11 +189,13 @@ const artifactNameField = artifactNameValueSchema().describe(
 const uploadFormSchema = z.object({
   file: z.string().describe("One non-empty .html or .htm file, at most 10 MiB."),
   accessType: accessTypeSchema.optional(),
+  type: artifactTypeSchema.optional().describe("Artifact type. Defaults to general when omitted. Unknown values are 400 INVALID_REQUEST."),
   name: artifactNameField.optional()
 });
 
 const replaceFormSchema = z.object({
   file: z.string().describe("One non-empty .html or .htm file, at most 10 MiB. accessType is not accepted."),
+  type: artifactTypeSchema.optional().describe("Artifact type. Omit it to keep the current type. Unknown values are 400 INVALID_REQUEST and leave the current HTML in place."),
   name: artifactNameField.optional()
 });
 
@@ -221,6 +227,7 @@ const ownerShareWriteErrors = {
 
 export const namedSchemas: Record<string, z.ZodType> = {
   AccessType: accessTypeSchema,
+  ArtifactType: artifactTypeSchema,
   ArtifactView: artifactViewSchema,
   ContentFormat: contentFormatSchema,
   ArtifactEnvelope: artifactEnvelopeSchema,
@@ -231,6 +238,7 @@ export const namedSchemas: Record<string, z.ZodType> = {
   CreateShareRequest: createShareRequestSchema,
   ShareWithOrganizationRequest: shareWithOrganizationRequestSchema,
   RenameArtifactRequest: renameArtifactRequestSchema,
+  UpdateArtifactTypeRequest: updateArtifactTypeRequestSchema,
   PublicArtifactEnvelope: publicArtifactEnvelopeSchema,
   PublicUnlockRequest: publicUnlockRequestSchema,
   PublicUnlockEnvelope: publicUnlockEnvelopeSchema,
@@ -485,12 +493,12 @@ export const httpOperations: HttpOperation[] = [
     tags: ["Artifacts"],
     summary: "Upload an HTML file",
     description:
-      "Accepts one non-empty `.html` or `.htm` file as multipart field `file`, optional `accessType` (`private` default, or `org_shared`), and optional `name`. `name` is one line of 1 to 120 characters. When `name` is omitted, the stored name is the file name without `.html` or `.htm` when that stem is one line of 1 to 120 characters. An empty stem, a stem longer than 120 characters, or a stem that is not one line stores null, and the upload still succeeds. An invalid submitted `name` is `400 INVALID_REQUEST` and stores no row. The backend assigns `text/html`. Maximum size is 10 MiB. Each request creates a new artifact. The object is written first, then the row. A storage failure leaves no row. Cookie-authenticated writes also require Origin or Referer to be WEB_ORIGIN or PUBLIC_BASE_URL.",
+      "Accepts one non-empty `.html` or `.htm` file as multipart field `file`, optional `accessType` (`private` default, or `org_shared`), optional `type` (`general` default, or `tech_spec`), and optional `name`. An unknown `type` is `400 INVALID_REQUEST` with message `type must be tech_spec or general.` and stores no row. `name` is one line of 1 to 120 characters. When `name` is omitted, the stored name is the file name without `.html` or `.htm` when that stem is one line of 1 to 120 characters. An empty stem, a stem longer than 120 characters, or a stem that is not one line stores null, and the upload still succeeds. An invalid submitted `name` is `400 INVALID_REQUEST` and stores no row. The backend assigns `text/html`. Maximum size is 10 MiB. Each request creates a new artifact. The object is written first, then the row. A storage failure leaves no row. Cookie-authenticated writes also require Origin or Referer to be WEB_ORIGIN or PUBLIC_BASE_URL.",
     security: "sessionOrApiKey",
     requestBody: {
       contentType: "multipart/form-data",
       required: true,
-      description: "One file, an optional access type, and an optional library name.",
+      description: "One file, an optional access type, an optional artifact type, and an optional library name.",
       schema: uploadFormSchema,
       schemaName: "UploadForm"
     },
@@ -501,7 +509,7 @@ export const httpOperations: HttpOperation[] = [
         schemaName: "ArtifactEnvelope"
       },
       "400": {
-        description: `Invalid multipart body, access type, name, or UTF-8. An invalid name is NFC-normalized, then rejected when it contains U+0000–U+001F, U+007F–U+009F, U+2028, or U+2029 before trimming, or when the trimmed value is not 1 to 120 Unicode code points. That response is \`400 INVALID_REQUEST\` with message \`${ARTIFACT_NAME_MESSAGE}\` Other failures use \`INVALID_REQUEST\` or \`ORGANIZATION_REQUIRED\`.`,
+        description: `Invalid multipart body, access type, artifact type, name, or UTF-8. An unknown type is \`400 INVALID_REQUEST\` with message \`type must be tech_spec or general.\` An invalid name is NFC-normalized, then rejected when it contains U+0000–U+001F, U+007F–U+009F, U+2028, or U+2029 before trimming, or when the trimmed value is not 1 to 120 Unicode code points. That response is \`400 INVALID_REQUEST\` with message \`${ARTIFACT_NAME_MESSAGE}\` Other failures use \`INVALID_REQUEST\` or \`ORGANIZATION_REQUIRED\`.`,
         schemaName: "ApiError"
       },
       "401": { description: "Missing credentials. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
@@ -521,13 +529,13 @@ export const httpOperations: HttpOperation[] = [
     tags: ["Artifacts"],
     summary: "Replace an artifact's stored HTML",
     description:
-      "Owner only. Multipart field `file` is the same HTML validation as create: one non-empty `.html` or `.htm` file, at most 10 MiB, UTF-8. Optional `name` is set in the same conditional update as the new object and the revision check. Omit `name` and that update does not change the column, so the current name stays. An invalid `name` is `400 INVALID_REQUEST` and leaves the current HTML in place. `accessType` is rejected. The id, current access, and any share token stay the same. The new object is written first, then the row points at it. Another replace of the same revision is `409 CONTENT_CONFLICT` and does not change the name. An acknowledged or successfully reconciled update returns 200 even if a later replace has landed since. The 200 shows the artifact's current state, which may already include a later replace. A content commit that throws can still land later, and that landing sets the name when this request included one. If the client sees 500 it should GET the artifact before retrying. Cookie-authenticated writes need an allowed Origin.",
+      "Owner only. Multipart field `file` is the same HTML validation as create: one non-empty `.html` or `.htm` file, at most 10 MiB, UTF-8. Optional `name` is set in the same conditional update as the new object and the revision check. Omit `name` and that update does not change the column, so the current name stays. Optional `type` is set in that same update. Omit `type` and the current type stays. An invalid `name` or an unknown `type` is `400 INVALID_REQUEST` and leaves the current HTML in place. `accessType` is rejected. The id, current access, and any share token stay the same. The new object is written first, then the row points at it. Another replace of the same revision is `409 CONTENT_CONFLICT` and does not change the name. An acknowledged or successfully reconciled update returns 200 even if a later replace has landed since. The 200 shows the artifact's current state, which may already include a later replace. A content commit that throws can still land later, and that landing sets the name when this request included one. If the client sees 500 it should GET the artifact before retrying. Cookie-authenticated writes need an allowed Origin.",
     security: "owner",
     pathParameters: [artifactIdParam],
     requestBody: {
       contentType: "multipart/form-data",
       required: true,
-      description: "One HTML file and an optional library name. Do not send accessType.",
+      description: "One HTML file, an optional library name, and an optional artifact type. Do not send accessType.",
       schema: replaceFormSchema,
       schemaName: "ReplaceForm"
     },
@@ -653,6 +661,47 @@ export const httpOperations: HttpOperation[] = [
     }
   },
   {
+    operationId: "updateArtifactType",
+    method: "patch",
+    path: "/api/v1/artifacts/{id}/type",
+    tags: ["Artifacts"],
+    summary: "Change an artifact's type",
+    description:
+      "Owner only. Changes the artifact type and leaves the HTML object, content revision, name, access, organization, and share columns unchanged. tech_spec is HTML a coding agent should retrieve as context: specs, design docs, and implementation plans. general is the default and is usually not that context, such as a document for a QA or marketing person. The creator is the only caller who can change the type. Organization role is not consulted, so an organization admin who did not create the artifact cannot change it. A missing id and a caller who is not the creator, including a member who can read an org_shared artifact, return the same 404 as an unknown id. Cookie-authenticated writes need an allowed Origin.",
+    security: "owner",
+    pathParameters: [artifactIdParam],
+    requestBody: {
+      contentType: "application/json",
+      required: true,
+      description: "The artifact type. This route does not change name, access, or content.",
+      schema: updateArtifactTypeRequestSchema,
+      schemaName: "UpdateArtifactTypeRequest"
+    },
+    responses: {
+      "200": {
+        description: "The same artifact with the new type.",
+        schema: artifactEnvelopeSchema,
+        schemaName: "ArtifactEnvelope"
+      },
+      "400": {
+        description: `The body must be { "type": "tech_spec" } or { "type": "general" } and nothing else. An unknown type is \`400 INVALID_REQUEST\` with message \`${ARTIFACT_TYPE_MESSAGE}\` Any other object shape is \`400 INVALID_REQUEST\` with message \`${UPDATE_ARTIFACT_TYPE_REQUEST_MESSAGE}\` Malformed JSON, null, and JSON primitives are \`400 INVALID_REQUEST\` with message \`The request is invalid.\` A body whose media type is not application/json is \`400 INVALID_REQUEST\` with message \`Send JSON with Content-Type application/json.\` A path id that fails UUID validation is also \`400 INVALID_REQUEST\`. A body larger than 102,400 bytes is \`413 FILE_TOO_LARGE\` with message \`The request is too large.\``,
+        schemaName: "ApiError"
+      },
+      "401": { description: "Missing credentials. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
+      "403": { description: "No organization membership is `ORGANIZATION_SETUP_REQUIRED`. A cookie write from a disallowed origin is `FORBIDDEN`.", schemaName: "ApiError" },
+      "404": {
+        description:
+          "Unknown artifact, or the caller is not the owner. An organization admin or another member who can read the artifact gets this same body. Code `ARTIFACT_NOT_FOUND`.",
+        schemaName: "ApiError"
+      },
+      "413": {
+        description: "The JSON body is larger than 102,400 bytes. Code `FILE_TOO_LARGE` with message `The request is too large.`",
+        schemaName: "ApiError"
+      },
+      "500": apiErrorResponse
+    }
+  },
+  {
     operationId: "deleteArtifact",
     method: "delete",
     path: "/api/v1/artifacts/{id}",
@@ -696,7 +745,7 @@ export const httpOperations: HttpOperation[] = [
     tags: ["Artifacts"],
     summary: "List artifacts for the caller",
     description:
-      "`view=mine` (default) is artifacts the caller created. A session lists those artifacts in every organization. An API key lists only the ones that already belong to the key's organization. `view=org` is org_shared artifacts in the caller's current organization, including other creators. For an API key that organization is the key's. A caller with no organization is `403 ORGANIZATION_SETUP_REQUIRED`. Several memberships and no active organization is `409 ORGANIZATION_SELECTION_REQUIRED`. Sorted by createdAt descending, then id descending. The whole list is returned.",
+      "`view=mine` (default) is artifacts the caller created. A session lists those artifacts in every organization. An API key lists only the ones that already belong to the key's organization. `view=org` is org_shared artifacts in the caller's current organization, including other creators. For an API key that organization is the key's. Optional `type` is `tech_spec` or `general` and keeps only that type. Omit `type` to return every type. An unknown type is `400 INVALID_REQUEST` with message `type must be tech_spec or general.` A caller with no organization is `403 ORGANIZATION_SETUP_REQUIRED`. Several memberships and no active organization is `409 ORGANIZATION_SELECTION_REQUIRED`. Sorted by createdAt descending, then id descending. The whole list is returned.",
     security: "sessionOrApiKey",
     queryParameters: [
       {
@@ -704,6 +753,12 @@ export const httpOperations: HttpOperation[] = [
         required: false,
         description: "`mine` or `org`. Defaults to `mine`.",
         schema: artifactViewSchema
+      },
+      {
+        name: "type",
+        required: false,
+        description: "`tech_spec` or `general`. Omit it to return every type.",
+        schema: artifactTypeSchema
       }
     ],
     responses: {
@@ -712,7 +767,7 @@ export const httpOperations: HttpOperation[] = [
         schema: artifactListEnvelopeSchema,
         schemaName: "ArtifactListEnvelope"
       },
-      "400": { description: "Invalid view. Code `INVALID_REQUEST`.", schemaName: "ApiError" },
+      "400": { description: "Invalid view or type. Code `INVALID_REQUEST`.", schemaName: "ApiError" },
       "401": { description: "Missing credentials. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
       "403": {
         description: "Authenticated, with no organization membership. Code `ORGANIZATION_SETUP_REQUIRED`.",

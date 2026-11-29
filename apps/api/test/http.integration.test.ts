@@ -1359,6 +1359,103 @@ describe("HTTP API", () => {
     expect(opened.artifact.filename).toBe(`${created.id}.html`);
   });
 
+  it("defaults type to general, rejects an unknown type, updates it, and filters the list", async () => {
+    const bytes = new TextEncoder().encode("<p>typed</p>");
+    const general = await upload(baseUrl, "notes.html", bytes);
+    expect(general.type).toBe("general");
+    const spec = await upload(baseUrl, "spec.html", bytes, { type: "tech_spec" });
+    expect(spec.type).toBe("tech_spec");
+
+    const unknown = await postFile(baseUrl, "notes.html", bytes, { type: "memo" });
+    expect(unknown.status).toBe(400);
+    expect(await errorOf(unknown)).toEqual({
+      code: "INVALID_REQUEST",
+      message: "type must be tech_spec or general.",
+    });
+    expect(await prisma.artifact.count()).toBe(2);
+
+    const replaced = artifactEnvelopeSchema.parse(
+      await (await putContent(baseUrl, general.id, "notes.html", bytes, { type: "tech_spec" })).json(),
+    ).artifact;
+    expect(replaced.id).toBe(general.id);
+    expect(replaced.type).toBe("tech_spec");
+
+    const kept = artifactEnvelopeSchema.parse(
+      await (await putContent(baseUrl, spec.id, "spec.html", bytes)).json(),
+    ).artifact;
+    expect(kept.type).toBe("tech_spec");
+
+    const everyType = artifactListEnvelopeSchema.parse(
+      await (await ownerFetch(`${baseUrl}/api/v1/artifacts?view=mine`)).json(),
+    );
+    expect(everyType.items).toHaveLength(2);
+    expect(everyType.items.map((item) => item.id)).toEqual(expect.arrayContaining([general.id, spec.id]));
+
+    const onlyGeneral = artifactListEnvelopeSchema.parse(
+      await (await ownerFetch(`${baseUrl}/api/v1/artifacts?view=mine&type=general`)).json(),
+    );
+    expect(onlyGeneral.items).toEqual([]);
+
+    const onlySpecs = artifactListEnvelopeSchema.parse(
+      await (await ownerFetch(`${baseUrl}/api/v1/artifacts?view=mine&type=tech_spec`)).json(),
+    );
+    expect(onlySpecs.items.map((item) => item.id).sort()).toEqual([general.id, spec.id].sort());
+
+    const badFilter = await ownerFetch(`${baseUrl}/api/v1/artifacts?type=memo`);
+    expect(badFilter.status).toBe(400);
+    expect(await errorOf(badFilter)).toEqual({
+      code: "INVALID_REQUEST",
+      message: "type must be tech_spec or general.",
+    });
+  });
+
+  it("changes type without replacing the HTML", async () => {
+    const bytes = new TextEncoder().encode("<p>keep-html</p>");
+    const artifact = await upload(baseUrl, "keep.html", bytes, { name: "Launch notes" });
+    const before = await prisma.artifact.findUniqueOrThrow({ where: { id: artifact.id } });
+    const updated = await ownerFetch(`${baseUrl}/api/v1/artifacts/${artifact.id}/type`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ type: "tech_spec" }),
+    });
+    expect(updated.status).toBe(200);
+    const body = artifactEnvelopeSchema.parse(await updated.json());
+    expect(body.artifact.type).toBe("tech_spec");
+    expect(body.artifact.name).toBe("Launch notes");
+    const after = await prisma.artifact.findUniqueOrThrow({ where: { id: artifact.id } });
+    expect(after.type).toBe("tech_spec");
+    expect(after.name).toBe(before.name);
+    expect(after.objectKey).toBe(before.objectKey);
+    expect(after.contentRevision).toBe(before.contentRevision);
+    expect(after.accessType).toBe(before.accessType);
+    const content = await ownerFetch(`${baseUrl}/api/v1/artifacts/${artifact.id}/content`);
+    expect(await content.text()).toBe("<p>keep-html</p>");
+
+    const unknown = await ownerFetch(`${baseUrl}/api/v1/artifacts/${artifact.id}/type`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ type: "memo" }),
+    });
+    expect(unknown.status).toBe(400);
+    expect(await errorOf(unknown)).toEqual({
+      code: "INVALID_REQUEST",
+      message: "type must be tech_spec or general.",
+    });
+    const extra = await ownerFetch(`${baseUrl}/api/v1/artifacts/${artifact.id}/type`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ type: "general", name: "Nope" }),
+    });
+    expect(extra.status).toBe(400);
+    expect(await errorOf(extra)).toEqual({
+      code: "INVALID_REQUEST",
+      message: 'Send { "type": "tech_spec" } or { "type": "general" }.',
+    });
+    const kept = await prisma.artifact.findUniqueOrThrow({ where: { id: artifact.id } });
+    expect(kept.type).toBe("tech_spec");
+    expect(kept.name).toBe("Launch notes");
+  });
+
   it("returns a 120-emoji name from create, replace, list, get, and the public artifact", async () => {
     const emoji = "👍".repeat(120);
     const bytes = new TextEncoder().encode("<p>emoji</p>");

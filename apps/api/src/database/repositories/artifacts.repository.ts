@@ -1,4 +1,5 @@
 import { Inject, Injectable } from "@nestjs/common";
+import type { ArtifactType } from "@factrove/contracts";
 import { Prisma, type Artifact } from "@prisma/client";
 import type {
   ArtifactRecord,
@@ -14,6 +15,7 @@ function toArtifactRecord(row: Artifact): ArtifactRecord {
     creatorUserId: row.creatorUserId,
     organizationId: row.organizationId,
     accessType: row.accessType,
+    type: row.type,
     name: row.name,
     mimeType: row.mimeType,
     sizeBytes: row.sizeBytes,
@@ -39,6 +41,7 @@ export class ArtifactsRepository {
         creatorUserId: input.creatorUserId,
         organizationId: input.organizationId,
         accessType: input.accessType,
+        type: input.type ?? "general",
         mimeType: input.mimeType,
         sizeBytes: input.sizeBytes,
         name: input.name ?? null,
@@ -51,7 +54,7 @@ export class ArtifactsRepository {
 
   // Commits one immutable object. Share columns, access, and createdAt stay as they are.
   // The update matches the revision the caller read, so a concurrent replace cannot share this write.
-  // name is set only when the caller passes it. Omitting name leaves the column unchanged.
+  // name and type are set only when the caller passes them. Omitting one leaves that column unchanged.
   async commitContent(input: {
     id: string;
     expectedRevision: number;
@@ -59,6 +62,7 @@ export class ArtifactsRepository {
     sizeBytes: number;
     uploadedAt: Date;
     name?: string;
+    type?: ArtifactRecord["type"];
   }): Promise<boolean> {
     const updated = await this.prisma.artifact.updateMany({
       where: { id: input.id, contentRevision: input.expectedRevision },
@@ -68,6 +72,7 @@ export class ArtifactsRepository {
         uploadedAt: input.uploadedAt,
         contentRevision: { increment: 1 },
         ...(input.name === undefined ? {} : { name: input.name }),
+        ...(input.type === undefined ? {} : { type: input.type }),
       },
     });
     return updated.count === 1;
@@ -139,6 +144,18 @@ export class ArtifactsRepository {
     const updated = await this.prisma.artifact.updateMany({
       where: { id },
       data: { name },
+    });
+    if (updated.count !== 1) {
+      return null;
+    }
+    return this.findById(id);
+  }
+
+  // Sets the artifact type only. Content, name, access, organization, and share columns stay as they are.
+  async updateType(id: string, type: ArtifactType): Promise<ArtifactRecord | null> {
+    const updated = await this.prisma.artifact.updateMany({
+      where: { id },
+      data: { type },
     });
     if (updated.count !== 1) {
       return null;
@@ -257,6 +274,7 @@ export class ArtifactsRepository {
         creatorUserId: true,
         organizationId: true,
         accessType: true,
+        type: true,
         name: true,
         mimeType: true,
         sizeBytes: true,
@@ -285,6 +303,7 @@ export class ArtifactsRepository {
         where: {
           organizationId: input.organizationId,
           accessType: "org_shared",
+          ...(input.type === undefined ? {} : { type: input.type }),
         },
         orderBy: [{ createdAt: "desc" }, { id: "desc" }],
       });
@@ -295,6 +314,7 @@ export class ArtifactsRepository {
       where: {
         creatorUserId: input.userId,
         ...(input.mineOrganizationId ? { organizationId: input.mineOrganizationId } : {}),
+        ...(input.type === undefined ? {} : { type: input.type }),
       },
       orderBy: [{ createdAt: "desc" }, { id: "desc" }],
     });

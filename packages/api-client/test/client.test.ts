@@ -6,6 +6,7 @@ const artifact = {
   creatorUserId: "local-user",
   organizationId: "local-org",
   accessType: "private",
+  type: "general",
   filename: "hello.html",
   name: null,
   mimeType: "text/html",
@@ -137,6 +138,11 @@ describe("Factrove API client", () => {
     expect(calls[0]?.init?.body).toBe(JSON.stringify({ name: "Launch notes" }));
     expect(calls[1]?.url).toBe(`http://localhost:3001/api/v1/artifacts/${artifact.id}`);
     expect(calls[1]?.init?.method).toBe("DELETE");
+
+    await expect(client.updateArtifactType(artifact.id, "tech_spec")).resolves.toEqual({ artifact: renamed });
+    expect(calls[2]?.url).toBe(`http://localhost:3001/api/v1/artifacts/${artifact.id}/type`);
+    expect(calls[2]?.init?.method).toBe("PATCH");
+    expect(calls[2]?.init?.body).toBe(JSON.stringify({ type: "tech_spec" }));
   });
 
   it("reads a delete error envelope", async () => {
@@ -155,8 +161,15 @@ describe("Factrove API client", () => {
     const fetchStub = vi.fn(async () => jsonResponse({ items: [artifact] }));
     const client = createFactroveClient({ baseUrl: "http://localhost:3001/api/v1/", fetch: fetchStub as typeof fetch });
     await client.listArtifacts({ view: "org" });
-    expect(fetchStub).toHaveBeenCalledWith(
+    await client.listArtifacts({ view: "org", type: "tech_spec" });
+    expect(fetchStub).toHaveBeenNthCalledWith(
+      1,
       "http://localhost:3001/api/v1/artifacts?view=org",
+      { method: "GET" }
+    );
+    expect(fetchStub).toHaveBeenNthCalledWith(
+      2,
+      "http://localhost:3001/api/v1/artifacts?view=org&type=tech_spec",
       { method: "GET" }
     );
   });

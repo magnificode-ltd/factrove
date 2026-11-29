@@ -60,7 +60,17 @@ describe("organization share control", () => {
       expect(await library.getByText("Organization shared").count()).toBe(1);
       await library.getByRole("button", { name: "More actions" }).first().click();
       expect(await page.getByRole("menuitem", { name: "Share with Local Organization" }).count()).toBe(1);
+      expect(await page.getByRole("menuitem", { name: "Change type" }).count()).toBe(1);
       await page.keyboard.press("Escape");
+      await library.getByRole("button", { name: "More actions" }).first().click();
+      await page.getByRole("menuitem", { name: "Change type" }).click();
+      const typeDialog = page.getByRole("dialog", { name: "Change type" });
+      await typeDialog.waitFor();
+      expect(await typeDialog.innerText()).toContain("coding agent should read");
+      await typeDialog.getByRole("radio", { name: "Tech spec" }).check();
+      await typeDialog.getByRole("button", { name: "Save type" }).click();
+      await typeDialog.waitFor({ state: "hidden" });
+      expect(await library.getByTestId("artifact-type").first().innerText()).toBe("Tech spec");
       expect(await header.getByRole("button", { name: "Share" }).count()).toBe(1);
       expect(await header.getByRole("button", { name: "Rename" }).count()).toBe(0);
 

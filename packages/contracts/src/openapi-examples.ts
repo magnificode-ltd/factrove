@@ -17,6 +17,7 @@ const artifact = {
   creatorUserId: "user_example",
   organizationId: null,
   accessType: "private",
+  type: "general",
   filename: `${ARTIFACT_ID}.html`,
   name: "hello",
   mimeType: "text/html",

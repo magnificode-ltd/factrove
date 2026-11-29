@@ -37,7 +37,7 @@ factrove upload ./file.html
 
 ## How it works
 
-- An upload stores one HTML file and returns an artifact id.
+- An upload stores one HTML file and returns an artifact id. The type is `general` unless the upload sets `tech_spec`. `tech_spec` is for specs, design docs, and plans a coding agent should read. `general` is usually not that context.
 - The web app lists artifacts and opens the HTML in a viewer.
 - `factrove share` prints a public link. Anyone with the link can open it without an account.
 - A later agent can `factrove get` the artifact, including as Markdown, and reuse that context.

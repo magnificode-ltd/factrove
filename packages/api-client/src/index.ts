@@ -14,6 +14,7 @@ import {
   SHARE_GRANT_HEADER,
   shareEnvelopeSchema,
   type AccessType,
+  type ArtifactType,
   type ArtifactEnvelope,
   type ArtifactListEnvelope,
   type ContentFormat,
@@ -59,12 +60,14 @@ export interface UploadArtifactInput {
   file: Blob;
   filename: string;
   accessType?: AccessType;
+  type?: ArtifactType;
   name?: string;
 }
 
 export interface ReplaceArtifactContentInput {
   file: Blob;
   filename: string;
+  type?: ArtifactType;
   name?: string;
 }
 
@@ -93,15 +96,17 @@ export interface FactroveClient {
   /** Accepts an invitation for the signed-in account. */
   acceptInvitation(token: string): Promise<CreateOrganizationResponse>;
   uploadArtifact(input: UploadArtifactInput): Promise<ArtifactEnvelope>;
-  /** Replaces the current HTML for an existing artifact. Does not change access or the share token. */
+  /** Replaces the current HTML for an existing artifact. Does not change access or the share token. An omitted type keeps the current type. */
   replaceArtifactContent(id: string, input: ReplaceArtifactContentInput): Promise<ArtifactEnvelope>;
   /** Shares a private artifact with the confirmed current organization. Does not change a public share. */
   shareArtifactWithOrganization(id: string, organizationId: string): Promise<ArtifactEnvelope>;
   /** Sets the library name. Does not change content, access, or the share. */
   renameArtifact(id: string, name: string): Promise<ArtifactEnvelope>;
+  /** Sets the artifact type. Does not change content, name, access, or the share. */
+  updateArtifactType(id: string, type: ArtifactType): Promise<ArtifactEnvelope>;
   /** Deletes the artifact and its stored HTML. The response is empty. */
   deleteArtifact(id: string): Promise<void>;
-  listArtifacts(input?: { view?: "mine" | "org" }): Promise<ArtifactListEnvelope>;
+  listArtifacts(input?: { view?: "mine" | "org"; type?: ArtifactType }): Promise<ArtifactListEnvelope>;
   getArtifact(id: string): Promise<ArtifactEnvelope>;
   getArtifactContent(id: string, input?: { format?: ContentFormat }): Promise<ArtifactContent>;
   getArtifactShare(id: string): Promise<ShareEnvelope>;
@@ -321,16 +326,18 @@ export function createFactroveClient(options: FactroveClientOptions): FactroveCl
         },
         createOrganizationResponseSchema
       ),
-    uploadArtifact: ({ file, filename, accessType, name }) => {
+    uploadArtifact: ({ file, filename, accessType, type, name }) => {
       const form = new FormData();
       form.append("file", file, filename);
       if (accessType !== undefined) form.append("accessType", accessType);
+      if (type !== undefined) form.append("type", type);
       if (name !== undefined) form.append("name", name);
       return request("/artifacts", { method: "POST", body: form }, artifactEnvelopeSchema);
     },
-    replaceArtifactContent: (id, { file, filename, name }) => {
+    replaceArtifactContent: (id, { file, filename, type, name }) => {
       const form = new FormData();
       form.append("file", file, filename);
+      if (type !== undefined) form.append("type", type);
       if (name !== undefined) form.append("name", name);
       return request(`/artifacts/${encodeURIComponent(id)}/content`, { method: "PUT", body: form }, artifactEnvelopeSchema);
     },
@@ -354,9 +361,20 @@ export function createFactroveClient(options: FactroveClientOptions): FactroveCl
         },
         artifactEnvelopeSchema
       ),
+    updateArtifactType: (id, type) =>
+      request(
+        `/artifacts/${encodeURIComponent(id)}/type`,
+        {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ type })
+        },
+        artifactEnvelopeSchema
+      ),
     deleteArtifact: (id) => requestEmpty(`/artifacts/${encodeURIComponent(id)}`, { method: "DELETE" }),
-    listArtifacts: ({ view = "mine" } = {}) => {
+    listArtifacts: ({ view = "mine", type } = {}) => {
       const query = new URLSearchParams({ view });
+      if (type !== undefined) query.set("type", type);
       return request(`/artifacts?${query.toString()}`, { method: "GET" }, artifactListEnvelopeSchema);
     },
     getArtifact: (id) => request(`/artifacts/${encodeURIComponent(id)}`, { method: "GET" }, artifactEnvelopeSchema),

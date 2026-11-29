@@ -26,7 +26,7 @@ Documentation follows these roles: README.md is the user landing page. CONTRIBUT
 
 ## CLI
 
-Commands are `upload`, `list`, `get`, `share`, `rename`, `delete`, and `configure`. Flags, config precedence, and the deliberate differences from `aws s3` are described in [prd/cli.md](prd/cli.md) and [docs/guides/cli.mdx](docs/guides/cli.mdx). Checkout commands are in [CONTRIBUTING.md](CONTRIBUTING.md).
+Commands are `upload`, `list`, `get`, `share`, `rename`, `update`, `delete`, and `configure`. Flags, config precedence, and the deliberate differences from `aws s3` are described in [prd/cli.md](prd/cli.md) and [docs/guides/cli.mdx](docs/guides/cli.mdx). Checkout commands are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Tooling
 

@@ -9,6 +9,7 @@ import { GetCommand } from "./get.command.js";
 import { ListCommand } from "./list.command.js";
 import { RenameCommand } from "./rename.command.js";
 import { ShareCommand } from "./share.command.js";
+import { UpdateCommand } from "./update.command.js";
 import { UploadCommand } from "./upload.command.js";
 import { UploadFileService } from "./upload-file.service.js";
 
@@ -21,6 +22,7 @@ import { UploadFileService } from "./upload-file.service.js";
     ShareCommand,
     ListCommand,
     RenameCommand,
+    UpdateCommand,
     DeleteCommand,
     ConfigureCommand,
     {
@@ -61,6 +63,7 @@ function lazyClient(config: CliConfigService): FactroveClient {
     replaceArtifactContent: (id, input) => resolve().replaceArtifactContent(id, input),
     shareArtifactWithOrganization: (id, organizationId) => resolve().shareArtifactWithOrganization(id, organizationId),
     renameArtifact: (id, name) => resolve().renameArtifact(id, name),
+    updateArtifactType: (id, type) => resolve().updateArtifactType(id, type),
     deleteArtifact: (id) => resolve().deleteArtifact(id),
     listArtifacts: (input) => resolve().listArtifacts(input),
     getArtifact: (id) => resolve().getArtifact(id),

@@ -2,7 +2,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import type { ArtifactDto, ContextEnvelope } from "@factrove/contracts";
 import { createWebClient } from "../src/api/client";
-import { accessLabel, formatBytes, formatRelativeTime, formatUploadedAt } from "../src/format";
+import { accessLabel, artifactTypeLabel, formatBytes, formatRelativeTime, formatUploadedAt } from "../src/format";
 import { docsUrl } from "../src/docs";
 import { libraryViewFromParam, loadLibrary } from "../src/library/load-library";
 import { LibraryScreen } from "../src/library/library-screen";
@@ -36,6 +36,7 @@ function artifact(
     creatorUserId,
     organizationId: "local-org",
     accessType,
+    type: "general",
     filename: `${id}.html`,
     name,
     mimeType: "text/html",
@@ -95,6 +96,8 @@ describe("library requests", () => {
     expect(mineHtml).not.toContain(otherId);
     expect(mineHtml).not.toContain(`${mineId}.html`);
     expect(mineHtml).toContain("Private");
+    expect(mineHtml).toContain("General");
+    expect(mineHtml).toContain('data-testid="artifact-type"');
     expect(mineHtml).toContain("Organization shared");
     expect(mineHtml).toContain('aria-label="More actions"');
     expect(mineHtml).not.toContain("Share with Local Organization");
@@ -392,5 +395,7 @@ describe("formatting", () => {
     expect(() => formatRelativeTime("not-a-date")).toThrow(RangeError);
     expect(accessLabel("private")).toBe("Private");
     expect(accessLabel("org_shared")).toBe("Organization shared");
+    expect(artifactTypeLabel("general")).toBe("General");
+    expect(artifactTypeLabel("tech_spec")).toBe("Tech spec");
   });
 });

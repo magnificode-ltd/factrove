@@ -20,6 +20,7 @@ describe("CLI argument parsing", () => {
       access: "private",
       artifactId: null,
       name: null,
+      type: null,
       json: false,
       ...plainCommand(),
     });
@@ -375,7 +376,26 @@ describe("endpoint and output flags", () => {
   });
 
   it("parses list, rename, and delete", () => {
-    expect(parseCliArgs(["list"], isolated)).toMatchObject({ kind: "list", view: "mine", json: false });
+    expect(parseCliArgs(["list"], isolated)).toMatchObject({ kind: "list", view: "mine", type: null, json: false });
+    expect(parseCliArgs(["list", "--type", "tech_spec"], isolated)).toMatchObject({ kind: "list", type: "tech_spec" });
+    expect(parseCliArgs(["upload", file, "--type", "general"], isolated)).toMatchObject({ kind: "upload", type: "general" });
+    expect(parseCliArgs(["upload", file, "--artifactId", artifactId, "--type", "tech_spec"], isolated)).toMatchObject({
+      kind: "upload",
+      artifactId,
+      type: "tech_spec",
+    });
+    expect(failure(["list", "--type", "memo"], {}).message).toBe("type must be tech_spec or general.");
+    expect(failure(["get", artifactId, "--type", "general"], {}).message).toBe(
+      "--type is only valid for the upload, list, and update commands.",
+    );
+    expect(parseCliArgs(["update", artifactId, "--type", "tech_spec"], isolated)).toMatchObject({
+      kind: "update",
+      id: artifactId,
+      type: "tech_spec",
+      json: false,
+    });
+    expect(failure(["update", artifactId], {}).message).toMatch(/Missing --type/);
+    expect(failure(["update", "not-a-uuid", "--type", "general"], {}).message).toBe("Artifact id must be a UUID.");
     expect(parseCliArgs(["list", "--view", "org", "--json"], isolated)).toMatchObject({
       kind: "list",
       view: "org",
@@ -430,6 +450,7 @@ describe("approved help text", () => {
     expect(helpText("share")).toBe(TOM_APPROVED_HELP.share);
     expect(helpText("list")).toBe(TOM_APPROVED_HELP.list);
     expect(helpText("rename")).toBe(TOM_APPROVED_HELP.rename);
+    expect(helpText("update")).toBe(TOM_APPROVED_HELP.update);
     expect(helpText("delete")).toBe(TOM_APPROVED_HELP.delete);
     expect(helpText("configure")).toBe(TOM_APPROVED_HELP.configure);
     expect(APPROVED_HELP).toEqual(TOM_APPROVED_HELP);
@@ -443,6 +464,7 @@ describe("approved help text", () => {
     expect(helpFence(pages.share)).toBe(TOM_APPROVED_HELP.share);
     expect(helpFence(pages.list)).toBe(TOM_APPROVED_HELP.list);
     expect(helpFence(pages.rename)).toBe(TOM_APPROVED_HELP.rename);
+    expect(helpFence(pages.update)).toBe(TOM_APPROVED_HELP.update);
     expect(helpFence(pages.delete)).toBe(TOM_APPROVED_HELP.delete);
     expect(helpFence(pages.configure)).toBe(TOM_APPROVED_HELP.configure);
     expect(pages.upload).toContain("--api-url");
@@ -461,6 +483,7 @@ Commands:
   get <id>                         Print an artifact's content (HTML, or --format markdown).
   share <id>                       Create a public link. Add --password, --remove-password or --revoke.
   rename <id> --name <name>        Change the name shown in the library.
+  update <id> --type <type>        Change an artifact's type.
   delete <id>                      Delete an artifact. --yes skips the confirmation.
   configure                        Save your API key and API URL.
 
@@ -472,25 +495,33 @@ Global options:
 Examples:
   factrove upload ./hey.html
   factrove upload ./hey.html --name "X launch calendar"
+  factrove upload ./hey.html --type tech_spec
   factrove upload ./hey.html --artifactId <artifact-id>
   factrove list --json
+  factrove list --type tech_spec
   factrove get <artifact-id> --format markdown
   factrove share <artifact-id> --password
   factrove rename <artifact-id> --name "X launch calendar"
+  factrove update <artifact-id> --type tech_spec
   factrove delete <artifact-id> --yes
   factrove configure
 `,
-  upload: `Usage: factrove upload <file> [--name <name>] [--artifactId <id>] [--access private|org_shared] [--json]
+  upload: `Usage: factrove upload <file> [--name <name>] [--artifactId <id>] [--access private|org_shared] [--type tech_spec|general] [--json]
 
 Uploads an HTML file. Without --artifactId it creates a new artifact and prints
 only its id. With --artifactId it replaces that artifact's content and prints the same id.
 --name sets the name shown in the library. Omit it and the name is the file name
 without .html or .htm. On replace, omit --name to keep the current name.
+--type sets the artifact type. A new artifact defaults to general.
+On replace, omit --type to keep the current type.
+tech_spec is for specs, design docs, and plans a coding agent should read.
+general is the default and is usually not that context.
 
 Options:
   --name <name>                  Name shown in the library. One line, up to 120 characters.
   --artifactId <id>              Replace this artifact instead of creating a new one.
   --access <private|org_shared>  Who can see a new artifact (default: private).
+  --type <tech_spec|general>     Artifact type (default: general). On replace, sets the type.
   --json                         Print one JSON line.
 `,
   get: `Usage: factrove get <id> [--format html|markdown] [--json]
@@ -512,14 +543,19 @@ Options:
   --revoke           Remove the public link and its password.
   --json             Print one JSON line.
 `,
-  list: `Usage: factrove list [--view mine|org] [--json]
+  list: `Usage: factrove list [--view mine|org] [--type tech_spec|general] [--json]
 
 Lists artifacts. The default is the caller's own artifacts. --view org lists
 organization-shared artifacts in the caller's current organization.
+--type limits the list to one artifact type. Omit it to list every type.
+tech_spec is for specs, design docs, and plans a coding agent should fetch
+as context. general is for other HTML, such as a note for QA or marketing,
+and a coding agent should usually leave it out. Use --type tech_spec for that context.
 
 Options:
-  --view <mine|org>  Which artifacts to list (default: mine).
-  --json             Print one JSON line.
+  --view <mine|org>           Which artifacts to list (default: mine).
+  --type <tech_spec|general>  Only artifacts of this type (default: every type).
+  --json                      Print one JSON line.
 `,
   rename: `Usage: factrove rename <id> --name <name> [--json]
 
@@ -529,6 +565,17 @@ Quote a name that contains spaces.
 Options:
   --name <name>  Name shown in the library. One line, up to 120 characters.
   --json         Print one JSON line.
+`,
+  update: `Usage: factrove update <id> --type <tech_spec|general> [--json]
+
+Changes an artifact's type. The stored HTML, name, access, and any public
+link stay as they are. tech_spec is for specs, design docs, and plans a
+coding agent should read as context. general is for other HTML, such as a
+note for QA or marketing, and is usually not agent context.
+
+Options:
+  --type <tech_spec|general>  Type to store.
+  --json                      Print one JSON line.
 `,
   delete: `Usage: factrove delete <id> [--yes | --force] [--json]
 

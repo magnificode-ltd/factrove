@@ -4,44 +4,51 @@ import { useEffect, useId, useImperativeHandle, useRef, useState, type FormEvent
 import { createPortal } from "react-dom";
 import { toast } from "sonner";
 import { FactroveApiError, type FactroveClient } from "@factrove/api-client";
-import type { ArtifactDto } from "@factrove/contracts";
+import { ARTIFACT_TYPES, type ArtifactDto, type ArtifactType } from "@factrove/contracts";
 import { createWebClient } from "@/api/client";
 import { authPageHref } from "@/auth/return-path";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { artifactTypeLabel } from "@/format";
 import { cn } from "@/lib/utils";
 
-type DialogMode = "rename" | "delete" | null;
+type DialogMode = "rename" | "delete" | "type" | null;
 
 export type ArtifactActionHandle = {
   openRename: (returnFocus?: HTMLButtonElement | null) => void;
   openDelete: (returnFocus?: HTMLButtonElement | null) => void;
+  openChangeType: (returnFocus?: HTMLButtonElement | null) => void;
 };
 
 export function ArtifactActions({
   artifactId,
   name,
+  artifactType,
   compact = false,
   buttons = true,
   returnTo,
   client,
   onRenamed,
   onDeleted,
+  onTypeChanged,
   ref
 }: {
   artifactId: string;
   name: string | null;
+  artifactType?: ArtifactType;
   compact?: boolean;
   buttons?: boolean;
   returnTo?: string;
   client?: FactroveClient;
   onRenamed: (artifact: ArtifactDto) => void;
   onDeleted: () => void;
+  onTypeChanged?: (artifact: ArtifactDto) => void;
   ref?: Ref<ArtifactActionHandle>;
 }) {
   const [mode, setMode] = useState<DialogMode>(null);
   const [draft, setDraft] = useState(name ?? "");
+  const [draftType, setDraftType] = useState<ArtifactType>(artifactType ?? "general");
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -50,6 +57,7 @@ export function ArtifactActions({
   const cancelRef = useRef<HTMLButtonElement>(null);
   const confirmRef = useRef<HTMLButtonElement>(null);
   const nameRef = useRef<HTMLInputElement>(null);
+  const typeRef = useRef<HTMLInputElement>(null);
   const pendingRef = useRef(false);
   const returnFocusRef = useRef<HTMLElement | null>(null);
   const titleId = useId();
@@ -84,6 +92,8 @@ export function ArtifactActions({
     if (mode === "rename") {
       nameRef.current?.focus();
       nameRef.current?.select();
+    } else if (mode === "type") {
+      typeRef.current?.focus();
     } else {
       cancelRef.current?.focus();
     }
@@ -117,6 +127,7 @@ export function ArtifactActions({
   function open(next: Exclude<DialogMode, null>, trigger: HTMLButtonElement | null) {
     triggerRef.current = trigger;
     setDraft(name ?? "");
+    setDraftType(artifactType ?? "general");
     setError(null);
     setMode(next);
   }
@@ -127,6 +138,12 @@ export function ArtifactActions({
     },
     openDelete(returnFocus) {
       open("delete", returnFocus ?? null);
+    },
+    openChangeType(returnFocus) {
+      if (artifactType === undefined) {
+        return;
+      }
+      open("type", returnFocus ?? null);
     }
   }));
 
@@ -186,6 +203,30 @@ export function ArtifactActions({
     }
   }
 
+  async function submitType(event: FormEvent) {
+    event.preventDefault();
+    if (pendingRef.current || artifactType === undefined) {
+      return;
+    }
+    pendingRef.current = true;
+    setPending(true);
+    setError(null);
+    const api = client ?? createWebClient();
+    try {
+      const envelope = await api.updateArtifactType(artifactId, draftType);
+      onTypeChanged?.(envelope.artifact);
+      toast.success("Type updated");
+      pendingRef.current = false;
+      setPending(false);
+      close();
+    } catch (caught) {
+      setError(actionError(caught, destination));
+      pendingRef.current = false;
+      setPending(false);
+      typeRef.current?.focus();
+    }
+  }
+
   async function confirmDelete() {
     if (pendingRef.current) {
       return;
@@ -226,7 +267,7 @@ export function ArtifactActions({
         aria-modal="true"
         aria-labelledby={titleId}
         aria-describedby={descriptionId}
-        data-testid={mode === "rename" ? "rename-dialog" : "delete-dialog"}
+        data-testid={mode === "rename" ? "rename-dialog" : mode === "type" ? "type-dialog" : "delete-dialog"}
         className="w-full max-w-md overflow-hidden rounded-[14px] border border-border bg-white p-5 shadow-[0_24px_48px_-24px_color-mix(in_srgb,var(--peri-d)_60%,transparent)]"
         onKeyDown={trapTab}
       >
@@ -260,6 +301,48 @@ export function ArtifactActions({
               </Button>
               <Button ref={confirmRef} type="submit" className="h-10" aria-busy={pending} disabled={pending}>
                 {pending ? "Saving…" : "Save name"}
+              </Button>
+            </div>
+          </form>
+        ) : mode === "type" ? (
+          <form onSubmit={(event) => void submitType(event)}>
+            <h2 id={titleId} className="text-lg font-extrabold tracking-tight text-ink">
+              Change type
+            </h2>
+            <p id={descriptionId} className="mt-2 text-sm leading-relaxed text-muted-foreground">
+              Tech spec is for specs, design docs, and plans a coding agent should read. General is for other HTML, such as a note for QA or marketing.
+            </p>
+            <fieldset className="mt-4 grid gap-2">
+              <legend className="sr-only">Type</legend>
+              {ARTIFACT_TYPES.map((value) => (
+                <label key={value} className="flex items-center gap-2 text-sm text-ink">
+                  <input
+                    ref={value === draftType ? typeRef : undefined}
+                    type="radio"
+                    name={`artifact-type-${artifactId}`}
+                    value={value}
+                    checked={draftType === value}
+                    disabled={pending}
+                    data-testid="artifact-type-option"
+                    data-type={value}
+                    className="size-4 accent-peri-d"
+                    onChange={() => setDraftType(value)}
+                  />
+                  {artifactTypeLabel(value)}
+                </label>
+              ))}
+            </fieldset>
+            {error ? (
+              <p role="alert" className="mt-3 break-words text-sm text-destructive">
+                {error}
+              </p>
+            ) : null}
+            <div className="mt-5 flex flex-wrap justify-end gap-2">
+              <Button ref={cancelRef} type="button" variant="outline" className="h-10 bg-white" onClick={close}>
+                Cancel
+              </Button>
+              <Button ref={confirmRef} type="submit" className="h-10" aria-busy={pending} disabled={pending}>
+                {pending ? "Saving…" : "Save type"}
               </Button>
             </div>
           </form>
@@ -314,6 +397,20 @@ export function ArtifactActions({
           >
             Rename
           </Button>
+          {artifactType !== undefined ? (
+            <Button
+              type="button"
+              variant="outline"
+              className={buttonClass}
+              aria-haspopup="dialog"
+              aria-expanded={mode === "type"}
+              aria-controls={dialogId}
+              data-testid="change-artifact-type"
+              onClick={(event) => open("type", event.currentTarget)}
+            >
+              Change type
+            </Button>
+          ) : null}
           <Button
             type="button"
             variant="destructive"

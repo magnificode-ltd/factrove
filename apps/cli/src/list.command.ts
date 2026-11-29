@@ -18,7 +18,12 @@ export class ListCommand {
     if (invocation.kind !== "list") {
       throw new CliError("INVALID_INPUT", "Missing command. Run: factrove --help");
     }
-    const envelope = await callApi(invocation.apiUrl, () => this.client.listArtifacts({ view: invocation.view }));
+    const envelope = await callApi(invocation.apiUrl, () =>
+      this.client.listArtifacts({
+        view: invocation.view,
+        ...(invocation.type === null ? {} : { type: invocation.type }),
+      }),
+    );
     if (invocation.json) {
       process.stdout.write(`${JSON.stringify(envelope)}\n`);
       return;
@@ -31,5 +36,5 @@ export class ListCommand {
 
 function listLine(artifact: ArtifactDto): string {
   const label = artifact.name ?? artifact.filename;
-  return `${artifact.id}  ${artifact.accessType}  ${label}\n`;
+  return `${artifact.id}  ${artifact.type}  ${artifact.accessType}  ${label}\n`;
 }

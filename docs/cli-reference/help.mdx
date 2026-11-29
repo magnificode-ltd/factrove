@@ -15,6 +15,7 @@ Commands:
   get <id>                         Print an artifact's content (HTML, or --format markdown).
   share <id>                       Create a public link. Add --password, --remove-password or --revoke.
   rename <id> --name <name>        Change the name shown in the library.
+  update <id> --type <type>        Change an artifact's type.
   delete <id>                      Delete an artifact. --yes skips the confirmation.
   configure                        Save your API key and API URL.
 
@@ -26,11 +27,14 @@ Global options:
 Examples:
   factrove upload ./hey.html
   factrove upload ./hey.html --name "X launch calendar"
+  factrove upload ./hey.html --type tech_spec
   factrove upload ./hey.html --artifactId <artifact-id>
   factrove list --json
+  factrove list --type tech_spec
   factrove get <artifact-id> --format markdown
   factrove share <artifact-id> --password
   factrove rename <artifact-id> --name "X launch calendar"
+  factrove update <artifact-id> --type tech_spec
   factrove delete <artifact-id> --yes
   factrove configure
 ```

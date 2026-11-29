@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { Client } from "pg";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { ARTIFACT_TYPES } from "@factrove/contracts";
 import type { CreateArtifactInput } from "../src/database/types/artifact-record.js";
 import { ArtifactsRepository } from "../src/database/repositories/artifacts.repository.js";
 import { PrismaService } from "../src/database/prisma.service.js";
@@ -136,6 +137,7 @@ describe("PostgreSQL artifact persistence", () => {
       "20261115200000_org_owned_api_keys",
       "20261122120000_delete_plaintext_password_reset_tokens",
       "20261123140000_invitation_tokens_and_api_key_creator",
+      "20261129150000_add_artifact_type",
     ]);
   });
 
@@ -543,6 +545,85 @@ describe("PostgreSQL artifact persistence", () => {
         paired.id,
       ),
     ).rejects.toThrow(/artifact_share_columns_paired_check|23514/);
+  });
+
+  it("backfills artifact type to general and defaults new rows", async () => {
+    const created = await repository.create(artifactInput());
+    expect(created.type).toBe("general");
+
+    const migrationPath = fileURLToPath(
+      new URL("../prisma/migrations/20261129150000_add_artifact_type/migration.sql", import.meta.url),
+    );
+    const migrationSql = await readFile(migrationPath, "utf8");
+    const client = new Client({ connectionString: process.env.DATABASE_URL });
+    await client.connect();
+    const preexisting = randomUUID();
+    try {
+      await client.query(`ALTER TABLE "artifact" DROP COLUMN "type"`);
+      await client.query(`DROP TYPE "artifact_type"`);
+      await client.query(
+        `INSERT INTO "artifact" ("id", "creator_user_id", "organization_id", "access_type", "mime_type", "size_bytes", "object_key", "updated_at")
+         VALUES ($1::uuid, $2, $3, 'private', 'text/html', 4, $1::text || '.html', NOW())`,
+        [preexisting, localUserFixture.id, localOrganizationFixture.id],
+      );
+      await client.query(migrationSql);
+
+      const backfilled = await client.query<{ type: string }>(
+        `SELECT "type"::text AS type FROM "artifact" WHERE id = $1::uuid`,
+        [preexisting],
+      );
+      expect(backfilled.rows[0]?.type).toBe("general");
+
+      const column = await client.query<{ is_nullable: string; column_default: string | null }>(
+        `SELECT is_nullable, column_default
+         FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = 'artifact' AND column_name = 'type'`,
+      );
+      expect(column.rows[0]?.is_nullable).toBe("NO");
+      expect(column.rows[0]?.column_default).toContain("general");
+
+      const labels = await client.query<{ enumlabel: string }>(
+        `SELECT e.enumlabel
+         FROM pg_enum e
+         JOIN pg_type t ON t.oid = e.enumtypid
+         WHERE t.typname = 'artifact_type'
+         ORDER BY e.enumsortorder`,
+      );
+      expect(labels.rows.map((row) => row.enumlabel)).toEqual([...ARTIFACT_TYPES]);
+
+      const omitted = randomUUID();
+      await client.query(
+        `INSERT INTO "artifact" ("id", "creator_user_id", "organization_id", "access_type", "mime_type", "size_bytes", "object_key", "updated_at")
+         VALUES ($1::uuid, $2, $3, 'private', 'text/html', 4, $1::text || '.html', NOW())`,
+        [omitted, localUserFixture.id, localOrganizationFixture.id],
+      );
+      const omittedRow = await client.query<{ type: string }>(
+        `SELECT "type"::text AS type FROM "artifact" WHERE id = $1::uuid`,
+        [omitted],
+      );
+      expect(omittedRow.rows[0]?.type).toBe("general");
+
+      const unknown = randomUUID();
+      await expect(
+        client.query(
+          `INSERT INTO "artifact" ("id", "creator_user_id", "organization_id", "access_type", "type", "mime_type", "size_bytes", "object_key", "updated_at")
+           VALUES ($1::uuid, $2, $3, 'private', 'memo', 'text/html', 4, $1::text || '.html', NOW())`,
+          [unknown, localUserFixture.id, localOrganizationFixture.id],
+        ),
+      ).rejects.toThrow(/invalid input value for enum/);
+    } finally {
+      const column = await client.query<{ is_nullable: string }>(
+        `SELECT is_nullable
+         FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = 'artifact' AND column_name = 'type'`,
+      );
+      if (column.rows[0]?.is_nullable !== "NO") {
+        await client.query(`ALTER TABLE "artifact" DROP COLUMN IF EXISTS "type"`);
+        await client.query(`DROP TYPE IF EXISTS "artifact_type"`);
+        await client.query(migrationSql);
+      }
+      await client.end();
+    }
   });
 
   it("rejects missing creators, a null organization, and unknown access values", async () => {

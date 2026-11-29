@@ -33,6 +33,8 @@ describe("getting started copy", () => {
     expect(copy.agentPrompt).toContain(`printf '%s\\n' "$FACTROVE_API_KEY" | ${copy.configureCommand}`);
     expect(copy.agentPrompt).toContain("npx factrove");
     expect(copy.agentPrompt).toContain("ftrv");
+    expect(copy.agentPrompt).toContain("--type tech_spec");
+    expect(copy.agentPrompt).toContain("factrove list --type tech_spec");
     expect(copy.agentPrompt).not.toContain("api.factrove.app");
     expect(copy.agentPrompt).toContain("Do not pass the key with --api-key");
     expect(copy.agentPrompt).not.toContain("git clone");

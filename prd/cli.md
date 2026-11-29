@@ -6,24 +6,25 @@ The CLI is a standalone NestJS program that calls the HTTP API. It has no listen
 
 ## Current behavior
 
-The commands are `upload`, `list`, `get`, `share`, `rename`, `delete`, and `configure`.
+The commands are `upload`, `list`, `get`, `share`, `rename`, `update`, `delete`, and `configure`.
 
 ```sh
 factrove configure
 factrove upload ./report.html
-factrove upload ./report.html --name "X launch calendar" --access org_shared --json
+factrove upload ./report.html --name "X launch calendar" --access org_shared --type tech_spec --json
 factrove upload ./report.html --artifactId <artifact-id>
 factrove get <artifact-id> --format markdown
 factrove share <artifact-id> --password
 factrove share <artifact-id> --revoke
-factrove list --view org --json
+factrove list --view org --type tech_spec --json
 factrove rename <artifact-id> --name "X launch calendar"
+factrove update <artifact-id> --type tech_spec
 factrove delete <artifact-id> --yes
 ```
 
-`upload <file>` creates an artifact. Plain success prints the id and a newline. `--json` prints the `{ artifact }` envelope on one line, including `viewerUrl`. `--access private|org_shared` applies only when creating. The default is `private`. `--artifactId` replaces that artifact's content, prints the same id, and rejects `--access`. `--name` sets the library name on create, replace, or `rename`. Omit it on create and the name is the file stem, under the rules in [artifacts.md](artifacts.md). Omit it on replace and the current name stays. `rename` requires `--name`. There is no flag to clear a name. Plain rename success prints `Renamed {id}.`
+`upload <file>` creates an artifact. Plain success prints the id and a newline. `--json` prints the `{ artifact }` envelope on one line, including `viewerUrl` and `type`. `--access private|org_shared` applies only when creating. The default is `private`. `--type tech_spec|general` sets the artifact type on create and on replace. A new artifact defaults to `general` when `--type` is omitted. Omit `--type` on replace and the current type stays. `tech_spec` is for specs, design docs, and implementation plans a coding agent should retrieve as context. `general` usually should not be fetched for that, such as a document for a QA or marketing person. `update <id> --type <type>` changes the type without a new HTML file. Plain success prints `Updated the type for {id}.` `--artifactId` replaces that artifact's content, prints the same id, and rejects `--access`. `--name` sets the library name on create, replace, or `rename`. Omit it on create and the name is the file stem, under the rules in [artifacts.md](artifacts.md). Omit it on replace and the current name stays. `rename` requires `--name`. There is no flag to clear a name. Plain rename success prints `Renamed {id}.`
 
-`get` writes the content bytes to stdout and does not add a newline. `--format html|markdown` defaults to `html`. JSON get prints `{ format, mediaType, content }`. `list` prints `{id}  {access}  {name}` per line. A null name uses `{id}.html`. An empty list prints nothing. `--view mine|org` defaults to `mine` and is valid only for `list`. JSON list prints `{ items }`.
+`get` writes the content bytes to stdout and does not add a newline. `--format html|markdown` defaults to `html`. JSON get prints `{ format, mediaType, content }`. `list` prints `{id}  {type}  {access}  {name}` per line. A null name uses `{id}.html`. An empty list prints nothing. `--view mine|org` defaults to `mine` and is valid only for `list`. `--type tech_spec|general` filters that list. Omit `--type` to list every type. A coding agent that needs context should run `list --type tech_spec`. JSON list prints `{ items }`.
 
 `share` prints the public URL, whether the link is password protected, and a recovery note when it is. `--revoke` prints `Revoked the public link for {id}.` and does not print the token. `--remove-password` prints `Removed the password for {id}.` JSON share prints `{ share: { shared, shareUrl, passwordProtected } }`. `--password` takes no value: it prompts twice on a terminal without echoing, and fails when stdin is not a terminal. `--password-stdin` reads stdin and removes one trailing newline. A password given as an argument is rejected. Password rules are in [sharing.md](sharing.md). `--revoke`, `--password`, `--password-stdin`, and `--remove-password` are valid only for `share`, and only one of them at a time. The CLI does not add a `presign` command.
 

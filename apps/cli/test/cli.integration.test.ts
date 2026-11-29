@@ -57,6 +57,7 @@ describe("factrove upload", () => {
     expect(file?.filename).toBe("hello.html");
     expect(file?.data.equals(fixture)).toBe(true);
     expect(access?.data.toString("utf8")).toBe("private");
+    expect(parts.find((part) => part.name === "type")).toBeUndefined();
     expect(request?.body.includes(Buffer.from("fixtures/hello.html"))).toBe(false);
     expect(result.stdout).not.toMatch(/Nest|ERROR|LOG/);
   });
@@ -79,6 +80,7 @@ describe("factrove upload", () => {
     const parts = multipartParts(request?.contentType ?? "", request?.body ?? Buffer.alloc(0));
     expect(parts.find((part) => part.name === "file")?.data.equals(fixture)).toBe(true);
     expect(parts.find((part) => part.name === "accessType")).toBeUndefined();
+    expect(parts.find((part) => part.name === "type")).toBeUndefined();
 
     const json = await runCli(
       ["upload", "fixtures/hello.html", "--artifactId", artifactId, "--json", "--api-url", stub.url],
@@ -95,6 +97,30 @@ describe("factrove upload", () => {
     expect(rejected.stdout).toBe("");
     expect(rejected.stderr).toMatch(/cannot be used with --artifactId/);
     expect(stub.requests).toHaveLength(2);
+  });
+
+  it("sends --type on create and on replace, and omits it when the flag is absent", async () => {
+    const stub = await startStub(() => accepted(12));
+    const createdUpload = await runCli(["upload", fixturePath, "--type", "tech_spec", "--api-url", stub.url]);
+    expect(createdUpload.code).toBe(0);
+    const createdParts = multipartParts(stub.requests[0]?.contentType ?? "", stub.requests[0]?.body ?? Buffer.alloc(0));
+    expect(createdParts.find((part) => part.name === "type")?.data.toString("utf8")).toBe("tech_spec");
+
+    const replaced = await runCli([
+      "upload",
+      fixturePath,
+      "--artifactId",
+      artifactId,
+      "--type",
+      "general",
+      "--api-url",
+      stub.url,
+    ]);
+    expect(replaced.code).toBe(0);
+    const replacedParts = multipartParts(stub.requests[1]?.contentType ?? "", stub.requests[1]?.body ?? Buffer.alloc(0));
+    expect(stub.requests[1]?.method).toBe("PUT");
+    expect(replacedParts.find((part) => part.name === "type")?.data.toString("utf8")).toBe("general");
+    expect(replacedParts.find((part) => part.name === "accessType")).toBeUndefined();
   });
 
   it("sends --name on create and on replace, and omits it when the flag is absent", async () => {
@@ -805,6 +831,7 @@ function created(sizeBytes: number, accessType: "private" | "org_shared" = "priv
       creatorUserId: "local-user",
       organizationId: "local-org",
       accessType,
+      type: "general" as const,
       filename: `${artifactId}.html`,
       name: null,
       mimeType: "text/html" as const,
@@ -834,10 +861,19 @@ describe("factrove list, rename, and delete", () => {
     const mine = await startStub(() => ({ status: 200, body }));
     const listed = await runCli(["list"], { env: { FACTROVE_API_URL: mine.url } });
     expect(listed.code).toBe(0);
-    expect(listed.stdout).toBe(`${artifactId}  private  Launch notes\n`);
+    expect(listed.stdout).toBe(`${artifactId}  general  private  Launch notes\n`);
     expect(listed.stderr).toBe("");
     expect(mine.requests[0]?.method).toBe("GET");
     expect(mine.requests[0]?.url).toBe("/api/v1/artifacts?view=mine");
+
+    const filtered = await startStub(() => ({
+      status: 200,
+      body: { items: [{ ...body.items[0], type: "tech_spec" as const }] },
+    }));
+    const specs = await runCli(["list", "--type", "tech_spec"], { env: { FACTROVE_API_URL: filtered.url } });
+    expect(specs.code).toBe(0);
+    expect(specs.stdout).toBe(`${artifactId}  tech_spec  private  Launch notes\n`);
+    expect(filtered.requests[0]?.url).toBe("/api/v1/artifacts?view=mine&type=tech_spec");
 
     const org = await startStub(() => ({ status: 200, body: { items: [] } }));
     const empty = await runCli(["list", "--view", "org", "--json"], { env: { FACTROVE_API_URL: org.url } });
@@ -862,6 +898,24 @@ describe("factrove list, rename, and delete", () => {
       env: { FACTROVE_API_URL: stub.url },
     });
     expect(json.stdout).toBe(`${JSON.stringify(renamed)}\n`);
+  });
+
+  it("changes an artifact type and prints the id", async () => {
+    const updated = { artifact: { ...created(12).artifact, type: "tech_spec" as const } };
+    const stub = await startStub(() => ({ status: 200, body: updated }));
+    const result = await runCli(["update", artifactId, "--type", "tech_spec"], {
+      env: { FACTROVE_API_URL: stub.url },
+    });
+    expect(result.code).toBe(0);
+    expect(result.stdout).toBe(`Updated the type for ${artifactId}.\n`);
+    expect(stub.requests[0]?.method).toBe("PATCH");
+    expect(stub.requests[0]?.url).toBe(`/api/v1/artifacts/${artifactId}/type`);
+    expect(stub.requests[0]?.body.toString("utf8")).toBe(JSON.stringify({ type: "tech_spec" }));
+
+    const json = await runCli(["update", artifactId, "--type", "general", "--json"], {
+      env: { FACTROVE_API_URL: stub.url },
+    });
+    expect(json.stdout).toBe(`${JSON.stringify(updated)}\n`);
   });
 
   it("cancels a terminal delete on Ctrl-D and on SIGINT", async () => {
