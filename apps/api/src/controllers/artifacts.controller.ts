@@ -2,11 +2,14 @@ import type { IncomingHttpHeaders } from "node:http";
 import { Body, CanActivate, Controller, Delete, Get, HttpCode, Inject, Injectable, Param, Patch, Post, Put, Query, Req, Res, StreamableFile, UploadedFile, UseGuards, UseInterceptors, type ExecutionContext, type NestInterceptor } from "@nestjs/common";
 import {
   artifactDtoSchema,
+  artifactTypeSchema,
   artifactViewSchema,
+  ARTIFACT_TYPE_MESSAGE,
   contentFormatSchema,
   shareEnvelopeSchema,
   type ArtifactEnvelope,
   type ArtifactListEnvelope,
+  type ArtifactType,
   type ContentFormat,
   type ShareEnvelope,
 } from "@factrove/contracts";
@@ -84,6 +87,13 @@ export class ArtifactsController {
     return { artifact: artifactDtoSchema.parse(artifact) };
   }
 
+  // Owner only. Changes the type. Content, name, access, and share columns stay put.
+  @Patch(":id/type")
+  async updateType(@Req() request: JsonRequest, @Param("id") id: string): Promise<ArtifactEnvelope> {
+    const artifact = await this.artifacts.updateType(request, parseArtifactId(id), () => jsonBody(request));
+    return { artifact: artifactDtoSchema.parse(artifact) };
+  }
+
   // Owner only. Removes the row and the current HTML object. A missing object still removes the row.
   @Delete(":id")
   @HttpCode(204)
@@ -99,8 +109,12 @@ export class ArtifactsController {
   }
 
   @Get()
-  async list(@Req() request: HeaderRequest, @Query("view") view: unknown): Promise<ArtifactListEnvelope> {
-    const records = await this.artifacts.list(request, parseView(view));
+  async list(
+    @Req() request: HeaderRequest,
+    @Query("view") view: unknown,
+    @Query("type") type: unknown,
+  ): Promise<ArtifactListEnvelope> {
+    const records = await this.artifacts.list(request, parseView(view), parseArtifactType(type));
     return { items: records };
   }
 
@@ -166,6 +180,17 @@ function parseContentFormat(value: unknown): ContentFormat {
   const parsed = contentFormatSchema.safeParse(value);
   if (!parsed.success) {
     throw new ApiErrorException(400, "INVALID_REQUEST", "format must be html or markdown.");
+  }
+  return parsed.data;
+}
+
+function parseArtifactType(value: unknown): ArtifactType | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  const parsed = artifactTypeSchema.safeParse(value);
+  if (!parsed.success) {
+    throw new ApiErrorException(400, "INVALID_REQUEST", ARTIFACT_TYPE_MESSAGE);
   }
   return parsed.data;
 }

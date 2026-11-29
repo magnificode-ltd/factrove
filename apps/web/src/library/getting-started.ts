@@ -60,6 +60,11 @@ function agentPrompt(input: { configureCommand: string; uploadCommand: string; a
     input.uploadCommand,
     "Plain success prints only the artifact id. Add --json to print one JSON line. That line includes viewerUrl.",
     "",
+    "Each artifact has a type. tech_spec is HTML a coding agent should retrieve as context: specs, design docs, and implementation plans. Set it on upload with --type, for example factrove upload plan.html --type tech_spec.",
+    "general is the default. It usually should not be fetched by a coding agent. A document for a QA or marketing person about a feature is general. Omit --type and the artifact is general.",
+    "When you need Factrove context for a coding task, run factrove list --type tech_spec and fetch those artifacts. Leave general artifacts out of that context.",
+    "Replacing content with --artifactId keeps the current type unless --type is set again. factrove update <id> --type tech_spec changes the type without uploading HTML. factrove list prints the type. Omit --type on list to include every type. ftrv accepts the same flags.",
+    "",
     "Then tell me to refresh My artifacts, or open /artifacts/{id} using the printed id. viewerUrl is that same page.",
   ].join("\n");
 }

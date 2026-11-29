@@ -19,6 +19,7 @@ function artifact(accessType: ArtifactDto["accessType"] = "private", name: strin
     creatorUserId: "local-user",
     organizationId: accessType === "private" ? null : "local-org",
     accessType,
+    type: "general",
     filename: `${id}.html`,
     name,
     mimeType: "text/html",
@@ -100,6 +101,8 @@ describe("viewer bar", () => {
     expect(html).toContain(`aria-label="${id}"`);
     expect(html).not.toContain(`>${id}</code>`);
     expect(html).toContain("Private");
+    expect(html).toContain("General");
+    expect(html).toContain('data-type="general"');
     expect(html).toContain("13 B");
     expect(html).toContain('href="/"');
     expect(html).toContain("Back to library");
@@ -119,7 +122,7 @@ describe("viewer bar", () => {
     expect(container.textContent).not.toContain("Share with Local Organization");
 
     await openMenu(container);
-    expect(itemNames()).toEqual(["Rename", "Copy ID", "Share with Local Organization", "Docs", "Source code", "Delete"]);
+    expect(itemNames()).toEqual(["Rename", "Change type", "Copy ID", "Share with Local Organization", "Docs", "Source code", "Delete"]);
     const items = [...document.querySelectorAll('[role="menuitem"]')];
     expect(items.at(-1)?.className).toContain("text-destructive");
     expect(document.querySelectorAll('[role="separator"]')).toHaveLength(1);
@@ -132,7 +135,7 @@ describe("viewer bar", () => {
       screen({ owner: true, accessType: "org_shared" })
     );
     await openMenu(shared);
-    expect(itemNames()).toEqual(["Rename", "Copy ID", "Docs", "Source code", "Delete"]);
+    expect(itemNames()).toEqual(["Rename", "Change type", "Copy ID", "Docs", "Source code", "Delete"]);
 
     act(() => {
       root?.unmount();
@@ -147,6 +150,6 @@ describe("viewer bar", () => {
     });
     const noOrg = render(screen({ owner: true, organization: null }));
     await openMenu(noOrg);
-    expect(itemNames()).toEqual(["Rename", "Copy ID", "Docs", "Source code", "Delete"]);
+    expect(itemNames()).toEqual(["Rename", "Change type", "Copy ID", "Docs", "Source code", "Delete"]);
   });
 });

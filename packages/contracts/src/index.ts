@@ -57,6 +57,11 @@ export {
 export { invitationReturnPath, safeNextPath } from "./return-path.js";
 
 export const accessTypeSchema = z.enum(["private", "org_shared"]);
+// Add a value here and in the artifact_type enum in apps/api/prisma/schema.prisma.
+export const ARTIFACT_TYPES = ["tech_spec", "general"] as const;
+export const artifactTypeSchema = z.enum(ARTIFACT_TYPES);
+export const DEFAULT_ARTIFACT_TYPE = "general" satisfies z.infer<typeof artifactTypeSchema>;
+export const ARTIFACT_TYPE_MESSAGE = `type must be ${ARTIFACT_TYPES.join(" or ")}.`;
 export const artifactViewSchema = z.enum(["mine", "org"]);
 export const contentFormatSchema = z.enum(["html", "markdown"]);
 
@@ -94,6 +99,7 @@ export const artifactDtoSchema = z.object({
   creatorUserId: z.string(),
   organizationId: z.string().nullable(),
   accessType: accessTypeSchema,
+  type: artifactTypeSchema,
   filename: z.string(),
   name: artifactNameValueSchema()
     .nullable()
@@ -179,6 +185,16 @@ export const renameArtifactRequestSchema = z
   })
   .strict();
 
+// Type only. This does not change the name, the HTML, or access.
+export const UPDATE_ARTIFACT_TYPE_REQUEST_MESSAGE =
+  'Send { "type": "tech_spec" } or { "type": "general" }.';
+
+export const updateArtifactTypeRequestSchema = z
+  .object({
+    type: artifactTypeSchema
+  })
+  .strict();
+
 export const publicArtifactSchema = z.object({
   id: z.string().uuid(),
   filename: z.string(),
@@ -225,6 +241,7 @@ export const contextEnvelopeSchema = z.object({
 export const healthEnvelopeSchema = z.object({ status: z.literal("ok") });
 
 export type AccessType = z.infer<typeof accessTypeSchema>;
+export type ArtifactType = z.infer<typeof artifactTypeSchema>;
 export type ArtifactView = z.infer<typeof artifactViewSchema>;
 export type ContentFormat = z.infer<typeof contentFormatSchema>;
 export type ContentMediaType = (typeof contentMediaTypes)[ContentFormat];
@@ -234,6 +251,7 @@ export type ShareEnvelope = z.infer<typeof shareEnvelopeSchema>;
 export type CreateShareRequest = z.infer<typeof createShareRequestSchema>;
 export type ShareWithOrganizationRequest = z.infer<typeof shareWithOrganizationRequestSchema>;
 export type RenameArtifactRequest = z.infer<typeof renameArtifactRequestSchema>;
+export type UpdateArtifactTypeRequest = z.infer<typeof updateArtifactTypeRequestSchema>;
 export type PublicArtifact = z.infer<typeof publicArtifactSchema>;
 export type PublicArtifactEnvelope = z.infer<typeof publicArtifactEnvelopeSchema>;
 export type PublicUnlockRequest = z.infer<typeof publicUnlockRequestSchema>;

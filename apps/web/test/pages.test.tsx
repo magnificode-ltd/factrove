@@ -26,6 +26,7 @@ const artifact: ArtifactDto = {
   creatorUserId: "local-user",
   organizationId: "local-org",
   accessType: "org_shared",
+  type: "general",
   filename: "123e4567-e89b-42d3-a456-426614174000.html",
   name: "Quarterly plan",
   mimeType: "text/html",

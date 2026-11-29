@@ -3,7 +3,7 @@
 import { useRef } from "react";
 import { MoreHorizontal } from "lucide-react";
 import { DropdownMenu } from "radix-ui";
-import type { ArtifactDto, ContextEnvelope } from "@factrove/contracts";
+import type { ArtifactDto, ArtifactType, ContextEnvelope } from "@factrove/contracts";
 import { ArtifactActions, type ArtifactActionHandle } from "@/components/artifact-actions";
 import { copyToClipboard } from "@/components/copy-button";
 import { DocsLink } from "@/components/docs-link";
@@ -18,20 +18,24 @@ const menuItemClass =
 export function ViewerMenu({
   artifactId,
   name = null,
+  artifactType,
   owner = false,
   organization = null,
   showOrgShare = false,
   onRenamed,
+  onTypeChanged,
   onDeleted,
   onShared,
   onAudienceChange
 }: {
   artifactId?: string;
   name?: string | null;
+  artifactType?: ArtifactType;
   owner?: boolean;
   organization?: ContextEnvelope["organization"] | null;
   showOrgShare?: boolean;
   onRenamed?: (artifact: ArtifactDto) => void;
+  onTypeChanged?: (artifact: ArtifactDto) => void;
   onDeleted?: () => void;
   onShared?: (artifact: ArtifactDto) => void;
   onAudienceChange?: (organization: ContextEnvelope["organization"]) => void;
@@ -76,6 +80,14 @@ export function ViewerMenu({
                 onSelect={() => openFromMenu((trigger) => actionsRef.current?.openRename(trigger))}
               >
                 Rename
+              </DropdownMenu.Item>
+            ) : null}
+            {canManage && artifactType !== undefined && onTypeChanged ? (
+              <DropdownMenu.Item
+                className={menuItemClass}
+                onSelect={() => openFromMenu((trigger) => actionsRef.current?.openChangeType(trigger))}
+              >
+                Change type
               </DropdownMenu.Item>
             ) : null}
             {artifactId ? (
@@ -123,9 +135,11 @@ export function ViewerMenu({
           ref={actionsRef}
           artifactId={artifactId}
           name={name}
+          artifactType={artifactType}
           buttons={false}
           onRenamed={onRenamed}
           onDeleted={onDeleted}
+          onTypeChanged={onTypeChanged}
         />
       ) : null}
       {canShareOrg && organization && artifactId ? (

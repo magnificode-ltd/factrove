@@ -75,6 +75,7 @@
               "cli-reference/share",
               "cli-reference/list",
               "cli-reference/rename",
+              "cli-reference/update",
               "cli-reference/delete",
               "cli-reference/configure"
             ]

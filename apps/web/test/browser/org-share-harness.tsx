@@ -32,6 +32,7 @@ function artifact(id: string, accessType: ArtifactDto["accessType"], creatorUser
     creatorUserId,
     organizationId: accessType === "private" ? null : organization.id,
     accessType,
+    type: "general",
     filename: `${id}.html`,
     name: id === viewerId ? "Launch notes" : "Library notes",
     mimeType: "text/html",
@@ -61,6 +62,24 @@ window.fetch = async (input, init) => {
         artifact: {
           ...current,
           name: nextName,
+          updatedAt: "2026-10-22T12:05:00.000Z"
+        }
+      }),
+      { status: 200, headers: { "content-type": "application/json" } }
+    );
+  }
+  if (method === "PATCH" && String(input).endsWith("/type")) {
+    const url = String(input);
+    const parts = url.split("/");
+    const id = decodeURIComponent(parts[parts.length - 2] ?? "");
+    const parsed = typeof init?.body === "string" ? JSON.parse(init.body) as { type?: unknown } : {};
+    const nextType = parsed.type === "tech_spec" || parsed.type === "general" ? parsed.type : "general";
+    const current = artifact(id, id === sharedId ? "org_shared" : "private");
+    return new Response(
+      JSON.stringify({
+        artifact: {
+          ...current,
+          type: nextType,
           updatedAt: "2026-10-22T12:05:00.000Z"
         }
       }),

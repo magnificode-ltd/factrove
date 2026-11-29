@@ -1,13 +1,13 @@
 "use client";
 
 import { useState } from "react";
-import type { AccessType, ContextEnvelope } from "@factrove/contracts";
+import type { AccessType, ArtifactType, ContextEnvelope } from "@factrove/contracts";
 import { ArtifactFrame, CONTENT_LOAD_FAILURE } from "@/components/artifact-frame";
 import { ViewerBar } from "@/components/chrome";
 import { CopyButton } from "@/components/copy-button";
 import { ShareControl } from "@/components/share-control";
 import { SignInGate } from "@/components/sign-in-gate";
-import { accessLabel, artifactLabel, formatBytes, formatRelativeTime, formatUploadedAt, isEmbeddableContentUrl } from "@/format";
+import { accessLabel, artifactLabel, artifactTypeLabel, formatBytes, formatRelativeTime, formatUploadedAt, isEmbeddableContentUrl } from "@/format";
 import type { ViewerModel } from "@/viewer/load-artifact";
 import { ViewerMenu } from "@/viewer/viewer-menu";
 
@@ -15,6 +15,7 @@ export function ViewerScreen({ state }: { state: ViewerModel }) {
   const initialAccess = state.status === "ready" ? state.artifact.accessType : "private";
   const [accessType, setAccessType] = useState<AccessType>(initialAccess);
   const [name, setName] = useState<string | null>(state.status === "ready" ? state.artifact.name : null);
+  const [artifactType, setArtifactType] = useState<ArtifactType>(state.status === "ready" ? state.artifact.type : "general");
   const [organization, setOrganization] = useState<ContextEnvelope["organization"]>(
     state.status === "ready" ? state.organization ?? null : null
   );
@@ -35,7 +36,7 @@ export function ViewerScreen({ state }: { state: ViewerModel }) {
       <ViewerBar
         title={title}
         showAppLinks={false}
-        meta={state.status === "ready" ? <ViewerFacts state={state} accessType={accessType} /> : null}
+        meta={state.status === "ready" ? <ViewerFacts state={state} accessType={accessType} artifactType={artifactType} /> : null}
         tools={
           state.status === "ready" ? (
             <ViewerTools
@@ -43,9 +44,11 @@ export function ViewerScreen({ state }: { state: ViewerModel }) {
               accessType={accessType}
               organization={organization}
               name={name}
+              artifactType={artifactType}
               onShared={(next) => setAccessType(next)}
               onAudienceChange={setOrganization}
               onRenamed={(next) => setName(next.name)}
+              onTypeChanged={(next) => setArtifactType(next.type)}
             />
           ) : (
             <ViewerMenu />
@@ -61,15 +64,20 @@ export function ViewerScreen({ state }: { state: ViewerModel }) {
 
 function ViewerFacts({
   state,
-  accessType
+  accessType,
+  artifactType
 }: {
   state: Extract<ViewerModel, { status: "ready" }>;
   accessType: AccessType;
+  artifactType: ArtifactType;
 }) {
   const { artifact } = state;
   const uploaded = formatUploadedAt(artifact.uploadedAt);
   return (
     <div className="flex min-w-0 items-center gap-x-2.5 overflow-hidden text-[13px] leading-5 whitespace-nowrap text-muted-foreground">
+      <span data-testid="artifact-type" data-type={artifactType} className="shrink-0 text-ink">
+        {artifactTypeLabel(artifactType)}
+      </span>
       <span
         id={`artifact-access-${artifact.id}`}
         tabIndex={-1}
@@ -107,17 +115,21 @@ function ViewerTools({
   accessType,
   organization,
   name,
+  artifactType,
   onShared,
   onAudienceChange,
-  onRenamed
+  onRenamed,
+  onTypeChanged
 }: {
   state: Extract<ViewerModel, { status: "ready" }>;
   accessType: AccessType;
   organization: ContextEnvelope["organization"];
   name: string | null;
+  artifactType: ArtifactType;
   onShared: (accessType: AccessType) => void;
   onAudienceChange: (organization: ContextEnvelope["organization"]) => void;
   onRenamed: (artifact: { name: string | null }) => void;
+  onTypeChanged: (artifact: { type: ArtifactType }) => void;
 }) {
   const { artifact } = state;
   const share = state.share ?? null;
@@ -146,10 +158,12 @@ function ViewerTools({
       <ViewerMenu
         artifactId={artifact.id}
         name={name}
+        artifactType={artifactType}
         owner={state.owner === true}
         organization={organization}
         showOrgShare={showOrgShare}
         onRenamed={onRenamed}
+        onTypeChanged={onTypeChanged}
         onDeleted={() => {
           window.location.assign("/");
         }}

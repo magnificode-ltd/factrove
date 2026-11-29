@@ -136,6 +136,15 @@ enum AccessType {
   @@map("access_type")
 }
 
+// Artifact kind. Add a value here and in packages/contracts artifactTypeSchema.
+
+enum ArtifactType {
+  tech_spec
+  general
+
+  @@map("artifact_type")
+}
+
 model Artifact {
   id                String       @id @db.Uuid
   creatorUserId     String       @map("creator_user_id")
@@ -143,6 +152,8 @@ model Artifact {
   organizationId    String       @map("organization_id")
   organization      Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
   accessType        AccessType   @default(private) @map("access_type")
+  // Artifact kind. general when a create request omits type.
+  type              ArtifactType @default(general) @map("type")
   // Human-readable library name. Null when the artifact has no name.
   name              String?      @db.VarChar(120)
   mimeType          String       @map("mime_type")

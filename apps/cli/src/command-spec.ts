@@ -1,7 +1,7 @@
 export const ARTIFACT_ID =
   /^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$/;
 
-export type HelpCommand = "upload" | "get" | "share" | "list" | "rename" | "delete" | "configure";
+export type HelpCommand = "upload" | "get" | "share" | "list" | "rename" | "update" | "delete" | "configure";
 
 export type CliFlagKind = "boolean" | "string" | "enum";
 
@@ -41,6 +41,7 @@ Commands:
   get <id>                         Print an artifact's content (HTML, or --format markdown).
   share <id>                       Create a public link. Add --password, --remove-password or --revoke.
   rename <id> --name <name>        Change the name shown in the library.
+  update <id> --type <type>        Change an artifact's type.
   delete <id>                      Delete an artifact. --yes skips the confirmation.
   configure                        Save your API key and API URL.
 
@@ -52,26 +53,34 @@ Global options:
 Examples:
   factrove upload ./hey.html
   factrove upload ./hey.html --name "X launch calendar"
+  factrove upload ./hey.html --type tech_spec
   factrove upload ./hey.html --artifactId <artifact-id>
   factrove list --json
+  factrove list --type tech_spec
   factrove get <artifact-id> --format markdown
   factrove share <artifact-id> --password
   factrove rename <artifact-id> --name "X launch calendar"
+  factrove update <artifact-id> --type tech_spec
   factrove delete <artifact-id> --yes
   factrove configure
 `;
 
-export const UPLOAD_HELP = `Usage: factrove upload <file> [--name <name>] [--artifactId <id>] [--access private|org_shared] [--json]
+export const UPLOAD_HELP = `Usage: factrove upload <file> [--name <name>] [--artifactId <id>] [--access private|org_shared] [--type tech_spec|general] [--json]
 
 Uploads an HTML file. Without --artifactId it creates a new artifact and prints
 only its id. With --artifactId it replaces that artifact's content and prints the same id.
 --name sets the name shown in the library. Omit it and the name is the file name
 without .html or .htm. On replace, omit --name to keep the current name.
+--type sets the artifact type. A new artifact defaults to general.
+On replace, omit --type to keep the current type.
+tech_spec is for specs, design docs, and plans a coding agent should read.
+general is the default and is usually not that context.
 
 Options:
   --name <name>                  Name shown in the library. One line, up to 120 characters.
   --artifactId <id>              Replace this artifact instead of creating a new one.
   --access <private|org_shared>  Who can see a new artifact (default: private).
+  --type <tech_spec|general>     Artifact type (default: general). On replace, sets the type.
   --json                         Print one JSON line.
 `;
 
@@ -96,14 +105,19 @@ Options:
   --json             Print one JSON line.
 `;
 
-export const LIST_HELP = `Usage: factrove list [--view mine|org] [--json]
+export const LIST_HELP = `Usage: factrove list [--view mine|org] [--type tech_spec|general] [--json]
 
 Lists artifacts. The default is the caller's own artifacts. --view org lists
 organization-shared artifacts in the caller's current organization.
+--type limits the list to one artifact type. Omit it to list every type.
+tech_spec is for specs, design docs, and plans a coding agent should fetch
+as context. general is for other HTML, such as a note for QA or marketing,
+and a coding agent should usually leave it out. Use --type tech_spec for that context.
 
 Options:
-  --view <mine|org>  Which artifacts to list (default: mine).
-  --json             Print one JSON line.
+  --view <mine|org>           Which artifacts to list (default: mine).
+  --type <tech_spec|general>  Only artifacts of this type (default: every type).
+  --json                      Print one JSON line.
 `;
 
 export const RENAME_HELP = `Usage: factrove rename <id> --name <name> [--json]
@@ -114,6 +128,18 @@ Quote a name that contains spaces.
 Options:
   --name <name>  Name shown in the library. One line, up to 120 characters.
   --json         Print one JSON line.
+`;
+
+export const UPDATE_HELP = `Usage: factrove update <id> --type <tech_spec|general> [--json]
+
+Changes an artifact's type. The stored HTML, name, access, and any public
+link stay as they are. tech_spec is for specs, design docs, and plans a
+coding agent should read as context. general is for other HTML, such as a
+note for QA or marketing, and is usually not agent context.
+
+Options:
+  --type <tech_spec|general>  Type to store.
+  --json                      Print one JSON line.
 `;
 
 export const DELETE_HELP = `Usage: factrove delete <id> [--yes | --force] [--json]
@@ -146,6 +172,7 @@ export const APPROVED_HELP = {
   share: SHARE_HELP,
   list: LIST_HELP,
   rename: RENAME_HELP,
+  update: UPDATE_HELP,
   delete: DELETE_HELP,
   configure: CONFIGURE_HELP,
 } as const;
@@ -178,6 +205,17 @@ export const cliFlags: readonly CliFlagSpec[] = [
     documented: true,
     description: "Who can see a new artifact (default: private).",
     appliesTo: ["upload"],
+  },
+  {
+    id: "type",
+    names: ["--type"],
+    kind: "enum",
+    values: ["tech_spec", "general"],
+    store: "type",
+    documented: true,
+    description:
+      "Artifact type. On upload, sets it (default: general). On list, filters to that type (default: every type). On update, sets it.",
+    appliesTo: ["upload", "list", "update"],
   },
   {
     id: "format",
@@ -260,7 +298,7 @@ export const cliFlags: readonly CliFlagSpec[] = [
     store: "json",
     documented: true,
     description: "Print one JSON line (alias: --output json).",
-    appliesTo: ["upload", "get", "share", "list", "rename", "delete"],
+    appliesTo: ["upload", "get", "share", "list", "rename", "update", "delete"],
   },
   {
     id: "output",
@@ -270,7 +308,7 @@ export const cliFlags: readonly CliFlagSpec[] = [
     store: "output",
     documented: true,
     description: "Print one JSON line when the value is json. --output text is the plain output.",
-    appliesTo: ["upload", "get", "share", "list", "rename", "delete"],
+    appliesTo: ["upload", "get", "share", "list", "rename", "update", "delete"],
   },
   {
     id: "apiUrl",
@@ -306,8 +344,8 @@ export const cliFlags: readonly CliFlagSpec[] = [
     store: "quiet",
     documented: false,
     description:
-      "Accepted on upload, get, share, list, rename, and delete. It does not hide their output. Help does not list it. configure rejects it.",
-    appliesTo: ["upload", "get", "share", "list", "rename", "delete"],
+      "Accepted on upload, get, share, list, rename, update, and delete. It does not hide their output. Help does not list it. configure rejects it.",
+    appliesTo: ["upload", "get", "share", "list", "rename", "update", "delete"],
   },
   {
     id: "help",
@@ -325,9 +363,9 @@ export const cliCommands: readonly CliCommandSpec[] = [
     name: "upload",
     summary: "Upload an HTML file as a new artifact and print its id.",
     description:
-      "Without --artifactId it creates a new artifact and prints only its id. With --artifactId it replaces that artifact's content and prints the same id. --name sets the name shown in the library. Omit it and the name is the file name without .html or .htm. On replace, omit --name to keep the current name.",
+      "Without --artifactId it creates a new artifact and prints only its id. With --artifactId it replaces that artifact's content and prints the same id. --name sets the name shown in the library. Omit it and the name is the file name without .html or .htm. On replace, omit --name to keep the current name. --type sets the artifact type. A new artifact defaults to general. On replace, omit --type to keep the current type. tech_spec is for specs, design docs, and plans a coding agent should read. general is usually not that context.",
     positionals: [{ name: "file", required: true, description: "Local .html or .htm file." }],
-    flags: ["name", "artifactId", "access", "json", "output", "apiUrl", "profile"],
+    flags: ["name", "artifactId", "access", "type", "json", "output", "apiUrl", "profile"],
     helpText: UPLOAD_HELP,
     docsSlug: "upload",
   },
@@ -353,9 +391,9 @@ export const cliCommands: readonly CliCommandSpec[] = [
     name: "list",
     summary: "List your artifacts. --view org lists organization-shared ones.",
     description:
-      "Lists artifacts. The default is the caller's own artifacts. --view org lists organization-shared artifacts in the caller's current organization.",
+      "Lists artifacts. The default is the caller's own artifacts. --view org lists organization-shared artifacts in the caller's current organization. --type limits the list to one artifact type. Omit it to list every type. tech_spec is for specs, design docs, and plans a coding agent should fetch as context. general is usually not that context. Use --type tech_spec for that context.",
     positionals: [],
-    flags: ["view", "json", "output", "apiUrl", "profile"],
+    flags: ["view", "type", "json", "output", "apiUrl", "profile"],
     helpText: LIST_HELP,
     docsSlug: "list",
   },
@@ -367,6 +405,16 @@ export const cliCommands: readonly CliCommandSpec[] = [
     flags: ["name", "json", "output", "apiUrl", "profile"],
     helpText: RENAME_HELP,
     docsSlug: "rename",
+  },
+  {
+    name: "update",
+    summary: "Change an artifact's type.",
+    description:
+      "Changes an artifact's type. The stored HTML, name, access, and any public link stay as they are. tech_spec is for specs, design docs, and plans a coding agent should read as context. general is for other HTML, such as a note for QA or marketing, and is usually not agent context.",
+    positionals: [{ name: "id", required: true, description: "Artifact UUID." }],
+    flags: ["type", "json", "output", "apiUrl", "profile"],
+    helpText: UPDATE_HELP,
+    docsSlug: "update",
   },
   {
     name: "delete",
@@ -400,9 +448,9 @@ export const cliReferenceNotes: Record<string, string> = {
   upload: [
     "## Behavior",
     "",
-    "Plain success prints only the new id. `--json` prints one `{ artifact }` line.",
+    "Plain success prints only the new id. `--json` prints one `{ artifact }` line, including `type`.",
     "",
-    "`--artifactId` replaces content and prints the same id. The API keeps the current access and any share token. `--access` with `--artifactId` is rejected before a request is sent. Only the owner can replace. Anyone else gets `404 ARTIFACT_NOT_FOUND`.",
+    "`--type tech_spec` or `--type general` sets the artifact type. A new artifact defaults to `general` when `--type` is omitted. `tech_spec` is for specs, design docs, and implementation plans a coding agent should retrieve as context. `general` is usually not that context, such as a document for a QA or marketing person. `--artifactId` replaces content and prints the same id. Pass `--type` with `--artifactId` to set the type in that replace. Omit `--type` and the current type stays. The API keeps the current access and any share token. `--access` with `--artifactId` is rejected before a request is sent. Only the owner can replace. Anyone else gets `404 ARTIFACT_NOT_FOUND`.",
     "",
     "The file must be non-empty UTF-8 `.html` or `.htm` and at most 10,485,760 bytes. `--access org_shared` requires a current organization membership. Signup does not create one. Name it in the web app after you sign in. See [Concepts](/concepts#organization-membership).",
     "",
@@ -443,9 +491,9 @@ export const cliReferenceNotes: Record<string, string> = {
   list: [
     "## Behavior",
     "",
-    "Plain success prints one line per artifact: id, access (`private` or `org_shared`), then the library name. A null name uses the public filename `{id}.html`. An empty list prints nothing. `--json` prints one `{ items }` line.",
+    "Plain success prints one line per artifact: id, type (`tech_spec` or `general`), access (`private` or `org_shared`), then the library name. A null name uses the public filename `{id}.html`. An empty list prints nothing. `--json` prints one `{ items }` line. Each item includes `type`.",
     "",
-    "`--view mine` is the default and lists artifacts the caller created. `--view org` lists organization-shared artifacts in the caller's current organization. With no current organization that list is empty.",
+    "`--view mine` is the default and lists artifacts the caller created. `--view org` lists organization-shared artifacts in the caller's current organization. With no current organization that list is empty. `--type tech_spec` or `--type general` keeps only that type. Omit `--type` to list every type. A coding agent should fetch `tech_spec` artifacts as context and run `list --type tech_spec`. `tech_spec` is for specs, design docs, and implementation plans. `general` is usually not that context, such as a document for a QA or marketing person, and a coding agent should usually leave it out.",
     "",
     "The CLI does not keep a local index. List reads the API.",
     "",
@@ -465,6 +513,18 @@ export const cliReferenceNotes: Record<string, string> = {
     "",
     "- [CLI](/guides/cli)",
     "- [Rename an artifact](/api-reference/artifacts/rename-an-artifact)",
+  ].join("\n"),
+  update: [
+    "## Behavior",
+    "",
+    "Plain success prints `Updated the type for {id}.` `--json` prints one `{ artifact }` line. The stored HTML, name, access, and any public link stay as they are.",
+    "",
+    "`tech_spec` is HTML a coding agent should retrieve as context: specs, design docs, and implementation plans. `general` is the default and is usually not that context, such as a document for a QA or marketing person about a feature. Only the owner can change the type. Anyone else gets `404 ARTIFACT_NOT_FOUND`, including an organization admin.",
+    "",
+    "## Related",
+    "",
+    "- [CLI](/guides/cli)",
+    "- [Change an artifact's type](/api-reference/artifacts/change-an-artifacts-type)",
   ].join("\n"),
   delete: [
     "## Behavior",

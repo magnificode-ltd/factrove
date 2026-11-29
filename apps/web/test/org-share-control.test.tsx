@@ -21,6 +21,7 @@ const artifact: ArtifactDto = {
   creatorUserId: "local-user",
   organizationId: "local-org",
   accessType: "org_shared",
+  type: "general",
   filename: `${id}.html`,
   name: "Launch notes",
   mimeType: "text/html",

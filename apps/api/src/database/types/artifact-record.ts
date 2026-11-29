@@ -1,10 +1,11 @@
-import type { AccessType, ArtifactView } from "@factrove/contracts";
+import type { AccessType, ArtifactType, ArtifactView } from "@factrove/contracts";
 
 export type ArtifactRecord = {
   id: string;
   creatorUserId: string;
   organizationId: string;
   accessType: AccessType;
+  type: ArtifactType;
   name: string | null;
   mimeType: string;
   sizeBytes: number;
@@ -23,6 +24,7 @@ export type CreateArtifactInput = {
   creatorUserId: string;
   organizationId: string;
   accessType: AccessType;
+  type?: ArtifactType;
   mimeType: string;
   sizeBytes: number;
   name?: string | null;
@@ -40,6 +42,7 @@ export type UpdateArtifactInput = {
 
 export type ListArtifactsInput = {
   view: ArtifactView;
+  type?: ArtifactType;
   userId: string;
   organizationId: string | null;
   // Set for an API key. view=mine then includes only that organization.

@@ -1,4 +1,4 @@
-import type { AccessType } from "@factrove/contracts";
+import type { AccessType, ArtifactType } from "@factrove/contracts";
 
 const uploadedAtFormat = new Intl.DateTimeFormat("en-GB", {
   day: "numeric",
@@ -14,6 +14,15 @@ export function artifactLabel(artifact: { id: string; name?: string | null }): s
   const name = artifact.name?.trim();
   if (name) return name;
   return artifact.id;
+}
+
+const artifactTypeLabels: Record<ArtifactType, string> = {
+  tech_spec: "Tech spec",
+  general: "General",
+};
+
+export function artifactTypeLabel(type: ArtifactType): string {
+  return artifactTypeLabels[type];
 }
 
 export function accessLabel(accessType: AccessType): string {

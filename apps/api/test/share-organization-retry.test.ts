@@ -18,6 +18,7 @@ const savedRecord = {
   creatorUserId: input.creatorUserId,
   organizationId: input.organizationId,
   accessType: "org_shared" as const,
+  type: "general",
   name: null,
   mimeType: "text/html",
   sizeBytes: 1,

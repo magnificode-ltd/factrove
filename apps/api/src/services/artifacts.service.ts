@@ -3,6 +3,9 @@ import { Inject, Injectable, Logger } from "@nestjs/common";
 import {
   accessTypeSchema,
   artifactDtoSchema,
+  artifactTypeSchema,
+  ARTIFACT_TYPE_MESSAGE,
+  DEFAULT_ARTIFACT_TYPE,
   artifactNameFromFilename,
   ARTIFACT_NAME_MESSAGE,
   createShareRequestSchema,
@@ -10,13 +13,16 @@ import {
   ORGANIZATION_CHANGED_MESSAGE,
   RENAME_ARTIFACT_REQUEST_MESSAGE,
   SHARE_WITH_ORGANIZATION_REQUEST_MESSAGE,
+  UPDATE_ARTIFACT_TYPE_REQUEST_MESSAGE,
   renameArtifactRequestSchema,
+  updateArtifactTypeRequestSchema,
   shareWithOrganizationRequestSchema,
   publicArtifactSchema,
   publicUnlockRequestSchema,
   shareStateSchema,
   type AccessType,
   type ArtifactDto,
+  type ArtifactType,
   type ArtifactView,
   type ContentFormat,
   type CreateShareRequest,
@@ -99,6 +105,7 @@ export class ArtifactsService {
     const fields = formFields(body);
     assertNoIdentityFields(fields);
     const accessType = readAccessType(fields);
+    const artifactType = readSubmittedType(fields) ?? DEFAULT_ARTIFACT_TYPE;
     const upload = readUpload(file);
     if (!upload) {
       throw new ApiErrorException(400, "INVALID_REQUEST", "Send exactly one file.");
@@ -130,6 +137,7 @@ export class ArtifactsService {
         creatorUserId: actor.user.id,
         organizationId: actor.organization.id,
         accessType,
+        type: artifactType,
         mimeType: "text/html",
         sizeBytes: upload.bytes.byteLength,
         name,
@@ -159,8 +167,9 @@ export class ArtifactsService {
       throw new ApiErrorException(violation.status, violation.code, violation.message);
     }
     const name = readSubmittedName(fields);
+    const artifactType = readSubmittedType(fields);
 
-    const replaced = await this.publishReplacement(record, upload.bytes, name);
+    const replaced = await this.publishReplacement(record, upload.bytes, name, artifactType);
     return this.toDto(replaced, null);
   }
 
@@ -217,6 +226,25 @@ export class ArtifactsService {
     return this.toDto(updated, this.grantIssuer(request, actor));
   }
 
+  // Owner only. The type changes. Content, name, access, organization, and share columns do not.
+  // The write still has to match the creator, and for an API key the organization, that were read.
+  // A re-home that lands first is 404 and leaves the type unchanged.
+  async updateType(request: HeaderSource, id: string, readBody: () => unknown): Promise<ArtifactDto> {
+    const actor = await this.actors.requireCurrentOrganization(request);
+    const record = await this.requireOwner(request, id);
+    const type = readUpdateType(readBody());
+    const updated = await this.artifacts.updateType({
+      id: record.id,
+      type,
+      creatorUserId: record.creatorUserId,
+      ...(actor.via === "api-key" ? { organizationId: actor.organization.id } : {}),
+    });
+    if (!updated) {
+      throw artifactNotFound();
+    }
+    return this.toDto(updated, this.grantIssuer(request, actor));
+  }
+
   // Owner only. The object for the revision that was read is removed first, then the row
   // is deleted only while that creator, revision, and object key are still current.
   // A replace that commits in between leaves its row. This request reads that row and tries again.
@@ -262,10 +290,11 @@ export class ArtifactsService {
     );
   }
 
-  async list(request: HeaderSource, view: ArtifactView): Promise<ArtifactDto[]> {
+  async list(request: HeaderSource, view: ArtifactView, type?: ArtifactType): Promise<ArtifactDto[]> {
     const actor = await this.actors.requireCurrentOrganization(request);
     const records = await this.artifacts.list({
       view,
+      ...(type === undefined ? {} : { type }),
       userId: actor.user.id,
       organizationId: actor.organization.id,
       mineOrganizationId: actor.via === "api-key" ? actor.organization.id : undefined,
@@ -716,12 +745,17 @@ export class ArtifactsService {
     if (record.accessType !== "private" && record.accessType !== "org_shared") {
       throw new ApiErrorException(500, "INTERNAL_ERROR", "An unexpected error occurred.");
     }
+    const artifactType = artifactTypeSchema.safeParse(record.type);
+    if (!artifactType.success) {
+      throw new ApiErrorException(500, "INTERNAL_ERROR", "An unexpected error occurred.");
+    }
 
     return artifactDtoSchema.parse({
       id: record.id,
       creatorUserId: record.creatorUserId,
       organizationId: record.organizationId,
       accessType: record.accessType,
+      type: artifactType.data,
       // The public filename stays `{id}.html`. name is the library label.
       filename: artifactObjectKey(record.id),
       name: record.name,
@@ -749,7 +783,7 @@ export class ArtifactsService {
   }
 
   // Writes a new object, then points the row at it only if the revision is unchanged.
-  // A name sent with this request is set in that same update. Omitting it leaves the column.
+  // A name or type sent with this request is set in that same update. Omitting one leaves that column.
   // A lost storage acknowledgement deletes that object when it can and leaves the row alone.
   // A commit that returns false lost the revision. The response is 409 and the name was not written.
   // A commit that returns true is this request's write. The response is 200 even if a later
@@ -757,7 +791,12 @@ export class ArtifactsService {
   // A commit that throws has an unknown outcome. The new object stays, because the
   // transaction can still land after a read of the previous key. When that read already
   // shows this request's object, the name landed with it and the response is 200.
-  private async publishReplacement(record: ArtifactRecord, bytes: Uint8Array, name?: string): Promise<ArtifactRecord> {
+  private async publishReplacement(
+    record: ArtifactRecord,
+    bytes: Uint8Array,
+    name?: string,
+    type?: ArtifactType,
+  ): Promise<ArtifactRecord> {
     const previousKey = storedObjectKey(record.id, record.objectKey);
     const newKey = immutableContentKey(record.id, randomUUID());
     const uploadedAt = new Date();
@@ -781,6 +820,7 @@ export class ArtifactsService {
         sizeBytes: bytes.byteLength,
         uploadedAt,
         ...(name === undefined ? {} : { name }),
+        ...(type === undefined ? {} : { type }),
       });
     } catch (error) {
       const visible = await this.visibleObjectKey(record.id);
@@ -922,6 +962,18 @@ function readRenameName(body: unknown): string {
   return name;
 }
 
+function readUpdateType(body: unknown): ArtifactType {
+  const parsed = updateArtifactTypeRequestSchema.safeParse(body);
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    if (issue?.path[0] === "type") {
+      throw new ApiErrorException(400, "INVALID_REQUEST", ARTIFACT_TYPE_MESSAGE);
+    }
+    throw new ApiErrorException(400, "INVALID_REQUEST", UPDATE_ARTIFACT_TYPE_REQUEST_MESSAGE);
+  }
+  return parsed.data.type;
+}
+
 function readShareWithOrganizationBody(body: unknown): { accessType: "org_shared"; organizationId: string } {
   const parsed = shareWithOrganizationRequestSchema.safeParse(body);
   if (!parsed.success) {
@@ -1014,6 +1066,17 @@ function readSubmittedName(fields: Record<string, unknown>): string | undefined 
     throw new ApiErrorException(400, "INVALID_REQUEST", ARTIFACT_NAME_MESSAGE);
   }
   return name;
+}
+
+function readSubmittedType(fields: Record<string, unknown>): ArtifactType | undefined {
+  if (!Object.hasOwn(fields, "type")) {
+    return undefined;
+  }
+  const parsed = artifactTypeSchema.safeParse(fields.type);
+  if (!parsed.success) {
+    throw new ApiErrorException(400, "INVALID_REQUEST", ARTIFACT_TYPE_MESSAGE);
+  }
+  return parsed.data;
 }
 
 function readAccessType(body: Record<string, unknown>): AccessType {

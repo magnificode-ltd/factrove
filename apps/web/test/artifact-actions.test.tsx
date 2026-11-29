@@ -22,6 +22,7 @@ const artifact: ArtifactDto = {
   creatorUserId: "local-user",
   organizationId: null,
   accessType: "private",
+  type: "general",
   filename: `${id}.html`,
   name: "Launch notes",
   mimeType: "text/html",
@@ -151,5 +152,50 @@ describe("artifact rename and delete", () => {
     });
     expect(onRenamed).not.toHaveBeenCalled();
     expect(document.querySelector('[role="alert"]')?.textContent).toBe("Artifact was not found.");
+  });
+
+  it("changes the type from the dialog", async () => {
+    const updated = { ...artifact, type: "tech_spec" as const };
+    const updateArtifactType = vi.fn(async () => ({ artifact: updated }));
+    const onTypeChanged = vi.fn();
+    const container = document.createElement("div");
+    document.body.append(container);
+    root = createRoot(container);
+    await act(async () => {
+      root?.render(
+        <ArtifactActions
+          artifactId={id}
+          name="Launch notes"
+          artifactType="general"
+          client={
+            {
+              renameArtifact: vi.fn(),
+              deleteArtifact: vi.fn(),
+              updateArtifactType
+            } as unknown as FactroveClient
+          }
+          onRenamed={vi.fn()}
+          onDeleted={vi.fn()}
+          onTypeChanged={onTypeChanged}
+        />
+      );
+    });
+    await act(async () => {
+      buttonNamed("Change type").click();
+    });
+    const dialog = document.querySelector('[data-testid="type-dialog"]');
+    expect(dialog?.textContent).toContain("coding agent should read");
+    expect(dialog?.textContent).toContain("QA or marketing");
+    const spec = document.querySelector<HTMLInputElement>('[data-testid="artifact-type-option"][data-type="tech_spec"]');
+    await act(async () => {
+      spec?.click();
+    });
+    await act(async () => {
+      buttonNamed("Save type").click();
+    });
+    expect(updateArtifactType).toHaveBeenCalledWith(id, "tech_spec");
+    expect(onTypeChanged).toHaveBeenCalledWith(updated);
+    expect(toast.success).toHaveBeenCalledWith("Type updated");
+    expect(document.querySelector('[data-testid="type-dialog"]')).toBeNull();
   });
 });

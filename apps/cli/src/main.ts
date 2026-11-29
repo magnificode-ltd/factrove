@@ -11,6 +11,7 @@ import { ListCommand } from "./list.command.js";
 import { cliWantsJson, helpText } from "./parse-args.js";
 import { RenameCommand } from "./rename.command.js";
 import { ShareCommand } from "./share.command.js";
+import { UpdateCommand } from "./update.command.js";
 import { UploadCommand } from "./upload.command.js";
 
 // scripts/factrove.mjs loads apps/cli/.env for local development. This entrypoint does not.
@@ -37,6 +38,8 @@ async function run(): Promise<void> {
       await app.get(ListCommand).execute();
     } else if (invocation.kind === "rename") {
       await app.get(RenameCommand).execute();
+    } else if (invocation.kind === "update") {
+      await app.get(UpdateCommand).execute();
     } else if (invocation.kind === "delete") {
       await app.get(DeleteCommand).execute();
     } else if (invocation.kind === "upload") {

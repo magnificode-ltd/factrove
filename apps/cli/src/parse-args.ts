@@ -1,4 +1,11 @@
-import { ARTIFACT_NAME_MESSAGE, artifactNameHasForbiddenCharacter, normalizeArtifactName } from "@factrove/contracts";
+import {
+  ARTIFACT_NAME_MESSAGE,
+  ARTIFACT_TYPE_MESSAGE,
+  artifactNameHasForbiddenCharacter,
+  artifactTypeSchema,
+  normalizeArtifactName,
+  type ArtifactType,
+} from "@factrove/contracts";
 import { CliError } from "./cli-error.js";
 import { ARTIFACT_ID, helpPage, type HelpCommand } from "./command-spec.js";
 import { readStoredProfileSync, resolveApiKey, selectedProfile } from "./credentials.js";
@@ -25,6 +32,7 @@ export type UploadInvocation = CommandOptions & {
   access: AccessType;
   artifactId: string | null;
   name: string | null;
+  type: ArtifactType | null;
 };
 
 export type GetInvocation = CommandOptions & {
@@ -56,12 +64,19 @@ export type ArtifactListView = "mine" | "org";
 export type ListInvocation = CommandOptions & {
   kind: "list";
   view: ArtifactListView;
+  type: ArtifactType | null;
 };
 
 export type RenameInvocation = CommandOptions & {
   kind: "rename";
   id: string;
   name: string;
+};
+
+export type UpdateInvocation = CommandOptions & {
+  kind: "update";
+  id: string;
+  type: ArtifactType;
 };
 
 export type DeleteInvocation = CommandOptions & {
@@ -81,6 +96,7 @@ export type CliInvocation =
   | ShareInvocation
   | ListInvocation
   | RenameInvocation
+  | UpdateInvocation
   | DeleteInvocation
   | ConfigureInvocation
   | HelpInvocation;
@@ -92,6 +108,7 @@ const OPTIONS_WITH_VALUES = new Set([
   "--artifactId",
   "--endpoint-url",
   "--name",
+  "--type",
   "--format",
   "--output",
   "--profile",
@@ -123,6 +140,7 @@ export function parseCliArgs(argv: readonly string[], env: NodeJS.ProcessEnv = p
   let profileFlag: string | undefined;
   let artifactId: string | undefined;
   let name: string | undefined;
+  let artifactType: ArtifactType | undefined;
   let view: ArtifactListView | undefined;
   let yes = false;
   let force = false;
@@ -183,6 +201,15 @@ export function parseCliArgs(argv: readonly string[], env: NodeJS.ProcessEnv = p
         throw new CliError("INVALID_INPUT", "--force was provided more than once.");
       }
       force = true;
+      continue;
+    }
+    if (arg === "--type" || arg.startsWith("--type=")) {
+      const inline = arg.startsWith("--type=");
+      const value = readOption(argv, arg, "--type", index);
+      if (!inline) {
+        index += 1;
+      }
+      artifactType = assignOnce(artifactType, parseArtifactType(value), "--type");
       continue;
     }
     if (arg === "--view" || arg.startsWith("--view=")) {
@@ -315,6 +342,9 @@ export function parseCliArgs(argv: readonly string[], env: NodeJS.ProcessEnv = p
   if (command !== "list" && view !== undefined) {
     throw new CliError("INVALID_INPUT", "--view is only valid for the list command.");
   }
+  if (command !== "upload" && command !== "list" && command !== "update" && artifactType !== undefined) {
+    throw new CliError("INVALID_INPUT", "--type is only valid for the upload, list, and update commands.");
+  }
   if (command !== "delete" && (yes || force)) {
     throw new CliError("INVALID_INPUT", "--yes and --force are only valid for the delete command.");
   }
@@ -388,6 +418,7 @@ export function parseCliArgs(argv: readonly string[], env: NodeJS.ProcessEnv = p
       access: access ?? "private",
       artifactId: artifactId ?? null,
       name: name ?? null,
+      type: artifactType ?? null,
       ...options,
     };
   }
@@ -423,7 +454,7 @@ export function parseCliArgs(argv: readonly string[], env: NodeJS.ProcessEnv = p
     if (args.length > 0) {
       throw new CliError("INVALID_INPUT", "Unexpected extra arguments.");
     }
-    return { kind: "list", view: view ?? "mine", ...options };
+    return { kind: "list", view: view ?? "mine", type: artifactType ?? null, ...options };
   }
   if (command === "rename") {
     if (access !== undefined) {
@@ -449,6 +480,31 @@ export function parseCliArgs(argv: readonly string[], env: NodeJS.ProcessEnv = p
       throw new CliError("INVALID_INPUT", "Missing --name. Run: factrove rename <id> --name <name>");
     }
     return { kind: "rename", id, name, ...options };
+  }
+  if (command === "update") {
+    if (access !== undefined) {
+      throw new CliError("INVALID_INPUT", "--access is only valid for the upload command.");
+    }
+    if (format !== undefined) {
+      throw new CliError("INVALID_INPUT", "--format is only valid for the get command.");
+    }
+    if (revoke !== undefined) {
+      throw new CliError("INVALID_INPUT", "--revoke is only valid for the share command.");
+    }
+    const id = args[0];
+    if (id === undefined) {
+      throw new CliError("INVALID_INPUT", "Missing artifact id. Run: factrove update <id> --type <tech_spec|general>");
+    }
+    if (args.length > 1) {
+      throw new CliError("INVALID_INPUT", "Unexpected extra arguments.");
+    }
+    if (!ARTIFACT_ID.test(id)) {
+      throw new CliError("INVALID_INPUT", "Artifact id must be a UUID.");
+    }
+    if (artifactType === undefined) {
+      throw new CliError("INVALID_INPUT", "Missing --type. Run: factrove update <id> --type <tech_spec|general>");
+    }
+    return { kind: "update", id, type: artifactType, ...options };
   }
   if (command === "delete") {
     if (access !== undefined) {
@@ -612,6 +668,7 @@ function requestedHelp(argv: readonly string[]): HelpInvocation | undefined {
     || command === "share"
     || command === "list"
     || command === "rename"
+    || command === "update"
     || command === "delete"
     || command === "configure"
   ) {
@@ -635,6 +692,14 @@ function readOption(argv: readonly string[], arg: string, name: string, index: n
     throw new CliError("INVALID_INPUT", `Missing value for ${name}.`);
   }
   return value;
+}
+
+function parseArtifactType(value: string): ArtifactType {
+  const parsed = artifactTypeSchema.safeParse(value);
+  if (!parsed.success) {
+    throw new CliError("INVALID_INPUT", ARTIFACT_TYPE_MESSAGE);
+  }
+  return parsed.data;
 }
 
 function parseAccess(value: string): AccessType {
