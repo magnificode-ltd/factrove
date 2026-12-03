@@ -1,6 +1,6 @@
 {
   "name": "@factrove/cli",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Command-line client for the Factrove artifact library. The public npm package is generated as factrove.",
   "license": "AGPL-3.0-or-later",
   "private": true,

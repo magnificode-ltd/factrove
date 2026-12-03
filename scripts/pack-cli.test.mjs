@@ -12,7 +12,7 @@ const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 
 const cliPackage = {
   name: "@factrove/cli",
-  version: "0.1.0",
+  version: "0.1.1",
   engines: { node: ">=24.7.0 <25" },
   dependencies: {
     "@factrove/api-client": "workspace:*",
@@ -32,7 +32,7 @@ const contractsPackage = {
 test("publish manifest is the public factrove package", () => {
   const manifest = publishManifest(cliPackage, contractsPackage);
   assert.equal(manifest.name, PUBLISHED_NAME);
-  assert.equal(manifest.version, "0.1.0");
+  assert.equal(manifest.version, "0.1.1");
   assert.equal(manifest.license, "AGPL-3.0-or-later");
   assert.equal(manifest.private, undefined);
   assert.deepEqual(manifest.bin, { factrove: BUNDLED_ENTRY, ftrv: BUNDLED_ENTRY });
@@ -82,7 +82,7 @@ test("packed CLI bundles workspace packages and runs --help", async () => {
   assert.equal(packed.status, 0, packed.stderr);
   const listing = JSON.parse(packed.stdout);
   assert.equal(listing[0].name, PUBLISHED_NAME);
-  assert.equal(listing[0].filename, "factrove-0.1.0.tgz");
+  assert.equal(listing[0].filename, "factrove-0.1.1.tgz");
   const paths = listing[0].files.map((file) => file.path).sort();
   assert.deepEqual(paths, [
     "LICENSE",
