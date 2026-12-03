@@ -151,7 +151,8 @@ describe("library requests", () => {
     expect(mineHtml).toContain("factrove upload plan.html");
     expect(mineHtml).toContain("Have your agent set it up");
     expect(mineHtml).toContain(docsUrl("/cli-reference/overview"));
-    expect(mineHtml).not.toContain("docs.factrove.app");
+    expect(mineHtml).toContain("https://docs.factrove.app/cli-reference/overview");
+    expect(mineHtml).not.toContain("factrove.mintlify.app");
     expect(mineHtml).not.toContain("git clone");
     expect(mineHtml).not.toContain("pnpm factrove");
     expect(mineHtml).toContain("Local User · No organization");
