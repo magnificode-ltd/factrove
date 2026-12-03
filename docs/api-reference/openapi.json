@@ -8,6 +8,10 @@
   "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
   "servers": [
     {
+      "url": "https://api.factrove.app",
+      "description": "Factrove Cloud"
+    },
+    {
       "url": "http://localhost:3001",
       "description": "Local development API origin"
     },

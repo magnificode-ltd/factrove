@@ -32,6 +32,8 @@ The help text above is exact. These flags are also accepted, including ones that
 
 ## Behavior
 
+`--type` and `factrove update` require factrove 0.1.1 or later. factrove 0.1.0 has no `update` command and rejects `--type`. Check a global install with `npm list -g factrove`, then upgrade with `npm i -g factrove@latest`.
+
 Plain success prints `Updated the type for {id}.` `--json` prints one `{ artifact }` line. The stored HTML, name, access, and any public link stay as they are.
 
 `tech_spec` is HTML a coding agent should retrieve as context: specs, design docs, and implementation plans. `general` is the default and is usually not that context, such as a document for a QA or marketing person about a feature. Only the owner can change the type. Anyone else gets `404 ARTIFACT_NOT_FOUND`, including an organization admin.

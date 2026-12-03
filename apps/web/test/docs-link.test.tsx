@@ -39,9 +39,9 @@ describe("Docs link", () => {
     for (const html of [signedIn, signedOut, auth, gate, viewer]) {
       const anchor = docsAnchor(html);
       expect(anchor).toContain(`href="${DEFAULT_DOCS_BASE_URL}"`);
+      expect(anchor).toContain('href="https://docs.factrove.app"');
       expect(anchor).toContain('target="_blank"');
       expect(anchor).toContain('rel="noopener noreferrer"');
-      expect(anchor).not.toContain("docs.factrove.app");
       expect(html.indexOf(">Docs</a>")).toBeLessThan(html.indexOf(">Source code</a>"));
     }
 

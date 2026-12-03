@@ -42,6 +42,8 @@ The help text above is exact. These flags are also accepted, including ones that
 
 ## Behavior
 
+`--type` and `factrove update` require factrove 0.1.1 or later. factrove 0.1.0 has no `update` command and rejects `--type`. Check a global install with `npm list -g factrove`, then upgrade with `npm i -g factrove@latest`.
+
 Plain success prints only the new id. `--json` prints one `{ artifact }` line, including `type`.
 
 `--type tech_spec` or `--type general` sets the artifact type. A new artifact defaults to `general` when `--type` is omitted. `tech_spec` is for specs, design docs, and implementation plans a coding agent should retrieve as context. `general` is usually not that context, such as a document for a QA or marketing person. `--artifactId` replaces content and prints the same id. Pass `--type` with `--artifactId` to set the type in that replace. Omit `--type` and the current type stays. The API keeps the current access and any share token. `--access` with `--artifactId` is rejected before a request is sent. Only the owner can replace. Anyone else gets `404 ARTIFACT_NOT_FOUND`.

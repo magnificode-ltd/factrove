@@ -2,7 +2,7 @@ const DEFAULT_PUBLIC_API_URL = "http://localhost:3001";
 
 export const DEFAULT_SOURCE_CODE_URL = "https://github.com/magnificode-ltd/factrove";
 
-export const DEFAULT_DOCS_BASE_URL = "https://factrove.mintlify.app";
+export const DEFAULT_DOCS_BASE_URL = "https://docs.factrove.app";
 
 export const DEFAULT_POSTHOG_HOST = "https://us.i.posthog.com";
 

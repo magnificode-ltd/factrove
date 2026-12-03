@@ -7,11 +7,12 @@ Product routes live under `/api/v1`. Auth and API key management live under `/ap
 
 Servers in the spec:
 
+- `https://api.factrove.app` for Factrove Cloud
 - `http://localhost:3001` for local development
 - `https://api.example.com` as a placeholder self-hosted origin
 
 <Info>
-Those two entries are for an API you run. `https://api.example.com` is a placeholder hostname. The CLI's default origin for Factrove Cloud is `https://api.factrove.app`. The hosted web origin is not in this repository. Create a Cloud API key in the hosted web app at `/account/api-keys`. The session recipe below is for an API you run, where you also choose `Origin`. [Factrove Cloud](/cloud/quickstart) and [Self-host](/self-host/quickstart) are the two setups.
+The reference pages include a server selector. Choose **Factrove Cloud** (`https://api.factrove.app`) for the hosted API. Choose **Local development API origin** when the API is running on your machine. **Example self-hosted API origin** stands in for a server you run: substitute the origin you set as `API_PUBLIC_ORIGIN`. Create a Cloud API key at [https://app.factrove.app/account/api-keys](https://app.factrove.app/account/api-keys). The session recipe below is for an API you run, where you also choose `Origin`. [Factrove Cloud](/cloud/quickstart) and [Self-host](/self-host/quickstart) are the two setups.
 </Info>
 
 ## Authentication

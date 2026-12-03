@@ -5,7 +5,7 @@
   "description": "Guides and references for Factrove. Self-host the server, or use Factrove Cloud.",
   "seo": {
     "metatags": {
-      "canonical": "https://factrove.mintlify.app"
+      "canonical": "https://docs.factrove.app"
     }
   },
   "colors": {
@@ -57,7 +57,8 @@
           {
             "group": "Factrove Cloud",
             "pages": [
-              "cloud/quickstart"
+              "cloud/quickstart",
+              "cloud/troubleshooting"
             ]
           }
         ]
@@ -115,6 +116,6 @@
     }
   },
   "markdown": {
-    "instructions": "Describe what the running code does. Self-host and Factrove Cloud are different setups. Do not invent hosted pricing, launch dates, or a hosted web origin. The CLI default API origin is https://api.factrove.app. Share and viewer links are a configured base URL plus an artifact path. For a server the reader runs, show localhost and a placeholder origin such as https://library.example.com."
+    "instructions": "Describe what the running code does. Self-host and Factrove Cloud are different setups. The hosted web app is https://app.factrove.app and the hosted API is https://api.factrove.app. Do not invent hosted pricing, launch dates, or how Factrove Cloud is operated. The CLI default API origin is https://api.factrove.app. Share and viewer links are a configured base URL plus an artifact path. For a server the reader runs, show localhost and a placeholder origin such as https://library.example.com."
   }
 }

@@ -135,7 +135,7 @@ services:
       BROWSER_API_URL: ${BROWSER_API_URL:-http://localhost:3001}
       INTERNAL_API_URL: http://api:3001
       SOURCE_CODE_URL: ${SOURCE_CODE_URL:-https://github.com/magnificode-ltd/factrove}
-      DOCS_BASE_URL: ${DOCS_BASE_URL:-https://factrove.mintlify.app}
+      DOCS_BASE_URL: ${DOCS_BASE_URL:-https://docs.factrove.app}
       POSTHOG_KEY: ${POSTHOG_KEY:-}
       POSTHOG_HOST: ${POSTHOG_HOST:-https://us.i.posthog.com}
       TURNSTILE_SITE_KEY: ${TURNSTILE_SITE_KEY:-}
