@@ -1,0 +1,64 @@
+---
+title: Cloud troubleshooting
+sidebarTitle: Troubleshooting
+description: API URL, API key, CLI version, verification email, and retries for Factrove Cloud.
+---
+
+These checks are for [Factrove Cloud](/cloud/quickstart). The web app is [https://app.factrove.app](https://app.factrove.app). The API is [https://api.factrove.app](https://api.factrove.app). A server you run has a separate page: [Troubleshooting](/guides/troubleshooting).
+
+## API URL
+
+The CLI calls `https://api.factrove.app` when no flag, environment variable, or profile sets an origin.
+
+`FACTROVE_API_URL` overrides a saved profile. `FACTROVE_ENDPOINT_URL` does the same when `FACTROVE_API_URL` is unset. A value left from a server you run sends Cloud commands to that server. Unset both, or pass `--api-url https://api.factrove.app`.
+
+The API origin is the first value that is set:
+
+1. `--api-url` or `--endpoint-url`
+2. `FACTROVE_API_URL`
+3. `FACTROVE_ENDPOINT_URL`, only when `FACTROVE_API_URL` is unset
+4. `api_url` in the selected profile
+5. `endpoint_url` in that profile, when `api_url` is absent
+6. `https://api.factrove.app`
+
+`--profile`, then `FACTROVE_PROFILE`, then `default` selects the profile. After `factrove configure --profile cloud`, pass `--profile cloud` on every later command. A bare `factrove upload` uses the `default` profile.
+
+`NETWORK_ERROR` means the CLI could not open a connection to the origin it selected. The message names that origin. It should be `https://api.factrove.app`. Confirm your network can reach that host, then run the command again.
+
+## API key
+
+A missing key, a wrong key, a revoked key, or a key whose creator is no longer a member of the key's organization is `401 UNAUTHENTICATED`.
+
+Create a new key at [https://app.factrove.app/account/api-keys](https://app.factrove.app/account/api-keys). Run configure again and paste the new secret when the command prompts:
+
+```bash
+factrove configure --api-url https://api.factrove.app
+```
+
+Use `--profile cloud` on that command when that is the profile you saved. The prompt keeps the key out of shell history. An explicit `--profile` uses that profile's key and ignores `FACTROVE_API_KEY`.
+
+## CLI version
+
+`--type` and `factrove update` require factrove 0.1.1 or later. factrove 0.1.0 has no `update` command and rejects `--type`.
+
+```bash
+npm list -g factrove
+npm i -g factrove@latest
+```
+
+`npx factrove@latest` runs that release without changing a global install. Every later command still needs the `npx factrove@latest` prefix.
+
+## Verification email
+
+Sign-up sends one verification email. You can sign in before you open it. Creating the first organization and creating API keys do not require a verified address.
+
+Accepting an invitation does. An unverified email is `403 EMAIL_VERIFICATION_REQUIRED`, and the invitation stays pending. The web app shows **Verify your email** with **Resend**. The link expires in one hour. Signing up again with the same address does not send another message. When Resend says too many emails, wait a minute and try again.
+
+## Retry a service failure
+
+Wait briefly, then repeat the same request.
+
+- An upload that returns `503 STORAGE_UNAVAILABLE` did not store the file and did not create an artifact. Upload the file again.
+- A replace that returns `500` can still mean the new HTML is already live. GET the artifact before uploading it again.
+- An invitation that returns `503 EMAIL_UNAVAILABLE` was saved, and the message was not queued. The response includes `Retry-After`. Resend it from [https://app.factrove.app/account/members](https://app.factrove.app/account/members).
+- `get --format markdown` returns `503 CONVERSION_UNAVAILABLE` when conversion is busy. That response does not include `Retry-After`. Try the command again.

@@ -35,6 +35,8 @@ describe("getting started copy", () => {
     expect(copy.agentPrompt).toContain("ftrv");
     expect(copy.agentPrompt).toContain("--type tech_spec");
     expect(copy.agentPrompt).toContain("factrove list --type tech_spec");
+    expect(copy.agentPrompt).toContain("factrove 0.1.1 or later");
+    expect(copy.agentPrompt).toContain("npm i -g factrove@latest");
     expect(copy.agentPrompt).not.toContain("api.factrove.app");
     expect(copy.agentPrompt).toContain("Do not pass the key with --api-key");
     expect(copy.agentPrompt).not.toContain("git clone");
@@ -97,7 +99,7 @@ describe("getting started copy", () => {
     expect(custom.agentPrompt).not.toContain("api.factrove.app");
     process.env.DOCS_BASE_URL = "   ";
     expect(gettingStartedCopy({ apiOrigin: "http://localhost:3001" }).docsUrl).toBe(
-      "https://factrove.mintlify.app/cli-reference/overview",
+      "https://docs.factrove.app/cli-reference/overview",
     );
   });
 });

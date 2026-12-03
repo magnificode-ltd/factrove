@@ -9,33 +9,37 @@ keywords:
   - cli
 ---
 
-Factrove Cloud is the hosted service. You sign up, create an API key, and use the published CLI against the hosted API. A server you run is the [self-host quickstart](/self-host/quickstart).
+Factrove Cloud is the hosted service. Sign up in the web app, create an API key, and use the published CLI against the hosted API. A server you run is the [self-host quickstart](/self-host/quickstart).
 
-<Warning>
-The hosted web app origin is not set in this repository. This page writes it as `https://cloud.factrove.example`. That host is a placeholder. Use the origin of the Factrove Cloud site where you sign in, and keep the `/signup` and `/account/api-keys` paths. The API origin `https://api.factrove.app` is the CLI default in code (`DEFAULT_API_URL` in `apps/cli/src/parse-args.ts`).
-</Warning>
+The web app is [https://app.factrove.app](https://app.factrove.app). The API is [https://api.factrove.app](https://api.factrove.app).
 
 Node.js must be at least 24.7 and below 25.
 
-## Sign up
+## Create the first organization
 
-Open the hosted web app and create an account:
+Open [https://app.factrove.app/signup](https://app.factrove.app/signup) and create an account. The form asks for a name, an email, and a password of 8 to 128 characters. Sign-up also signs you in. The same account signs in at [https://app.factrove.app/login](https://app.factrove.app/login).
 
-```text
-https://cloud.factrove.example/signup
-```
+Creating the first organization does not require a verified email. After sign-in, name it at [https://app.factrove.app/onboarding](https://app.factrove.app/onboarding). That account becomes the owner.
 
-Replace `https://cloud.factrove.example` with the hosted web origin. The form asks for a name, an email, and a password of 8 to 128 characters. Sign-up also signs you in. The same account signs in at `/login` on that origin. After sign-in, name the organization at `/onboarding` on that origin. An invitation link uses `/invites/accept` on that origin and joins an existing organization instead. Owners invite people from `/account/members`.
+Use this path when you are starting an organization. When an owner has invited you, follow [Join with an invitation](#join-with-an-invitation) and leave `/onboarding` unused. Naming an organization creates a membership. Accepting an invitation after that returns `409 ORGANIZATION_EXISTS`, and the invitation stays pending.
+
+## Join with an invitation
+
+An owner invites people from [https://app.factrove.app/account/members](https://app.factrove.app/account/members). The email link opens [https://app.factrove.app/invites/accept](https://app.factrove.app/invites/accept).
+
+Accepting needs three things:
+
+- The signed-in account uses the invited email address. A different address is `403 INVITATION_EMAIL_MISMATCH`.
+- That email is already verified. An unverified address is `403 EMAIL_VERIFICATION_REQUIRED`. Sign-in works before verification. The web app shows **Verify your email** with **Resend**. The link expires in one hour. See [Verification email](/cloud/troubleshooting#verification-email).
+- The account has no organization membership yet.
+
+Creating API keys does not require a verified email either. Verification is required when you accept an invitation.
 
 ## Create an API key
 
-Open the API keys page on that same origin:
+Open [https://app.factrove.app/account/api-keys](https://app.factrove.app/account/api-keys).
 
-```text
-https://cloud.factrove.example/account/api-keys
-```
-
-Create a key. It belongs to the organization you named after sign-in. The secret is shown once. Copy it somewhere you can paste into the CLI prompt. The CLI does not create the key, and `factrove configure` does not print it back. Keys created before they belonged to an organization were removed by that upgrade. Create a new one on this page.
+Create a key. It belongs to your current organization. The secret is shown once. Copy it somewhere you can paste into the CLI prompt. The CLI does not create the key, and `factrove configure` does not print it back.
 
 ## Install the CLI
 
@@ -56,45 +60,72 @@ The published npm package is `factrove`. It is the same package a self-hosted se
   </Tab>
 </Tabs>
 
-A global install puts `factrove` and `ftrv` on your PATH. They run the same program. `ftrv` is a bin alias inside the `factrove` package. `npx factrove` runs that package without a global install. The name you pass to `npx` is `factrove`.
+A global install puts `factrove` and `ftrv` on your PATH. They run the same program. `ftrv` is a bin alias inside the `factrove` package. `npx factrove` runs that package without a global install. The name you pass to `npx` is `factrove`. Every later command needs the `npx factrove` prefix, including `configure` and `upload`.
 
-## Save a profile for the hosted API
+`--type` and `factrove update` require factrove 0.1.1 or later. factrove 0.1.0 has no `update` command and rejects `--type`. Check a global install with `npm list -g factrove`, then upgrade with `npm i -g factrove@latest`. With npx, use `npx factrove@latest` on every command.
+
+## Save a profile and upload
 
 `--api-key` prompts when you omit it, so the key stays out of shell history.
 
-```bash
-factrove configure --api-url https://api.factrove.app
+With no profile and no API URL, `factrove` and `ftrv` already call `https://api.factrove.app`. Saving that origin on the profile keeps it when no flag or environment variable overrides it. `FACTROVE_API_URL` and `FACTROVE_ENDPOINT_URL` outrank the profile. Unset them, or pass `--api-url https://api.factrove.app`, when you use Factrove Cloud. Precedence is in [CLI](/guides/cli).
+
+On a terminal, `factrove configure` with no `--api-url` prompts `Factrove API URL [https://api.factrove.app]:` when nothing else has set an origin. Press Enter to accept it, or pass `--api-url` as below.
+
+### Factrove Cloud only
+
+The default profile is enough. Later commands omit `--profile`.
+
+<Tabs>
+  <Tab title="npm">
+    ```bash
+    factrove configure --api-url https://api.factrove.app
+    factrove upload ./page.html
+    ```
+  </Tab>
+  <Tab title="npx">
+    ```bash
+    npx factrove configure --api-url https://api.factrove.app
+    npx factrove upload ./page.html
+    ```
+  </Tab>
+</Tabs>
+
+### Factrove Cloud and a server you run
+
+Use a named profile, and pass `--profile cloud` on every later command. Configuring the `default` profile again replaces its API origin.
+
+<Tabs>
+  <Tab title="npm">
+    ```bash
+    factrove configure --profile cloud --api-url https://api.factrove.app
+    factrove --profile cloud upload ./page.html
+    ```
+  </Tab>
+  <Tab title="npx">
+    ```bash
+    npx factrove configure --profile cloud --api-url https://api.factrove.app
+    npx factrove --profile cloud upload ./page.html
+    ```
+  </Tab>
+</Tabs>
+
+## What you can upload
+
+Replace `./page.html` with one non-empty UTF-8 `.html` or `.htm` file of at most 10,485,760 bytes. A larger file is `413 FILE_TOO_LARGE`. The viewer renders self-contained HTML: inline scripts, inline styles, and images or fonts as `data:` or `blob:` URLs. A CDN script, a linked stylesheet, a relative asset, a form, and a nested frame do not load. Details are in [Prepare an artifact](/concepts#prepare-an-artifact).
+
+A minimal file:
+
+```html
+<!doctype html>
+<meta charset="utf-8">
+<title>Hello</title>
+<h1>Hello</h1>
+<p>This page is stored as one artifact.</p>
 ```
 
-`npx factrove configure --api-url https://api.factrove.app` is the same step without a global install. After `npm i -g factrove`, `ftrv configure --api-url https://api.factrove.app` is the same command.
+Plain success prints only the artifact id. `--json` prints one line. That line includes `viewerUrl`, which on Factrove Cloud is `https://app.factrove.app/artifacts/{id}`.
 
-The command writes `~/.factrove/credentials` and `~/.factrove/config` mode 0600 and stores the origin as `api_url`. Later commands on that profile call `https://api.factrove.app`.
+The library and the viewer are on [https://app.factrove.app](https://app.factrove.app). Refresh **My artifacts** if the new row is not listed yet.
 
-With no profile and no API URL, `factrove` and `ftrv` already call `https://api.factrove.app`. Saving it on the profile keeps that origin when no flag or `FACTROVE_API_URL` / `FACTROVE_ENDPOINT_URL` is set. Those environment variables outrank the profile, so unset them (or pass `--api-url https://api.factrove.app`) when you use Factrove Cloud. Precedence is in [CLI](/guides/cli).
-
-On a terminal, `factrove configure` with no `--api-url` prompts `Factrove API URL [https://api.factrove.app]:` when nothing else has set an origin. Press Enter to accept it, or pass `--api-url` as above. The bracket is the origin only. A username, password, path, or query on the suggested URL is not shown. A `FACTROVE_API_URL` already set in the environment is the suggestion instead, so pass `--api-url https://api.factrove.app` when you want the hosted API stored.
-
-<Info>
-If you also run a server of your own, give each one a profile. Configuring the `default` profile again replaces its API origin.
-</Info>
-
-Use a named profile when you also keep a profile for a server you run:
-
-```bash
-factrove configure --profile cloud --api-url https://api.factrove.app
-factrove --profile cloud upload ./page.html
-```
-
-`pnpm factrove` is the command inside a checkout of this repository. Its example env file points at `http://localhost:3001`. Cloud setup uses the published `factrove` command.
-
-## Upload a file
-
-```bash
-factrove upload ./page.html
-```
-
-Replace `./page.html` with a non-empty UTF-8 `.html` or `.htm` file. Plain success prints only the artifact id. `--json` prints one line. That line includes `viewerUrl`, which is the hosted service's public origin plus `/artifacts/{id}`. This repository does not set that public origin.
-
-The library and the viewer are on the hosted web app. Refresh **My artifacts** if the new row is not listed yet.
-
-Command flags are in the [CLI reference](/cli-reference/overview). Share links are in [Sharing links](/guides/sharing-links). A `NETWORK_ERROR` means the CLI could not reach the API: check the effective origin (profile, `FACTROVE_API_URL`) and your connection. See [Troubleshooting](/guides/troubleshooting).
+Command flags are in the [CLI reference](/cli-reference/overview). Share links are in [Sharing links](/guides/sharing-links). When a command fails, see [Cloud troubleshooting](/cloud/troubleshooting).

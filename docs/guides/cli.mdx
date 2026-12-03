@@ -15,37 +15,37 @@ factrove --help
 ftrv --help
 ```
 
-`ftrv` is a bin alias of the `factrove` package. Both names run the same program. `npx factrove` runs that package without a global install. The name you pass to `npx` is `factrove`.
+`ftrv` is a bin alias of the `factrove` package. Both names run the same program. `npx factrove` runs that package without a global install. The name you pass to `npx` is `factrove`. Every later command needs the `npx factrove` prefix.
+
+`--type` and `factrove update` require factrove 0.1.1 or later. factrove 0.1.0 has no `update` command and rejects `--type`. Check a global install with `npm list -g factrove`, then upgrade with `npm i -g factrove@latest`.
 
 <Info>
 With no profile and no API URL, the CLI calls `https://api.factrove.app`. That origin is [Factrove Cloud](/cloud/quickstart). A server you run needs `--api-url`, `FACTROVE_API_URL`, or a profile `api_url` set to your API origin. [Self-host](/self-host/quickstart) saves that profile. Use a different `--profile` name for each origin. Configuring one profile again replaces its API URL.
 </Info>
 
-From a checkout of this repository, `pnpm factrove` runs the built CLI. pnpm prints the script line it runs to stderr. The program help uses the name `factrove`. `apps/cli/.env` can point that command at `http://localhost:3001`. The published commands do not read that file.
-
-Help text uses synopsis placeholders such as `<artifact-id>`. In a shell, `<` starts a redirection. Executable examples below use quoted variables.
+Help text uses synopsis placeholders such as `<artifact-id>`. In a shell, `<` starts a redirection. Executable examples below use quoted variables. Examples use the published `factrove` command and a file you create, such as `./page.html`. With npx, put `npx factrove` in front of each of them.
 
 ## Agent workflow
 
-Plain upload prints only the artifact id on stdout. pnpm writes the script line it runs to stderr, so a substitution captures the id. Plain get prints the content bytes. Plain share prints the public URL and then a status line, so agents should use `--json` when they need one machine-readable line.
+Plain upload prints only the artifact id on stdout, so a substitution captures the id. Plain get prints the content bytes. Plain share prints the public URL and then a status line, so agents should use `--json` when they need one machine-readable line.
 
-A coding agent should fetch `tech_spec` artifacts as context. That type is for specs, design docs, and implementation plans. `general` is the default and usually should not be fetched for a coding task. A document for a QA or marketing person about a feature is `general`. List the specs with `factrove list --type tech_spec`, then `get` those artifacts. Upload a spec with `--type tech_spec`. Change an existing artifact with `factrove update <id> --type tech_spec`. `ftrv` accepts the same flags.
+A coding agent should fetch `tech_spec` artifacts as context. That type is for specs, design docs, and implementation plans. `general` is the default and usually should not be fetched for a coding task. A document for a QA or marketing person about a feature is `general`. List the specs with `factrove list --type tech_spec`, then `get` those artifacts. Upload a spec with `--type tech_spec`. Change an existing artifact with `factrove update <id> --type tech_spec`. `ftrv` accepts the same flags. `--type` and `factrove update` require factrove 0.1.1 or later.
 
 ```bash
-artifact_id=$(pnpm factrove upload ./fixtures/hello.html --type tech_spec)
-pnpm factrove list --type tech_spec --json
-pnpm factrove get "$artifact_id" --format markdown > artifact.md
-pnpm factrove rename "$artifact_id" --name "X launch calendar"
-pnpm factrove update "$artifact_id" --type tech_spec
-pnpm factrove upload ./fixtures/hello.html --artifactId "$artifact_id"
-pnpm factrove share "$artifact_id" --json
-pnpm factrove delete "$artifact_id" --yes
+artifact_id=$(factrove upload ./page.html --type tech_spec)
+factrove list --type tech_spec --json
+factrove get "$artifact_id" --format markdown > artifact.md
+factrove rename "$artifact_id" --name "X launch calendar"
+factrove update "$artifact_id" --type tech_spec
+factrove upload ./page.html --artifactId "$artifact_id"
+factrove share "$artifact_id" --json
+factrove delete "$artifact_id" --yes
 ```
 
 `--password` prompts twice and needs a terminal. `--password-stdin` reads a pipe and removes one trailing newline. Set `LINK_PASSWORD` in the environment, then:
 
 ```bash
-printf '%s' "$LINK_PASSWORD" | pnpm factrove share "$artifact_id" --password-stdin
+printf '%s' "$LINK_PASSWORD" | factrove share "$artifact_id" --password-stdin
 ```
 
 ```bash
@@ -62,7 +62,9 @@ factrove delete "$artifact_id" --yes
 factrove configure
 ```
 
-From this repository the same commands run as `pnpm factrove`. After `npm i -g factrove`, drop the `pnpm` prefix, or use `ftrv` in its place. pnpm prints the script line it runs to stderr. The program help uses the name `factrove`.
+<Note>
+From a checkout of this repository, contributors run the same flags as `pnpm factrove`. pnpm prints the script line it runs to stderr. `apps/cli/.env` can point that command at `http://localhost:3001`. The published `factrove` and `ftrv` commands do not read that file.
+</Note>
 
 ## Commands
 
@@ -84,7 +86,7 @@ From this repository the same commands run as `pnpm factrove`. After `npm i -g f
 
 `delete <id>` removes the artifact, its current HTML object, and any public link. A terminal asks for confirmation and continues only for `y` or `yes`. `--yes` and `--force` skip that prompt. They are the same flag. Use one of them when stdin is not a terminal, which is the usual case for an agent. Plain success prints `Deleted {id}.` `--json` prints `{"deleted":true,"id":"…"}`. The HTTP response is empty. Only the owner can delete. Anyone else, including an organization admin, gets `404 ARTIFACT_NOT_FOUND`. A storage failure keeps the artifact row. The stored HTML may already be gone, so retry the delete. If concurrent replaces prevent deletion after eight attempts, the API returns `409 CONTENT_CONFLICT`. Retry the delete. The CLI does not keep a local index such as `factrove.md`, so delete and rename change only the artifact on the server.
 
-`configure` saves an API key and API URL for a profile. `--api-key` prompts when omitted, so the key stays out of shell history. `--api-url` sets the origin, and `--endpoint-url` is the same option. `--profile` selects the profile. The default profile name is `default`. The key belongs to the organization it was created for. There is no organization flag. Keys created before that ownership change stopped working and must be created again. Create the key in the web app at `/account/api-keys`, or with the [session recipe](/api-reference/overview#create-an-api-key-from-a-session). If configure cannot reach the API, see [Troubleshooting](/guides/troubleshooting).
+`configure` saves an API key and API URL for a profile. `--api-key` prompts when omitted, so the key stays out of shell history. `--api-url` sets the origin, and `--endpoint-url` is the same option. `--profile` selects the profile. The default profile name is `default`. The key belongs to the organization it was created for. There is no organization flag. Keys created before that ownership change stopped working and must be created again. Create the key in the web app at `/account/api-keys`, or with the [session recipe](/api-reference/overview#create-an-api-key-from-a-session). If configure cannot reach the API, see [Cloud troubleshooting](/cloud/troubleshooting) or [Troubleshooting](/guides/troubleshooting).
 
 The success line prints the API origin only: the scheme, host, and port. It does not print a path, query, username, or password. On a terminal, the URL prompt shows that same origin in brackets, so a username, password, path, or query in the suggested URL is not printed. A URL with a username, a password, or a query parameter that carries a token, password, or API key is rejected and is not saved. The saved `api_url` can still include a path.
 

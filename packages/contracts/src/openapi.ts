@@ -59,6 +59,7 @@ export function buildOpenApiDocument(options?: { version?: string }): OpenApiDoc
     },
     jsonSchemaDialect: JSON_SCHEMA_DIALECT,
     servers: [
+      { url: "https://api.factrove.app", description: "Factrove Cloud" },
       { url: "http://localhost:3001", description: "Local development API origin" },
       { url: "https://api.example.com", description: "Example self-hosted API origin" }
     ],

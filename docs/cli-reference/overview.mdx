@@ -11,7 +11,9 @@ factrove --help
 ftrv --help
 ```
 
-`ftrv` is a bin alias of the `factrove` package. `npx factrove` runs that package without a global install. The name you pass to `npx` is `factrove`.
+`ftrv` is a bin alias of the `factrove` package. `npx factrove` runs that package without a global install. The name you pass to `npx` is `factrove`. Every later command needs the `npx factrove` prefix.
+
+`--type` and `factrove update` require factrove 0.1.1 or later. factrove 0.1.0 has no `update` command and rejects `--type`. Check a global install with `npm list -g factrove`, then upgrade with `npm i -g factrove@latest`.
 
 <Info>
 With no profile and no API URL, the CLI calls `https://api.factrove.app`. That origin is [Factrove Cloud](/cloud/quickstart). A server you run needs `--api-url`, `FACTROVE_API_URL`, or `factrove configure` pointed at your API origin. [Self-host](/self-host/quickstart) saves that profile. Commands and flags are the same on both. The API origin is what changes.

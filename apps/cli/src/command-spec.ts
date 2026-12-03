@@ -437,8 +437,13 @@ export const cliCommands: readonly CliCommandSpec[] = [
   },
 ];
 
+const artifactTypeVersionNote =
+  "`--type` and `factrove update` require factrove 0.1.1 or later. factrove 0.1.0 has no `update` command and rejects `--type`. Check a global install with `npm list -g factrove`, then upgrade with `npm i -g factrove@latest`.";
+
 export const cliReferenceNotes: Record<string, string> = {
   help: [
+    artifactTypeVersionNote,
+    "",
     "## Where to go",
     "",
     "Each command page repeats that command's help text, then lists every flag the command accepts. Help text omits `--api-url`, `--endpoint-url`, `--output`, and `--profile`.",
@@ -447,6 +452,8 @@ export const cliReferenceNotes: Record<string, string> = {
   ].join("\n"),
   upload: [
     "## Behavior",
+    "",
+    artifactTypeVersionNote,
     "",
     "Plain success prints only the new id. `--json` prints one `{ artifact }` line, including `type`.",
     "",
@@ -491,6 +498,8 @@ export const cliReferenceNotes: Record<string, string> = {
   list: [
     "## Behavior",
     "",
+    artifactTypeVersionNote,
+    "",
     "Plain success prints one line per artifact: id, type (`tech_spec` or `general`), access (`private` or `org_shared`), then the library name. A null name uses the public filename `{id}.html`. An empty list prints nothing. `--json` prints one `{ items }` line. Each item includes `type`.",
     "",
     "`--view mine` is the default and lists artifacts the caller created. `--view org` lists organization-shared artifacts in the caller's current organization. With no current organization that list is empty. `--type tech_spec` or `--type general` keeps only that type. Omit `--type` to list every type. A coding agent should fetch `tech_spec` artifacts as context and run `list --type tech_spec`. `tech_spec` is for specs, design docs, and implementation plans. `general` is usually not that context, such as a document for a QA or marketing person, and a coding agent should usually leave it out.",
@@ -516,6 +525,8 @@ export const cliReferenceNotes: Record<string, string> = {
   ].join("\n"),
   update: [
     "## Behavior",
+    "",
+    artifactTypeVersionNote,
     "",
     "Plain success prints `Updated the type for {id}.` `--json` prints one `{ artifact }` line. The stored HTML, name, access, and any public link stay as they are.",
     "",
