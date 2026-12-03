@@ -35,7 +35,7 @@ const preview = {
   organization: { name: "Analytical Engines" },
   inviter: { name: "Ada Owner" },
   email: "bea@example.com",
-  expiresAt: new Date(Date.now() + 10 * 24 * 60 * 60 * 1000).toISOString(),
+  expiresAt: "2026-12-01T15:04:00.000Z",
 };
 
 afterEach(() => {
