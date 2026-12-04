@@ -122,4 +122,4 @@ Compose will not start until these are set. Generate each with `openssl rand -he
 
 `SHARE_TOKEN_KEY` is optional. When it is empty, share tokens are derived from `BETTER_AUTH_SECRET`. Rotating either input makes existing public links return 404.
 
-`EMAIL_TRANSPORT` defaults to `log`, which writes the invite to the API log. `smtp` and `brevo` are in [Invite email](/self-host/deploy#invite-email).
+`EMAIL_TRANSPORT` defaults to `log`, which writes auth email to the API log and does not send it. On Compose, put `smtp` or `brevo` in `.env.docker` and recreate the API. A from-source API reads `apps/api/.env`. Both setups are in [Invite email](/self-host/deploy#invite-email).
