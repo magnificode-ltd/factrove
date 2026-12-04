@@ -266,6 +266,19 @@ There is no down migration. `pnpm db:seed` is a host command for local fixture i
 
 Published ports bind to `127.0.0.1`. A reverse proxy on the same machine is the way to serve HTTPS. Terminate TLS at the proxy. The containers speak HTTP.
 
+<Warning>
+Signup stays open. Email and password sign-up is enabled, and `requireEmailVerification` stays false, so a new account can sign in, name an organization, create API keys, and upload before the address is confirmed. This install has no switch that closes signup or accepts only invitations. Anyone who can open `/signup` can do that. The first signup owns the organization it names. Whoever controls the host and the server secrets administers the server.
+
+Before a reverse proxy or a wider port bind lets other people reach this install, limit who can connect:
+
+- Keep the published ports on `127.0.0.1`, or remove the port mappings so they are not published.
+- Use a firewall or another network policy that allows only the clients you choose.
+- Put a proxy allowlist, or basic auth, in front of the web app and the API.
+- Turnstile (`TURNSTILE_SITE_KEY` and `TURNSTILE_SECRET_KEY`) challenges bots on `/signup`. A person who can open the page can still create an account.
+
+An owner invites someone into an existing organization from `/account/members`. That invitation leaves `/signup` open.
+</Warning>
+
 Route the web origin to the web port and the API origin to the API port:
 
 ```text
@@ -295,7 +308,7 @@ docker network inspect factrove-selfhost_default --format '{{(index .IPAM.Config
 
 Set `TRUSTED_PROXIES` to that address (or a CIDR that contains it). Leave `TRUSTED_PROXIES` empty when no proxy sends `X-Forwarded-For`. An empty value counts every visitor as the socket peer, so behind a proxy every visitor shares one rate-limit bucket. Sign-in and public views use that address. The limits are in memory, on each API process.
 
-To publish a port beyond loopback, change the mapping in `docker-compose.yml` from `127.0.0.1:${API_PORT:-3001}:3001` to a wider bind. Keep TLS in front of any interface that is not loopback.
+To publish a port beyond loopback, change the mapping in `docker-compose.yml` from `127.0.0.1:${API_PORT:-3001}:3001` to a wider bind. Keep TLS in front of any interface that is not loopback. Signup stays open on any interface that can reach `/signup`. Limit who can connect before you widen the bind. The controls are in the warning at the start of this section.
 
 Do not log the `access` or `ticket` query on content URLs. `access` is the signed-in viewer grant. `ticket` is the grant for a password-protected public link. The viewer loads HTML from `API_PUBLIC_ORIGIN` in an iframe with `sandbox="allow-scripts"` and without `allow-same-origin`. There is no separate content hostname. `frame-ancestors` allows `PUBLIC_BASE_URL` and `WEB_ORIGIN`, so those origins must be the ones that frame the API response.
 
@@ -358,7 +371,7 @@ npm i -g factrove
 factrove configure --api-url http://localhost:3001
 ```
 
-`npx factrove configure --api-url http://localhost:3001` skips the global install. The built-in origin is `https://api.factrove.app`, which is Factrove Cloud, so this install needs `--api-url` or a saved profile URL. `--endpoint-url` is the same option. `--api-key` prompts when you omit it, so the key stays out of shell history. Create the key in the web app at `/account/api-keys` after you sign up and name the organization. The key belongs to that organization. The secret is shown once. The same session call is in [API overview](/api-reference/overview#create-an-api-key-from-a-session). The migration that moves keys onto the organization deletes every existing key. After `pnpm db:migrate`, create a new one.
+`npx factrove configure --api-url http://localhost:3001` skips the global install. The built-in origin is `https://api.factrove.app`, which is Factrove Cloud, so this install needs `--api-url` or a saved profile URL. `--endpoint-url` is the same option. `--api-key` prompts when you omit it, so the key stays out of shell history. Create the key in the web app at `/account/api-keys` after you sign up and name the organization. The key belongs to that organization. The secret is shown once. The same session call is in [API overview](/api-reference/overview#create-an-api-key-from-a-session). An upgrade that deletes existing keys is in [Upgrade](#upgrade).
 
 From a checkout, the same command is `pnpm factrove`. Node.js 24.16.0 and pnpm 11.25.0 match the pins in this repository.
 
@@ -385,31 +398,39 @@ With the stack up and the origins left on localhost:
     The body is `{"status":"ok"}`.
   </Step>
   <Step title="Sign up">
-    Open `http://localhost:3000/signup` and create an account. Passwords are 8 to 128 characters. Sign-up also signs you in.
+    Open `http://localhost:3000/signup` and create an account. Passwords are 8 to 128 characters. Sign-up also signs you in. Signup stays open. This install has no switch that closes signup or accepts only invitations. Anyone who can open that page can create an account. `requireEmailVerification` stays false, so sign-in does not wait for the confirmation email.
   </Step>
   <Step title="Name the organization">
-    Open `http://localhost:3000/onboarding` and give the organization a name. The signed-in user becomes its owner. A user who already has an organization is not given a second one.
+    Open `http://localhost:3000/onboarding` and give the organization a name. The signed-in user becomes its owner. That ownership is the organization. Whoever controls the host and the server secrets administers the server. A user who already has an organization is not given a second one. Another person who can open `/signup` can create their own account and their own organization, then create keys and upload.
   </Step>
   <Step title="API key and the CLI">
-    Create a key at `http://localhost:3000/account/api-keys`, then from the repository root:
+    Create a key at `http://localhost:3000/account/api-keys`. Save a small HTML file and upload it with the published CLI:
 
     ```bash
-    pnpm factrove configure --api-url http://localhost:3001
-    artifact_id=$(pnpm factrove upload ./fixtures/hello.html)
+    printf '%s\n' \
+      '<!doctype html>' \
+      '<meta charset="utf-8">' \
+      '<title>Hello</title>' \
+      '<p>Hello from this install.</p>' \
+      > ./hello.html
+    factrove configure --api-url http://localhost:3001
+    artifact_id=$(factrove upload ./hello.html)
     printf '%s\n' "$artifact_id"
     ```
 
-    Plain upload prints only the artifact id. pnpm writes the script line it runs to stderr, so the substitution above is the id.
+    Plain upload prints only the artifact id.
+
+    From a checkout, after `pnpm install --frozen-lockfile` and `pnpm --filter @factrove/cli... build`, the same commands are `pnpm factrove`. That command can upload `./fixtures/hello.html`. pnpm writes the script line it runs to stderr, so the id is still the only line on stdout.
   </Step>
   <Step title="Library and viewer">
-    Open `http://localhost:3000`, choose **My artifacts**, and use Refresh if the new row is not listed yet. The viewer is `http://localhost:3000/artifacts/{id}`. An empty My artifacts page shows `npm i -g factrove`, `npx factrove`, the `ftrv` alias, `factrove configure` with the API origin, and `factrove upload`, plus a prompt for a coding agent. The commands on this page use `pnpm factrove` because they run from the checkout. Plain upload prints the artifact id. Add `--json` and open `viewerUrl` from that line.
+    Open `http://localhost:3000`, choose **My artifacts**, and use Refresh if the new row is not listed yet. The viewer is `http://localhost:3000/artifacts/{id}`. An empty My artifacts page shows `npm i -g factrove`, `npx factrove`, the `ftrv` alias, `factrove configure` with the API origin, and `factrove upload`, plus a prompt for a coding agent. Plain upload prints the artifact id. Add `--json` and open `viewerUrl` from that line.
   </Step>
   <Step title="Share link">
     ```bash
-    pnpm factrove share "$artifact_id"
+    factrove share "$artifact_id"
     ```
 
-    The command prints a URL on `PUBLIC_BASE_URL`, shaped `http://localhost:3000/share/{id}/{token}`. Open that URL without an account. It serves the stored HTML until you revoke it.
+    The command prints a URL on `PUBLIC_BASE_URL`, shaped `http://localhost:3000/share/{id}/{token}`. Open that URL without an account. It serves the stored HTML until you revoke it. From a checkout, the same command is `pnpm factrove share "$artifact_id"`.
   </Step>
 </Steps>
 
@@ -426,6 +447,8 @@ docker compose --env-file .env.docker -f docker-compose.yml -f docker-compose.pu
 ```
 
 `pull` refreshes the API and web images at `FACTROVE_IMAGE_TAG` (default `latest`), and the pinned PostgreSQL and Garage images. To move to a different publish, set `FACTROVE_IMAGE_TAG` to that tag and run the same three commands. `run --rm migrate` applies the migrations in that API image before the new API serves. `up -d` recreates the API and the web app and starts `migrate` again, which runs the same deploy. Both runs are safe to repeat. Keep `BETTER_AUTH_SECRET` and any `SHARE_TOKEN_KEY` stable across the upgrade, or existing sessions and share links stop resolving.
+
+That same `docker compose --env-file .env.docker -f docker-compose.yml -f docker-compose.published.yml run --rm migrate` applies `20261115200000_org_owned_api_keys` when the database still has the older keys. The migration deletes every API key. Create new keys at `/account/api-keys` after it. A first Compose start already applied every migration, before anyone signed up, so there are no keys to delete and the first-run steps do not run a migrate command. A checkout that runs the API with pnpm applies the same SQL with `pnpm db:migrate`.
 
 A stack built from this checkout upgrades by pulling this repository and rebuilding:
 
@@ -465,10 +488,24 @@ For the bundled bucket, stop Garage and archive both of its volumes. Metadata is
 docker compose --env-file .env.docker -f docker-compose.yml -f docker-compose.published.yml stop garage
 ```
 
-The volume names in the compose file are `factrove-garage-meta` and `factrove-garage-data`. Docker stores them as `factrove-selfhost_factrove-garage-meta` and `factrove-selfhost_factrove-garage-data`. List them with:
+The volume keys in `docker-compose.yml` are `factrove-garage-meta` and `factrove-garage-data`. The project name is `factrove-selfhost`, so Docker stores them as `factrove-selfhost_factrove-garage-meta` and `factrove-selfhost_factrove-garage-data`. The `garage` service mounts those volumes at `/var/lib/garage/meta` and `/var/lib/garage/data`. List them with:
 
 ```bash
 docker volume ls --filter label=com.docker.compose.project=factrove-selfhost
+```
+
+Copy each volume with a throwaway `alpine` container. Garage is already stopped, so the SQLite metadata is not being written. The archives land next to `factrove.sql`. They are part of the backup, not of the git checkout.
+
+```bash
+docker run --rm \
+  -v factrove-selfhost_factrove-garage-meta:/volume:ro \
+  -v "$PWD":/backup \
+  alpine tar czf /backup/factrove-garage-meta.tgz -C /volume .
+
+docker run --rm \
+  -v factrove-selfhost_factrove-garage-data:/volume:ro \
+  -v "$PWD":/backup \
+  alpine tar czf /backup/factrove-garage-data.tgz -C /volume .
 ```
 
 On AWS or MinIO, copy the bucket with that store's tools. Include every object named by the current rows:
@@ -479,9 +516,42 @@ select id, object_key, size_bytes from artifact order by id;
 
 Store `BETTER_AUTH_SECRET`, any `SHARE_TOKEN_KEY`, `GARAGE_RPC_SECRET`, and the S3 key pair with the backup, outside the dump. Sessions and share tokens cannot be read without the same auth material. When `SHARE_TOKEN_KEY` is unset, the share key is derived from `BETTER_AUTH_SECRET`. Keep `GARAGE_RPC_SECRET` with that backup.
 
-Restore by loading that dump and those object bytes, then starting the stack with the same secrets. The dump does not include rows written after it, and it does not recreate objects a later replacement deleted.
+The dump does not include rows written after it, and it does not recreate objects a later replacement deleted. Restore onto a fresh host in this order. Use the same `.env.docker`, including `POSTGRES_PASSWORD`, `BETTER_AUTH_SECRET`, any `SHARE_TOKEN_KEY`, `GARAGE_RPC_SECRET`, and the S3 key pair. On a stack built from this checkout, omit `-f docker-compose.published.yml` on each command below.
 
-Start the stack again with `docker compose --env-file .env.docker -f docker-compose.yml -f docker-compose.published.yml up -d`. That starts `migrate` again. `prisma migrate deploy` leaves a database that already contains those migrations unchanged. Omit `-f docker-compose.published.yml` on a from-source stack.
+Start only the `postgres` service. That creates an empty database named `factrove` on a new `factrove-selfhost_factrove-postgres` volume. `migrate`, `garage`, `api`, and `web` stay stopped, so the import is not racing a migration.
+
+```bash
+docker compose --env-file .env.docker -f docker-compose.yml -f docker-compose.published.yml up -d --wait postgres
+```
+
+Import the plain-SQL dump with `psql`. This `pg_dump` writes SQL, so the restore command is `psql`. `--single-transaction` runs that SQL in one transaction, and `ON_ERROR_STOP` stops on the first error, so a failed import rolls back and the database stays empty. A `CREATE TABLE` error means the database already has objects. Stop and replace the `factrove-selfhost_factrove-postgres` volume.
+
+```bash
+docker compose --env-file .env.docker -f docker-compose.yml -f docker-compose.published.yml exec -T postgres \
+  psql -U factrove -d factrove -v ON_ERROR_STOP=1 --single-transaction -f - < factrove.sql
+```
+
+Inside that container, local connections use trust authentication, the same as `pg_dump`. Restore both Garage volumes while `garage` is stopped. `up --no-start garage` creates `factrove-selfhost_factrove-garage-meta` and `factrove-selfhost_factrove-garage-data` and does not start Garage. The `garage` service has no `depends_on`, so this command does not start another service. Extract into those empty volumes:
+
+```bash
+docker compose --env-file .env.docker -f docker-compose.yml -f docker-compose.published.yml up --no-start garage
+
+docker run --rm \
+  -v factrove-selfhost_factrove-garage-meta:/volume \
+  -v "$PWD":/backup:ro \
+  alpine tar xzf /backup/factrove-garage-meta.tgz -C /volume
+
+docker run --rm \
+  -v factrove-selfhost_factrove-garage-data:/volume \
+  -v "$PWD":/backup:ro \
+  alpine tar xzf /backup/factrove-garage-data.tgz -C /volume
+```
+
+Then start the rest. `up -d` starts `garage` on the restored volumes, runs `migrate`, and starts `api` and `web`. `prisma migrate deploy` leaves a database that already contains those migrations unchanged.
+
+```bash
+docker compose --env-file .env.docker -f docker-compose.yml -f docker-compose.published.yml up -d
+```
 
 ## Run from source
 
@@ -568,7 +638,17 @@ This install needs Node.js 24 (`>=24.7.0 <25`; 24.16.0 is pinned). A ready API a
 
 Plus-addresses are valid. The stored address is lower case and the plus tag is kept, so `Ada+Factrove@Example.com` is the same account as `ada+factrove@example.com`. Send the body as JSON. A form body would turn `+` into a space.
 
-Copy `apps/api/.env.example` to `apps/api/.env` when that file is missing. Put one of these blocks in that file before you start the API. `BETTER_AUTH_SECRET` in the example is long enough for local use. Do not commit `BREVO_API_KEY` or `SMTP_PASSWORD`.
+The blocks below are the same variables on either path. Do not commit `BREVO_API_KEY` or `SMTP_PASSWORD`.
+
+On Compose, put one block in `.env.docker`. `docker-compose.yml` passes `EMAIL_TRANSPORT`, the from fields, the SMTP settings, and `BREVO_API_KEY` into the `api` service. Compose reads `.env.docker` only when you pass `--env-file .env.docker`. A block in `apps/api/.env` does not reach this API, so the transport stays `log`. Recreate the API after you save the file:
+
+```bash
+docker compose --env-file .env.docker -f docker-compose.yml -f docker-compose.published.yml up -d
+```
+
+Omit `-f docker-compose.published.yml` when the images were built from this checkout. `up -d` recreates the API when those variables change.
+
+On a from-source API, copy `apps/api/.env.example` to `apps/api/.env` when that file is missing. Put the block in `apps/api/.env` before you start the API. `BETTER_AUTH_SECRET` in the example is long enough for local use.
 
 Log, which is also the default when `EMAIL_TRANSPORT` is unset:
 
@@ -612,7 +692,7 @@ EMAIL_FROM_NAME=Factrove
 BREVO_API_KEY=replace-with-a-transactional-key
 ```
 
-From the repository root, with the API stopped:
+From source, from the repository root, with the API stopped:
 
 ```bash
 pnpm install --frozen-lockfile
@@ -622,14 +702,24 @@ pnpm --filter "@factrove/api..." build
 pnpm --filter @factrove/api start
 ```
 
-`pnpm infra:up` starts PostgreSQL. `pnpm db:migrate` applies the committed migrations. The API listens on `http://127.0.0.1:3001`. In a second terminal, from the repository root, the invitee address is the first argument. `WEB_ORIGIN` is the Origin header and must be the same value the API was started with. The default matches `apps/api/.env.example`.
+`pnpm infra:up` starts the dev PostgreSQL and Garage from `compose.yaml`. `pnpm db:migrate` applies the committed migrations. The API listens on `http://127.0.0.1:3001`. The Compose API is already that listener when the stack is up. `WEB_ORIGIN` is the Origin header and must be the same value the API was started with. The default matches `apps/api/.env.example` and the Compose localhost default.
+
+The next command is a signup-mail check. It posts to `/api/auth/sign-up/email` and creates an account. It does not invite anyone into an organization. Send a real invitation from `http://localhost:3000/account/members` after you own an organization. Pass a throwaway address you control, and replace the example before you run it. When you omit the second argument, the password is a one-off from `openssl rand -base64 24` and the function prints it once. Pass your own one-off password as the second argument when you want to choose it.
 
 ```bash
-send_factrove_invite() {
-  invitee_email="${1:?Pass the invitee email. Example: ada+factrove@example.com}"
-  invitee_password="${2:-local-invite-check-1}"
+check_factrove_signup_mail() {
+  signup_email="${1:?Pass a throwaway email you control. This creates an account. Example: you+signup-check@example.com}"
+  signup_password="${2:-}"
+  if [ -z "$signup_password" ]; then
+    signup_password="$(openssl rand -base64 24)"
+  fi
+  if [ -z "$signup_password" ]; then
+    printf 'openssl rand did not produce a password. Pass a one-off password as the second argument.\n' >&2
+    return 1
+  fi
   web_origin="${WEB_ORIGIN:-http://localhost:3000}"
-  payload=$(node --input-type=module -e 'process.stdout.write(JSON.stringify({name:"Ada Lovelace",email:process.argv[1],password:process.argv[2]}))' -- "$invitee_email" "$invitee_password")
+  payload=$(node --input-type=module -e 'process.stdout.write(JSON.stringify({name:"Signup check",email:process.argv[1],password:process.argv[2]}))' -- "$signup_email" "$signup_password")
+  printf 'Throwaway account: %s\nOne-off password: %s\n' "$signup_email" "$signup_password" >&2
   curl -sS -D - -o /tmp/factrove-signup.json \
     -X POST http://127.0.0.1:3001/api/auth/sign-up/email \
     -H 'Content-Type: application/json' \
@@ -638,19 +728,19 @@ send_factrove_invite() {
   printf '\n'
 }
 
-send_factrove_invite 'ada+factrove@example.com'
+check_factrove_signup_mail 'you+signup-check@example.com'
 ```
 
-A 200 response creates the account. The saved body is `/tmp/factrove-signup.json`. In the API log:
+A 200 response creates the throwaway account. The saved body is `/tmp/factrove-signup.json`. On Compose, read the API log with `docker compose --env-file .env.docker -f docker-compose.yml -f docker-compose.published.yml logs api`. On the from-source process, the lines are in the terminal that started the API. Look for:
 
 - `Verification email sent to <address> messageId=<id>` means the SMTP server or the Brevo HTTP API accepted the signup message. `messageId` is omitted when the provider id contains a secret or is not a normal id. A password reset uses `Password reset email sent to <address>`.
 - `Auth email shutdown left N send(s) unfinished:` means the process stopped before queued verification or password-reset sends finished. The account still exists.
 - `EMAIL_TRANSPORT is log. Verification email was not sent.` means the log transport is selected for signup. A password reset uses `Password reset email was not sent.` The following lines are From, To, Subject, and the text. A link query, including a reset or verification token, is replaced with `?[redacted]`. `EMAIL_LOG_LINKS=full` keeps the query, and only when `NODE_ENV` is not `production`. In production that value stops the process.
 - `Verification email failed for <address>.` means the signup send failed. The account still exists. The log does not include `BREVO_API_KEY`, `SMTP_USER`, or `SMTP_PASSWORD`. Sign-up does not wait for the provider.
 
-A second request for the same address is 422 and does not send another email. Pass a different plus tag to try again, for example `send_factrove_invite 'ada+factrove2@example.com'`.
+A second request for the same address is 422 and does not send another email. Pass a different plus tag to try again, for example `check_factrove_signup_mail 'you+signup-check2@example.com'`.
 
-The signup form at `http://localhost:3000/signup` sends the same request. `pnpm dev` starts the web app and the API together. Use the curl above when you only need the API.
+The signup form at `http://localhost:3000/signup` sends the same request. `pnpm dev` starts the web app and the API together on the from-source path. Use the curl above when you only need the API.
 
 ### Password reset
 
