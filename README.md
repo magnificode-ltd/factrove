@@ -33,7 +33,7 @@ factrove configure
 factrove upload ./file.html
 ```
 
-`ftrv` runs the same program. With no profile and no API URL, the CLI calls `https://api.factrove.app`. `factrove configure`, `--api-url`, and `FACTROVE_API_URL` point it at a server you run.
+`ftrv` runs the same program. `factrove --version` and `factrove -v` print the CLI version. With no profile and no API URL, the CLI calls `https://api.factrove.app`. `factrove configure`, `--api-url`, and `FACTROVE_API_URL` point it at a server you run.
 
 ## How it works
 

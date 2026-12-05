@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
-import { mkdir, readFile, stat, symlink } from "node:fs/promises";
+import { mkdir, readFile, stat, symlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
@@ -73,7 +73,22 @@ test("packed CLI bundles workspace packages and runs --help", async () => {
   });
   assert.equal(help.status, 0, help.stderr);
   assert.match(help.stdout, /^Usage: factrove /);
+  assert.match(help.stdout, /-v, --version\s+Print the CLI version\./);
   assert.equal(help.stdout.includes("ftrv"), false);
+
+  const version = spawnSync(process.execPath, [entry, "--version"], {
+    encoding: "utf8",
+    env: { PATH: process.env.PATH ?? "" },
+  });
+  assert.equal(version.status, 0, version.stderr);
+  assert.equal(version.stderr, "");
+  assert.equal(version.stdout, `${prepared.manifest.version}\n`);
+  const short = spawnSync(process.execPath, [entry, "-v"], {
+    encoding: "utf8",
+    env: { PATH: process.env.PATH ?? "" },
+  });
+  assert.equal(short.status, 0, short.stderr);
+  assert.equal(short.stdout, `${prepared.manifest.version}\n`);
 
   const packed = spawnSync("npm", ["pack", "--dry-run", "--json"], {
     cwd: prepared.directory,
@@ -82,7 +97,7 @@ test("packed CLI bundles workspace packages and runs --help", async () => {
   assert.equal(packed.status, 0, packed.stderr);
   const listing = JSON.parse(packed.stdout);
   assert.equal(listing[0].name, PUBLISHED_NAME);
-  assert.equal(listing[0].filename, "factrove-0.1.1.tgz");
+  assert.equal(listing[0].filename, `${PUBLISHED_NAME}-${prepared.manifest.version}.tgz`);
   const paths = listing[0].files.map((file) => file.path).sort();
   assert.deepEqual(paths, [
     "LICENSE",
@@ -93,6 +108,17 @@ test("packed CLI bundles workspace packages and runs --help", async () => {
   ]);
   const bin = listing[0].files.find((file) => file.path === "dist/cli.js");
   assert.equal(bin.mode & 0o111, 0o111);
+
+  const manifestPath = join(prepared.directory, "package.json");
+  const published = JSON.parse(await readFile(manifestPath, "utf8"));
+  published.version = "9.9.9";
+  await writeFile(manifestPath, `${JSON.stringify(published, null, 2)}\n`);
+  const reread = spawnSync(process.execPath, [entry, "--version"], {
+    encoding: "utf8",
+    env: { PATH: process.env.PATH ?? "" },
+  });
+  assert.equal(reread.status, 0, reread.stderr);
+  assert.equal(reread.stdout, "9.9.9\n");
 });
 
 async function linkRuntimeDependencies(directory) {

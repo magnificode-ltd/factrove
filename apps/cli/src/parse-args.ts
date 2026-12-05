@@ -91,6 +91,10 @@ export type HelpInvocation = {
   command: HelpCommand | null;
 };
 
+export type VersionInvocation = {
+  kind: "version";
+};
+
 export type CliInvocation =
   | UploadInvocation
   | GetInvocation
@@ -100,7 +104,8 @@ export type CliInvocation =
   | UpdateInvocation
   | DeleteInvocation
   | ConfigureInvocation
-  | HelpInvocation;
+  | HelpInvocation
+  | VersionInvocation;
 
 const OPTIONS_WITH_VALUES = new Set([
   "--access",
@@ -124,6 +129,9 @@ export function parseCliArgs(argv: readonly string[], env: NodeJS.ProcessEnv = p
   const help = requestedHelp(argv);
   if (help) {
     return { kind: "help", command: help.command };
+  }
+  if (requestedVersion(argv)) {
+    return { kind: "version" };
   }
 
   const positionals: string[] = [];
@@ -575,7 +583,7 @@ export function parseCliArgs(argv: readonly string[], env: NodeJS.ProcessEnv = p
 }
 
 export function apiKeyForInvocation(invocation: CliInvocation, env: NodeJS.ProcessEnv = process.env): string | undefined {
-  if (invocation.kind === "help" || invocation.kind === "configure") {
+  if (invocation.kind === "help" || invocation.kind === "configure" || invocation.kind === "version") {
     return undefined;
   }
   return resolveApiKey(env, readStoredProfileSync(invocation.profile, env), invocation.profileExplicit);
@@ -630,6 +638,28 @@ export function safeApiOrigin(value: string): string {
   } catch {
     return "the configured API origin";
   }
+}
+
+function requestedVersion(argv: readonly string[]): boolean {
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+    if (arg === undefined) {
+      continue;
+    }
+    if (arg === "--") {
+      return false;
+    }
+    if (arg === "--version" || arg === "-v") {
+      return true;
+    }
+    if (OPTIONS_WITH_VALUES.has(arg)) {
+      const next = argv[index + 1];
+      if (next !== undefined && !next.startsWith("-")) {
+        index += 1;
+      }
+    }
+  }
+  return false;
 }
 
 function requestedHelp(argv: readonly string[]): HelpInvocation | undefined {

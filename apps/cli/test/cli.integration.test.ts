@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
+import { cliPackageVersion } from "../src/cli-version.js";
 import { helpText } from "../src/parse-args.js";
 
 const cliPath = fileURLToPath(new URL("../dist/main.js", import.meta.url));
@@ -376,6 +377,20 @@ describe("factrove upload", () => {
     expect(commandHelp.stdout).toBe(helpText("upload"));
   });
 
+  it("prints the version when the dev env file cannot be read", async () => {
+    const unreadable = await unreadableEnvPath();
+    const version = `${cliPackageVersion()}\n`;
+    for (const args of [["--version"], ["-v"]]) {
+      const result = await runLauncher(args, {
+        env: { FACTROVE_CLI_ENV_FILE: unreadable, FACTROVE_API_KEY: "" },
+      });
+      expect(result.code).toBe(0);
+      expect(result.signal).toBeNull();
+      expect(result.stderr).toBe("");
+      expect(result.stdout).toBe(version);
+    }
+  });
+
   it("reports an unreadable dev env file as a CLI error and honors --json", async () => {
     const unreadable = await unreadableEnvPath();
     const json = await runLauncher(["upload", fixturePath, "--json"], {
@@ -439,6 +454,20 @@ describe("factrove upload", () => {
     expect(result.signal).toBeNull();
     expect(result.stderr).toBe("");
     expect(result.stdout).toBe(helpText("upload"));
+  });
+
+  it("prints the package version and does not call the API", async () => {
+    const port = await closedPort();
+    const version = `${cliPackageVersion()}\n`;
+    const env = {
+      FACTROVE_API_KEY: "",
+      FACTROVE_API_URL: `http://127.0.0.1:${port}`,
+      FACTROVE_CONFIG_DIR: "/tmp/factrove-version-absent-7044",
+    };
+    for (const args of [["--version"], ["-v"], ["configure", "-v"]]) {
+      const result = await runCli(args, { env });
+      expect(result).toMatchObject({ code: 0, signal: null, stderr: "", stdout: version });
+    }
   });
 
   it("writes local failures to stderr and does not call the API", async () => {

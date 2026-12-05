@@ -75,6 +75,7 @@ See [configure](/cli-reference/configure). The key is not printed.
 - `--json` and `--output json` print one JSON line on success. Errors then use `{"error":{"code":"...","message":"..."}}` on stderr.
 - `--quiet` is accepted on upload, get, share, list, rename, update, and delete. Help does not list it.
 - `--profile` is accepted on every command. Help lists it on configure.
+- `-v` and `--version` print the CLI package version and exit 0. They do not read credentials or call the API.
 - Local codes are `FILE_NOT_FOUND`, `INVALID_INPUT`, and `NETWORK_ERROR`. API codes pass through.
 
 A replace can rarely return `500` after the new object is already committed. GET the artifact before retrying.

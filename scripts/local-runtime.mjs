@@ -131,7 +131,7 @@ export function launcherSkipsEnvFile(argv) {
     if (arg === "--") {
       break;
     }
-    if (arg === "--help" || arg === "-h") {
+    if (arg === "--help" || arg === "-h" || arg === "--version" || arg === "-v") {
       return true;
     }
     if (optionsWithValues.has(arg)) {
