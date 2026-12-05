@@ -8,7 +8,11 @@ export const CONTENT_LOAD_FAILURE = "The artifact content could not be loaded. R
 
 type ContentStatus = "checking" | "ready" | "failed";
 
-export function ArtifactFrame({ contentUrl }: { contentUrl: string }) {
+export function artifactAllowsScripts(artifact: { mimeType: string; storedFormat?: string }): boolean {
+  return artifact.storedFormat !== "markdown" && artifact.mimeType !== "text/markdown";
+}
+
+export function ArtifactFrame({ contentUrl, allowScripts = true }: { contentUrl: string; allowScripts?: boolean }) {
   const [status, setStatus] = useState<ContentStatus>("checking");
 
   useEffect(() => {
@@ -59,10 +63,10 @@ export function ArtifactFrame({ contentUrl }: { contentUrl: string }) {
   return (
     <iframe
       className="block h-full w-full border-0 bg-white"
-      title="Uploaded HTML"
+      title={allowScripts ? "Uploaded HTML" : "Rendered Markdown"}
       src={contentUrl}
-      // allow-scripts only: the document cannot read the Next.js parent.
-      sandbox="allow-scripts"
+      // HTML keeps allow-scripts. Rendered Markdown does not. Neither token grants same-origin access.
+      sandbox={allowScripts ? "allow-scripts" : ""}
       referrerPolicy="no-referrer"
     />
   );

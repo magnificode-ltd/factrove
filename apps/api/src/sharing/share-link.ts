@@ -27,6 +27,11 @@ export function publicContentUrl(apiPublicOrigin: string, artifactId: string, to
   return `${apiPublicOrigin}/api/v1/public/artifacts/${artifactId}/${token}/content`;
 }
 
+export function withQuery(url: string, key: string, value: string): string {
+  const separator = url.includes("?") ? "&" : "?";
+  return `${url}${separator}${encodeURIComponent(key)}=${encodeURIComponent(value)}`;
+}
+
 // A password-protected share adds a short content ticket. The unlock grant is never put in a URL.
 export function ticketedContentUrl(apiPublicOrigin: string, artifactId: string, token: string, ticket: string): string {
   return `${publicContentUrl(apiPublicOrigin, artifactId, token)}?ticket=${encodeURIComponent(ticket)}`;

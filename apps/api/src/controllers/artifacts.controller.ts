@@ -14,12 +14,11 @@ import {
   type ShareEnvelope,
 } from "@factrove/contracts";
 import { ActorService } from "../auth/actor.service.js";
-import { htmlContentHeaders, markdownContentHeaders } from "../rendering/html-policy.js";
 import { ApiErrorException } from "../services/api-error.js";
 import { ArtifactsService } from "../services/artifacts.service.js";
 import { parseHtmlUpload } from "./html-upload.js";
 import { jsonBody } from "./json-body.js";
-import { streamHtml } from "./stream-html.js";
+import { sendOpenedContent } from "./stream-html.js";
 
 type HeaderResponse = {
   setHeader(name: string, value: string): void;
@@ -128,16 +127,7 @@ export class ArtifactsController {
   ): Promise<StreamableFile> {
     const requested = parseContentFormat(format);
     const opened = await this.artifacts.openContent(request, parseArtifactId(id), requested, access);
-    if (opened.format === "markdown") {
-      for (const [name, value] of markdownContentHeaders(opened.body.byteLength)) {
-        response.setHeader(name, value);
-      }
-      return new StreamableFile(opened.body);
-    }
-    for (const [name, value] of htmlContentHeaders(this.artifacts.framingOrigins(), opened.sizeBytes)) {
-      response.setHeader(name, value);
-    }
-    return streamHtml(opened.body);
+    return sendOpenedContent(response, opened, this.artifacts.framingOrigins());
   }
 
   @Get(":id/share")
@@ -173,9 +163,9 @@ export class ArtifactsController {
   }
 }
 
-function parseContentFormat(value: unknown): ContentFormat {
+function parseContentFormat(value: unknown): ContentFormat | undefined {
   if (value === undefined) {
-    return "html";
+    return undefined;
   }
   const parsed = contentFormatSchema.safeParse(value);
   if (!parsed.success) {

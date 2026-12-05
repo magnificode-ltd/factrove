@@ -1,5 +1,5 @@
 import { LockKeyhole } from "lucide-react";
-import { ArtifactFrame, CONTENT_LOAD_FAILURE } from "@/components/artifact-frame";
+import { ArtifactFrame, artifactAllowsScripts, CONTENT_LOAD_FAILURE } from "@/components/artifact-frame";
 import { ViewerBar } from "@/components/chrome";
 import { artifactLabel, isEmbeddableContentUrl } from "@/format";
 import type { PublicShareModel } from "@/share/load-public-artifact";
@@ -69,7 +69,11 @@ function ReadyShare({
   }
   return (
     <div className={unlocked ? "ft-unveil h-full" : "h-full"} data-testid="share-content">
-      <ArtifactFrame key={artifact.contentUrl} contentUrl={artifact.contentUrl} />
+      <ArtifactFrame
+        key={artifact.contentUrl}
+        contentUrl={artifact.contentUrl}
+        allowScripts={artifactAllowsScripts(artifact)}
+      />
     </div>
   );
 }

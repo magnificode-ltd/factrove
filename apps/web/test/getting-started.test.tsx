@@ -36,6 +36,8 @@ describe("getting started copy", () => {
     expect(copy.agentPrompt).toContain("--type tech_spec");
     expect(copy.agentPrompt).toContain("factrove list --type tech_spec");
     expect(copy.agentPrompt).toContain("factrove 0.1.1 or later");
+    expect(copy.agentPrompt).toContain("factrove 0.1.2 or later");
+    expect(copy.agentPrompt).toContain(".md");
     expect(copy.agentPrompt).toContain("npm i -g factrove@latest");
     expect(copy.agentPrompt).not.toContain("api.factrove.app");
     expect(copy.agentPrompt).toContain("Do not pass the key with --api-key");

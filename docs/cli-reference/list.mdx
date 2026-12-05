@@ -12,7 +12,7 @@ Lists artifacts. The default is the caller's own artifacts. --view org lists
 organization-shared artifacts in the caller's current organization.
 --type limits the list to one artifact type. Omit it to list every type.
 tech_spec is for specs, design docs, and plans a coding agent should fetch
-as context. general is for other HTML, such as a note for QA or marketing,
+as context. general is for other files, such as a note for QA or marketing,
 and a coding agent should usually leave it out. Use --type tech_spec for that context.
 
 Options:
@@ -38,7 +38,9 @@ The help text above is exact. These flags are also accepted, including ones that
 
 `--type` and `factrove update` require factrove 0.1.1 or later. factrove 0.1.0 has no `update` command and rejects `--type`. Check a global install with `npm list -g factrove`, then upgrade with `npm i -g factrove@latest`.
 
-Plain success prints one line per artifact: id, type (`tech_spec` or `general`), access (`private` or `org_shared`), then the library name. A null name uses the public filename `{id}.html`. An empty list prints nothing. `--json` prints one `{ items }` line. Each item includes `type`.
+Stored Markdown requires factrove 0.1.2 or later. factrove 0.1.1 and earlier cannot upload `.md` or `.markdown` files, and they fail when a Markdown artifact is listed or fetched. Check a global install with `npm list -g factrove`, then upgrade with `npm i -g factrove@latest`.
+
+Plain success prints one line per artifact: id, type (`tech_spec` or `general`), stored format (`html` or `markdown`), access (`private` or `org_shared`), then the library name. factrove 0.1.1 printed id, type, access, and name, without the stored format. A null name uses the public filename `{id}.html` or `{id}.md`. An empty list prints nothing. `--json` prints one `{ items }` line. Each item includes `type` and `storedFormat`.
 
 `--view mine` is the default and lists artifacts the caller created. `--view org` lists organization-shared artifacts in the caller's current organization. With no current organization that list is empty. `--type tech_spec` or `--type general` keeps only that type. Omit `--type` to list every type. A coding agent should fetch `tech_spec` artifacts as context and run `list --type tech_spec`. `tech_spec` is for specs, design docs, and implementation plans. `general` is usually not that context, such as a document for a QA or marketing person, and a coding agent should usually leave it out.
 

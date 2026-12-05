@@ -53,6 +53,7 @@ describe("factrove upload", () => {
     expect(request?.contentType).toMatch(/^multipart\/form-data;\s*boundary=/i);
     const parts = multipartParts(request?.contentType ?? "", request?.body ?? Buffer.alloc(0));
     const file = parts.find((part) => part.name === "file");
+    expect(file?.contentType).toBe("text/html");
     const access = parts.find((part) => part.name === "accessType");
     expect(file?.filename).toBe("hello.html");
     expect(file?.data.equals(fixture)).toBe(true);
@@ -60,6 +61,38 @@ describe("factrove upload", () => {
     expect(parts.find((part) => part.name === "type")).toBeUndefined();
     expect(request?.body.includes(Buffer.from("fixtures/hello.html"))).toBe(false);
     expect(result.stdout).not.toMatch(/Nest|ERROR|LOG/);
+  });
+
+  it("uploads markdown and skips the content check only with --force", async () => {
+    const directory = await makeTemp();
+    const notes = join(directory, "notes.md");
+    const disguised = join(directory, "page.md");
+    const prose = join(directory, "prose.html");
+    await writeFile(notes, "# Notes\n");
+    await writeFile(disguised, "<!doctype html><html><body>hi</body></html>");
+    await writeFile(prose, "# Just text\n");
+    const stub = await startStub(() => accepted(8));
+
+    const uploaded = await runCli(["upload", notes, "--api-url", stub.url]);
+    expect(uploaded.code).toBe(0);
+    const parts = multipartParts(stub.requests[0]?.contentType ?? "", stub.requests[0]?.body ?? Buffer.alloc(0));
+    expect(parts.find((part) => part.name === "file")).toMatchObject({
+      filename: "notes.md",
+      contentType: "text/markdown",
+    });
+
+    const rejected = await runCli(["upload", disguised, "--api-url", stub.url]);
+    expect(rejected.code).toBe(1);
+    expect(rejected.stderr).toContain("does not match the .md extension");
+    expect(rejected.stderr).toContain("--force");
+    const htmlRejected = await runCli(["upload", prose, "--api-url", stub.url]);
+    expect(htmlRejected.stderr).toContain("does not contain any HTML tags");
+
+    const forced = await runCli(["upload", disguised, "--force", "--artifactId", artifactId, "--api-url", stub.url]);
+    expect(forced.code).toBe(0);
+    expect(stub.requests[1]?.method).toBe("PUT");
+    const forcedParts = multipartParts(stub.requests[1]?.contentType ?? "", stub.requests[1]?.body ?? Buffer.alloc(0));
+    expect(forcedParts.find((part) => part.name === "file")?.contentType).toBe("text/markdown");
   });
 
   it("replaces an existing artifact and prints the same id", async () => {
@@ -434,7 +467,7 @@ describe("factrove upload", () => {
     expect(directoryResult.stderr).toBe(`INVALID_INPUT: Path is a directory: ${directory}\n`);
 
     const extension = await runCli(["upload", text, "--api-url", apiUrl]);
-    expect(extension.stderr).toBe("INVALID_INPUT: Only .html and .htm files are supported.\n");
+    expect(extension.stderr).toBe("INVALID_INPUT: Only .html, .htm, .md, and .markdown files are supported.\n");
 
     const tooBig = await runCli(["upload", oversize, "--json", "--api-url", apiUrl]);
     expect(JSON.parse(tooBig.stderr)).toEqual({
@@ -442,7 +475,7 @@ describe("factrove upload", () => {
     });
 
     const blank = await runCli(["upload", empty, "--api-url", apiUrl]);
-    expect(blank.stderr).toBe("INVALID_INPUT: The HTML file is empty.\n");
+    expect(blank.stderr).toBe("INVALID_INPUT: The file is empty.\n");
 
     const badUrl = await runCli(["upload", fixturePath, "--api-url", "localhost:3001"]);
     expect(badUrl.code).toBe(1);
@@ -548,6 +581,18 @@ describe("factrove get", () => {
     const stdout = await runCliBytes(["get", artifactId, "--api-url", stub.url]);
     expect(stdout.subarray(0, 3)).toEqual(Buffer.from([0xef, 0xbb, 0xbf]));
     expect(stdout.subarray(3).toString("utf8")).toBe("<p>Hi</p>");
+  });
+
+  it("prints stored Markdown when get omits --format", async () => {
+    const stub = await startStub((request) => {
+      expect(request.url).toBe(`/api/v1/artifacts/${artifactId}/content`);
+      return { status: 200, contentType: "text/markdown; charset=utf-8", body: markdown };
+    });
+    const result = await runCli(["get", artifactId, "--api-url", stub.url]);
+    expect(result.code).toBe(0);
+    expect(result.stdout).toBe(markdown);
+    const json = await runCli(["get", artifactId, "--json", "--api-url", stub.url]);
+    expect(JSON.parse(json.stdout)).toEqual({ format: "markdown", mediaType: "text/markdown", content: markdown });
   });
 
   it("prints stored HTML exactly and does not add a trailing newline", async () => {
@@ -861,7 +906,13 @@ describe("factrove list, rename, and delete", () => {
     const mine = await startStub(() => ({ status: 200, body }));
     const listed = await runCli(["list"], { env: { FACTROVE_API_URL: mine.url } });
     expect(listed.code).toBe(0);
-    expect(listed.stdout).toBe(`${artifactId}  general  private  Launch notes\n`);
+    expect(listed.stdout).toBe(`${artifactId}  general  html  private  Launch notes\n`);
+    const markdownBody = {
+      items: [{ ...created(12).artifact, mimeType: "text/markdown" as const, storedFormat: "markdown" as const, filename: `${artifactId}.md`, name: "Notes" }],
+    };
+    const markdownStub = await startStub(() => ({ status: 200, body: markdownBody }));
+    const markdownList = await runCli(["list"], { env: { FACTROVE_API_URL: markdownStub.url } });
+    expect(markdownList.stdout).toBe(`${artifactId}  general  markdown  private  Notes\n`);
     expect(listed.stderr).toBe("");
     expect(mine.requests[0]?.method).toBe("GET");
     expect(mine.requests[0]?.url).toBe("/api/v1/artifacts?view=mine");
@@ -872,7 +923,7 @@ describe("factrove list, rename, and delete", () => {
     }));
     const specs = await runCli(["list", "--type", "tech_spec"], { env: { FACTROVE_API_URL: filtered.url } });
     expect(specs.code).toBe(0);
-    expect(specs.stdout).toBe(`${artifactId}  tech_spec  private  Launch notes\n`);
+    expect(specs.stdout).toBe(`${artifactId}  tech_spec  html  private  Launch notes\n`);
     expect(filtered.requests[0]?.url).toBe("/api/v1/artifacts?view=mine&type=tech_spec");
 
     const org = await startStub(() => ({ status: 200, body: { items: [] } }));
@@ -1598,7 +1649,7 @@ function runCommand(command: string, args: string[], cwd: string, envOverrides?:
   });
 }
 
-function multipartParts(contentType: string, body: Buffer): Array<{ name: string; filename?: string; data: Buffer }> {
+function multipartParts(contentType: string, body: Buffer): Array<{ name: string; filename?: string; contentType?: string; data: Buffer }> {
   const boundaryMatch = /boundary=(?:"([^"]+)"|([^;]+))/i.exec(contentType);
   const boundary = boundaryMatch?.[1] ?? boundaryMatch?.[2];
   if (!boundary) {
@@ -1628,7 +1679,13 @@ function multipartParts(contentType: string, body: Buffer): Array<{ name: string
       continue;
     }
     const filename = /filename="([^"]*)"/.exec(header)?.[1];
-    parts.push(filename === undefined ? { name, data } : { name, filename, data });
+    const partType = /content-type:\s*([^\r\n;]+)/i.exec(header)?.[1]?.trim();
+    parts.push({
+      name,
+      data,
+      ...(filename === undefined ? {} : { filename }),
+      ...(partType === undefined ? {} : { contentType: partType }),
+    });
   }
   return parts;
 }

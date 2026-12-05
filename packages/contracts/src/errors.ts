@@ -73,22 +73,22 @@ export const apiErrorCatalog = [
     status: 413,
     code: "FILE_TOO_LARGE",
     description:
-      "The upload is larger than the 10 MiB HTML limit. A JSON body larger than 102,400 bytes uses the same code with message The request is too large."
+      "The upload is larger than the 10 MiB limit. A JSON body larger than 102,400 bytes uses the same code with message The request is too large."
   },
   {
     status: 413,
     code: "CONTENT_TOO_LARGE",
-    description: "Stored HTML is larger than the Markdown conversion input limit."
+    description: "Stored content is larger than the HTML-to-Markdown conversion limit or the Markdown render limit."
   },
   {
     status: 415,
     code: "UNSUPPORTED_FILE_TYPE",
-    description: "The upload is not a .html or .htm file."
+    description: "The upload is not a .html, .htm, .md, or .markdown file."
   },
   {
     status: 422,
     code: "CONTENT_TOO_COMPLEX",
-    description: "Markdown conversion exceeded its time, memory, nesting, or output limit."
+    description: "HTML-to-Markdown conversion or stored-Markdown rendering exceeded its time, memory, or output limit."
   },
   {
     status: 429,
@@ -111,6 +111,11 @@ export const apiErrorCatalog = [
     status: 503,
     code: "CONVERSION_UNAVAILABLE",
     description: "The Markdown conversion worker pool is full. This response does not include Retry-After."
+  },
+  {
+    status: 503,
+    code: "RENDER_UNAVAILABLE",
+    description: "The stored-Markdown render worker pool is full. This response does not include Retry-After."
   },
   {
     status: 503,

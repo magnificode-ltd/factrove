@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import type { AccessType, ArtifactType, ContextEnvelope } from "@factrove/contracts";
-import { ArtifactFrame, CONTENT_LOAD_FAILURE } from "@/components/artifact-frame";
+import { ArtifactFrame, artifactAllowsScripts, CONTENT_LOAD_FAILURE } from "@/components/artifact-frame";
 import { ViewerBar } from "@/components/chrome";
 import { CopyButton } from "@/components/copy-button";
 import { ShareControl } from "@/components/share-control";
@@ -185,7 +185,13 @@ function ReadyArtifact({ state }: { state: Extract<ViewerModel, { status: "ready
       </div>
     );
   }
-  return <ArtifactFrame key={artifact.contentUrl} contentUrl={artifact.contentUrl} />;
+  return (
+    <ArtifactFrame
+      key={artifact.contentUrl}
+      contentUrl={artifact.contentUrl}
+      allowScripts={artifactAllowsScripts(artifact)}
+    />
+  );
 }
 
 function ViewerNotice({ state }: { state: Exclude<ViewerModel, { status: "ready" | "signed-out" | "setup-required" }> }) {

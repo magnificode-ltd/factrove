@@ -5,7 +5,7 @@ import { CliConfigService } from "./cli-config.service.js";
 import { CliError } from "./cli-error.js";
 import { FACTROVE_CLIENT } from "./factrove-client.token.js";
 import { helpText } from "./parse-args.js";
-import { UploadFileService } from "./upload-file.service.js";
+import { assertContentMatchesExtension, uploadPartType, UploadFileService } from "./upload-file.service.js";
 
 @Injectable()
 export class UploadCommand {
@@ -26,7 +26,10 @@ export class UploadCommand {
     }
 
     const upload = await this.files.read(invocation.path);
-    const file = new Blob([arrayBufferOf(upload.bytes)], { type: "text/html" });
+    if (!invocation.force) {
+      assertContentMatchesExtension(upload);
+    }
+    const file = new Blob([arrayBufferOf(upload.bytes)], { type: uploadPartType(upload.filename) });
     const artifactId = invocation.artifactId;
     const name = invocation.name === null ? undefined : invocation.name;
     const type = invocation.type === null ? undefined : invocation.type;

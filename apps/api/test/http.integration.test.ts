@@ -34,7 +34,7 @@ import { localOrganizationFixture, localUserFixture, seedLocalIdentities } from 
 import { API_CONFIG, readApiConfig, type ApiConfig } from "../src/services/api-config.js";
 import { BLOB_STORE, BlobNotFoundError, BlobStoreUnavailableError, type BlobStore } from "../src/storage/blob-store.js";
 import { withMarkdownConversionSlot } from "../src/rendering/convert-html-to-markdown.js";
-import { markdownContentSecurityPolicy, MAX_HTML_BYTES } from "../src/rendering/html-policy.js";
+import { markdownContentSecurityPolicy, MAX_UPLOAD_BYTES, renderedMarkdownContentSecurityPolicy } from "../src/rendering/html-policy.js";
 import { ARGON2_VERIFY_LIMIT } from "../src/sharing/argon2-gate.js";
 import {
   PasswordAttemptLimiter,
@@ -1176,7 +1176,7 @@ describe("HTTP API", () => {
   });
 
   it("rejects an oversized upload while accepting the 10 MiB boundary", async () => {
-    const tooBig = new Uint8Array(MAX_HTML_BYTES + 1);
+    const tooBig = new Uint8Array(MAX_UPLOAD_BYTES + 1);
     tooBig.fill("a".charCodeAt(0));
     const rejected = await postFile(baseUrl, "big.html", tooBig);
     expect(rejected.status).toBe(413);
@@ -1187,12 +1187,12 @@ describe("HTTP API", () => {
     expect(await prisma.artifact.count()).toBe(0);
     expect(store.objects.size).toBe(0);
 
-    const exact = new Uint8Array(MAX_HTML_BYTES);
+    const exact = new Uint8Array(MAX_UPLOAD_BYTES);
     exact.fill("b".charCodeAt(0));
     const accepted = await upload(baseUrl, "exact.html", exact);
-    expect(accepted.sizeBytes).toBe(MAX_HTML_BYTES);
+    expect(accepted.sizeBytes).toBe(MAX_UPLOAD_BYTES);
     const exactRow = await prisma.artifact.findUniqueOrThrow({ where: { id: accepted.id } });
-    expect(store.objects.get(exactRow.objectKey)?.byteLength).toBe(MAX_HTML_BYTES);
+    expect(store.objects.get(exactRow.objectKey)?.byteLength).toBe(MAX_UPLOAD_BYTES);
   });
 
   it("loads content for an uppercase id using the stored object key", async () => {
@@ -1993,12 +1993,12 @@ describe("HTTP API", () => {
     expect(textFile.status).toBe(415);
     expect(await errorOf(textFile)).toEqual({
       code: "UNSUPPORTED_FILE_TYPE",
-      message: "Only .html and .htm files are supported.",
+      message: "Only .html, .htm, .md, and .markdown files are supported.",
     });
 
     const empty = await putContent(baseUrl, artifact.id, "empty.html", new Uint8Array());
     expect(empty.status).toBe(400);
-    expect((await errorOf(empty)).message).toBe("The HTML file is empty.");
+    expect((await errorOf(empty)).message).toBe("The file is empty.");
 
     const binary = await putContent(baseUrl, artifact.id, "binary.html", Uint8Array.from([0xff, 0xfe]));
     expect(binary.status).toBe(400);
@@ -2509,6 +2509,238 @@ describe("HTTP API", () => {
         delete process.env.MARKDOWN_CONVERSION_QUEUE;
       } else {
         process.env.MARKDOWN_CONVERSION_QUEUE = previous.queue;
+      }
+    }
+  });
+
+  it("stores markdown, renders it for the viewer, and keeps HTML conversion on HTML artifacts", async () => {
+    const source = [
+      "# Hello",
+      "",
+      "<script>alert(1)</script>",
+      "",
+      "[bad](javascript:alert(1))",
+      "",
+      "![x](https://evil.example/a.png)",
+      "",
+      "<img src=x onerror=alert(1)>",
+      "",
+      "[ok](https://example.com)",
+      "",
+      "[mail](mailto:person@example.com)",
+      "",
+      "- [x] done",
+      "",
+      "| a | b |",
+      "| - | - |",
+      "| 1 | 2 |",
+    ].join("\n");
+    const bytes = new TextEncoder().encode(source);
+    const artifact = await upload(baseUrl, "launch notes.md", bytes);
+    expect(artifact.mimeType).toBe("text/markdown");
+    expect(artifact.storedFormat).toBe("markdown");
+    expect(artifact.filename).toBe(`${artifact.id}.md`);
+    expect(artifact.name).toBe("launch notes");
+    expect(artifact.contentUrl).toBe(
+      `http://localhost:3001/api/v1/artifacts/${artifact.id}/content?format=html`,
+    );
+    const row = await prisma.artifact.findUniqueOrThrow({ where: { id: artifact.id } });
+    expect(row.mimeType).toBe("text/markdown");
+    expect(row.objectKey.startsWith(`${artifact.id}/`)).toBe(true);
+    expect(row.objectKey.endsWith(".md")).toBe(true);
+    expect(store.objects.has(row.objectKey)).toBe(true);
+
+    const long = await upload(baseUrl, "spec.markdown", new TextEncoder().encode("# Spec\n"));
+    expect(long.mimeType).toBe("text/markdown");
+    expect(long.name).toBe("spec");
+    expect((await prisma.artifact.findUniqueOrThrow({ where: { id: long.id } })).objectKey.endsWith(".md")).toBe(true);
+
+    const listed = artifactListEnvelopeSchema.parse(await (await ownerFetch(`${baseUrl}/api/v1/artifacts`)).json());
+    expect(listed.items.find((item) => item.id === artifact.id)?.storedFormat).toBe("markdown");
+    const detail = artifactEnvelopeSchema.parse(await (await ownerFetch(`${baseUrl}/api/v1/artifacts/${artifact.id}`)).json());
+    expect(detail.artifact).toEqual(artifact);
+
+    const omitted = await ownerFetch(`${baseUrl}/api/v1/artifacts/${artifact.id}/content`);
+    expect(omitted.status).toBe(200);
+    expectMarkdownHeaders(omitted.headers, bytes.byteLength);
+    expect(Buffer.from(await omitted.arrayBuffer())).toEqual(Buffer.from(bytes));
+
+    const raw = await ownerFetch(`${baseUrl}/api/v1/artifacts/${artifact.id}/content?format=markdown`);
+    expect(raw.status).toBe(200);
+    expectMarkdownHeaders(raw.headers, bytes.byteLength);
+    expect(Buffer.from(await raw.arrayBuffer())).toEqual(Buffer.from(bytes));
+
+    const rendered = await ownerFetch(`${baseUrl}/api/v1/artifacts/${artifact.id}/content?format=html`);
+    expect(rendered.status).toBe(200);
+    expect(rendered.headers.get("content-type")).toBe("text/html; charset=utf-8");
+    const renderedPolicy = rendered.headers.get("content-security-policy") ?? "";
+    expect(renderedPolicy).toBe(renderedMarkdownContentSecurityPolicy(["http://localhost:3000"]));
+    expect(renderedPolicy.startsWith("sandbox;")).toBe(true);
+    expect(renderedPolicy).not.toContain("allow-scripts");
+    expect(renderedPolicy).toContain("script-src 'none'");
+    expect(renderedPolicy).toContain("style-src 'unsafe-inline'");
+    const html = Buffer.from(await rendered.arrayBuffer()).toString("utf8");
+    expect(html).not.toMatch(/<script/i);
+    expect(html).toContain("&#x3C;script");
+    expect(html).not.toContain("javascript:");
+    expect(html).not.toMatch(/<img[^>]*onerror/i);
+    expect(html).toContain("https://example.com");
+    expect(html).toContain("mailto:person@example.com");
+    expect(html).toContain("https://evil.example/a.png");
+    expect(html).toContain("<table");
+    expect(html).toContain("checked");
+
+    const empty = await postFile(baseUrl, "empty.md", new Uint8Array());
+    expect(empty.status).toBe(400);
+    expect((await errorOf(empty)).message).toBe("The file is empty.");
+    const binary = await postFile(baseUrl, "binary.md", Uint8Array.from([0xff, 0xfe]));
+    expect(binary.status).toBe(400);
+    expect((await errorOf(binary)).message).toBe("The file is not valid UTF-8.");
+    const nul = await postFile(baseUrl, "nul.html", Uint8Array.from([0x61, 0x00, 0x62]));
+    expect(nul.status).toBe(400);
+    expect((await errorOf(nul)).message).toBe("The file contains a NUL byte.");
+    const bom = await upload(baseUrl, "bom.md", Uint8Array.from([0xef, 0xbb, 0xbf, 0x23, 0x20, 0x48, 0x69]));
+    expect(bom.mimeType).toBe("text/markdown");
+    const oversize = await postFile(baseUrl, "big.md", new Uint8Array(MAX_UPLOAD_BYTES + 1));
+    expect(oversize.status).toBe(413);
+    expect((await errorOf(oversize)).code).toBe("FILE_TOO_LARGE");
+    const textFile = await postFile(baseUrl, "notes.txt", new TextEncoder().encode("plain"));
+    expect(textFile.status).toBe(415);
+    expect((await errorOf(textFile)).message).toBe("Only .html, .htm, .md, and .markdown files are supported.");
+
+    const htmlArtifact = await upload(baseUrl, "page.html", new TextEncoder().encode("<h1>Page</h1><p>Body</p>"));
+    const converted = await ownerFetch(`${baseUrl}/api/v1/artifacts/${htmlArtifact.id}/content?format=markdown`);
+    expect(converted.status).toBe(200);
+    expect(Buffer.from(await converted.arrayBuffer()).toString("utf8")).toContain("# Page");
+    const sessionDetail = artifactEnvelopeSchema.parse(await (await globalThis.fetch(`${baseUrl}/api/v1/artifacts/${htmlArtifact.id}`, {
+      headers: { cookie: owner.cookie },
+    })).json());
+    const grantedHtml = new URL(sessionDetail.artifact.contentUrl);
+    expect(grantedHtml.searchParams.has("format")).toBe(false);
+    grantedHtml.searchParams.set("format", "markdown");
+    const ignoredGrant = await globalThis.fetch(new URL(`${grantedHtml.pathname}${grantedHtml.search}`, baseUrl));
+    expect(ignoredGrant.status).toBe(404);
+
+    const markdownSession = artifactEnvelopeSchema.parse(await (await globalThis.fetch(`${baseUrl}/api/v1/artifacts/${artifact.id}`, {
+      headers: { cookie: owner.cookie },
+    })).json());
+    const grantedMarkdown = new URL(markdownSession.artifact.contentUrl);
+    expect(grantedMarkdown.searchParams.get("format")).toBe("html");
+    expect(grantedMarkdown.searchParams.get("access")).toBeTruthy();
+    const grantedRendered = await globalThis.fetch(new URL(`${grantedMarkdown.pathname}${grantedMarkdown.search}`, baseUrl));
+    expect(grantedRendered.status).toBe(200);
+    expect(grantedRendered.headers.get("content-type")).toContain("text/html");
+    expect(grantedRendered.headers.get("content-security-policy") ?? "").not.toContain("allow-scripts");
+    await grantedRendered.arrayBuffer();
+    grantedMarkdown.searchParams.set("format", "markdown");
+    const grantedSource = await globalThis.fetch(new URL(`${grantedMarkdown.pathname}${grantedMarkdown.search}`, baseUrl));
+    expect(grantedSource.status).toBe(200);
+    expectMarkdownHeaders(grantedSource.headers, bytes.byteLength);
+    expect(Buffer.from(await grantedSource.arrayBuffer())).toEqual(Buffer.from(bytes));
+
+    const shared = shareEnvelopeSchema.parse(await (await ownerFetch(`${baseUrl}/api/v1/artifacts/${artifact.id}/share`, {
+      method: "POST",
+    })).json());
+    const token = shared.share.shareUrl?.split("/").at(-1) ?? "";
+    const visitor = "203.0.113.46";
+    const publicDetail = publicArtifactEnvelopeSchema.parse(await (await globalThis.fetch(`${baseUrl}/api/v1/public/artifacts/${artifact.id}/${token}`, {
+      headers: { "x-forwarded-for": visitor },
+    })).json());
+    expect(publicDetail.artifact.mimeType).toBe("text/markdown");
+    expect(publicDetail.artifact.storedFormat).toBe("markdown");
+    expect(publicDetail.artifact.filename).toBe(`${artifact.id}.md`);
+    const publicContent = new URL(publicDetail.artifact.contentUrl);
+    expect(publicContent.searchParams.get("format")).toBe("html");
+    const publicRendered = await globalThis.fetch(new URL(`${publicContent.pathname}${publicContent.search}`, baseUrl), {
+      headers: { "x-forwarded-for": visitor },
+    });
+    expect(publicRendered.status).toBe(200);
+    expect(publicRendered.headers.get("content-type")).toContain("text/html");
+    expect(publicRendered.headers.get("content-security-policy") ?? "").not.toContain("allow-scripts");
+    expect(Buffer.from(await publicRendered.arrayBuffer()).toString("utf8")).toContain("Hello");
+    const publicSource = await globalThis.fetch(`${baseUrl}/api/v1/public/artifacts/${artifact.id}/${token}/content?format=markdown`, {
+      headers: { "x-forwarded-for": visitor },
+    });
+    expect(publicSource.status).toBe(200);
+    expectMarkdownHeaders(publicSource.headers, bytes.byteLength);
+    expect(Buffer.from(await publicSource.arrayBuffer())).toEqual(Buffer.from(bytes));
+    const publicHtml = await globalThis.fetch(`${baseUrl}/api/v1/public/artifacts/${htmlArtifact.id}/${"unused"}/content?format=markdown`);
+    expect(publicHtml.status).toBe(404);
+    const htmlShare = shareEnvelopeSchema.parse(await (await ownerFetch(`${baseUrl}/api/v1/artifacts/${htmlArtifact.id}/share`, {
+      method: "POST",
+    })).json());
+    const htmlToken = htmlShare.share.shareUrl?.split("/").at(-1) ?? "";
+    const publicConverted = await globalThis.fetch(`${baseUrl}/api/v1/public/artifacts/${htmlArtifact.id}/${htmlToken}/content?format=markdown`, {
+      headers: { "x-forwarded-for": "203.0.113.47" },
+    });
+    expect(publicConverted.status).toBe(400);
+    expect(await errorOf(publicConverted)).toEqual({
+      code: "INVALID_REQUEST",
+      message: "Public links do not convert HTML to Markdown.",
+    });
+
+    const password = "correct horse battery";
+    const locked = shareEnvelopeSchema.parse(await (await ownerFetch(`${baseUrl}/api/v1/artifacts/${long.id}/share`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ password }),
+    })).json());
+    const lockedToken = locked.share.shareUrl?.split("/").at(-1) ?? "";
+    const lockedIp = "203.0.113.48";
+    const unlocked = await globalThis.fetch(`${baseUrl}/api/v1/public/artifacts/${long.id}/${lockedToken}/unlock`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-forwarded-for": lockedIp },
+      body: JSON.stringify({ password }),
+    });
+    expect(unlocked.status).toBe(200);
+    const grant = publicUnlockEnvelopeSchema.parse(await unlocked.json()).grant?.token ?? "";
+    const opened = publicArtifactEnvelopeSchema.parse(await (await globalThis.fetch(`${baseUrl}/api/v1/public/artifacts/${long.id}/${lockedToken}`, {
+      headers: { "x-forwarded-for": lockedIp, "x-factrove-share-grant": grant },
+    })).json());
+    expect(opened.artifact.contentUrl).toContain("ticket=");
+    expect(opened.artifact.contentUrl).toContain("format=html");
+    const ticketedUrl = new URL(opened.artifact.contentUrl);
+    const ticketed = await globalThis.fetch(`${baseUrl}${ticketedUrl.pathname}${ticketedUrl.search}`);
+    expect(ticketed.status).toBe(200);
+    expect(ticketed.headers.get("content-type")).toContain("text/html");
+    expect(Buffer.from(await ticketed.arrayBuffer()).toString("utf8")).toContain("Spec");
+
+    const replaced = await putContent(baseUrl, htmlArtifact.id, "switched.md", new TextEncoder().encode("# Switched\n"));
+    expect(replaced.status).toBe(200);
+    const switched = artifactEnvelopeSchema.parse(await replaced.json()).artifact;
+    expect(switched.id).toBe(htmlArtifact.id);
+    expect(switched.mimeType).toBe("text/markdown");
+    expect(switched.storedFormat).toBe("markdown");
+    expect(switched.filename).toBe(`${htmlArtifact.id}.md`);
+    const switchedRow = await prisma.artifact.findUniqueOrThrow({ where: { id: htmlArtifact.id } });
+    expect(switchedRow.mimeType).toBe("text/markdown");
+    expect(switchedRow.objectKey.endsWith(".md")).toBe(true);
+    expect(switchedRow.contentRevision).toBe(1);
+    const back = await putContent(baseUrl, htmlArtifact.id, "switched.html", new TextEncoder().encode("<p>Back</p>"));
+    expect(back.status).toBe(200);
+    const htmlAgain = artifactEnvelopeSchema.parse(await back.json()).artifact;
+    expect(htmlAgain.mimeType).toBe("text/html");
+    expect(htmlAgain.storedFormat).toBe("html");
+    expect(htmlAgain.contentUrl).not.toContain("format=");
+    const htmlRow = await prisma.artifact.findUniqueOrThrow({ where: { id: htmlArtifact.id } });
+    expect(htmlRow.mimeType).toBe("text/html");
+    expect(htmlRow.objectKey.endsWith(".html")).toBe(true);
+    expect(htmlRow.contentRevision).toBe(2);
+
+    const previousOutput = process.env.MARKDOWN_RENDER_MAX_OUTPUT_BYTES;
+    process.env.MARKDOWN_RENDER_MAX_OUTPUT_BYTES = "1024";
+    try {
+      const limited = await ownerFetch(`${baseUrl}/api/v1/artifacts/${artifact.id}/content?format=html`);
+      expect(limited.status).toBe(422);
+      expect(await errorOf(limited)).toEqual({
+        code: "CONTENT_TOO_COMPLEX",
+        message: "Rendered HTML exceeds the size limit.",
+      });
+    } finally {
+      if (previousOutput === undefined) {
+        delete process.env.MARKDOWN_RENDER_MAX_OUTPUT_BYTES;
+      } else {
+        process.env.MARKDOWN_RENDER_MAX_OUTPUT_BYTES = previousOutput;
       }
     }
   });

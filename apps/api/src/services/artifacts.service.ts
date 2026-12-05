@@ -29,6 +29,7 @@ import {
   type PublicArtifact,
   type PublicUnlockEnvelope,
   type ShareState,
+  type StoredMimeType,
 } from "@factrove/contracts";
 import { Prisma } from "@prisma/client";
 import { ArtifactsRepository, PrismaService, type ArtifactRecord } from "../database/index.js";
@@ -41,7 +42,18 @@ import {
   grantedContentUrl,
   type ContentGrantIssuer,
 } from "../auth/content-grant.js";
-import { artifactObjectKey, immutableContentKey, rejectHtmlUpload, storedObjectKey } from "../rendering/html-policy.js";
+import { MarkdownRenderError } from "../rendering/markdown-document.js";
+import { renderMarkdown } from "../rendering/render-markdown.js";
+import {
+  artifactObjectKey,
+  immutableContentKey,
+  isStoredMimeType,
+  mimeTypeForFilename,
+  publicFilename,
+  rejectArtifactUpload,
+  storedFormatOf,
+  storedObjectKey,
+} from "../rendering/html-policy.js";
 import { argon2VerifyGate } from "../sharing/argon2-gate.js";
 import { PasswordAttemptLimiter } from "../sharing/password-attempt-limit.js";
 import { browserOrigins } from "../sharing/public-origin.js";
@@ -63,6 +75,7 @@ import {
   isShareToken,
   publicContentUrl,
   ticketedContentUrl,
+  withQuery,
 } from "../sharing/share-link.js";
 import { hashSharePassword, sharePasswordFingerprint, verifySharePassword } from "../sharing/share-password.js";
 import { decryptShareToken, deriveShareTokenKey, encryptShareToken } from "../sharing/share-token-cipher.js";
@@ -111,20 +124,21 @@ export class ArtifactsService {
       throw new ApiErrorException(400, "INVALID_REQUEST", "Send exactly one file.");
     }
 
-    const violation = rejectHtmlUpload(upload.filename, upload.bytes);
+    const violation = rejectArtifactUpload(upload.filename, upload.bytes);
     if (violation) {
       throw new ApiErrorException(violation.status, violation.code, violation.message);
     }
+    const mimeType = requiredMimeType(upload.filename);
     const submittedName = readSubmittedName(fields);
     const name = submittedName === undefined ? artifactNameFromFilename(upload.filename) : submittedName;
 
     const id = randomUUID();
-    const objectKey = immutableContentKey(id, randomUUID());
+    const objectKey = immutableContentKey(id, randomUUID(), mimeType);
     try {
       await this.blobs.put({
         objectKey,
         body: upload.bytes,
-        contentType: "text/html",
+        contentType: mimeType,
       });
     } catch (error) {
       await this.deleteStoredQuietly(objectKey);
@@ -138,7 +152,7 @@ export class ArtifactsService {
         organizationId: actor.organization.id,
         accessType,
         type: artifactType,
-        mimeType: "text/html",
+        mimeType,
         sizeBytes: upload.bytes.byteLength,
         name,
         objectKey,
@@ -162,14 +176,15 @@ export class ArtifactsService {
     if (!upload) {
       throw new ApiErrorException(400, "INVALID_REQUEST", "Send exactly one file.");
     }
-    const violation = rejectHtmlUpload(upload.filename, upload.bytes);
+    const violation = rejectArtifactUpload(upload.filename, upload.bytes);
     if (violation) {
       throw new ApiErrorException(violation.status, violation.code, violation.message);
     }
+    const mimeType = requiredMimeType(upload.filename);
     const name = readSubmittedName(fields);
     const artifactType = readSubmittedType(fields);
 
-    const replaced = await this.publishReplacement(record, upload.bytes, name, artifactType);
+    const replaced = await this.publishReplacement(record, upload.bytes, mimeType, name, artifactType);
     return this.toDto(replaced, null);
   }
 
@@ -386,16 +401,22 @@ export class ArtifactsService {
     if (scope && !shareGrantAllows(grant, scope, this.grantKey())) {
       throw passwordRequired();
     }
-    return publicArtifactSchema.parse({
-      id: record.id,
-      filename: artifactObjectKey(record.id),
-      name: record.name,
-      mimeType: "text/html",
-      sizeBytes: record.sizeBytes,
-      uploadedAt: record.uploadedAt.toISOString(),
-      contentUrl: scope
+    const mimeType = requiredStoredMimeType(record.mimeType);
+    const contentUrl = viewerContentUrl(
+      scope
         ? ticketedContentUrl(this.config.apiPublicOrigin, record.id, token, mintShareTicket(scope, this.grantKey()))
         : publicContentUrl(this.config.apiPublicOrigin, record.id, token),
+      mimeType,
+    );
+    return publicArtifactSchema.parse({
+      id: record.id,
+      filename: publicFilename(record.id, mimeType),
+      name: record.name,
+      mimeType,
+      storedFormat: storedFormatOf(mimeType),
+      sizeBytes: record.sizeBytes,
+      uploadedAt: record.uploadedAt.toISOString(),
+      contentUrl,
       passwordProtected: scope !== null,
     });
   }
@@ -405,7 +426,8 @@ export class ArtifactsService {
     token: string,
     clientIp: string | null,
     ticket: unknown,
-  ): Promise<Extract<OpenedArtifactContent, { format: "html" }>> {
+    format: ContentFormat | undefined,
+  ): Promise<OpenedArtifactContent> {
     this.chargePublicView(clientIp, "content");
     const record = await this.findPublic(id, token);
     const scope = this.grantScope(record);
@@ -415,17 +437,10 @@ export class ArtifactsService {
         throw passwordRequired();
       }
     }
-    const pointer = this.contentPointer(record);
-    let stored: { body: AsyncIterable<Uint8Array> };
-    try {
-      stored = await this.blobs.get(pointer.objectKey);
-    } catch (error) {
-      if (error instanceof BlobNotFoundError) {
-        throw artifactNotFound();
-      }
-      throw error;
+    if (record.mimeType === "text/html" && format === "markdown") {
+      throw new ApiErrorException(400, "INVALID_REQUEST", "Public links do not convert HTML to Markdown.");
     }
-    return { format: "html", sizeBytes: pointer.sizeBytes, body: stored.body };
+    return this.loadContent(record, format);
   }
 
   // Invalid bodies are rejected before any bucket is touched. The client failure budget is
@@ -524,12 +539,34 @@ export class ArtifactsService {
 
   async getById(request: HeaderSource, id: string): Promise<ArtifactDto> {
     const actor = await this.actors.resolve(request);
-    const record = await this.requireReadable(request, id, undefined, "html");
+    const record = await this.requireReadable(request, id, undefined, undefined);
     return this.toDto(record, this.grantIssuer(request, actor));
   }
 
-  async openContent(request: HeaderSource, id: string, format: ContentFormat, accessToken: unknown): Promise<OpenedArtifactContent> {
+  async openContent(
+    request: HeaderSource,
+    id: string,
+    format: ContentFormat | undefined,
+    accessToken: unknown,
+  ): Promise<OpenedArtifactContent> {
     const record = await this.requireReadable(request, id, accessToken, format);
+    return this.loadContent(record, format);
+  }
+
+  private async loadContent(record: ArtifactRecord, format: ContentFormat | undefined): Promise<OpenedArtifactContent> {
+    const mimeType = requiredStoredMimeType(record.mimeType);
+    const native = storedFormatOf(mimeType);
+    const requested = format ?? native;
+    if (requested === native) {
+      return this.openStored(record, mimeType);
+    }
+    if (mimeType === "text/html") {
+      return this.convertStoredHtml(record);
+    }
+    return this.renderStoredMarkdown(record);
+  }
+
+  private async openStored(record: ArtifactRecord, mimeType: StoredMimeType): Promise<OpenedArtifactContent> {
     const pointer = this.contentPointer(record);
     let stored: { body: AsyncIterable<Uint8Array> };
     try {
@@ -540,14 +577,27 @@ export class ArtifactsService {
       }
       throw error;
     }
-    if (format === "html") {
-      return { format: "html", sizeBytes: pointer.sizeBytes, body: stored.body };
+    if (mimeType === "text/markdown") {
+      return { delivery: "stored-markdown", sizeBytes: pointer.sizeBytes, body: stored.body };
     }
+    return { delivery: "stored-html", sizeBytes: pointer.sizeBytes, body: stored.body };
+  }
 
+  private async convertStoredHtml(record: ArtifactRecord): Promise<OpenedArtifactContent> {
+    const pointer = this.contentPointer(record);
+    let stored: { body: AsyncIterable<Uint8Array> };
+    try {
+      stored = await this.blobs.get(pointer.objectKey);
+    } catch (error) {
+      if (error instanceof BlobNotFoundError) {
+        throw artifactNotFound();
+      }
+      throw error;
+    }
     try {
       const bytes = await readBoundedHtml(stored.body);
       const markdown = await convertHtmlToMarkdown(decodeUtf8(bytes));
-      return { format: "markdown", body: Buffer.from(markdown, "utf8") };
+      return { delivery: "converted-markdown", body: Buffer.from(markdown, "utf8") };
     } catch (error) {
       if (error instanceof BlobNotFoundError) {
         throw artifactNotFound();
@@ -565,11 +615,43 @@ export class ArtifactsService {
     }
   }
 
+  private async renderStoredMarkdown(record: ArtifactRecord): Promise<OpenedArtifactContent> {
+    const pointer = this.contentPointer(record);
+    let stored: { body: AsyncIterable<Uint8Array> };
+    try {
+      stored = await this.blobs.get(pointer.objectKey);
+    } catch (error) {
+      if (error instanceof BlobNotFoundError) {
+        throw artifactNotFound();
+      }
+      throw error;
+    }
+    try {
+      const bytes = await readBoundedHtml(stored.body);
+      const html = await renderMarkdown(decodeUtf8(bytes));
+      return { delivery: "rendered-html", body: Buffer.from(html, "utf8") };
+    } catch (error) {
+      if (error instanceof BlobNotFoundError) {
+        throw artifactNotFound();
+      }
+      if (error instanceof BlobStoreUnavailableError || error instanceof ApiErrorException) {
+        throw error;
+      }
+      const rendered = markdownRenderError(error);
+      if (rendered) {
+        throw rendered;
+      }
+      this.logger.error("Could not render artifact Markdown");
+      this.logger.error(error instanceof Error ? error.message : "Unknown render error");
+      throw new ApiErrorException(500, "INTERNAL_ERROR", "An unexpected error occurred.");
+    }
+  }
+
   private async requireReadable(
     request: HeaderSource,
     id: string,
     accessToken: unknown,
-    format: ContentFormat,
+    format: ContentFormat | undefined,
   ): Promise<ArtifactRecord> {
     const actor = await this.actors.resolve(request);
     if (actor) {
@@ -620,7 +702,7 @@ export class ArtifactsService {
     const record = await this.artifacts.findShared(id, hashShareToken(token));
     if (
       !record
-      || record.mimeType !== "text/html"
+      || !isStoredMimeType(record.mimeType)
       || record.uploadedAt === null
       || this.readShareToken(record) !== token
     ) {
@@ -688,9 +770,9 @@ export class ArtifactsService {
     request: HeaderSource,
     accessToken: unknown,
     record: ArtifactRecord,
-    format: ContentFormat,
+    format: ContentFormat | undefined,
   ): Promise<boolean> {
-    if (format !== "html" || this.actors.hasCredentialHeader(request)) {
+    if (this.actors.hasCredentialHeader(request) || !grantCoversFormat(record.mimeType, format)) {
       return false;
     }
     if (typeof accessToken !== "string" || accessToken.length === 0) {
@@ -739,7 +821,7 @@ export class ArtifactsService {
   }
 
   private toDto(record: ArtifactRecord, issuer: ContentGrantIssuer | null): ArtifactDto {
-    if (record.uploadedAt === null || record.mimeType !== "text/html") {
+    if (record.uploadedAt === null || !isStoredMimeType(record.mimeType)) {
       throw new ApiErrorException(500, "INTERNAL_ERROR", "An unexpected error occurred.");
     }
     if (record.accessType !== "private" && record.accessType !== "org_shared") {
@@ -749,6 +831,15 @@ export class ArtifactsService {
     if (!artifactType.success) {
       throw new ApiErrorException(500, "INTERNAL_ERROR", "An unexpected error occurred.");
     }
+    const mimeType = record.mimeType;
+    const baseContentUrl = issuer
+      ? grantedContentUrl(this.config.apiPublicOrigin, {
+        artifactId: record.id,
+        userId: issuer.userId,
+        sessionId: issuer.sessionId,
+        contentRevision: record.contentRevision,
+      }, this.config.authSecret)
+      : artifactContentUrl(this.config.apiPublicOrigin, record.id);
 
     return artifactDtoSchema.parse({
       id: record.id,
@@ -756,24 +847,17 @@ export class ArtifactsService {
       organizationId: record.organizationId,
       accessType: record.accessType,
       type: artifactType.data,
-      // The public filename stays `{id}.html`. name is the library label.
-      filename: artifactObjectKey(record.id),
+      filename: publicFilename(record.id, mimeType),
       name: record.name,
-      mimeType: "text/html",
+      mimeType,
+      storedFormat: storedFormatOf(mimeType),
       sizeBytes: record.sizeBytes,
       createdAt: record.createdAt.toISOString(),
       updatedAt: record.updatedAt.toISOString(),
       uploadedAt: record.uploadedAt.toISOString(),
       viewerUrl: artifactViewerUrl(this.config.publicBaseUrl, record.id),
       ...this.shareFlags(record),
-      contentUrl: issuer
-        ? grantedContentUrl(this.config.apiPublicOrigin, {
-          artifactId: record.id,
-          userId: issuer.userId,
-          sessionId: issuer.sessionId,
-          contentRevision: record.contentRevision,
-        }, this.config.authSecret)
-        : artifactContentUrl(this.config.apiPublicOrigin, record.id),
+      contentUrl: viewerContentUrl(baseContentUrl, mimeType),
     });
   }
 
@@ -794,17 +878,18 @@ export class ArtifactsService {
   private async publishReplacement(
     record: ArtifactRecord,
     bytes: Uint8Array,
+    mimeType: StoredMimeType,
     name?: string,
     type?: ArtifactType,
   ): Promise<ArtifactRecord> {
     const previousKey = storedObjectKey(record.id, record.objectKey);
-    const newKey = immutableContentKey(record.id, randomUUID());
+    const newKey = immutableContentKey(record.id, randomUUID(), mimeType);
     const uploadedAt = new Date();
     try {
       await this.blobs.put({
         objectKey: newKey,
         body: bytes,
-        contentType: "text/html",
+        contentType: mimeType,
       });
     } catch (error) {
       await this.deleteStoredQuietly(newKey);
@@ -817,6 +902,7 @@ export class ArtifactsService {
         id: record.id,
         expectedRevision: record.contentRevision,
         objectKey: newKey,
+        mimeType,
         sizeBytes: bytes.byteLength,
         uploadedAt,
         ...(name === undefined ? {} : { name }),
@@ -914,8 +1000,58 @@ export class ArtifactsService {
 }
 
 export type OpenedArtifactContent =
-  | { format: "html"; sizeBytes: number; body: AsyncIterable<Uint8Array> }
-  | { format: "markdown"; body: Buffer };
+  | { delivery: "stored-html"; sizeBytes: number; body: AsyncIterable<Uint8Array> }
+  | { delivery: "rendered-html"; body: Buffer }
+  | { delivery: "stored-markdown"; sizeBytes: number; body: AsyncIterable<Uint8Array> }
+  | { delivery: "converted-markdown"; body: Buffer };
+
+function grantCoversFormat(mimeType: string, format: ContentFormat | undefined): boolean {
+  if (mimeType === "text/html") {
+    return format === undefined || format === "html";
+  }
+  if (mimeType === "text/markdown") {
+    return format === undefined || format === "html" || format === "markdown";
+  }
+  return false;
+}
+
+function viewerContentUrl(url: string, mimeType: StoredMimeType): string {
+  if (mimeType !== "text/markdown") {
+    return url;
+  }
+  return withQuery(url, "format", "html");
+}
+
+function requiredMimeType(filename: string): StoredMimeType {
+  const mimeType = mimeTypeForFilename(filename);
+  if (!mimeType) {
+    throw new ApiErrorException(415, "UNSUPPORTED_FILE_TYPE", "Only .html, .htm, .md, and .markdown files are supported.");
+  }
+  return mimeType;
+}
+
+function requiredStoredMimeType(mimeType: string): StoredMimeType {
+  if (!isStoredMimeType(mimeType)) {
+    throw new ApiErrorException(500, "INTERNAL_ERROR", "An unexpected error occurred.");
+  }
+  return mimeType;
+}
+
+function markdownRenderError(error: unknown): ApiErrorException | undefined {
+  if (!(error instanceof MarkdownRenderError)) {
+    return undefined;
+  }
+  if (error.limit === "input") {
+    return new ApiErrorException(413, "CONTENT_TOO_LARGE", error.message);
+  }
+  if (error.limit === "busy") {
+    return new ApiErrorException(503, "RENDER_UNAVAILABLE", error.message);
+  }
+  if (error.limit === "time" || error.limit === "memory" || error.limit === "output" || error.limit === "complex") {
+    return new ApiErrorException(422, "CONTENT_TOO_COMPLEX", error.message);
+  }
+  return undefined;
+}
 
 function artifactNotFound(): ApiErrorException {
   return new ApiErrorException(404, "ARTIFACT_NOT_FOUND", "Artifact was not found.");

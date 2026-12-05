@@ -30,6 +30,8 @@ describe("artifact names", () => {
   it("derives a library name from the file name", () => {
     expect(artifactNameFromFilename("notes/hello.HTML")).toBe("hello");
     expect(artifactNameFromFilename("my report.htm")).toBe("my report");
+    expect(artifactNameFromFilename("launch notes.md")).toBe("launch notes");
+    expect(artifactNameFromFilename("Spec.MARKDOWN")).toBe("Spec");
     expect(artifactNameFromFilename(".html")).toBeNull();
     expect(artifactNameFromFilename(`${"b".repeat(121)}.html`)).toBeNull();
     expect(artifactNameFromFilename(`${"c".repeat(120)}.htm`)).toBe("c".repeat(120));

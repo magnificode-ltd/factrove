@@ -99,10 +99,10 @@ export function artifactNameValueSchema(): z.ZodString {
   );
 }
 
-// Basename with a trailing .html or .htm removed. An unusable stem is null.
+// Basename with a trailing .html, .htm, .md, or .markdown removed. An unusable stem is null.
 export function artifactNameFromFilename(filename: string): string | null {
   const normalized = filename.replaceAll("\\", "/");
   const slash = normalized.lastIndexOf("/");
   const base = slash === -1 ? normalized : normalized.slice(slash + 1);
-  return normalizeArtifactName(base.replace(/\.(html|htm)$/i, ""));
+  return normalizeArtifactName(base.replace(/\.(html|htm|markdown|md)$/i, ""));
 }

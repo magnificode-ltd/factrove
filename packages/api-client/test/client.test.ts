@@ -286,6 +286,22 @@ describe("Factrove API client", () => {
     });
   });
 
+  it("accepts stored markdown when format is omitted", async () => {
+    const fetchStub = vi.fn(async (input: RequestInfo | URL) => {
+      expect(String(input)).toBe(`http://localhost:3001/api/v1/artifacts/${artifact.id}/content`);
+      return new Response("# Notes\n", {
+        status: 200,
+        headers: { "content-type": "text/markdown; charset=utf-8" }
+      });
+    });
+    const client = createFactroveClient({ baseUrl: "http://localhost:3001", fetch: fetchStub as typeof fetch });
+    await expect(client.getArtifactContent(artifact.id)).resolves.toEqual({
+      format: "markdown",
+      mediaType: "text/markdown",
+      content: "# Notes\n"
+    });
+  });
+
   it("keeps a leading byte order mark in HTML content", async () => {
     const content = "\uFEFF<h1>Hello</h1>";
     const fetchStub = vi.fn(async () => new Response(content, {

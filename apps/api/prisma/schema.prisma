@@ -156,10 +156,11 @@ model Artifact {
   type              ArtifactType @default(general) @map("type")
   // Human-readable library name. Null when the artifact has no name.
   name              String?      @db.VarChar(120)
+  // text/html or text/markdown. The database CHECK is artifact_mime_type_check.
   mimeType          String       @map("mime_type")
   sizeBytes         Int          @map("size_bytes")
-  // Current HTML object. Readers use this key and sizeBytes from the same row.
-  // New writes use `{id}/{contentId}.html`. Older rows keep `{id}.html`.
+  // Current object. Readers use mimeType, not this key, to choose the format.
+  // New writes use `{id}/{contentId}.html` or `{id}/{contentId}.md`. Older rows keep `{id}.html`.
   objectKey         String       @map("object_key")
   // Increments when a replace commits. A replace updates the row only when this value is unchanged.
   contentRevision   Int          @default(0) @map("content_revision")

@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Readable } from "node:stream";
 import { BadRequestException, PayloadTooLargeException } from "@nestjs/common";
 import Busboy from "busboy";
-import { MAX_HTML_BYTES } from "../rendering/html-policy.js";
+import { MAX_UPLOAD_BYTES } from "../rendering/html-policy.js";
 
 type UploadRequest = IncomingMessage & {
   body?: unknown;
@@ -22,7 +22,7 @@ type ParsedFile = {
 // Busboy stops once a file or the part count reaches these limits. fileSize is
 // one past the largest upload that is still accepted. parts is the same ceiling
 // Multer passes through: 11 ignored parts plus the file is rejected.
-const FILE_SIZE_LIMIT = MAX_HTML_BYTES + 1;
+const FILE_SIZE_LIMIT = MAX_UPLOAD_BYTES + 1;
 const PARTS_LIMIT = 12;
 const FIELD_COUNT_LIMIT = 8;
 const FIELD_SIZE_LIMIT = 1024;

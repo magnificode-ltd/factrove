@@ -64,6 +64,8 @@ export const DEFAULT_ARTIFACT_TYPE = "general" satisfies z.infer<typeof artifact
 export const ARTIFACT_TYPE_MESSAGE = `type must be ${ARTIFACT_TYPES.join(" or ")}.`;
 export const artifactViewSchema = z.enum(["mine", "org"]);
 export const contentFormatSchema = z.enum(["html", "markdown"]);
+export const storedFormatSchema = contentFormatSchema;
+export const storedMimeTypeSchema = z.enum(["text/html", "text/markdown"]);
 
 export const contentMediaTypes = {
   html: "text/html",
@@ -104,7 +106,10 @@ export const artifactDtoSchema = z.object({
   name: artifactNameValueSchema()
     .nullable()
     .describe("Library name. Null when the artifact has no name."),
-  mimeType: z.literal("text/html"),
+  mimeType: storedMimeTypeSchema,
+  storedFormat: storedFormatSchema
+    .optional()
+    .describe("Read-only stored format derived from mimeType. html or markdown. Clients do not send this."),
   sizeBytes: z.number().int().nonnegative(),
   createdAt: z.string().datetime({ offset: true }),
   updatedAt: z.string().datetime({ offset: true }),
@@ -201,7 +206,10 @@ export const publicArtifactSchema = z.object({
   name: artifactNameValueSchema()
     .nullable()
     .describe("Library name. Null when the artifact has no name."),
-  mimeType: z.literal("text/html"),
+  mimeType: storedMimeTypeSchema,
+  storedFormat: storedFormatSchema
+    .optional()
+    .describe("Read-only stored format derived from mimeType. html or markdown. Clients do not send this."),
   sizeBytes: z.number().int().nonnegative(),
   uploadedAt: z.string().datetime({ offset: true }),
   contentUrl: z.string().url(),
@@ -244,6 +252,8 @@ export type AccessType = z.infer<typeof accessTypeSchema>;
 export type ArtifactType = z.infer<typeof artifactTypeSchema>;
 export type ArtifactView = z.infer<typeof artifactViewSchema>;
 export type ContentFormat = z.infer<typeof contentFormatSchema>;
+export type StoredFormat = z.infer<typeof storedFormatSchema>;
+export type StoredMimeType = z.infer<typeof storedMimeTypeSchema>;
 export type ContentMediaType = (typeof contentMediaTypes)[ContentFormat];
 export type ArtifactDto = z.infer<typeof artifactDtoSchema>;
 export type ShareState = z.infer<typeof shareStateSchema>;

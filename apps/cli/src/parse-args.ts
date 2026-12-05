@@ -33,12 +33,13 @@ export type UploadInvocation = CommandOptions & {
   artifactId: string | null;
   name: string | null;
   type: ArtifactType | null;
+  force: boolean;
 };
 
 export type GetInvocation = CommandOptions & {
   kind: "get";
   id: string;
-  format: ContentFormat;
+  format: ContentFormat | null;
 };
 
 export type ConfigureInvocation = {
@@ -345,8 +346,11 @@ export function parseCliArgs(argv: readonly string[], env: NodeJS.ProcessEnv = p
   if (command !== "upload" && command !== "list" && command !== "update" && artifactType !== undefined) {
     throw new CliError("INVALID_INPUT", "--type is only valid for the upload, list, and update commands.");
   }
-  if (command !== "delete" && (yes || force)) {
-    throw new CliError("INVALID_INPUT", "--yes and --force are only valid for the delete command.");
+  if (command !== "delete" && yes) {
+    throw new CliError("INVALID_INPUT", "--yes is only valid for the delete command.");
+  }
+  if (command !== "delete" && command !== "upload" && force) {
+    throw new CliError("INVALID_INPUT", "--force is only valid for the delete and upload commands.");
   }
   const profile = selectedProfile(profileFlag, env);
   const stored = readStoredProfileSync(profile, env);
@@ -419,6 +423,7 @@ export function parseCliArgs(argv: readonly string[], env: NodeJS.ProcessEnv = p
       artifactId: artifactId ?? null,
       name: name ?? null,
       type: artifactType ?? null,
+      force,
       ...options,
     };
   }
@@ -439,7 +444,7 @@ export function parseCliArgs(argv: readonly string[], env: NodeJS.ProcessEnv = p
     if (!ARTIFACT_ID.test(id)) {
       throw new CliError("INVALID_INPUT", "Artifact id must be a UUID.");
     }
-    return { kind: "get", id, format: format ?? "html", ...options };
+    return { kind: "get", id, format: format ?? null, ...options };
   }
   if (command === "list") {
     if (access !== undefined) {

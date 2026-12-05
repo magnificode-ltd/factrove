@@ -1,22 +1,51 @@
-export const MAX_HTML_BYTES = 10_485_760;
+import type { StoredFormat, StoredMimeType } from "@factrove/contracts";
+
+export const MAX_UPLOAD_BYTES = 10_485_760;
 export const HTML_CONTENT_TYPE = "text/html; charset=utf-8";
 export const MARKDOWN_CONTENT_TYPE = "text/markdown; charset=utf-8";
 
 const HTML_EXTENSION = /\.(html|htm)$/i;
+const MARKDOWN_EXTENSION = /\.(markdown|md)$/i;
 
-export type HtmlPolicyViolation = {
+export type UploadPolicyViolation = {
   status: 400 | 413 | 415;
   code: "INVALID_REQUEST" | "FILE_TOO_LARGE" | "UNSUPPORTED_FILE_TYPE";
   message: string;
 };
 
+export function isStoredMimeType(value: string): value is StoredMimeType {
+  return value === "text/html" || value === "text/markdown";
+}
+
+export function storedFormatOf(mimeType: StoredMimeType): StoredFormat {
+  return mimeType === "text/markdown" ? "markdown" : "html";
+}
+
+export function mimeTypeForFilename(filename: string): StoredMimeType | undefined {
+  const base = uploadBasename(filename);
+  if (HTML_EXTENSION.test(base)) {
+    return "text/html";
+  }
+  if (MARKDOWN_EXTENSION.test(base)) {
+    return "text/markdown";
+  }
+  return undefined;
+}
+
+export function publicFilename(id: string, mimeType: StoredMimeType): string {
+  return `${id}.${mimeType === "text/markdown" ? "md" : "html"}`;
+}
+
+// Legacy object from before object_key was stored. Those rows are HTML.
 export function artifactObjectKey(id: string): string {
   return `${id}.html`;
 }
 
 // One immutable object per upload. The artifact id is the prefix so a row cannot point at another artifact.
-export function immutableContentKey(artifactId: string, contentId: string): string {
-  return `${artifactId}/${contentId}.html`;
+// The suffix comes from the stored MIME type. Readers do not infer the format from this key.
+export function immutableContentKey(artifactId: string, contentId: string, mimeType: StoredMimeType): string {
+  const extension = mimeType === "text/markdown" ? "md" : "html";
+  return `${artifactId}/${contentId}.${extension}`;
 }
 
 // A blank key is the legacy object from before object_key was stored.
@@ -58,6 +87,37 @@ export function htmlContentHeaders(frameAncestors: readonly string[], sizeBytes:
   ];
 }
 
+// Rendered Markdown is HTML for the viewer, with no scripts. Frame ancestors match uploaded HTML.
+export function renderedMarkdownContentSecurityPolicy(frameAncestors: readonly string[]): string {
+  return [
+    "sandbox",
+    "default-src 'none'",
+    "script-src 'none'",
+    "style-src 'unsafe-inline'",
+    "img-src data: blob:",
+    "font-src data: blob:",
+    "connect-src 'none'",
+    "form-action 'none'",
+    "object-src 'none'",
+    "frame-src 'none'",
+    "child-src 'none'",
+    "worker-src 'none'",
+    "base-uri 'none'",
+    `frame-ancestors ${frameAncestors.join(" ")}`,
+  ].join("; ");
+}
+
+export function renderedMarkdownContentHeaders(frameAncestors: readonly string[], sizeBytes: number): Array<[string, string]> {
+  return [
+    ["Content-Type", HTML_CONTENT_TYPE],
+    ["Content-Length", String(sizeBytes)],
+    ["Cache-Control", "no-store"],
+    ["X-Content-Type-Options", "nosniff"],
+    ["Referrer-Policy", "no-referrer"],
+    ["Content-Security-Policy", renderedMarkdownContentSecurityPolicy(frameAncestors)],
+  ];
+}
+
 export function markdownContentSecurityPolicy(): string {
   return [
     "sandbox",
@@ -86,7 +146,7 @@ export function markdownContentHeaders(sizeBytes: number): Array<[string, string
   ];
 }
 
-export function rejectHtmlUpload(filename: string, bytes: Uint8Array): HtmlPolicyViolation | undefined {
+export function rejectArtifactUpload(filename: string, bytes: Uint8Array): UploadPolicyViolation | undefined {
   const base = uploadBasename(filename);
   if (base.length === 0 || base === "." || base === "..") {
     return {
@@ -95,21 +155,21 @@ export function rejectHtmlUpload(filename: string, bytes: Uint8Array): HtmlPolic
       message: "A file name is required.",
     };
   }
-  if (!HTML_EXTENSION.test(base)) {
+  if (!mimeTypeForFilename(base)) {
     return {
       status: 415,
       code: "UNSUPPORTED_FILE_TYPE",
-      message: "Only .html and .htm files are supported.",
+      message: "Only .html, .htm, .md, and .markdown files are supported.",
     };
   }
   if (bytes.byteLength === 0) {
     return {
       status: 400,
       code: "INVALID_REQUEST",
-      message: "The HTML file is empty.",
+      message: "The file is empty.",
     };
   }
-  if (bytes.byteLength > MAX_HTML_BYTES) {
+  if (bytes.byteLength > MAX_UPLOAD_BYTES) {
     return {
       status: 413,
       code: "FILE_TOO_LARGE",
@@ -123,10 +183,17 @@ export function rejectHtmlUpload(filename: string, bytes: Uint8Array): HtmlPolic
       message: "The file is not valid UTF-8.",
     };
   }
+  if (containsNul(bytes)) {
+    return {
+      status: 400,
+      code: "INVALID_REQUEST",
+      message: "The file contains a NUL byte.",
+    };
+  }
   return undefined;
 }
 
-function uploadBasename(filename: string): string {
+export function uploadBasename(filename: string): string {
   const normalized = filename.replaceAll("\\", "/");
   const slash = normalized.lastIndexOf("/");
   return slash === -1 ? normalized : normalized.slice(slash + 1);
@@ -139,4 +206,8 @@ function isUtf8(bytes: Uint8Array): boolean {
   } catch {
     return false;
   }
+}
+
+function containsNul(bytes: Uint8Array): boolean {
+  return bytes.includes(0);
 }
