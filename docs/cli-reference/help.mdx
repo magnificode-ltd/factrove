@@ -9,10 +9,10 @@ description: "The exact top-level help text from the CLI."
 Usage: factrove <command> [options]
 
 Commands:
-  upload <file>                    Upload an HTML file as a new artifact and print its id.
+  upload <file>                    Upload an HTML or Markdown file as a new artifact and print its id.
   upload <file> --artifactId <id>  Replace the content of an existing artifact.
   list                             List your artifacts. --view org lists organization-shared ones.
-  get <id>                         Print an artifact's content (HTML, or --format markdown).
+  get <id>                         Print an artifact's stored content (or --format html|markdown).
   share <id>                       Create a public link. Add --password, --remove-password or --revoke.
   rename <id> --name <name>        Change the name shown in the library.
   update <id> --type <type>        Change an artifact's type.
@@ -26,6 +26,7 @@ Global options:
 
 Examples:
   factrove upload ./hey.html
+  factrove upload ./notes.md
   factrove upload ./hey.html --name "X launch calendar"
   factrove upload ./hey.html --type tech_spec
   factrove upload ./hey.html --artifactId <artifact-id>
@@ -40,6 +41,8 @@ Examples:
 ```
 
 `--type` and `factrove update` require factrove 0.1.1 or later. factrove 0.1.0 has no `update` command and rejects `--type`. Check a global install with `npm list -g factrove`, then upgrade with `npm i -g factrove@latest`.
+
+Stored Markdown requires factrove 0.1.2 or later. factrove 0.1.1 and earlier cannot upload `.md` or `.markdown` files, and they fail when a Markdown artifact is listed or fetched. Check a global install with `npm list -g factrove`, then upgrade with `npm i -g factrove@latest`.
 
 ## Where to go
 

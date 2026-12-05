@@ -1,7 +1,42 @@
 import { Readable } from "node:stream";
 import { StreamableFile } from "@nestjs/common";
+import {
+  htmlContentHeaders,
+  markdownContentHeaders,
+  renderedMarkdownContentHeaders,
+} from "../rendering/html-policy.js";
 import { ApiErrorException, type ApiErrorCode } from "../services/api-error.js";
+import type { OpenedArtifactContent } from "../services/artifacts.service.js";
 import { BlobNotFoundError, BlobStoreUnavailableError } from "../storage/index.js";
+
+export function sendOpenedContent(
+  response: { setHeader(name: string, value: string): void },
+  opened: OpenedArtifactContent,
+  frameAncestors: readonly string[],
+): StreamableFile {
+  if (opened.delivery === "stored-markdown") {
+    for (const [name, value] of markdownContentHeaders(opened.sizeBytes)) {
+      response.setHeader(name, value);
+    }
+    return streamHtml(opened.body);
+  }
+  if (opened.delivery === "converted-markdown") {
+    for (const [name, value] of markdownContentHeaders(opened.body.byteLength)) {
+      response.setHeader(name, value);
+    }
+    return new StreamableFile(opened.body);
+  }
+  if (opened.delivery === "rendered-html") {
+    for (const [name, value] of renderedMarkdownContentHeaders(frameAncestors, opened.body.byteLength)) {
+      response.setHeader(name, value);
+    }
+    return new StreamableFile(opened.body);
+  }
+  for (const [name, value] of htmlContentHeaders(frameAncestors, opened.sizeBytes)) {
+    response.setHeader(name, value);
+  }
+  return streamHtml(opened.body);
+}
 
 export function streamHtml(body: AsyncIterable<Uint8Array>): StreamableFile {
   const file = new StreamableFile(Readable.from(body));

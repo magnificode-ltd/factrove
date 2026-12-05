@@ -1,17 +1,19 @@
 import type { IncomingHttpHeaders } from "node:http";
 import { Controller, Get, HttpCode, Inject, Param, Post, Query, Req, Res, StreamableFile } from "@nestjs/common";
 import {
+  contentFormatSchema,
   publicArtifactEnvelopeSchema,
   publicUnlockEnvelopeSchema,
   SHARE_GRANT_HEADER,
+  type ContentFormat,
   type PublicArtifactEnvelope,
   type PublicUnlockEnvelope,
 } from "@factrove/contracts";
 import { readAssignedClientIp } from "../auth/client-ip.js";
-import { htmlContentHeaders } from "../rendering/html-policy.js";
 import { ArtifactsService } from "../services/artifacts.service.js";
+import { ApiErrorException } from "../services/api-error.js";
 import { jsonBody } from "./json-body.js";
-import { streamHtml } from "./stream-html.js";
+import { sendOpenedContent } from "./stream-html.js";
 
 type HeaderResponse = {
   setHeader(name: string, value: string): void;
@@ -38,13 +40,17 @@ export class PublicArtifactsController {
     @Param("id") id: string,
     @Param("token") token: string,
     @Query("ticket") ticket: unknown,
+    @Query("format") format: unknown,
     @Res({ passthrough: true }) response: HeaderResponse,
   ): Promise<StreamableFile> {
-    const opened = await this.artifacts.openPublicContent(id, token, readAssignedClientIp(request.headers), ticket);
-    for (const [name, value] of htmlContentHeaders(this.artifacts.framingOrigins(), opened.sizeBytes)) {
-      response.setHeader(name, value);
-    }
-    return streamHtml(opened.body);
+    const opened = await this.artifacts.openPublicContent(
+      id,
+      token,
+      readAssignedClientIp(request.headers),
+      ticket,
+      parseContentFormat(format),
+    );
+    return sendOpenedContent(response, opened, this.artifacts.framingOrigins());
   }
 
   @Get(":id/:token")
@@ -77,4 +83,15 @@ export class PublicArtifactsController {
     );
     return publicUnlockEnvelopeSchema.parse(unlocked);
   }
+}
+
+function parseContentFormat(value: unknown): ContentFormat | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  const parsed = contentFormatSchema.safeParse(value);
+  if (!parsed.success) {
+    throw new ApiErrorException(400, "INVALID_REQUEST", "format must be html or markdown.");
+  }
+  return parsed.data;
 }

@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { MAX_HTML_BYTES, readUploadFile } from "../src/upload-file.service.js";
+import { assertContentMatchesExtension, MAX_UPLOAD_BYTES, readUploadFile } from "../src/upload-file.service.js";
 
 const directories: string[] = [];
 
@@ -42,8 +42,8 @@ describe("upload file validation", () => {
     const directory = await makeTemp();
     const exact = join(directory, "exact.html");
     const oversize = join(directory, "oversize.html");
-    await writeFile(exact, Buffer.alloc(MAX_HTML_BYTES, 0x61));
-    await writeFile(oversize, Buffer.alloc(MAX_HTML_BYTES + 1, 0x61));
+    await writeFile(exact, Buffer.alloc(MAX_UPLOAD_BYTES, 0x61));
+    await writeFile(oversize, Buffer.alloc(MAX_UPLOAD_BYTES + 1, 0x61));
 
     await expect(readUploadFile(exact)).resolves.toMatchObject({ filename: "exact.html" });
     await expect(readUploadFile(oversize)).rejects.toMatchObject({
@@ -69,12 +69,39 @@ describe("upload file validation", () => {
     });
     await expect(readUploadFile(empty)).rejects.toMatchObject({
       code: "INVALID_INPUT",
-      message: "The HTML file is empty.",
+      message: "The file is empty.",
     });
     await expect(readUploadFile(text)).rejects.toMatchObject({
       code: "INVALID_INPUT",
-      message: "Only .html and .htm files are supported.",
+      message: "Only .html, .htm, .md, and .markdown files are supported.",
     });
+  });
+
+  it("rejects content that does not match the extension unless the caller skips the check", async () => {
+    const htmlDocument = new TextEncoder().encode("\uFEFF  <!DOCTYPE HTML><html><body>hi</body></html>");
+    const markdown = new TextEncoder().encode("# Notes\n\n<https://example.com>\n");
+    const taglessHtml = new TextEncoder().encode("# Notes\n");
+    expect(() => assertContentMatchesExtension({ filename: "notes.md", bytes: htmlDocument })).toThrow(
+      /does not match the \.md extension/,
+    );
+    expect(() => assertContentMatchesExtension({ filename: "notes.markdown", bytes: htmlDocument })).toThrow(
+      /Rename the file to \.html/,
+    );
+    expect(() => assertContentMatchesExtension({ filename: "notes.md", bytes: markdown })).not.toThrow();
+    expect(() => assertContentMatchesExtension({ filename: "notes.html", bytes: taglessHtml })).toThrow(
+      /does not contain any HTML tags/,
+    );
+    expect(() => assertContentMatchesExtension({ filename: "notes.htm", bytes: new TextEncoder().encode("<p>Hi</p>") })).not.toThrow();
+    const invalid = Uint8Array.from([0xff, 0xfe, 0x00]);
+    expect(() => assertContentMatchesExtension({ filename: "notes.md", bytes: invalid })).not.toThrow();
+  });
+
+  it("reads markdown extensions", async () => {
+    const directory = await makeTemp();
+    await writeFile(join(directory, "notes.md"), "# Hi\n");
+    await writeFile(join(directory, "spec.markdown"), "# Spec\n");
+    await expect(readUploadFile(join(directory, "notes.md"))).resolves.toMatchObject({ filename: "notes.md" });
+    await expect(readUploadFile(join(directory, "spec.markdown"))).resolves.toMatchObject({ filename: "spec.markdown" });
   });
 
   it("resolves a relative path from the process directory and ignores INIT_CWD", async () => {

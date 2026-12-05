@@ -152,6 +152,11 @@ Compose reads `.env.docker` only when you pass `--env-file .env.docker`. A varia
 | `BREVO_API_KEY` | when transport is `brevo` | Brevo HTTP API key. Ignored for `log` and `smtp`. The API does not call `GET /v3/account` |
 | `MARKDOWN_CONVERSION_CONCURRENCY` | no | Markdown workers at once. Default `2`, then clamped to 1–4 |
 | `MARKDOWN_CONVERSION_QUEUE` | no | Conversions that may wait. Default `2`, then clamped to 0–8. A full queue is `503 CONVERSION_UNAVAILABLE` |
+| `MARKDOWN_RENDER_TIMEOUT_MS` | no | Stored-Markdown render time. Default `5000`, clamped to 250–60000. The worker is terminated |
+| `MARKDOWN_RENDER_MAX_OUTPUT_BYTES` | no | Rendered HTML cap. Default `16777216`, clamped to 1024–33554432 |
+| `MARKDOWN_RENDER_WORKER_MEMORY_MB` | no | Render worker old generation. Default `256`, clamped to 64–512 |
+| `MARKDOWN_RENDER_CONCURRENCY` | no | Render workers at once. Default `2`, clamped to 1–4 |
+| `MARKDOWN_RENDER_QUEUE` | no | Renders that may wait. Default `2`, clamped to 0–8. A full queue is `503 RENDER_UNAVAILABLE` |
 
 `PUBLIC_BASE_URL`, `WEB_ORIGIN`, `API_PUBLIC_ORIGIN`, and `BROWSER_API_URL` are absolute `http` or `https` origins. No userinfo, path, query, or hash. A trailing slash is dropped. Setting `PUBLIC_BASE_URL` does not start a server or publish the app.
 
@@ -320,7 +325,7 @@ docker compose --env-file .env.docker -f docker-compose.yml -f docker-compose.pu
 
 ## Object storage
 
-The storage client calls `s3:PutObject`, `s3:GetObject`, and `s3:DeleteObject` on keys the API generates. New objects use `{artifactId}/{contentId}.html`. Older rows may still use `{artifactId}.html`. The public filename stays `{artifactId}.html`. HTTP responses and the CLI omit the key.
+The storage client calls `s3:PutObject`, `s3:GetObject`, and `s3:DeleteObject` on keys the API generates. New objects use `{artifactId}/{contentId}.html` or `{artifactId}/{contentId}.md`. Older HTML rows may still use `{artifactId}.html`. The public filename is `{artifactId}.html` or `{artifactId}.md`. HTTP responses and the CLI omit the key. Readers use `mimeType`, not the key.
 
 `S3_ENDPOINT` is the only custom endpoint the client reads. With that variable unset, `AWS_ENDPOINT_URL` is ignored. Plain `http` is accepted for `localhost`, `127.0.0.1`, and `::1`. Any other host needs `https`, unless `S3_ALLOW_INSECURE_HTTP=true`. That flag must be the string `true` or `false`.
 
@@ -592,6 +597,7 @@ Edit `apps/api/.env`. The API loads that file on startup and keeps variables tha
 | `AWS_SESSION_TOKEN` | Sent only together with both keys |
 | `AWS_PROFILE` | Used by the AWS SDK default chain when both keys are unset |
 | `MARKDOWN_CONVERSION_CONCURRENCY`, `MARKDOWN_CONVERSION_QUEUE` | Same clamps as the Compose table |
+| `MARKDOWN_RENDER_TIMEOUT_MS`, `MARKDOWN_RENDER_MAX_OUTPUT_BYTES`, `MARKDOWN_RENDER_WORKER_MEMORY_MB`, `MARKDOWN_RENDER_CONCURRENCY`, `MARKDOWN_RENDER_QUEUE` | Same clamps as the Compose table. Separate from HTML-to-Markdown conversion |
 
 `BASE_URL` is read by `pnpm db:seed` and by auth schema generation. The API process uses `API_PUBLIC_ORIGIN` instead.
 

@@ -36,5 +36,6 @@ export class ListCommand {
 
 function listLine(artifact: ArtifactDto): string {
   const label = artifact.name ?? artifact.filename;
-  return `${artifact.id}  ${artifact.type}  ${artifact.accessType}  ${label}\n`;
+  const stored = artifact.storedFormat ?? (artifact.mimeType === "text/markdown" ? "markdown" : "html");
+  return `${artifact.id}  ${artifact.type}  ${stored}  ${artifact.accessType}  ${label}\n`;
 }

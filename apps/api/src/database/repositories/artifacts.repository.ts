@@ -54,11 +54,13 @@ export class ArtifactsRepository {
 
   // Commits one immutable object. Share columns, access, and createdAt stay as they are.
   // The update matches the revision the caller read, so a concurrent replace cannot share this write.
+  // mimeType, the object key, the size, and the revision are written together.
   // name and type are set only when the caller passes them. Omitting one leaves that column unchanged.
   async commitContent(input: {
     id: string;
     expectedRevision: number;
     objectKey: string;
+    mimeType: string;
     sizeBytes: number;
     uploadedAt: Date;
     name?: string;
@@ -68,6 +70,7 @@ export class ArtifactsRepository {
       where: { id: input.id, contentRevision: input.expectedRevision },
       data: {
         objectKey: input.objectKey,
+        mimeType: input.mimeType,
         sizeBytes: input.sizeBytes,
         uploadedAt: input.uploadedAt,
         contentRevision: { increment: 1 },

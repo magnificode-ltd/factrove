@@ -531,8 +531,8 @@
         "tags": [
           "Artifacts"
         ],
-        "summary": "Upload an HTML file",
-        "description": "Accepts one non-empty `.html` or `.htm` file as multipart field `file`, optional `accessType` (`private` default, or `org_shared`), optional `type` (`general` default, or `tech_spec`), and optional `name`. An unknown `type` is `400 INVALID_REQUEST` with message `type must be tech_spec or general.` and stores no row. `name` is one line of 1 to 120 characters. When `name` is omitted, the stored name is the file name without `.html` or `.htm` when that stem is one line of 1 to 120 characters. An empty stem, a stem longer than 120 characters, or a stem that is not one line stores null, and the upload still succeeds. An invalid submitted `name` is `400 INVALID_REQUEST` and stores no row. The backend assigns `text/html`. Maximum size is 10 MiB. Each request creates a new artifact. The object is written first, then the row. A storage failure leaves no row. Cookie-authenticated writes also require Origin or Referer to be WEB_ORIGIN or PUBLIC_BASE_URL.",
+        "summary": "Upload an HTML or Markdown file",
+        "description": "Accepts one non-empty `.html`, `.htm`, `.md`, or `.markdown` file as multipart field `file`, optional `accessType` (`private` default, or `org_shared`), optional `type` (`general` default, or `tech_spec`), and optional `name`. The extension chooses the stored format. `.html` and `.htm` store `text/html`. `.md` and `.markdown` store `text/markdown`. The multipart part Content-Type is ignored. There is no `format` field. `type` is the purpose, not the file format. An unknown `type` is `400 INVALID_REQUEST` with message `type must be tech_spec or general.` and stores no row. `name` is one line of 1 to 120 characters. When `name` is omitted, the stored name is the file name without `.html`, `.htm`, `.md`, or `.markdown` when that stem is one line of 1 to 120 characters. An empty stem, a stem longer than 120 characters, or a stem that is not one line stores null, and the upload still succeeds. An invalid submitted `name` is `400 INVALID_REQUEST` and stores no row. An empty file, invalid UTF-8, or a NUL byte is `400 INVALID_REQUEST`. Maximum size is 10 MiB. Each request creates a new artifact. The object is written first, then the row. A storage failure leaves no row. Cookie-authenticated writes also require Origin or Referer to be WEB_ORIGIN or PUBLIC_BASE_URL.",
         "security": [
           {
             "bearerAuth": []
@@ -587,6 +587,7 @@
                     "filename": "11111111-1111-4111-8111-111111111111.html",
                     "name": "hello",
                     "mimeType": "text/html",
+                    "storedFormat": "html",
                     "sizeBytes": 527,
                     "createdAt": "2026-10-21T12:00:00.000Z",
                     "updatedAt": "2026-10-21T12:00:00.000Z",
@@ -679,7 +680,7 @@
             }
           },
           "415": {
-            "description": "The file is not HTML. Code `UNSUPPORTED_FILE_TYPE`.",
+            "description": "The file is not `.html`, `.htm`, `.md`, or `.markdown`. Code `UNSUPPORTED_FILE_TYPE`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -688,7 +689,7 @@
                 "example": {
                   "error": {
                     "code": "UNSUPPORTED_FILE_TYPE",
-                    "message": "Only .html and .htm files are supported."
+                    "message": "Only .html, .htm, .md, and .markdown files are supported."
                   }
                 }
               }
@@ -774,6 +775,7 @@
                       "filename": "11111111-1111-4111-8111-111111111111.html",
                       "name": "hello",
                       "mimeType": "text/html",
+                      "storedFormat": "html",
                       "sizeBytes": 527,
                       "createdAt": "2026-10-21T12:00:00.000Z",
                       "updatedAt": "2026-10-21T12:00:00.000Z",
@@ -849,8 +851,8 @@
         "tags": [
           "Artifacts"
         ],
-        "summary": "Replace an artifact's stored HTML",
-        "description": "Owner only. Multipart field `file` is the same HTML validation as create: one non-empty `.html` or `.htm` file, at most 10 MiB, UTF-8. Optional `name` is set in the same conditional update as the new object and the revision check. Omit `name` and that update does not change the column, so the current name stays. Optional `type` is set in that same update. Omit `type` and the current type stays. An invalid `name` or an unknown `type` is `400 INVALID_REQUEST` and leaves the current HTML in place. `accessType` is rejected. The id, current access, and any share token stay the same. The new object is written first, then the row points at it. Another replace of the same revision is `409 CONTENT_CONFLICT` and does not change the name. An acknowledged or successfully reconciled update returns 200 even if a later replace has landed since. The 200 shows the artifact's current state, which may already include a later replace. A content commit that throws can still land later, and that landing sets the name when this request included one. If the client sees 500 it should GET the artifact before retrying. Cookie-authenticated writes need an allowed Origin.",
+        "summary": "Replace an artifact's stored content",
+        "description": "Owner only. Multipart field `file` uses the same validation as create: one non-empty `.html`, `.htm`, `.md`, or `.markdown` file, at most 10 MiB, valid UTF-8, and no NUL byte. The extension may switch the stored format between HTML and Markdown. `mimeType` is updated in the same conditional write as the new object key, size, and content revision. Optional `name` is set in that same update. Omit `name` and that update does not change the column, so the current name stays. Optional `type` is set in that same update. Omit `type` and the current type stays. An invalid `name` or an unknown `type` is `400 INVALID_REQUEST` and leaves the current content in place. `accessType` is rejected. The id, current access, and any share token stay the same. The new object is written first, then the row points at it. Another replace of the same revision is `409 CONTENT_CONFLICT` and does not change the name or the stored format. An acknowledged or successfully reconciled update returns 200 even if a later replace has landed since. The 200 shows the artifact's current state, which may already include a later replace. A content commit that throws can still land later, and that landing sets the name when this request included one. If the client sees 500 it should GET the artifact before retrying. Cookie-authenticated writes need an allowed Origin.",
         "security": [
           {
             "bearerAuth": []
@@ -874,7 +876,7 @@
         ],
         "requestBody": {
           "required": true,
-          "description": "One HTML file, an optional library name, and an optional artifact type. Do not send accessType.",
+          "description": "One HTML or Markdown file, an optional library name, and an optional artifact type. Do not send accessType.",
           "content": {
             "multipart/form-data": {
               "schema": {
@@ -918,6 +920,7 @@
                     "filename": "11111111-1111-4111-8111-111111111111.html",
                     "name": "hello",
                     "mimeType": "text/html",
+                    "storedFormat": "html",
                     "sizeBytes": 527,
                     "createdAt": "2026-10-21T12:00:00.000Z",
                     "updatedAt": "2026-10-21T12:00:00.000Z",
@@ -1028,7 +1031,7 @@
             }
           },
           "415": {
-            "description": "The file is not HTML. Code `UNSUPPORTED_FILE_TYPE`.",
+            "description": "The file is not `.html`, `.htm`, `.md`, or `.markdown`. Code `UNSUPPORTED_FILE_TYPE`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1037,7 +1040,7 @@
                 "example": {
                   "error": {
                     "code": "UNSUPPORTED_FILE_TYPE",
-                    "message": "Only .html and .htm files are supported."
+                    "message": "Only .html, .htm, .md, and .markdown files are supported."
                   }
                 }
               }
@@ -1082,8 +1085,8 @@
         "tags": [
           "Artifacts"
         ],
-        "summary": "Download artifact HTML or converted Markdown",
-        "description": "Default format is HTML, the stored bytes, `Content-Type: text/html`. `format=markdown` converts that HTML on a worker and returns `text/markdown`. Markdown is not stored. `Accept` does not choose the format. Optional `access` is a short-lived HMAC grant for HTML in the viewer iframe and authenticates the request by itself when no Authorization or x-api-key header is present. A present credential header disables the grant. Markdown ignores it. Missing credentials without a valid grant are the same 404 as an unknown id.",
+        "summary": "Download artifact content",
+        "description": "Omitted `format` returns the stored bytes: `text/html` for an HTML artifact and `text/markdown` for a Markdown artifact. For stored HTML, `format=html` is those bytes and `format=markdown` converts them on a worker. That conversion is not saved. For stored Markdown, `format=markdown` is the stored bytes and `format=html` is sanitized HTML rendered on a worker for the viewer. `Accept` does not choose the format. Optional `access` is a short-lived HMAC grant. It authenticates stored HTML, rendered HTML of a Markdown artifact, and stored Markdown. It does not authenticate HTML-to-Markdown conversion. A present Authorization or x-api-key header disables the grant. Missing credentials without a valid grant are the same 404 as an unknown id.",
         "security": [
           {
             "bearerAuth": []
@@ -1111,7 +1114,7 @@
             "name": "format",
             "in": "query",
             "required": false,
-            "description": "`html` or `markdown`. Omitted means `html`.",
+            "description": "`html` or `markdown`. Omitted means the stored bytes.",
             "schema": {
               "type": "string",
               "enum": [
@@ -1124,7 +1127,7 @@
             "name": "access",
             "in": "query",
             "required": false,
-            "description": "Viewer content grant. HTML only, at most five minutes, ignored when a credential header is present. A valid grant returns 200 with no cookie or bearer key.",
+            "description": "Viewer content grant. At most five minutes. Authenticates stored HTML, rendered HTML of stored Markdown, and stored Markdown. HTML-to-Markdown conversion ignores it. Ignored when a credential header is present. A valid grant returns 200 with no cookie or bearer key.",
             "schema": {
               "type": "string",
               "minLength": 1
@@ -1196,7 +1199,7 @@
             }
           },
           "422": {
-            "description": "Conversion limits exceeded. Code `CONTENT_TOO_COMPLEX`.",
+            "description": "Conversion or render limits exceeded. Code `CONTENT_TOO_COMPLEX`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1212,7 +1215,7 @@
             }
           },
           "503": {
-            "description": "Object storage failed (`STORAGE_UNAVAILABLE`) or the Markdown conversion pool is full (`CONVERSION_UNAVAILABLE`). Neither sets Retry-After.",
+            "description": "Object storage failed (`STORAGE_UNAVAILABLE`), the HTML-to-Markdown pool is full (`CONVERSION_UNAVAILABLE`), or the Markdown render pool is full (`RENDER_UNAVAILABLE`). None of these set Retry-After.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1234,6 +1237,15 @@
                       "error": {
                         "code": "CONVERSION_UNAVAILABLE",
                         "message": "Markdown conversion is busy. Try again."
+                      }
+                    }
+                  },
+                  "RENDER_UNAVAILABLE": {
+                    "summary": "RENDER_UNAVAILABLE",
+                    "value": {
+                      "error": {
+                        "code": "RENDER_UNAVAILABLE",
+                        "message": "Markdown rendering is busy. Try again."
                       }
                     }
                   }
@@ -1306,6 +1318,7 @@
                     "filename": "11111111-1111-4111-8111-111111111111.html",
                     "name": "hello",
                     "mimeType": "text/html",
+                    "storedFormat": "html",
                     "sizeBytes": 527,
                     "createdAt": "2026-10-21T12:00:00.000Z",
                     "updatedAt": "2026-10-21T12:00:00.000Z",
@@ -1569,7 +1582,7 @@
           "Artifacts"
         ],
         "summary": "Get artifact metadata",
-        "description": "Owner and, for org_shared artifacts, organization members can read this. Missing credentials, an invalid key, and anyone who cannot read the artifact get the same 404 as an unknown id. This route does not return 401. An authenticated caller with no organization gets `403 ORGANIZATION_SETUP_REQUIRED` before the artifact is loaded. A session-authenticated response may append `?access=` on `contentUrl` so the sandboxed iframe can load HTML without cookies. The grant is tied to that session and the current content revision. API-key responses omit that grant.",
+        "description": "Owner and, for org_shared artifacts, organization members can read this. Missing credentials, an invalid key, and anyone who cannot read the artifact get the same 404 as an unknown id. This route does not return 401. An authenticated caller with no organization gets `403 ORGANIZATION_SETUP_REQUIRED` before the artifact is loaded. A session-authenticated response may append `?access=` on `contentUrl` so the sandboxed iframe can load the viewer HTML without cookies. Stored Markdown also adds `format=html` so that URL is rendered HTML. The grant is tied to that session and the current content revision. API-key responses omit that grant.",
         "security": [
           {
             "bearerAuth": []
@@ -1609,6 +1622,7 @@
                     "filename": "11111111-1111-4111-8111-111111111111.html",
                     "name": "hello",
                     "mimeType": "text/html",
+                    "storedFormat": "html",
                     "sizeBytes": 527,
                     "createdAt": "2026-10-21T12:00:00.000Z",
                     "updatedAt": "2026-10-21T12:00:00.000Z",
@@ -1718,6 +1732,7 @@
                     "filename": "11111111-1111-4111-8111-111111111111.html",
                     "name": "Launch notes",
                     "mimeType": "text/html",
+                    "storedFormat": "html",
                     "sizeBytes": 527,
                     "createdAt": "2026-10-21T12:00:00.000Z",
                     "updatedAt": "2026-10-21T12:00:00.000Z",
@@ -1888,6 +1903,7 @@
                     "filename": "11111111-1111-4111-8111-111111111111.html",
                     "name": "hello",
                     "mimeType": "text/html",
+                    "storedFormat": "html",
                     "sizeBytes": 527,
                     "createdAt": "2026-10-21T12:00:00.000Z",
                     "updatedAt": "2026-10-21T12:00:00.000Z",
@@ -2569,6 +2585,7 @@
                     "filename": "11111111-1111-4111-8111-111111111111.html",
                     "name": "hello",
                     "mimeType": "text/html",
+                    "storedFormat": "html",
                     "sizeBytes": 527,
                     "uploadedAt": "2026-10-21T12:00:00.000Z",
                     "contentUrl": "http://localhost:3001/api/v1/public/artifacts/11111111-1111-4111-8111-111111111111/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/content",
@@ -2791,8 +2808,8 @@
         "tags": [
           "Public"
         ],
-        "summary": "Download public share HTML",
-        "description": "No session. Markdown is not offered. A password-protected link needs a `ticket` query minted on a granted detail response. The ticket lasts 60 seconds and is honored at most 3 times per API process. Content on a protected link without a valid ticket is `401 PASSWORD_REQUIRED`. Reverse proxies should not log `?ticket=`.",
+        "summary": "Download public share content",
+        "description": "No session. Omitted `format` returns the stored bytes. `format=html` returns stored HTML, or sanitized HTML rendered from stored Markdown. `format=markdown` returns stored Markdown. It does not convert stored HTML. A password-protected link needs a `ticket` query minted on a granted detail response. The ticket lasts 60 seconds and is honored at most 3 times per API process. Content on a protected link without a valid ticket is `401 PASSWORD_REQUIRED`. A Markdown artifact's public `contentUrl` includes `format=html` so the share page can frame rendered HTML. Reverse proxies should not log `?ticket=`.",
         "security": [],
         "parameters": [
           {
@@ -2825,15 +2842,49 @@
               "type": "string",
               "minLength": 1
             }
+          },
+          {
+            "name": "format",
+            "in": "query",
+            "required": false,
+            "description": "`html` or `markdown`. Omitted means the stored bytes. `markdown` is stored Markdown only.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "html",
+                "markdown"
+              ]
+            }
           }
         ],
         "responses": {
           "200": {
-            "description": "HTML bytes with the same sandbox CSP as a signed-in viewer.",
+            "description": "Stored HTML, rendered Markdown as HTML, or stored Markdown bytes.",
             "content": {
               "text/html": {
                 "schema": {
                   "type": "string"
+                }
+              },
+              "text/markdown": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid format, or `format=markdown` on a public HTML artifact. Code `INVALID_REQUEST`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                },
+                "example": {
+                  "error": {
+                    "code": "INVALID_REQUEST",
+                    "message": "format must be html or markdown."
+                  }
                 }
               }
             }
@@ -2870,6 +2921,22 @@
               }
             }
           },
+          "422": {
+            "description": "Markdown render limits exceeded. Code `CONTENT_TOO_COMPLEX`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                },
+                "example": {
+                  "error": {
+                    "code": "CONTENT_TOO_COMPLEX",
+                    "message": "HTML took too long to convert to Markdown."
+                  }
+                }
+              }
+            }
+          },
           "429": {
             "description": "The visitor view allowance is already spent, including when the link is missing or the ticket check would fail. Code `RATE_LIMITED`. No Retry-After. Charged per address before lookup, unless a companion grant from a recent detail remains. IPv6 addresses share a /64.",
             "content": {
@@ -2887,16 +2954,30 @@
             }
           },
           "503": {
-            "description": "Object storage failed while reading HTML. Code `STORAGE_UNAVAILABLE`. No Retry-After.",
+            "description": "Object storage failed (`STORAGE_UNAVAILABLE`) or the Markdown render pool is full (`RENDER_UNAVAILABLE`). Neither sets Retry-After.",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ApiError"
                 },
-                "example": {
-                  "error": {
-                    "code": "STORAGE_UNAVAILABLE",
-                    "message": "Object storage is unavailable."
+                "examples": {
+                  "STORAGE_UNAVAILABLE": {
+                    "summary": "STORAGE_UNAVAILABLE",
+                    "value": {
+                      "error": {
+                        "code": "STORAGE_UNAVAILABLE",
+                        "message": "Object storage is unavailable."
+                      }
+                    }
+                  },
+                  "RENDER_UNAVAILABLE": {
+                    "summary": "RENDER_UNAVAILABLE",
+                    "value": {
+                      "error": {
+                        "code": "RENDER_UNAVAILABLE",
+                        "message": "Markdown rendering is busy. Try again."
+                      }
+                    }
                   }
                 }
               }
@@ -3651,7 +3732,7 @@
     },
     "headers": {
       "RetryAfter": {
-        "description": "Seconds to wait before retrying. The API sets this when an `ApiErrorException` includes `retryAfterSeconds`: every password-throttle 429 RATE_LIMITED, and 503 UNLOCK_UNAVAILABLE. Public-view 429 and Markdown 503 CONVERSION_UNAVAILABLE do not set it.",
+        "description": "Seconds to wait before retrying. The API sets this when an `ApiErrorException` includes `retryAfterSeconds`: every password-throttle 429 RATE_LIMITED, and 503 UNLOCK_UNAVAILABLE. Public-view 429, Markdown 503 CONVERSION_UNAVAILABLE, and Markdown 503 RENDER_UNAVAILABLE do not set it.",
         "schema": {
           "type": "integer",
           "minimum": 1
@@ -3693,6 +3774,7 @@
                   "INTERNAL_ERROR",
                   "STORAGE_UNAVAILABLE",
                   "CONVERSION_UNAVAILABLE",
+                  "RENDER_UNAVAILABLE",
                   "UNLOCK_UNAVAILABLE",
                   "INVITATION_NOT_FOUND",
                   "INVITATION_INVALID",
@@ -3703,7 +3785,7 @@
                   "INVITATION_CLOSED",
                   "EMAIL_UNAVAILABLE"
                 ],
-                "description": "400/404 INVALID_REQUEST: The request is missing a required field, has the wrong shape, or failed validation. Typical causes are a missing file, an invalid access type, view, format, or artifact id, or invalid UTF-8. Unmatched non-public product routes also return 404 INVALID_REQUEST with message Not found. 400 ORGANIZATION_REQUIRED: The caller asked to share with an organization but has no current organization membership. Upload with accessType org_shared and PATCH /api/v1/artifacts/{id} for a private artifact both use this code. 403 ORGANIZATION_SETUP_REQUIRED: The caller is authenticated and has no organization membership. Product routes and API key create, list, and delete return this until POST /api/v1/onboarding/organization creates the first organization. POST /api/v1/invitations/accept is the authenticated exception: a session with no membership can accept an invitation. Health, public shares, get-session, and sign-out do not return this code. 409 ORGANIZATION_SELECTION_REQUIRED: The caller is authenticated, has more than one organization membership, and the session has no active organization that matches one of them. An API key has no active organization and uses the same rule. 409 ORGANIZATION_EXISTS: The signed-in user already has a membership. POST /api/v1/onboarding/organization creates no second organization. POST /api/v1/invitations/accept leaves the invitation pending and does not remove the existing membership. 409 ORGANIZATION_CHANGED: PATCH /api/v1/artifacts/{id} for a private artifact named an organizationId that is not the caller's current membership when the conditional UPDATE reads, or a deadlock, serialization failure, or lock timeout persisted after one retry. The artifact is not written. That UPDATE is the linearization point: an authorization change that commits after its snapshot can land before commit and does not cancel the share. About 16 seconds is the budget for the two attempts, not an endpoint deadline. An artifact that is already org_shared returns 200 instead. 401 UNAUTHENTICATED: The product route needs a session cookie or Authorization: Bearer API key, and neither was accepted. PATCH /api/v1/artifacts/{id} also returns this when the session was revoked or expired before the conditional update read it, and does not write. A revocation that commits after that snapshot does not cancel the share. 401 PASSWORD_REQUIRED: The public share is password protected and the request did not present a valid unlock grant or content ticket. 401 PASSWORD_INCORRECT: The password sent to the public unlock route did not match. 403 FORBIDDEN: A cookie-authenticated write used an Origin or Referer that is not WEB_ORIGIN or PUBLIC_BASE_URL, or the caller is not an owner of the current organization for an invitation management route. 404 ARTIFACT_NOT_FOUND: The artifact id is unknown, the caller cannot read it, or the public share token is not active. Rename and delete also use this body when the caller is not the creator, including an organization admin or another member who can read an org_shared artifact. Those cases share this body. 409 CONTENT_CONFLICT: Another replace of the same artifact revision finished first. Upload again to replace the current content. Delete returns this code when concurrent replaces prevent deletion after eight attempts. Retry DELETE. 413 FILE_TOO_LARGE: The upload is larger than the 10 MiB HTML limit. A JSON body larger than 102,400 bytes uses the same code with message The request is too large. 413 CONTENT_TOO_LARGE: Stored HTML is larger than the Markdown conversion input limit. 415 UNSUPPORTED_FILE_TYPE: The upload is not a .html or .htm file. 422 CONTENT_TOO_COMPLEX: Markdown conversion exceeded its time, memory, nesting, or output limit. 429 RATE_LIMITED: Too many public views from one client address, too many password attempts, or too many invitation sends, previews, or accepts. Password-attempt and invitation 429 responses include Retry-After. Public-view 429 responses do not. Invitation send and resend limits are 10 per minute for the owner, 10 per minute for the organization, and 3 per hour for one organization and email, plus a 60 second cooldown stored on the invitation. Preview is 30 per minute per client address. Accept is 10 per minute per client address and session. Those counters live in each API process. 500 INTERNAL_ERROR: An unexpected persistence or service failure. 503 STORAGE_UNAVAILABLE: Object storage failed. A failed upload leaves no artifact row. A failed artifact delete keeps the row. The object may already be gone, so retry DELETE. 503 CONVERSION_UNAVAILABLE: The Markdown conversion worker pool is full. This response does not include Retry-After. 503 UNLOCK_UNAVAILABLE: Password verification is busy because the process-wide Argon2 gate is saturated or every remaining share check slot is in flight. Includes Retry-After. 404 INVITATION_NOT_FOUND: No invitation with that id belongs to the caller's organization. An id from another organization uses the same response. 404 INVITATION_INVALID: The invitation token is unknown, expired, revoked, or already used. Those cases share one response. The token is not included. 403 INVITATION_EMAIL_MISMATCH: The signed-in account's email does not match the invitation. The invitation stays pending. 403 EMAIL_VERIFICATION_REQUIRED: The signed-in account has not confirmed its email. The invitation stays pending. 409 ALREADY_MEMBER: That email already belongs to a member of this organization. The response does not say whether the address has an account or a membership in any other organization. 409 INVITATION_PENDING: A pending invitation for this email already exists in the organization. Resend that invitation instead of creating another. 409 INVITATION_CLOSED: The invitation was accepted or canceled. Send a new invitation. 503 EMAIL_UNAVAILABLE: The invitation was stored, and the email could not be queued. Resend to try again. Retry-After is set. The provider error is not included."
+                "description": "400/404 INVALID_REQUEST: The request is missing a required field, has the wrong shape, or failed validation. Typical causes are a missing file, an invalid access type, view, format, or artifact id, or invalid UTF-8. Unmatched non-public product routes also return 404 INVALID_REQUEST with message Not found. 400 ORGANIZATION_REQUIRED: The caller asked to share with an organization but has no current organization membership. Upload with accessType org_shared and PATCH /api/v1/artifacts/{id} for a private artifact both use this code. 403 ORGANIZATION_SETUP_REQUIRED: The caller is authenticated and has no organization membership. Product routes and API key create, list, and delete return this until POST /api/v1/onboarding/organization creates the first organization. POST /api/v1/invitations/accept is the authenticated exception: a session with no membership can accept an invitation. Health, public shares, get-session, and sign-out do not return this code. 409 ORGANIZATION_SELECTION_REQUIRED: The caller is authenticated, has more than one organization membership, and the session has no active organization that matches one of them. An API key has no active organization and uses the same rule. 409 ORGANIZATION_EXISTS: The signed-in user already has a membership. POST /api/v1/onboarding/organization creates no second organization. POST /api/v1/invitations/accept leaves the invitation pending and does not remove the existing membership. 409 ORGANIZATION_CHANGED: PATCH /api/v1/artifacts/{id} for a private artifact named an organizationId that is not the caller's current membership when the conditional UPDATE reads, or a deadlock, serialization failure, or lock timeout persisted after one retry. The artifact is not written. That UPDATE is the linearization point: an authorization change that commits after its snapshot can land before commit and does not cancel the share. About 16 seconds is the budget for the two attempts, not an endpoint deadline. An artifact that is already org_shared returns 200 instead. 401 UNAUTHENTICATED: The product route needs a session cookie or Authorization: Bearer API key, and neither was accepted. PATCH /api/v1/artifacts/{id} also returns this when the session was revoked or expired before the conditional update read it, and does not write. A revocation that commits after that snapshot does not cancel the share. 401 PASSWORD_REQUIRED: The public share is password protected and the request did not present a valid unlock grant or content ticket. 401 PASSWORD_INCORRECT: The password sent to the public unlock route did not match. 403 FORBIDDEN: A cookie-authenticated write used an Origin or Referer that is not WEB_ORIGIN or PUBLIC_BASE_URL, or the caller is not an owner of the current organization for an invitation management route. 404 ARTIFACT_NOT_FOUND: The artifact id is unknown, the caller cannot read it, or the public share token is not active. Rename and delete also use this body when the caller is not the creator, including an organization admin or another member who can read an org_shared artifact. Those cases share this body. 409 CONTENT_CONFLICT: Another replace of the same artifact revision finished first. Upload again to replace the current content. Delete returns this code when concurrent replaces prevent deletion after eight attempts. Retry DELETE. 413 FILE_TOO_LARGE: The upload is larger than the 10 MiB limit. A JSON body larger than 102,400 bytes uses the same code with message The request is too large. 413 CONTENT_TOO_LARGE: Stored content is larger than the HTML-to-Markdown conversion limit or the Markdown render limit. 415 UNSUPPORTED_FILE_TYPE: The upload is not a .html, .htm, .md, or .markdown file. 422 CONTENT_TOO_COMPLEX: HTML-to-Markdown conversion or stored-Markdown rendering exceeded its time, memory, or output limit. 429 RATE_LIMITED: Too many public views from one client address, too many password attempts, or too many invitation sends, previews, or accepts. Password-attempt and invitation 429 responses include Retry-After. Public-view 429 responses do not. Invitation send and resend limits are 10 per minute for the owner, 10 per minute for the organization, and 3 per hour for one organization and email, plus a 60 second cooldown stored on the invitation. Preview is 30 per minute per client address. Accept is 10 per minute per client address and session. Those counters live in each API process. 500 INTERNAL_ERROR: An unexpected persistence or service failure. 503 STORAGE_UNAVAILABLE: Object storage failed. A failed upload leaves no artifact row. A failed artifact delete keeps the row. The object may already be gone, so retry DELETE. 503 CONVERSION_UNAVAILABLE: The Markdown conversion worker pool is full. This response does not include Retry-After. 503 RENDER_UNAVAILABLE: The stored-Markdown render worker pool is full. This response does not include Retry-After. 503 UNLOCK_UNAVAILABLE: Password verification is busy because the process-wide Argon2 gate is saturated or every remaining share check slot is in flight. Includes Retry-After. 404 INVITATION_NOT_FOUND: No invitation with that id belongs to the caller's organization. An id from another organization uses the same response. 404 INVITATION_INVALID: The invitation token is unknown, expired, revoked, or already used. Those cases share one response. The token is not included. 403 INVITATION_EMAIL_MISMATCH: The signed-in account's email does not match the invitation. The invitation stays pending. 403 EMAIL_VERIFICATION_REQUIRED: The signed-in account has not confirmed its email. The invitation stays pending. 409 ALREADY_MEMBER: That email already belongs to a member of this organization. The response does not say whether the address has an account or a membership in any other organization. 409 INVITATION_PENDING: A pending invitation for this email already exists in the organization. Resend that invitation instead of creating another. 409 INVITATION_CLOSED: The invitation was accepted or canceled. Send a new invitation. 503 EMAIL_UNAVAILABLE: The invitation was stored, and the email could not be queued. Resend to try again. Retry-After is set. The provider error is not included."
               },
               "message": {
                 "type": "string"
@@ -3740,6 +3822,7 @@
           "INTERNAL_ERROR",
           "STORAGE_UNAVAILABLE",
           "CONVERSION_UNAVAILABLE",
+          "RENDER_UNAVAILABLE",
           "UNLOCK_UNAVAILABLE",
           "INVITATION_NOT_FOUND",
           "INVITATION_INVALID",
@@ -3836,7 +3919,18 @@
               },
               "mimeType": {
                 "type": "string",
-                "const": "text/html"
+                "enum": [
+                  "text/html",
+                  "text/markdown"
+                ]
+              },
+              "storedFormat": {
+                "description": "Read-only stored format derived from mimeType. html or markdown. Clients do not send this.",
+                "type": "string",
+                "enum": [
+                  "html",
+                  "markdown"
+                ]
               },
               "sizeBytes": {
                 "type": "integer",
@@ -3957,7 +4051,18 @@
                 },
                 "mimeType": {
                   "type": "string",
-                  "const": "text/html"
+                  "enum": [
+                    "text/html",
+                    "text/markdown"
+                  ]
+                },
+                "storedFormat": {
+                  "description": "Read-only stored format derived from mimeType. html or markdown. Clients do not send this.",
+                  "type": "string",
+                  "enum": [
+                    "html",
+                    "markdown"
+                  ]
                 },
                 "sizeBytes": {
                   "type": "integer",
@@ -4209,7 +4314,18 @@
               },
               "mimeType": {
                 "type": "string",
-                "const": "text/html"
+                "enum": [
+                  "text/html",
+                  "text/markdown"
+                ]
+              },
+              "storedFormat": {
+                "description": "Read-only stored format derived from mimeType. html or markdown. Clients do not send this.",
+                "type": "string",
+                "enum": [
+                  "html",
+                  "markdown"
+                ]
               },
               "sizeBytes": {
                 "type": "integer",

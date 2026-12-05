@@ -1,6 +1,6 @@
 import { cn } from "@/lib/utils";
 
-export const uploadCommand = "factrove upload plan.html";
+export const uploadCommand = "factrove upload notes.md";
 
 export function CliTerminal({ command = uploadCommand, className }: { command?: string; className?: string }) {
   return (

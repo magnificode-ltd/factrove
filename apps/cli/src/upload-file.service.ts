@@ -4,9 +4,12 @@ import { Injectable } from "@nestjs/common";
 import { CliError } from "./cli-error.js";
 
 // 10 MiB. Matches the shared contract; the API remains authoritative.
-export const MAX_HTML_BYTES = 10_485_760;
+export const MAX_UPLOAD_BYTES = 10_485_760;
 
 const HTML_EXTENSION = /\.(html|htm)$/i;
+const MARKDOWN_EXTENSION = /\.(markdown|md)$/i;
+const HTML_DOCUMENT_START = /^(?:<!doctype\s+html(?![\w-])|<html(?![\w-]))/i;
+const HTML_TAG = /<!--|<!doctype\b|<\/?[a-z][a-z0-9]*(?:\s|\/?>)/i;
 
 export type UploadFile = {
   filename: string;
@@ -41,13 +44,13 @@ export async function readUploadFile(filePath: string, cwd: string = process.cwd
   }
 
   const filename = basename(resolvedPath);
-  if (!HTML_EXTENSION.test(filename)) {
-    throw new CliError("INVALID_INPUT", "Only .html and .htm files are supported.");
+  if (!HTML_EXTENSION.test(filename) && !MARKDOWN_EXTENSION.test(filename)) {
+    throw new CliError("INVALID_INPUT", "Only .html, .htm, .md, and .markdown files are supported.");
   }
   if (info.size === 0) {
-    throw new CliError("INVALID_INPUT", "The HTML file is empty.");
+    throw new CliError("INVALID_INPUT", "The file is empty.");
   }
-  if (info.size > MAX_HTML_BYTES) {
+  if (info.size > MAX_UPLOAD_BYTES) {
     throw new CliError("INVALID_INPUT", "The file exceeds the 10 MiB limit.");
   }
 
@@ -62,12 +65,44 @@ export async function readUploadFile(filePath: string, cwd: string = process.cwd
   new Uint8Array(copy).set(buffer);
   const bytes = new Uint8Array(copy);
   if (bytes.byteLength === 0) {
-    throw new CliError("INVALID_INPUT", "The HTML file is empty.");
+    throw new CliError("INVALID_INPUT", "The file is empty.");
   }
-  if (bytes.byteLength > MAX_HTML_BYTES) {
+  if (bytes.byteLength > MAX_UPLOAD_BYTES) {
     throw new CliError("INVALID_INPUT", "The file exceeds the 10 MiB limit.");
   }
   return { filename, bytes };
+}
+
+export function uploadPartType(filename: string): "text/html" | "text/markdown" {
+  return MARKDOWN_EXTENSION.test(filename) ? "text/markdown" : "text/html";
+}
+
+// CLI-only. The API still accepts an HTML document stored as Markdown and a tagless HTML file.
+export function assertContentMatchesExtension(file: UploadFile): void {
+  let text: string;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(file.bytes);
+  } catch {
+    return;
+  }
+  const extension = file.filename.slice(file.filename.lastIndexOf(".")).toLowerCase();
+  if (MARKDOWN_EXTENSION.test(file.filename) && looksLikeHtmlDocument(text)) {
+    throw new CliError(
+      "INVALID_INPUT",
+      `The content of ${file.filename} looks like an HTML document, which does not match the ${extension} extension. Rename the file to .html, or pass --force to upload it anyway.`,
+    );
+  }
+  if (HTML_EXTENSION.test(file.filename) && !HTML_TAG.test(text)) {
+    throw new CliError(
+      "INVALID_INPUT",
+      `The content of ${file.filename} does not contain any HTML tags, which does not match the ${extension} extension. Rename the file to .md, or pass --force to upload it anyway.`,
+    );
+  }
+}
+
+function looksLikeHtmlDocument(text: string): boolean {
+  const start = text.replace(/^\uFEFF/, "").trimStart();
+  return HTML_DOCUMENT_START.test(start);
 }
 
 function mapFsError(error: unknown, filePath: string): CliError {

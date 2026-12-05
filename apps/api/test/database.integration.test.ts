@@ -138,7 +138,19 @@ describe("PostgreSQL artifact persistence", () => {
       "20261122120000_delete_plaintext_password_reset_tokens",
       "20261123140000_invitation_tokens_and_api_key_creator",
       "20261129150000_add_artifact_type",
+      "20261205120000_check_artifact_mime_type",
     ]);
+  });
+
+  it("rejects a mime type other than html or markdown", async () => {
+    const created = await repository.create(artifactInput());
+    await expect(
+      prisma.$executeRawUnsafe(
+        `UPDATE "artifact" SET "mime_type" = $1 WHERE "id" = $2::uuid`,
+        "text/plain",
+        created.id,
+      ),
+    ).rejects.toThrow(/artifact_mime_type_check|23514/);
   });
 
   it("references generated user and organization identities and leaves member.userId non-unique", async () => {

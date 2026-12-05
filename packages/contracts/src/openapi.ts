@@ -97,7 +97,7 @@ export function buildOpenApiDocument(options?: { version?: string }): OpenApiDoc
       headers: {
         RetryAfter: {
           description:
-            "Seconds to wait before retrying. The API sets this when an `ApiErrorException` includes `retryAfterSeconds`: every password-throttle 429 RATE_LIMITED, and 503 UNLOCK_UNAVAILABLE. Public-view 429 and Markdown 503 CONVERSION_UNAVAILABLE do not set it.",
+            "Seconds to wait before retrying. The API sets this when an `ApiErrorException` includes `retryAfterSeconds`: every password-throttle 429 RATE_LIMITED, and 503 UNLOCK_UNAVAILABLE. Public-view 429, Markdown 503 CONVERSION_UNAVAILABLE, and Markdown 503 RENDER_UNAVAILABLE do not set it.",
           schema: { type: "integer", minimum: 1 }
         }
       },

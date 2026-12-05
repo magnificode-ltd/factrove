@@ -62,7 +62,7 @@ The published npm package is `factrove`. It is the same package a self-hosted se
 
 A global install puts `factrove` and `ftrv` on your PATH. They run the same program. `ftrv` is a bin alias inside the `factrove` package. `npx factrove` runs that package without a global install. The name you pass to `npx` is `factrove`. Every later command needs the `npx factrove` prefix, including `configure` and `upload`.
 
-`--type` and `factrove update` require factrove 0.1.1 or later. factrove 0.1.0 has no `update` command and rejects `--type`. Check a global install with `npm list -g factrove`, then upgrade with `npm i -g factrove@latest`. With npx, use `npx factrove@latest` on every command.
+`--type` and `factrove update` require factrove 0.1.1 or later. factrove 0.1.0 has no `update` command and rejects `--type`. Stored Markdown requires factrove 0.1.2 or later. factrove 0.1.1 and earlier cannot upload `.md` or `.markdown` files, and they fail when a Markdown artifact is listed or fetched. Check a global install with `npm list -g factrove`, then upgrade with `npm i -g factrove@latest`. With npx, use `npx factrove@latest` on every command.
 
 ## Save a profile and upload
 
@@ -112,7 +112,7 @@ Use a named profile, and pass `--profile cloud` on every later command. Configur
 
 ## What you can upload
 
-Replace `./page.html` with one non-empty UTF-8 `.html` or `.htm` file of at most 10,485,760 bytes. A larger file is `413 FILE_TOO_LARGE`. The viewer renders self-contained HTML: inline scripts, inline styles, and images or fonts as `data:` or `blob:` URLs. A CDN script, a linked stylesheet, a relative asset, a form, and a nested frame do not load. Details are in [Prepare an artifact](/concepts#prepare-an-artifact).
+Replace `./page.html` with one non-empty UTF-8 `.html`, `.htm`, `.md`, or `.markdown` file of at most 10,485,760 bytes. A larger file is `413 FILE_TOO_LARGE`. The viewer renders self-contained HTML: inline scripts, inline styles, and images or fonts as `data:` or `blob:` URLs. A CDN script, a linked stylesheet, a relative asset, a form, and a nested frame do not load. A Markdown file is stored as Markdown and the viewer shows server-rendered HTML without scripts. Details are in [Prepare an artifact](/concepts#prepare-an-artifact) and [Stored markdown](/concepts#stored-markdown).
 
 A minimal file:
 

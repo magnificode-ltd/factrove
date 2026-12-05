@@ -4,7 +4,10 @@
   "license": "AGPL-3.0-or-later",
   "private": true,
   "type": "module",
-  "files": ["dist", "prisma"],
+  "files": [
+    "dist",
+    "prisma"
+  ],
   "scripts": {
     "build": "prisma generate && tsc -p tsconfig.json",
     "typecheck": "prisma generate && tsc -p tsconfig.json --noEmit",
@@ -25,15 +28,22 @@
     "@nestjs/core": "11.1.9",
     "@nestjs/platform-express": "11.1.9",
     "@prisma/client": "6.19.0",
-    "prisma": "6.19.0",
     "better-auth": "1.7.7",
     "busboy": "1.6.0",
     "express": "5.1.0",
     "nodemailer": "10.2.1",
     "parse5": "7.3.0",
+    "prisma": "6.19.0",
     "psl": "1.15.0",
     "reflect-metadata": "0.2.2",
-    "rxjs": "7.8.2"
+    "rehype-highlight": "7.0.2",
+    "rehype-sanitize": "6.0.0",
+    "rehype-stringify": "10.0.1",
+    "remark-gfm": "4.0.1",
+    "remark-parse": "11.0.0",
+    "remark-rehype": "11.1.2",
+    "rxjs": "7.8.2",
+    "unified": "11.0.5"
   },
   "devDependencies": {
     "@nestjs/testing": "11.1.9",

@@ -233,7 +233,10 @@ export function createFactroveClient(options: FactroveClientOptions): FactroveCl
     });
   }
 
-  async function requestText(path: string, mediaType: ContentMediaType): Promise<string> {
+  async function requestText(path: string, mediaType: ContentMediaType | readonly ContentMediaType[]): Promise<{
+    mediaType: ContentMediaType;
+    content: string;
+  }> {
     const response = await send(path, { method: "GET" });
     if (!response.ok) {
       let payload: unknown = null;
@@ -245,7 +248,8 @@ export function createFactroveClient(options: FactroveClientOptions): FactroveCl
       throw parseErrorPayload(payload, response.status, response.headers);
     }
     const received = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() ?? "";
-    if (received !== mediaType) {
+    const allowed = Array.isArray(mediaType) ? mediaType : [mediaType];
+    if (!allowed.includes(received as ContentMediaType)) {
       throw new FactroveApiError("The API returned an unexpected content type", {
         status: response.status,
         code: "INVALID_RESPONSE"
@@ -253,7 +257,10 @@ export function createFactroveClient(options: FactroveClientOptions): FactroveCl
     }
     try {
       const bytes = await response.arrayBuffer();
-      return new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes);
+      return {
+        mediaType: received as ContentMediaType,
+        content: new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes)
+      };
     } catch {
       throw new FactroveApiError("The API returned an invalid content response", {
         status: response.status,
@@ -413,13 +420,22 @@ export function createFactroveClient(options: FactroveClientOptions): FactroveCl
         publicUnlockEnvelopeSchema
       ),
     getArtifactContent: (id, input) => {
-      const format = input?.format ?? "html";
+      const format = input?.format;
+      if (format === undefined) {
+        return requestText(`/artifacts/${encodeURIComponent(id)}/content`, ["text/html", "text/markdown"]).then(
+          (body) => ({
+            format: body.mediaType === "text/markdown" ? "markdown" : "html",
+            mediaType: body.mediaType,
+            content: body.content
+          })
+        );
+      }
       const mediaType = contentMediaTypes[format];
-      const query = format === "markdown" ? "?format=markdown" : "";
-      return requestText(`/artifacts/${encodeURIComponent(id)}/content${query}`, mediaType).then((content) => ({
+      const query = `?format=${format}`;
+      return requestText(`/artifacts/${encodeURIComponent(id)}/content${query}`, mediaType).then((body) => ({
         format,
-        mediaType,
-        content
+        mediaType: body.mediaType,
+        content: body.content
       }));
     }
   };

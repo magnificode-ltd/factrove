@@ -491,9 +491,9 @@ export const httpOperations: HttpOperation[] = [
     method: "post",
     path: "/api/v1/artifacts",
     tags: ["Artifacts"],
-    summary: "Upload an HTML file",
+    summary: "Upload an HTML or Markdown file",
     description:
-      "Accepts one non-empty `.html` or `.htm` file as multipart field `file`, optional `accessType` (`private` default, or `org_shared`), optional `type` (`general` default, or `tech_spec`), and optional `name`. An unknown `type` is `400 INVALID_REQUEST` with message `type must be tech_spec or general.` and stores no row. `name` is one line of 1 to 120 characters. When `name` is omitted, the stored name is the file name without `.html` or `.htm` when that stem is one line of 1 to 120 characters. An empty stem, a stem longer than 120 characters, or a stem that is not one line stores null, and the upload still succeeds. An invalid submitted `name` is `400 INVALID_REQUEST` and stores no row. The backend assigns `text/html`. Maximum size is 10 MiB. Each request creates a new artifact. The object is written first, then the row. A storage failure leaves no row. Cookie-authenticated writes also require Origin or Referer to be WEB_ORIGIN or PUBLIC_BASE_URL.",
+      "Accepts one non-empty `.html`, `.htm`, `.md`, or `.markdown` file as multipart field `file`, optional `accessType` (`private` default, or `org_shared`), optional `type` (`general` default, or `tech_spec`), and optional `name`. The extension chooses the stored format. `.html` and `.htm` store `text/html`. `.md` and `.markdown` store `text/markdown`. The multipart part Content-Type is ignored. There is no `format` field. `type` is the purpose, not the file format. An unknown `type` is `400 INVALID_REQUEST` with message `type must be tech_spec or general.` and stores no row. `name` is one line of 1 to 120 characters. When `name` is omitted, the stored name is the file name without `.html`, `.htm`, `.md`, or `.markdown` when that stem is one line of 1 to 120 characters. An empty stem, a stem longer than 120 characters, or a stem that is not one line stores null, and the upload still succeeds. An invalid submitted `name` is `400 INVALID_REQUEST` and stores no row. An empty file, invalid UTF-8, or a NUL byte is `400 INVALID_REQUEST`. Maximum size is 10 MiB. Each request creates a new artifact. The object is written first, then the row. A storage failure leaves no row. Cookie-authenticated writes also require Origin or Referer to be WEB_ORIGIN or PUBLIC_BASE_URL.",
     security: "sessionOrApiKey",
     requestBody: {
       contentType: "multipart/form-data",
@@ -515,7 +515,7 @@ export const httpOperations: HttpOperation[] = [
       "401": { description: "Missing credentials. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
       "403": { description: "No organization membership is `ORGANIZATION_SETUP_REQUIRED`. A cookie write from a disallowed origin is `FORBIDDEN`.", schemaName: "ApiError" },
       "413": { description: "The file is larger than 10 MiB. Code `FILE_TOO_LARGE`.", schemaName: "ApiError" },
-      "415": { description: "The file is not HTML. Code `UNSUPPORTED_FILE_TYPE`.", schemaName: "ApiError" },
+      "415": { description: "The file is not `.html`, `.htm`, `.md`, or `.markdown`. Code `UNSUPPORTED_FILE_TYPE`.", schemaName: "ApiError" },
       "503": {
         description: "Object storage failed. Code `STORAGE_UNAVAILABLE`. No artifact row is stored.",
         schemaName: "ApiError"
@@ -527,15 +527,15 @@ export const httpOperations: HttpOperation[] = [
     method: "put",
     path: "/api/v1/artifacts/{id}/content",
     tags: ["Artifacts"],
-    summary: "Replace an artifact's stored HTML",
+    summary: "Replace an artifact's stored content",
     description:
-      "Owner only. Multipart field `file` is the same HTML validation as create: one non-empty `.html` or `.htm` file, at most 10 MiB, UTF-8. Optional `name` is set in the same conditional update as the new object and the revision check. Omit `name` and that update does not change the column, so the current name stays. Optional `type` is set in that same update. Omit `type` and the current type stays. An invalid `name` or an unknown `type` is `400 INVALID_REQUEST` and leaves the current HTML in place. `accessType` is rejected. The id, current access, and any share token stay the same. The new object is written first, then the row points at it. Another replace of the same revision is `409 CONTENT_CONFLICT` and does not change the name. An acknowledged or successfully reconciled update returns 200 even if a later replace has landed since. The 200 shows the artifact's current state, which may already include a later replace. A content commit that throws can still land later, and that landing sets the name when this request included one. If the client sees 500 it should GET the artifact before retrying. Cookie-authenticated writes need an allowed Origin.",
+      "Owner only. Multipart field `file` uses the same validation as create: one non-empty `.html`, `.htm`, `.md`, or `.markdown` file, at most 10 MiB, valid UTF-8, and no NUL byte. The extension may switch the stored format between HTML and Markdown. `mimeType` is updated in the same conditional write as the new object key, size, and content revision. Optional `name` is set in that same update. Omit `name` and that update does not change the column, so the current name stays. Optional `type` is set in that same update. Omit `type` and the current type stays. An invalid `name` or an unknown `type` is `400 INVALID_REQUEST` and leaves the current content in place. `accessType` is rejected. The id, current access, and any share token stay the same. The new object is written first, then the row points at it. Another replace of the same revision is `409 CONTENT_CONFLICT` and does not change the name or the stored format. An acknowledged or successfully reconciled update returns 200 even if a later replace has landed since. The 200 shows the artifact's current state, which may already include a later replace. A content commit that throws can still land later, and that landing sets the name when this request included one. If the client sees 500 it should GET the artifact before retrying. Cookie-authenticated writes need an allowed Origin.",
     security: "owner",
     pathParameters: [artifactIdParam],
     requestBody: {
       contentType: "multipart/form-data",
       required: true,
-      description: "One HTML file, an optional library name, and an optional artifact type. Do not send accessType.",
+      description: "One HTML or Markdown file, an optional library name, and an optional artifact type. Do not send accessType.",
       schema: replaceFormSchema,
       schemaName: "ReplaceForm"
     },
@@ -560,7 +560,7 @@ export const httpOperations: HttpOperation[] = [
         schemaName: "ApiError"
       },
       "413": { description: "The file is larger than 10 MiB. Code `FILE_TOO_LARGE`.", schemaName: "ApiError" },
-      "415": { description: "The file is not HTML. Code `UNSUPPORTED_FILE_TYPE`.", schemaName: "ApiError" },
+      "415": { description: "The file is not `.html`, `.htm`, `.md`, or `.markdown`. Code `UNSUPPORTED_FILE_TYPE`.", schemaName: "ApiError" },
       "500": {
         description:
           "The replace commit threw after the object was written. The new bytes, and the name when this request sent one, may already be live. GET the artifact before retrying. Code `INTERNAL_ERROR`.",
@@ -786,7 +786,7 @@ export const httpOperations: HttpOperation[] = [
     tags: ["Artifacts"],
     summary: "Get artifact metadata",
     description:
-      "Owner and, for org_shared artifacts, organization members can read this. Missing credentials, an invalid key, and anyone who cannot read the artifact get the same 404 as an unknown id. This route does not return 401. An authenticated caller with no organization gets `403 ORGANIZATION_SETUP_REQUIRED` before the artifact is loaded. A session-authenticated response may append `?access=` on `contentUrl` so the sandboxed iframe can load HTML without cookies. The grant is tied to that session and the current content revision. API-key responses omit that grant.",
+      "Owner and, for org_shared artifacts, organization members can read this. Missing credentials, an invalid key, and anyone who cannot read the artifact get the same 404 as an unknown id. This route does not return 401. An authenticated caller with no organization gets `403 ORGANIZATION_SETUP_REQUIRED` before the artifact is loaded. A session-authenticated response may append `?access=` on `contentUrl` so the sandboxed iframe can load the viewer HTML without cookies. Stored Markdown also adds `format=html` so that URL is rendered HTML. The grant is tied to that session and the current content revision. API-key responses omit that grant.",
     security: "sessionOrApiKey",
     pathParameters: [artifactIdParam],
     responses: {
@@ -807,22 +807,22 @@ export const httpOperations: HttpOperation[] = [
     method: "get",
     path: "/api/v1/artifacts/{id}/content",
     tags: ["Artifacts"],
-    summary: "Download artifact HTML or converted Markdown",
+    summary: "Download artifact content",
     description:
-      "Default format is HTML, the stored bytes, `Content-Type: text/html`. `format=markdown` converts that HTML on a worker and returns `text/markdown`. Markdown is not stored. `Accept` does not choose the format. Optional `access` is a short-lived HMAC grant for HTML in the viewer iframe and authenticates the request by itself when no Authorization or x-api-key header is present. A present credential header disables the grant. Markdown ignores it. Missing credentials without a valid grant are the same 404 as an unknown id.",
+      "Omitted `format` returns the stored bytes: `text/html` for an HTML artifact and `text/markdown` for a Markdown artifact. For stored HTML, `format=html` is those bytes and `format=markdown` converts them on a worker. That conversion is not saved. For stored Markdown, `format=markdown` is the stored bytes and `format=html` is sanitized HTML rendered on a worker for the viewer. `Accept` does not choose the format. Optional `access` is a short-lived HMAC grant. It authenticates stored HTML, rendered HTML of a Markdown artifact, and stored Markdown. It does not authenticate HTML-to-Markdown conversion. A present Authorization or x-api-key header disables the grant. Missing credentials without a valid grant are the same 404 as an unknown id.",
     security: "sessionOrApiKeyOrContentGrant",
     pathParameters: [artifactIdParam],
     queryParameters: [
       {
         name: "format",
         required: false,
-        description: "`html` or `markdown`. Omitted means `html`.",
+        description: "`html` or `markdown`. Omitted means the stored bytes.",
         schema: contentFormatSchema
       },
       {
         name: "access",
         required: false,
-        description: "Viewer content grant. HTML only, at most five minutes, ignored when a credential header is present. A valid grant returns 200 with no cookie or bearer key.",
+        description: "Viewer content grant. At most five minutes. Authenticates stored HTML, rendered HTML of stored Markdown, and stored Markdown. HTML-to-Markdown conversion ignores it. Ignored when a credential header is present. A valid grant returns 200 with no cookie or bearer key.",
         schema: z.string().min(1)
       }
     ],
@@ -840,10 +840,10 @@ export const httpOperations: HttpOperation[] = [
         description: "Stored HTML exceeds the Markdown input limit. Code `CONTENT_TOO_LARGE`.",
         schemaName: "ApiError"
       },
-      "422": { description: "Conversion limits exceeded. Code `CONTENT_TOO_COMPLEX`.", schemaName: "ApiError" },
+      "422": { description: "Conversion or render limits exceeded. Code `CONTENT_TOO_COMPLEX`.", schemaName: "ApiError" },
       "503": {
         description:
-          "Object storage failed (`STORAGE_UNAVAILABLE`) or the Markdown conversion pool is full (`CONVERSION_UNAVAILABLE`). Neither sets Retry-After.",
+          "Object storage failed (`STORAGE_UNAVAILABLE`), the HTML-to-Markdown pool is full (`CONVERSION_UNAVAILABLE`), or the Markdown render pool is full (`RENDER_UNAVAILABLE`). None of these set Retry-After.",
         schemaName: "ApiError"
       }
     }
@@ -1014,9 +1014,9 @@ export const httpOperations: HttpOperation[] = [
     method: "get",
     path: "/api/v1/public/artifacts/{id}/{token}/content",
     tags: ["Public"],
-    summary: "Download public share HTML",
+    summary: "Download public share content",
     description:
-      "No session. Markdown is not offered. A password-protected link needs a `ticket` query minted on a granted detail response. The ticket lasts 60 seconds and is honored at most 3 times per API process. Content on a protected link without a valid ticket is `401 PASSWORD_REQUIRED`. Reverse proxies should not log `?ticket=`.",
+      "No session. Omitted `format` returns the stored bytes. `format=html` returns stored HTML, or sanitized HTML rendered from stored Markdown. `format=markdown` returns stored Markdown. It does not convert stored HTML. A password-protected link needs a `ticket` query minted on a granted detail response. The ticket lasts 60 seconds and is honored at most 3 times per API process. Content on a protected link without a valid ticket is `401 PASSWORD_REQUIRED`. A Markdown artifact's public `contentUrl` includes `format=html` so the share page can frame rendered HTML. Reverse proxies should not log `?ticket=`.",
     security: "none",
     pathParameters: [artifactIdParam, shareTokenParam],
     queryParameters: [
@@ -1025,12 +1025,18 @@ export const httpOperations: HttpOperation[] = [
         required: false,
         description: "Short-lived content ticket for a password-protected link. Not used on an open link.",
         schema: z.string().min(1)
+      },
+      {
+        name: "format",
+        required: false,
+        description: "`html` or `markdown`. Omitted means the stored bytes. `markdown` is stored Markdown only.",
+        schema: contentFormatSchema
       }
     ],
     responses: {
       "200": {
-        description: "HTML bytes with the same sandbox CSP as a signed-in viewer.",
-        contentType: "text/html"
+        description: "Stored HTML, rendered Markdown as HTML, or stored Markdown bytes.",
+        contentTypes: ["text/html", "text/markdown"]
       },
       "401": {
         description: "Protected content without a valid ticket. Code `PASSWORD_REQUIRED`.",
@@ -1042,8 +1048,13 @@ export const httpOperations: HttpOperation[] = [
           "The visitor view allowance is already spent, including when the link is missing or the ticket check would fail. Code `RATE_LIMITED`. No Retry-After. Charged per address before lookup, unless a companion grant from a recent detail remains. IPv6 addresses share a /64.",
         schemaName: "ApiError"
       },
+      "400": {
+        description: "Invalid format, or `format=markdown` on a public HTML artifact. Code `INVALID_REQUEST`.",
+        schemaName: "ApiError"
+      },
+      "422": { description: "Markdown render limits exceeded. Code `CONTENT_TOO_COMPLEX`.", schemaName: "ApiError" },
       "503": {
-        description: "Object storage failed while reading HTML. Code `STORAGE_UNAVAILABLE`. No Retry-After.",
+        description: "Object storage failed (`STORAGE_UNAVAILABLE`) or the Markdown render pool is full (`RENDER_UNAVAILABLE`). Neither sets Retry-After.",
         schemaName: "ApiError"
       }
     }

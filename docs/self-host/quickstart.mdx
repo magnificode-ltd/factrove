@@ -121,9 +121,10 @@ From the repository root, after configure:
 
 ```bash
 factrove upload ./fixtures/hello.html
+factrove upload ./fixtures/hello.md
 ```
 
-Plain success prints only the artifact id. Open it at:
+Plain success prints only the artifact id. `hello.html` is stored HTML. `hello.md` is stored Markdown and needs factrove 0.1.2 or later. Open it at:
 
 ```text
 http://localhost:3000/artifacts/{id}

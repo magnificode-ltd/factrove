@@ -11,7 +11,7 @@ import {
   MAX_MARKDOWN_OUTPUT_BYTES,
   htmlToMarkdown,
 } from "../src/rendering/html-to-markdown.js";
-import { MAX_HTML_BYTES } from "../src/rendering/html-policy.js";
+import { MAX_UPLOAD_BYTES } from "../src/rendering/html-policy.js";
 
 const fixturePath = fileURLToPath(new URL("../../../fixtures/hello.html", import.meta.url));
 const markdownIt = new MarkdownIt({ html: true, linkify: true });
@@ -204,9 +204,9 @@ describe("HTML to Markdown", () => {
   });
 
   it("rejects HTML above the stored size limit before converting", () => {
-    expect(() => htmlToMarkdown("a".repeat(MAX_HTML_BYTES + 1))).toThrow(HtmlConversionError);
-    const multibyte = "你".repeat(Math.floor(MAX_HTML_BYTES / 3) + 1);
-    expect(multibyte.length).toBeLessThan(MAX_HTML_BYTES);
+    expect(() => htmlToMarkdown("a".repeat(MAX_UPLOAD_BYTES + 1))).toThrow(HtmlConversionError);
+    const multibyte = "你".repeat(Math.floor(MAX_UPLOAD_BYTES / 3) + 1);
+    expect(multibyte.length).toBeLessThan(MAX_UPLOAD_BYTES);
     expect(() => htmlToMarkdown(multibyte)).toThrow(HtmlConversionError);
     expect(htmlToMarkdown("<p>你好</p>")).toContain("你好");
   });

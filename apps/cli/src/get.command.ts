@@ -19,7 +19,10 @@ export class GetCommand {
     }
 
     const content = await callApi(invocation.apiUrl, () =>
-      this.client.getArtifactContent(invocation.id, { format: invocation.format }),
+      this.client.getArtifactContent(
+        invocation.id,
+        invocation.format === null ? undefined : { format: invocation.format },
+      ),
     );
 
     if (invocation.json) {

@@ -34,7 +34,7 @@ After that publish works, the package setting can be changed to disallow token p
 
 The version in `apps/cli/package.json` is what gets published when the version input is empty. Bump that version in a commit on `main` before a real publish. The input overrides the tarball version without changing the file. Pass a semver such as `0.1.0`, with no leading `v`.
 
-npm already has the placeholder `factrove@0.0.1`. Do not republish `0.0.1`. The first release from this repository is the version in `apps/cli/package.json` (`0.1.1` until that file changes).
+npm already has the placeholder `factrove@0.0.1`. Do not republish `0.0.1`. The first release from this repository is the version in `apps/cli/package.json` (`0.1.2` until that file changes).
 
 ### Dry-run
 

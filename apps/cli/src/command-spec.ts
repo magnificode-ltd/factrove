@@ -35,10 +35,10 @@ export type CliCommandSpec = {
 export const TOP_LEVEL_HELP = `Usage: factrove <command> [options]
 
 Commands:
-  upload <file>                    Upload an HTML file as a new artifact and print its id.
+  upload <file>                    Upload an HTML or Markdown file as a new artifact and print its id.
   upload <file> --artifactId <id>  Replace the content of an existing artifact.
   list                             List your artifacts. --view org lists organization-shared ones.
-  get <id>                         Print an artifact's content (HTML, or --format markdown).
+  get <id>                         Print an artifact's stored content (or --format html|markdown).
   share <id>                       Create a public link. Add --password, --remove-password or --revoke.
   rename <id> --name <name>        Change the name shown in the library.
   update <id> --type <type>        Change an artifact's type.
@@ -52,6 +52,7 @@ Global options:
 
 Examples:
   factrove upload ./hey.html
+  factrove upload ./notes.md
   factrove upload ./hey.html --name "X launch calendar"
   factrove upload ./hey.html --type tech_spec
   factrove upload ./hey.html --artifactId <artifact-id>
@@ -65,31 +66,37 @@ Examples:
   factrove configure
 `;
 
-export const UPLOAD_HELP = `Usage: factrove upload <file> [--name <name>] [--artifactId <id>] [--access private|org_shared] [--type tech_spec|general] [--json]
+export const UPLOAD_HELP = `Usage: factrove upload <file> [--name <name>] [--artifactId <id>] [--access private|org_shared] [--type tech_spec|general] [--force] [--json]
 
-Uploads an HTML file. Without --artifactId it creates a new artifact and prints
-only its id. With --artifactId it replaces that artifact's content and prints the same id.
+Uploads an HTML or Markdown file. Without --artifactId it creates a new artifact
+and prints only its id. With --artifactId it replaces that artifact's content and prints the same id.
 --name sets the name shown in the library. Omit it and the name is the file name
-without .html or .htm. On replace, omit --name to keep the current name.
+without .html, .htm, .md, or .markdown. On replace, omit --name to keep the current name.
 --type sets the artifact type. A new artifact defaults to general.
 On replace, omit --type to keep the current type.
 tech_spec is for specs, design docs, and plans a coding agent should read.
 general is the default and is usually not that context.
+Before upload, a Markdown file that starts like an HTML document, or an HTML file
+with no HTML tags, stops with an error. --force skips that check.
 
 Options:
   --name <name>                  Name shown in the library. One line, up to 120 characters.
   --artifactId <id>              Replace this artifact instead of creating a new one.
   --access <private|org_shared>  Who can see a new artifact (default: private).
   --type <tech_spec|general>     Artifact type (default: general). On replace, sets the type.
+  --force                        Upload even when the content does not match the extension.
   --json                         Print one JSON line.
 `;
 
 export const GET_HELP = `Usage: factrove get <id> [--format html|markdown] [--json]
 
-Prints an artifact's content. HTML by default, or Markdown with --format markdown.
+Prints an artifact's content. With no --format, prints the stored bytes:
+HTML for an HTML artifact, Markdown for a Markdown artifact.
+--format html prints stored HTML, or HTML rendered from stored Markdown.
+--format markdown prints stored Markdown, or Markdown converted from stored HTML.
 
 Options:
-  --format <html|markdown>  Content to print (default: html).
+  --format <html|markdown>  Content to print. Omit it for the stored bytes.
   --json                    Print one JSON line.
 `;
 
@@ -111,7 +118,7 @@ Lists artifacts. The default is the caller's own artifacts. --view org lists
 organization-shared artifacts in the caller's current organization.
 --type limits the list to one artifact type. Omit it to list every type.
 tech_spec is for specs, design docs, and plans a coding agent should fetch
-as context. general is for other HTML, such as a note for QA or marketing,
+as context. general is for other files, such as a note for QA or marketing,
 and a coding agent should usually leave it out. Use --type tech_spec for that context.
 
 Options:
@@ -224,7 +231,7 @@ export const cliFlags: readonly CliFlagSpec[] = [
     values: ["html", "markdown"],
     store: "format",
     documented: true,
-    description: "Content to print (default: html).",
+    description: "Content to print. Omit it for the stored bytes.",
     appliesTo: ["get"],
   },
   {
@@ -252,8 +259,8 @@ export const cliFlags: readonly CliFlagSpec[] = [
     kind: "boolean",
     store: "force",
     documented: true,
-    description: "Same as --yes. Delete without a confirmation prompt.",
-    appliesTo: ["delete"],
+    description: "On delete, skip the confirmation prompt. On upload, skip the content-versus-extension check.",
+    appliesTo: ["delete", "upload"],
   },
   {
     id: "password",
@@ -361,18 +368,18 @@ export const cliFlags: readonly CliFlagSpec[] = [
 export const cliCommands: readonly CliCommandSpec[] = [
   {
     name: "upload",
-    summary: "Upload an HTML file as a new artifact and print its id.",
+    summary: "Upload an HTML or Markdown file as a new artifact and print its id.",
     description:
-      "Without --artifactId it creates a new artifact and prints only its id. With --artifactId it replaces that artifact's content and prints the same id. --name sets the name shown in the library. Omit it and the name is the file name without .html or .htm. On replace, omit --name to keep the current name. --type sets the artifact type. A new artifact defaults to general. On replace, omit --type to keep the current type. tech_spec is for specs, design docs, and plans a coding agent should read. general is usually not that context.",
-    positionals: [{ name: "file", required: true, description: "Local .html or .htm file." }],
-    flags: ["name", "artifactId", "access", "type", "json", "output", "apiUrl", "profile"],
+      "Without --artifactId it creates a new artifact and prints only its id. With --artifactId it replaces that artifact's content and prints the same id. --name sets the name shown in the library. Omit it and the name is the file name without .html, .htm, .md, or .markdown. On replace, omit --name to keep the current name. --type sets the artifact type. A new artifact defaults to general. On replace, omit --type to keep the current type. tech_spec is for specs, design docs, and plans a coding agent should read. general is usually not that context. --force skips the check that file content matches the extension.",
+    positionals: [{ name: "file", required: true, description: "Local .html, .htm, .md, or .markdown file." }],
+    flags: ["name", "artifactId", "access", "type", "force", "json", "output", "apiUrl", "profile"],
     helpText: UPLOAD_HELP,
     docsSlug: "upload",
   },
   {
     name: "get",
-    summary: "Print an artifact's content (HTML, or --format markdown).",
-    description: "Prints an artifact's content. HTML by default, or Markdown with --format markdown.",
+    summary: "Print an artifact's stored content (or --format html|markdown).",
+    description: "Prints an artifact's stored content when --format is omitted. --format html or markdown selects that representation.",
     positionals: [{ name: "id", required: true, description: "Artifact UUID." }],
     flags: ["format", "json", "output", "apiUrl", "profile"],
     helpText: GET_HELP,
@@ -440,9 +447,14 @@ export const cliCommands: readonly CliCommandSpec[] = [
 const artifactTypeVersionNote =
   "`--type` and `factrove update` require factrove 0.1.1 or later. factrove 0.1.0 has no `update` command and rejects `--type`. Check a global install with `npm list -g factrove`, then upgrade with `npm i -g factrove@latest`.";
 
+const storedMarkdownVersionNote =
+  "Stored Markdown requires factrove 0.1.2 or later. factrove 0.1.1 and earlier cannot upload `.md` or `.markdown` files, and they fail when a Markdown artifact is listed or fetched. Check a global install with `npm list -g factrove`, then upgrade with `npm i -g factrove@latest`.";
+
 export const cliReferenceNotes: Record<string, string> = {
   help: [
     artifactTypeVersionNote,
+    "",
+    storedMarkdownVersionNote,
     "",
     "## Where to go",
     "",
@@ -455,31 +467,35 @@ export const cliReferenceNotes: Record<string, string> = {
     "",
     artifactTypeVersionNote,
     "",
-    "Plain success prints only the new id. `--json` prints one `{ artifact }` line, including `type`.",
+    storedMarkdownVersionNote,
+    "",
+    "Plain success prints only the new id. `--json` prints one `{ artifact }` line, including `type` and `storedFormat`.",
     "",
     "`--type tech_spec` or `--type general` sets the artifact type. A new artifact defaults to `general` when `--type` is omitted. `tech_spec` is for specs, design docs, and implementation plans a coding agent should retrieve as context. `general` is usually not that context, such as a document for a QA or marketing person. `--artifactId` replaces content and prints the same id. Pass `--type` with `--artifactId` to set the type in that replace. Omit `--type` and the current type stays. The API keeps the current access and any share token. `--access` with `--artifactId` is rejected before a request is sent. Only the owner can replace. Anyone else gets `404 ARTIFACT_NOT_FOUND`.",
     "",
-    "The file must be non-empty UTF-8 `.html` or `.htm` and at most 10,485,760 bytes. `--access org_shared` requires a current organization membership. Signup does not create one. Name it in the web app after you sign in. See [Concepts](/concepts#organization-membership).",
+    "The file must be non-empty UTF-8 `.html`, `.htm`, `.md`, or `.markdown` and at most 10,485,760 bytes. The extension chooses the stored format. Before the request, a Markdown file that looks like a full HTML document, or an HTML file with no HTML tags, is rejected. `--force` skips that check. The API does not. `--access org_shared` requires a current organization membership. Signup does not create one. Name it in the web app after you sign in. See [Concepts](/concepts#organization-membership).",
     "",
     "Another replace of the same revision returns `409 CONTENT_CONFLICT`. A replace can return `500` after the new object is already committed. GET the artifact before retrying. Replacement does not keep version history and normally deletes the previous object.",
     "",
     "## Related",
     "",
     "- [CLI](/guides/cli)",
-    "- [Upload an HTML file](/api-reference/artifacts/upload-an-html-file)",
-    "- [Replace an artifact's stored HTML](/api-reference/artifacts/replace-an-artifacts-stored-html)",
+    "- [Upload an HTML or Markdown file](/api-reference/artifacts/upload-an-html-or-markdown-file)",
+    "- [Replace an artifact's stored content](/api-reference/artifacts/replace-an-artifacts-stored-content)",
   ].join("\n"),
   get: [
     "## Behavior",
     "",
+    storedMarkdownVersionNote,
+    "",
     "Plain success prints the content bytes. `--json` prints one line with `format`, `mediaType`, and `content`.",
     "",
-    "`--format markdown` asks the API to convert the stored HTML. Markdown is not saved. The converter does not run JavaScript. It drops scripts, styles, SVG, MathML, and several other elements, and it cannot preserve layout or content that JavaScript would have generated. Limits are 10,485,760 input bytes, 16 MiB of output, and five seconds. Failures use `413 CONTENT_TOO_LARGE`, `422 CONTENT_TOO_COMPLEX`, and `503 CONVERSION_UNAVAILABLE`. See [Concepts](/concepts#markdown-conversion).",
+    "With no `--format`, `get` prints the stored bytes. `--format markdown` on an HTML artifact asks the API to convert the stored HTML. That Markdown is not saved. The converter does not run JavaScript. It drops scripts, styles, SVG, MathML, and several other elements, and it cannot preserve layout or content that JavaScript would have generated. `--format html` on a Markdown artifact asks the API to render sanitized HTML. `--format markdown` on a Markdown artifact prints the stored source. Limits are 10,485,760 input bytes, 16 MiB of output, and five seconds. Failures use `413 CONTENT_TOO_LARGE`, `422 CONTENT_TOO_COMPLEX`, `503 CONVERSION_UNAVAILABLE`, and `503 RENDER_UNAVAILABLE`. See [Concepts](/concepts#markdown-conversion) and [Concepts](/concepts#stored-markdown).",
     "",
     "## Related",
     "",
     "- [CLI](/guides/cli)",
-    "- [Download artifact HTML or converted Markdown](/api-reference/artifacts/download-artifact-html-or-converted-markdown)",
+    "- [Download artifact content](/api-reference/artifacts/download-artifact-content)",
   ].join("\n"),
   share: [
     "## Behavior",
@@ -500,7 +516,9 @@ export const cliReferenceNotes: Record<string, string> = {
     "",
     artifactTypeVersionNote,
     "",
-    "Plain success prints one line per artifact: id, type (`tech_spec` or `general`), access (`private` or `org_shared`), then the library name. A null name uses the public filename `{id}.html`. An empty list prints nothing. `--json` prints one `{ items }` line. Each item includes `type`.",
+    storedMarkdownVersionNote,
+    "",
+    "Plain success prints one line per artifact: id, type (`tech_spec` or `general`), stored format (`html` or `markdown`), access (`private` or `org_shared`), then the library name. factrove 0.1.1 printed id, type, access, and name, without the stored format. A null name uses the public filename `{id}.html` or `{id}.md`. An empty list prints nothing. `--json` prints one `{ items }` line. Each item includes `type` and `storedFormat`.",
     "",
     "`--view mine` is the default and lists artifacts the caller created. `--view org` lists organization-shared artifacts in the caller's current organization. With no current organization that list is empty. `--type tech_spec` or `--type general` keeps only that type. Omit `--type` to list every type. A coding agent should fetch `tech_spec` artifacts as context and run `list --type tech_spec`. `tech_spec` is for specs, design docs, and implementation plans. `general` is usually not that context, such as a document for a QA or marketing person, and a coding agent should usually leave it out.",
     "",

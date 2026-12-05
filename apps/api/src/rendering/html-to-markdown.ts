@@ -1,11 +1,11 @@
 import { parse, type DefaultTreeAdapterMap } from "parse5";
-import { MAX_HTML_BYTES } from "./html-policy.js";
+import { MAX_UPLOAD_BYTES } from "./html-policy.js";
 
 type Element = DefaultTreeAdapterMap["element"];
 type ChildNode = DefaultTreeAdapterMap["childNode"];
 type TextNode = DefaultTreeAdapterMap["textNode"];
 
-export const MAX_MARKDOWN_INPUT_BYTES = MAX_HTML_BYTES;
+export const MAX_MARKDOWN_INPUT_BYTES = MAX_UPLOAD_BYTES;
 export const MAX_MARKDOWN_OUTPUT_BYTES = 16 * 1024 * 1024;
 export const MAX_MARKDOWN_DEPTH = 100;
 export const MARKDOWN_CONVERSION_TIMEOUT_MS = 5_000;

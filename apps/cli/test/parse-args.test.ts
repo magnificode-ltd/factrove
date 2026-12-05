@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,6 +13,11 @@ const artifactId = "123e4567-e89b-42d3-a456-426614174000";
 const isolated = { FACTROVE_CONFIG_DIR: "/tmp/factrove-parse-missing-7044" };
 
 describe("CLI argument parsing", () => {
+  it("is factrove 0.1.2", () => {
+    const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string };
+    expect(pkg.version).toBe("0.1.2");
+  });
+
   it("defaults access to private and the API origin to the hosted Factrove API", () => {
     expect(DEFAULT_API_URL).toBe("https://api.factrove.app");
     expect(parseCliArgs(["upload", file], isolated)).toEqual({
@@ -21,6 +27,7 @@ describe("CLI argument parsing", () => {
       artifactId: null,
       name: null,
       type: null,
+      force: false,
       json: false,
       ...plainCommand(),
     });
@@ -138,11 +145,11 @@ describe("CLI argument parsing", () => {
 });
 
 describe("factrove get arguments", () => {
-  it("defaults format to html and the API origin to the hosted Factrove API", () => {
+  it("omits format by default and uses the hosted Factrove API", () => {
     expect(parseCliArgs(["get", artifactId], isolated)).toEqual({
       kind: "get",
       id: artifactId,
-      format: "html",
+      format: null,
       json: false,
       ...plainCommand(),
     });
@@ -426,8 +433,12 @@ describe("endpoint and output flags", () => {
     expect(failure(["rename", "not-a-uuid", "--name", "Notes"], {}).message).toBe("Artifact id must be a UUID.");
     expect(failure(["delete"], {}).message).toMatch(/Missing artifact id/);
     expect(failure(["get", artifactId, "--yes"], {}).message).toBe(
-      "--yes and --force are only valid for the delete command.",
+      "--yes is only valid for the delete command.",
     );
+    expect(failure(["get", artifactId, "--force"], {}).message).toBe(
+      "--force is only valid for the delete and upload commands.",
+    );
+    expect(parseCliArgs(["upload", file, "--force"], isolated)).toMatchObject({ kind: "upload", force: true });
     expect(failure(["delete", artifactId, "--yes", "--yes"], {}).message).toMatch(/more than once/);
   });
 });
@@ -477,10 +488,10 @@ const TOM_APPROVED_HELP = {
   top: `Usage: factrove <command> [options]
 
 Commands:
-  upload <file>                    Upload an HTML file as a new artifact and print its id.
+  upload <file>                    Upload an HTML or Markdown file as a new artifact and print its id.
   upload <file> --artifactId <id>  Replace the content of an existing artifact.
   list                             List your artifacts. --view org lists organization-shared ones.
-  get <id>                         Print an artifact's content (HTML, or --format markdown).
+  get <id>                         Print an artifact's stored content (or --format html|markdown).
   share <id>                       Create a public link. Add --password, --remove-password or --revoke.
   rename <id> --name <name>        Change the name shown in the library.
   update <id> --type <type>        Change an artifact's type.
@@ -494,6 +505,7 @@ Global options:
 
 Examples:
   factrove upload ./hey.html
+  factrove upload ./notes.md
   factrove upload ./hey.html --name "X launch calendar"
   factrove upload ./hey.html --type tech_spec
   factrove upload ./hey.html --artifactId <artifact-id>
@@ -506,30 +518,36 @@ Examples:
   factrove delete <artifact-id> --yes
   factrove configure
 `,
-  upload: `Usage: factrove upload <file> [--name <name>] [--artifactId <id>] [--access private|org_shared] [--type tech_spec|general] [--json]
+  upload: `Usage: factrove upload <file> [--name <name>] [--artifactId <id>] [--access private|org_shared] [--type tech_spec|general] [--force] [--json]
 
-Uploads an HTML file. Without --artifactId it creates a new artifact and prints
-only its id. With --artifactId it replaces that artifact's content and prints the same id.
+Uploads an HTML or Markdown file. Without --artifactId it creates a new artifact
+and prints only its id. With --artifactId it replaces that artifact's content and prints the same id.
 --name sets the name shown in the library. Omit it and the name is the file name
-without .html or .htm. On replace, omit --name to keep the current name.
+without .html, .htm, .md, or .markdown. On replace, omit --name to keep the current name.
 --type sets the artifact type. A new artifact defaults to general.
 On replace, omit --type to keep the current type.
 tech_spec is for specs, design docs, and plans a coding agent should read.
 general is the default and is usually not that context.
+Before upload, a Markdown file that starts like an HTML document, or an HTML file
+with no HTML tags, stops with an error. --force skips that check.
 
 Options:
   --name <name>                  Name shown in the library. One line, up to 120 characters.
   --artifactId <id>              Replace this artifact instead of creating a new one.
   --access <private|org_shared>  Who can see a new artifact (default: private).
   --type <tech_spec|general>     Artifact type (default: general). On replace, sets the type.
+  --force                        Upload even when the content does not match the extension.
   --json                         Print one JSON line.
 `,
   get: `Usage: factrove get <id> [--format html|markdown] [--json]
 
-Prints an artifact's content. HTML by default, or Markdown with --format markdown.
+Prints an artifact's content. With no --format, prints the stored bytes:
+HTML for an HTML artifact, Markdown for a Markdown artifact.
+--format html prints stored HTML, or HTML rendered from stored Markdown.
+--format markdown prints stored Markdown, or Markdown converted from stored HTML.
 
 Options:
-  --format <html|markdown>  Content to print (default: html).
+  --format <html|markdown>  Content to print. Omit it for the stored bytes.
   --json                    Print one JSON line.
 `,
   share: `Usage: factrove share <id> [--password | --password-stdin | --remove-password | --revoke] [--json]
@@ -549,7 +567,7 @@ Lists artifacts. The default is the caller's own artifacts. --view org lists
 organization-shared artifacts in the caller's current organization.
 --type limits the list to one artifact type. Omit it to list every type.
 tech_spec is for specs, design docs, and plans a coding agent should fetch
-as context. general is for other HTML, such as a note for QA or marketing,
+as context. general is for other files, such as a note for QA or marketing,
 and a coding agent should usually leave it out. Use --type tech_spec for that context.
 
 Options:

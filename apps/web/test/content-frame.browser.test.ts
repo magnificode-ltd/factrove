@@ -58,6 +58,31 @@ describe("artifact content frame", () => {
     }
   }, 30_000);
 
+  it("renders markdown without allow-scripts on the viewer and the share page", async () => {
+    content.reset();
+    const viewer = await openViewer(browser, pageOrigin, content.url("ok"), { storedFormat: "markdown" });
+    try {
+      const frame = viewer.locator("iframe");
+      await frame.waitFor({ timeout: 15_000 });
+      expect(await frame.getAttribute("sandbox")).toBe("");
+      expect(await frame.getAttribute("title")).toBe("Rendered Markdown");
+      expect(await viewer.frameLocator("iframe").locator("p").innerText()).toBe("Hello from Factrove");
+    } finally {
+      await viewer.close();
+    }
+
+    const share = await openViewer(browser, pageOrigin, content.url("ok"), { storedFormat: "markdown", surface: "share" });
+    try {
+      const frame = share.locator("iframe");
+      await frame.waitFor({ timeout: 15_000 });
+      expect(await frame.getAttribute("sandbox")).toBe("");
+      expect(await share.getByTestId("share-content").count()).toBe(1);
+      expect(await share.frameLocator("iframe").locator("p").innerText()).toBe("Hello from Factrove");
+    } finally {
+      await share.close();
+    }
+  }, 30_000);
+
   it("shows a retry state when metadata succeeds and content is missing", async () => {
     content.reset();
     const page = await openViewer(browser, pageOrigin, content.url("not-found"));
@@ -83,9 +108,21 @@ describe("artifact content frame", () => {
   }, 30_000);
 });
 
-async function openViewer(browser: Browser, pageOrigin: string, contentUrl: string): Promise<Page> {
+async function openViewer(
+  browser: Browser,
+  pageOrigin: string,
+  contentUrl: string,
+  options: { storedFormat?: "markdown"; surface?: "share" } = {},
+): Promise<Page> {
   const page = await browser.newPage();
-  await page.goto(`${pageOrigin}/?contentUrl=${encodeURIComponent(contentUrl)}`);
+  const query = new URLSearchParams({ contentUrl });
+  if (options.storedFormat) {
+    query.set("storedFormat", options.storedFormat);
+  }
+  if (options.surface) {
+    query.set("surface", options.surface);
+  }
+  await page.goto(`${pageOrigin}/?${query.toString()}`);
   return page;
 }
 
