@@ -431,7 +431,7 @@ export function createFactroveClient(options: FactroveClientOptions): FactroveCl
         );
       }
       const mediaType = contentMediaTypes[format];
-      const query = format === "markdown" ? "?format=markdown" : "";
+      const query = `?format=${format}`;
       return requestText(`/artifacts/${encodeURIComponent(id)}/content${query}`, mediaType).then((body) => ({
         format,
         mediaType: body.mediaType,

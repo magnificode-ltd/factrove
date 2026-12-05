@@ -31,6 +31,41 @@ export class MarkdownRenderError extends Error {
 
 const HIGHLIGHT_CLASS = /^(?:language-.+|hljs[\w-]*)$/;
 
+const CLOBBER_PREFIX = "user-content-";
+
+type HastNode = {
+  type: string;
+  properties?: Record<string, unknown>;
+  children?: HastNode[];
+};
+
+// remark-rehype already prefixes footnote ids. rehype-sanitize adds the same
+// prefix again, so strip it once and let sanitize write the final id.
+function undoClobberPrefix() {
+  return (tree: HastNode) => {
+    stripClobberPrefix(tree);
+  };
+}
+
+function stripClobberPrefix(node: HastNode): void {
+  if (node.type === "element" && node.properties) {
+    stripPrefixedProperty(node.properties, "id");
+    stripPrefixedProperty(node.properties, "name");
+  }
+  if (node.children) {
+    for (const child of node.children) {
+      stripClobberPrefix(child);
+    }
+  }
+}
+
+function stripPrefixedProperty(properties: Record<string, unknown>, key: string): void {
+  const value = properties[key];
+  if (typeof value === "string" && value.startsWith(CLOBBER_PREFIX)) {
+    properties[key] = value.slice(CLOBBER_PREFIX.length);
+  }
+}
+
 function showRawHtmlAsText() {
   return (tree: MarkdownNode) => {
     if (tree.children) {
@@ -105,6 +140,7 @@ export async function renderMarkdownToHtml(markdown: string, maxOutputBytes: num
       .use(showRawHtmlAsText)
       .use(remarkRehype, { allowDangerousHtml: false })
       .use(rehypeHighlight)
+      .use(undoClobberPrefix)
       .use(rehypeSanitize, markdownSanitizeSchema())
       .use(rehypeStringify)
       .process(markdown);

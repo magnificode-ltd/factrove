@@ -40,6 +40,15 @@ describe("stored markdown rendering", () => {
     expect(html).toContain("hljs");
   });
 
+  it("keeps footnote links on the ids sanitize emits", async () => {
+    const html = await renderMarkdownToHtml("See the note.[^1]\n\n[^1]: The footnote.\n", 1024 * 1024);
+    expect(html).toContain('href="#user-content-fn-1"');
+    expect(html).toContain('id="user-content-fn-1"');
+    expect(html).toContain('href="#user-content-fnref-1"');
+    expect(html).toContain('id="user-content-fnref-1"');
+    expect(html).not.toContain("user-content-user-content-");
+  });
+
   it("rejects rendered HTML over the output cap", async () => {
     await expect(renderMarkdownToHtml("# Hi", 1024)).rejects.toMatchObject({
       limit: "output",

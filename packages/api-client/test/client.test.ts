@@ -253,7 +253,7 @@ describe("Factrove API client", () => {
 
     expect(calls.map((call) => call.url)).toEqual([
       `http://localhost:3001/api/v1/artifacts/${artifact.id}/content`,
-      `http://localhost:3001/api/v1/artifacts/${artifact.id}/content`,
+      `http://localhost:3001/api/v1/artifacts/${artifact.id}/content?format=html`,
       `http://localhost:3001/api/v1/artifacts/${artifact.id}/content?format=markdown`
     ]);
     expect(calls.every((call) => call.init?.method === "GET")).toBe(true);
@@ -284,6 +284,72 @@ describe("Factrove API client", () => {
       status: 200,
       message: "The API returned an unexpected content type"
     });
+  });
+
+  it("requests rendered HTML for a markdown artifact and leaves HTML artifacts as HTML", async () => {
+    const fetchStub = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/content?format=html")) {
+        return new Response("<p>Rendered</p>", {
+          status: 200,
+          headers: { "content-type": "text/html; charset=utf-8" }
+        });
+      }
+      if (url.endsWith("/content")) {
+        return new Response("# Notes\n", {
+          status: 200,
+          headers: { "content-type": "text/markdown; charset=utf-8" }
+        });
+      }
+      return new Response("unexpected", { status: 500, headers: { "content-type": "text/plain" } });
+    });
+    const client = createFactroveClient({ baseUrl: "http://localhost:3001", fetch: fetchStub as typeof fetch });
+
+    await expect(client.getArtifactContent(artifact.id)).resolves.toEqual({
+      format: "markdown",
+      mediaType: "text/markdown",
+      content: "# Notes\n"
+    });
+    await expect(client.getArtifactContent(artifact.id, { format: "html" })).resolves.toEqual({
+      format: "html",
+      mediaType: "text/html",
+      content: "<p>Rendered</p>"
+    });
+    expect(fetchStub).toHaveBeenNthCalledWith(
+      2,
+      `http://localhost:3001/api/v1/artifacts/${artifact.id}/content?format=html`,
+      { method: "GET" }
+    );
+
+    const htmlStub = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      expect(url.endsWith("/content") || url.endsWith("/content?format=html")).toBe(true);
+      return new Response("<h1>Hello</h1>", {
+        status: 200,
+        headers: { "content-type": "text/html; charset=utf-8" }
+      });
+    });
+    const htmlClient = createFactroveClient({ baseUrl: "http://localhost:3001", fetch: htmlStub as typeof fetch });
+    await expect(htmlClient.getArtifactContent(artifact.id)).resolves.toMatchObject({
+      format: "html",
+      mediaType: "text/html",
+      content: "<h1>Hello</h1>"
+    });
+    await expect(htmlClient.getArtifactContent(artifact.id, { format: "html" })).resolves.toMatchObject({
+      format: "html",
+      mediaType: "text/html",
+      content: "<h1>Hello</h1>"
+    });
+    expect(htmlStub).toHaveBeenNthCalledWith(
+      1,
+      `http://localhost:3001/api/v1/artifacts/${artifact.id}/content`,
+      { method: "GET" }
+    );
+    expect(htmlStub).toHaveBeenNthCalledWith(
+      2,
+      `http://localhost:3001/api/v1/artifacts/${artifact.id}/content?format=html`,
+      { method: "GET" }
+    );
   });
 
   it("accepts stored markdown when format is omitted", async () => {

@@ -611,6 +611,30 @@ describe("factrove get", () => {
     expect(stub.requests).toHaveLength(1);
   });
 
+  it("requests rendered HTML when --format html is set on a Markdown artifact", async () => {
+    const rendered = "<p>Hi</p>";
+    const stub = await startStub((request) => {
+      expect(request.url).toBe(`/api/v1/artifacts/${artifactId}/content?format=html`);
+      return { status: 200, contentType: "text/html; charset=utf-8", body: rendered };
+    });
+    const result = await runCli(["get", artifactId, "--format", "html", "--api-url", stub.url]);
+    expect(result.code).toBe(0);
+    expect(result.stderr).toBe("");
+    expect(result.stdout).toBe(rendered);
+  });
+
+  it("requests stored HTML when --format html is set on an HTML artifact", async () => {
+    const stub = await startStub((request) => {
+      expect(request.url).toBe(`/api/v1/artifacts/${artifactId}/content?format=html`);
+      return { status: 200, contentType: "text/html; charset=utf-8", body: html };
+    });
+    const result = await runCli(["get", artifactId, "--format", "html", "--api-url", stub.url]);
+    expect(result.code).toBe(0);
+    expect(result.stderr).toBe("");
+    expect(result.stdout).toBe(html);
+    expect(stub.requests).toHaveLength(1);
+  });
+
   it("requests Markdown and prints one JSON line when asked", async () => {
     const stub = await startStub((request) => {
       expect(request.url).toBe(`/api/v1/artifacts/${artifactId}/content?format=markdown`);
