@@ -13,7 +13,7 @@ export class CliConfigService {
 
   apiUrl(): string {
     const invocation = this.load();
-    if (invocation.kind === "help") {
+    if (invocation.kind === "help" || invocation.kind === "version") {
       return DEFAULT_API_URL;
     }
     if (invocation.kind === "configure") {

@@ -49,6 +49,7 @@ Global options:
   --api-url <origin>   API origin (alias: --endpoint-url)
   --json               Print one JSON line (alias: --output json)
   -h, --help           Show help. Run \`factrove <command> --help\` for details.
+  -v, --version        Print the CLI version.
 
 Examples:
   factrove upload ./hey.html
@@ -361,6 +362,15 @@ export const cliFlags: readonly CliFlagSpec[] = [
     store: "help",
     documented: true,
     description: "Show help.",
+    appliesTo: "*",
+  },
+  {
+    id: "version",
+    names: ["-v", "--version"],
+    kind: "boolean",
+    store: "version",
+    documented: true,
+    description: "Print the CLI version.",
     appliesTo: "*",
   },
 ];

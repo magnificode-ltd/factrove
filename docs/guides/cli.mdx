@@ -3,7 +3,7 @@ title: CLI
 description: Commands, flags, config precedence, and how Factrove differs from aws s3.
 ---
 
-The commands are `upload`, `list`, `get`, `share`, `rename`, `update`, `delete`, and `configure`. Run `factrove --help` for the short list, and `factrove <command> --help` for that command's flags. The generated pages reprint those help texts word for word, then list flags the help text omits.
+The commands are `upload`, `list`, `get`, `share`, `rename`, `update`, `delete`, and `configure`. Run `factrove --help` for the short list, and `factrove <command> --help` for that command's flags. `factrove --version` and `factrove -v` print the CLI version. The generated pages reprint those help texts word for word, then list flags the help text omits.
 
 ## Install
 
@@ -99,6 +99,8 @@ The success line prints the API origin only: the scheme, host, and port. It does
 `--profile <name>` is accepted on every command. Help lists it on `configure`. An explicit `--profile` uses that profile's key and ignores `FACTROVE_API_KEY`.
 
 `--quiet` is accepted on `upload`, `get`, `share`, `list`, `rename`, `update`, and `delete`. Help does not list it, and it does not hide their output. `configure` rejects it.
+
+`-v` and `--version` print the version from this CLI package and exit 0. They do not read a profile or an API key, and they do not call the API.
 
 Success exits 0. Failure exits 1.
 

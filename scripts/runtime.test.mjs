@@ -134,6 +134,10 @@ describe("local runtime", () => {
     assert.equal(launcherWantsJson(["upload", "--artifactId", "123e4567-e89b-42d3-a456-426614174000", "--json", "a.html"]), true);
     assert.equal(launcherSkipsEnvFile(["s3", "help"]), false);
     assert.equal(launcherSkipsEnvFile(["get", "--help"]), true);
+    assert.equal(launcherSkipsEnvFile(["--version"]), true);
+    assert.equal(launcherSkipsEnvFile(["-v"]), true);
+    assert.equal(launcherSkipsEnvFile(["upload", "-v"]), true);
+    assert.equal(launcherSkipsEnvFile(["upload", "--", "--version"]), false);
 
     const blocked = readCliEnvFile(directory);
     assert.equal(blocked.ok, false);

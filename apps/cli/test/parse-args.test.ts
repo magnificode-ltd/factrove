@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { renderCliReferencePages } from "../src/cli-docs.js";
+import { cliPackageVersion } from "../src/cli-version.js";
 import { APPROVED_HELP } from "../src/command-spec.js";
 import { CliError } from "../src/cli-error.js";
 import { apiKeyForInvocation, cliWantsJson, DEFAULT_API_URL, helpText, parseCliArgs } from "../src/parse-args.js";
@@ -115,6 +116,25 @@ describe("CLI argument parsing", () => {
     expect(parseCliArgs(["configure", "-h"], {})).toEqual({ kind: "help", command: "configure" });
     expect(parseCliArgs(["help"], {})).toEqual({ kind: "help", command: null });
     expect(parseCliArgs(["--not-real", "--help"], {})).toEqual({ kind: "help", command: null });
+    expect(parseCliArgs(["--version", "--help"], {})).toEqual({ kind: "help", command: null });
+    expect(parseCliArgs(["-v", "upload", "-h"], {})).toEqual({ kind: "help", command: "upload" });
+  });
+
+  it("treats --version and -v as a version request and does not read credentials", () => {
+    const blocked = { FACTROVE_CONFIG_FILE: "/", FACTROVE_SHARED_CREDENTIALS_FILE: "/" };
+    const manifest = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as {
+      version: string;
+    };
+    expect(cliPackageVersion()).toBe(manifest.version);
+    expect(parseCliArgs(["--version"], blocked)).toEqual({ kind: "version" });
+    expect(parseCliArgs(["-v"], blocked)).toEqual({ kind: "version" });
+    expect(parseCliArgs(["upload", file, "--version"], blocked)).toEqual({ kind: "version" });
+    expect(parseCliArgs(["configure", "-v"], blocked)).toEqual({ kind: "version" });
+    expect(upload(["upload", "--", "--version"])).toMatchObject({ path: "--version" });
+    expect(upload(["upload", "--", "-v"])).toMatchObject({ path: "-v" });
+    expect(failure(["--version=1.2.3"], {}).message).toMatch(/Unknown option/);
+    expect(failure(["-vv"], {}).message).toMatch(/Unknown option/);
+    expect(apiKeyForInvocation({ kind: "version" }, {})).toBeUndefined();
   });
 
   it("keeps a path named help when it is the upload argument", () => {
@@ -502,6 +522,7 @@ Global options:
   --api-url <origin>   API origin (alias: --endpoint-url)
   --json               Print one JSON line (alias: --output json)
   -h, --help           Show help. Run \`factrove <command> --help\` for details.
+  -v, --version        Print the CLI version.
 
 Examples:
   factrove upload ./hey.html

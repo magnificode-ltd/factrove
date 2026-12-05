@@ -14,7 +14,7 @@ factrove configure
 factrove upload ./file.html
 ```
 
-`ftrv` runs the same program. Without a global install, use `npx factrove`.
+`ftrv` runs the same program. `factrove --version` and `factrove -v` print the version of this package. Without a global install, use `npx factrove`.
 
 ## API origin
 
