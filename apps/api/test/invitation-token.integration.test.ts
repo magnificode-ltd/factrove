@@ -24,6 +24,7 @@ const migrationPath = fileURLToPath(
   new URL("../prisma/migrations/20261123140000_invitation_tokens_and_api_key_creator/migration.sql", import.meta.url),
 );
 const migrationSql = readFileSync(migrationPath, "utf8");
+const futureExpiry = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000);
 
 describe("invitation token primitives", () => {
   it("generates a 32-byte secret, stores only its SHA-256 hex, and rejects an invitation id", () => {
@@ -114,7 +115,7 @@ describe("invitation tokens and API key creator migration", () => {
       inviterId: "dup-user",
       status: "pending",
       tokenHash: pendingHash,
-      expiresAt: new Date("2026-12-01T00:00:00.000Z"),
+      expiresAt: futureExpiry,
     });
     await insertApiKey(prisma, {
       id: "dup-key",
@@ -161,7 +162,7 @@ describe("invitation tokens and API key creator migration", () => {
         organizationId: "status-org",
         email: "rejected@example.com",
         status: "rejected",
-        expiresAt: new Date("2026-12-01T00:00:00.000Z"),
+        expiresAt: futureExpiry,
         inviterId: "status-user",
       },
     });
@@ -197,7 +198,7 @@ describe("invitation tokens and API key creator migration", () => {
         email: "Legacy@Example.com",
         role: "member",
         status: "pending",
-        expiresAt: new Date("2026-12-01T00:00:00.000Z"),
+        expiresAt: futureExpiry,
         inviterId: "legacy-user",
       },
     });
@@ -208,7 +209,7 @@ describe("invitation tokens and API key creator migration", () => {
       inviterId: "legacy-user",
       status: "pending",
       tokenHash: keptHash,
-      expiresAt: new Date("2026-12-01T00:00:00.000Z"),
+      expiresAt: futureExpiry,
     });
     await prisma.invitation.create({
       data: {
@@ -216,7 +217,7 @@ describe("invitation tokens and API key creator migration", () => {
         organizationId: "legacy-org",
         email: "accepted@example.com",
         status: "accepted",
-        expiresAt: new Date("2026-12-01T00:00:00.000Z"),
+        expiresAt: futureExpiry,
         inviterId: "legacy-user",
       },
     });
@@ -244,7 +245,7 @@ describe("invitation tokens and API key creator migration", () => {
         organizationId: "legacy-org",
         email: "plain@example.com",
         status: "pending",
-        expiresAt: new Date("2026-12-01T00:00:00.000Z"),
+        expiresAt: futureExpiry,
         inviterId: "legacy-user",
       },
     })).rejects.toThrow(/invitation_token_hash_status_check/);
@@ -255,7 +256,7 @@ describe("invitation tokens and API key creator migration", () => {
       inviterId: "legacy-user",
       status: "accepted",
       tokenHash: hashInvitationToken(createInvitationToken()),
-      expiresAt: new Date("2026-12-01T00:00:00.000Z"),
+      expiresAt: futureExpiry,
     })).rejects.toThrow(/invitation_token_hash_status_check/);
 
     await expect(insertInvitation(prisma, {
@@ -265,7 +266,7 @@ describe("invitation tokens and API key creator migration", () => {
       inviterId: "legacy-user",
       status: "pending",
       tokenHash: hashInvitationToken(createInvitationToken()),
-      expiresAt: new Date("2026-12-01T00:00:00.000Z"),
+      expiresAt: futureExpiry,
     })).rejects.toThrow(/Unique constraint failed on the fields: \(`organizationId`,`lower\(email\)`\)/);
     await insertInvitation(prisma, {
       id: "legacy-plus",
@@ -274,7 +275,7 @@ describe("invitation tokens and API key creator migration", () => {
       inviterId: "legacy-user",
       status: "pending",
       tokenHash: hashInvitationToken(createInvitationToken()),
-      expiresAt: new Date("2026-12-01T00:00:00.000Z"),
+      expiresAt: futureExpiry,
     });
     await insertInvitation(prisma, {
       id: "legacy-other-org",
@@ -283,7 +284,7 @@ describe("invitation tokens and API key creator migration", () => {
       inviterId: "legacy-user",
       status: "pending",
       tokenHash: hashInvitationToken(createInvitationToken()),
-      expiresAt: new Date("2026-12-01T00:00:00.000Z"),
+      expiresAt: futureExpiry,
     });
     await insertMember(prisma, {
       id: "legacy-other-member",
@@ -367,7 +368,7 @@ describe("invitation tokens and API key creator migration", () => {
       inviterId: "expiry-user",
       status: "pending",
       tokenHash: hashInvitationToken(replacementToken),
-      expiresAt: new Date("2026-12-01T00:00:00.000Z"),
+      expiresAt: futureExpiry,
     })).rejects.toThrow(/Unique constraint failed on the fields: \(`organizationId`,`lower\(email\)`\)/);
 
     expect(await expireStalePendingInvitations(prisma)).toBe(1);
@@ -382,7 +383,7 @@ describe("invitation tokens and API key creator migration", () => {
       inviterId: "expiry-user",
       status: "pending",
       tokenHash: hashInvitationToken(replacementToken),
-      expiresAt: new Date("2026-12-01T00:00:00.000Z"),
+      expiresAt: futureExpiry,
     });
     const replaced = await prisma.invitation.findUniqueOrThrow({ where: { id: "expiry-replacement" } });
     expect(invitationTokenMatches(replacementToken, replaced.tokenHash ?? "")).toBe(true);
@@ -402,7 +403,7 @@ describe("invitation tokens and API key creator migration", () => {
       inviterId: "clear-user",
       status: "pending",
       tokenHash: hashInvitationToken(acceptedToken),
-      expiresAt: new Date("2026-12-01T00:00:00.000Z"),
+      expiresAt: futureExpiry,
     });
     await insertInvitation(prisma, {
       id: "clear-revoke",
@@ -411,7 +412,7 @@ describe("invitation tokens and API key creator migration", () => {
       inviterId: "clear-user",
       status: "pending",
       tokenHash: hashInvitationToken(revokedToken),
-      expiresAt: new Date("2026-12-01T00:00:00.000Z"),
+      expiresAt: futureExpiry,
     });
 
     expect(await consumeInvitation(prisma, "clear-accept")).toBe(true);
