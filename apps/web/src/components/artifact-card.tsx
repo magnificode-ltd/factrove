@@ -40,9 +40,9 @@ export function ArtifactCard({
   const showOrgShare = canShare && accessType === "private" && audience !== null;
 
   return (
-    <li className="ft-card ft-artifact relative">
+    <li className="ft-card relative">
       <div className="ft-artifact-row px-4 py-3.5 sm:px-5">
-        <div className="ft-artifact-title flex min-w-0 items-center gap-2">
+        <div className="ft-artifact-title flex min-w-0 flex-nowrap items-center gap-2">
           <a
             className="min-w-0 truncate text-base font-semibold text-ink no-underline after:absolute after:inset-0 after:rounded-[14px] focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-peri-d"
             href={`/artifacts/${encodeURIComponent(artifact.id)}`}
@@ -88,8 +88,8 @@ export function ArtifactCard({
               value={artifact.id}
             />
           </span>
-          <span className="ft-meta-badge inline-flex max-w-full flex-wrap items-center gap-1.5">
-            <span data-testid="artifact-type" data-type={artifactType} className="text-[13px] leading-5 text-ink">
+          <span className="ft-meta-badge inline-flex min-w-56 flex-nowrap items-center gap-1.5 whitespace-nowrap">
+            <span data-testid="artifact-type" data-type={artifactType} className="shrink-0 whitespace-nowrap text-[13px] leading-5 text-ink">
               {artifactTypeLabel(artifactType)}
             </span>
             <Badge

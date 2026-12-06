@@ -1,6 +1,8 @@
 /**
  * @vitest-environment happy-dom
  */
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { act, type ReactNode } from "react";
 
 Reflect.set(globalThis, "IS_REACT_ACT_ENVIRONMENT", true);
@@ -117,6 +119,50 @@ describe("artifact row menu", () => {
     });
     await openMenu(rows[1] ?? container);
     expect(itemNames()).toEqual(["Rename", "Change type", "Copy ID", "Delete"]);
+  });
+
+  it("keeps the type and access badges on one line so date and size stay aligned", () => {
+    const techSpec = { ...artifact(sharedId, "org_shared", "Platform technical specification"), type: "tech_spec" as const };
+    const container = render(
+      <ul>
+        <ArtifactCard artifact={artifact(privateId, "private", "Launch notes")} now={now} canShare organization={organization} />
+        <ArtifactCard artifact={techSpec} now={now} canShare organization={organization} />
+      </ul>
+    );
+
+    const rows = [...container.querySelectorAll("li")];
+    expect(rows).toHaveLength(2);
+    for (const row of rows) {
+      const title = row.querySelector(".ft-artifact-title");
+      const badges = row.querySelector(".ft-meta-badge");
+      expect(title?.classList.contains("flex-nowrap")).toBe(true);
+      expect(title?.querySelector("a")?.classList.contains("truncate")).toBe(true);
+      expect(title?.querySelector("[data-testid='artifact-format']")).toBeTruthy();
+      expect(badges?.classList.contains("flex-nowrap")).toBe(true);
+      expect(badges?.classList.contains("whitespace-nowrap")).toBe(true);
+      expect(badges?.classList.contains("min-w-56")).toBe(true);
+      expect(badges?.classList.contains("flex-wrap")).toBe(false);
+      expect(badges?.querySelector("[data-testid='artifact-type']")?.className).toContain("whitespace-nowrap");
+      expect(badges?.querySelector("[data-testid='artifact-access']")?.className).toContain("whitespace-nowrap");
+    }
+    expect(rows[0]?.querySelector("[data-testid='artifact-access']")?.textContent).toBe("Private");
+    expect(rows[1]?.querySelector("[data-testid='artifact-access']")?.textContent).toBe("Organization shared");
+    expect(rows[1]?.querySelector("[data-testid='artifact-type']")?.textContent).toBe("Tech spec");
+
+    const cssPath = existsSync(join(process.cwd(), "src/app/globals.css"))
+      ? join(process.cwd(), "src/app/globals.css")
+      : join(process.cwd(), "apps/web/src/app/globals.css");
+    const css = readFileSync(cssPath, "utf8");
+    const badgeRule = css.slice(css.indexOf(".ft-meta-badge {"), css.indexOf(".ft-meta-time {"));
+    const timeRule = css.slice(css.indexOf(".ft-meta-time {"), css.indexOf(".ft-meta-size {"));
+    const sizeRule = css.slice(css.indexOf(".ft-meta-size {"), css.indexOf(".ft-format {"));
+    expect(badgeRule).toContain("flex: 0 0 14rem");
+    expect(badgeRule).toContain("min-width: 14rem");
+    expect(badgeRule).toContain("flex-wrap: nowrap");
+    expect(badgeRule).toContain("white-space: nowrap");
+    expect(timeRule).toContain("flex: 0 0 11rem");
+    expect(sizeRule).toContain("flex: 0 0 4.75rem");
+    expect(css).not.toContain("grid-template-columns: 9ch 1.75rem 10rem");
   });
 
   it("hides owner actions when the viewer cannot share", async () => {
