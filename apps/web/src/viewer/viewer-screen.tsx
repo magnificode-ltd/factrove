@@ -5,6 +5,7 @@ import type { AccessType, ArtifactType, ContextEnvelope } from "@factrove/contra
 import { ArtifactFrame, artifactAllowsScripts, CONTENT_LOAD_FAILURE } from "@/components/artifact-frame";
 import { ViewerBar } from "@/components/chrome";
 import { CopyButton } from "@/components/copy-button";
+import { FormatBadge } from "@/components/format-badge";
 import { ShareControl } from "@/components/share-control";
 import { SignInGate } from "@/components/sign-in-gate";
 import { accessLabel, artifactLabel, artifactTypeLabel, formatBytes, formatRelativeTime, formatUploadedAt, isEmbeddableContentUrl } from "@/format";
@@ -35,6 +36,7 @@ export function ViewerScreen({ state }: { state: ViewerModel }) {
     <div className="flex h-dvh flex-col overflow-hidden bg-background">
       <ViewerBar
         title={title}
+        badge={state.status === "ready" ? <FormatBadge artifact={state.artifact} /> : null}
         showAppLinks={false}
         meta={state.status === "ready" ? <ViewerFacts state={state} accessType={accessType} artifactType={artifactType} /> : null}
         tools={

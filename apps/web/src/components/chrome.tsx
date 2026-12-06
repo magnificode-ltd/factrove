@@ -37,6 +37,7 @@ const libraryBackClass =
 
 export function ViewerBar({
   title,
+  badge,
   meta,
   tools,
   showLibraryLink = true,
@@ -44,6 +45,7 @@ export function ViewerBar({
   showAppLinks = true
 }: {
   title: string;
+  badge?: ReactNode;
   meta?: ReactNode;
   tools?: ReactNode;
   showLibraryLink?: boolean;
@@ -68,9 +70,12 @@ export function ViewerBar({
             <Wordmark />
           )}
         </div>
-        <h1 className="col-start-2 row-start-1 min-w-0 truncate text-base leading-5 font-semibold tracking-tight text-ink" title={title}>
-          {title}
-        </h1>
+        <div className="col-start-2 row-start-1 flex min-w-0 items-center gap-2 self-center">
+          <h1 className="min-w-0 truncate text-base leading-5 font-semibold tracking-tight text-ink" title={title}>
+            {title}
+          </h1>
+          {badge}
+        </div>
         <div className="col-start-3 row-start-1 flex items-center justify-end gap-1.5 self-center">
           {tools}
           {showAppLinks ? <HeaderLinks /> : null}

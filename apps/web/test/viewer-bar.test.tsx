@@ -95,6 +95,9 @@ describe("viewer bar", () => {
     const html = renderToStaticMarkup(screen({ owner: true }));
     expect(html).toContain('title="Launch notes"');
     expect(html).toContain(">Launch notes</h1>");
+    expect(html).toContain('data-testid="artifact-format"');
+    expect(html).toContain('data-format="html"');
+    expect(html).toContain(">HTML</span>");
     expect(html).toContain("truncate");
     expect(html).toContain(`>${id.slice(0, 8)}</code>`);
     expect(html).toContain(`title="${id}"`);
