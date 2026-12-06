@@ -6,6 +6,7 @@ import { DropdownMenu } from "radix-ui";
 import type { AccessType, ArtifactDto, ArtifactType, ContextEnvelope } from "@factrove/contracts";
 import { ArtifactActions, type ArtifactActionHandle } from "@/components/artifact-actions";
 import { copyToClipboard, CopyButton } from "@/components/copy-button";
+import { FormatBadge } from "@/components/format-badge";
 import { OrgShareControl, type OrgShareHandle } from "@/components/org-share-control";
 import { ShareControl } from "@/components/share-control";
 import { Badge } from "@/components/ui/badge";
@@ -41,13 +42,16 @@ export function ArtifactCard({
   return (
     <li className="ft-card ft-artifact relative">
       <div className="ft-artifact-row px-4 py-3.5 sm:px-5">
-        <a
-          className="ft-artifact-title truncate text-base font-semibold text-ink no-underline after:absolute after:inset-0 after:rounded-[14px] focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-peri-d"
-          href={`/artifacts/${encodeURIComponent(artifact.id)}`}
-          title={label}
-        >
-          {label}
-        </a>
+        <div className="ft-artifact-title flex min-w-0 items-center gap-2">
+          <a
+            className="min-w-0 truncate text-base font-semibold text-ink no-underline after:absolute after:inset-0 after:rounded-[14px] focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-peri-d"
+            href={`/artifacts/${encodeURIComponent(artifact.id)}`}
+            title={label}
+          >
+            {label}
+          </a>
+          <FormatBadge artifact={artifact} />
+        </div>
         <div className="ft-artifact-actions pointer-events-auto relative z-10">
           {canShare ? (
             <ShareControl

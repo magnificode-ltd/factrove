@@ -1,4 +1,4 @@
-import type { AccessType, ArtifactType } from "@factrove/contracts";
+import type { AccessType, ArtifactType, StoredFormat } from "@factrove/contracts";
 
 const uploadedAtFormat = new Intl.DateTimeFormat("en-GB", {
   day: "numeric",
@@ -27,6 +27,28 @@ export function artifactTypeLabel(type: ArtifactType): string {
 
 export function accessLabel(accessType: AccessType): string {
   return accessType === "private" ? "Private" : "Organization shared";
+}
+
+export function artifactStoredFormat(artifact: {
+  storedFormat?: StoredFormat | null;
+  mimeType?: string | null;
+}): StoredFormat {
+  if (artifact.storedFormat === "html" || artifact.storedFormat === "markdown") {
+    return artifact.storedFormat;
+  }
+  return artifact.mimeType === "text/markdown" ? "markdown" : "html";
+}
+
+const storedFormatLabels: Record<StoredFormat, "HTML" | "Markdown"> = {
+  html: "HTML",
+  markdown: "Markdown"
+};
+
+export function storedFormatLabel(artifact: {
+  storedFormat?: StoredFormat | null;
+  mimeType?: string | null;
+}): "HTML" | "Markdown" {
+  return storedFormatLabels[artifactStoredFormat(artifact)];
 }
 
 export function formatBytes(sizeBytes: number): string {
