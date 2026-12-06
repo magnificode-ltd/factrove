@@ -130,7 +130,7 @@ Folders are library metadata. Creating, renaming, moving, or deleting a folder d
 
 `POST /api/v1/artifacts` accepts an optional multipart field `folderId`. Omit it and the artifact stays at the root. `GET /api/v1/artifacts` accepts optional `folder=root` or `folder=<id>`. Omit `folder` and the list stays flat. `type` and `view` still apply.
 
-The creator always receives the stored `folderId`. Another member receives `null` when they cannot read that folder. An organization-shared artifact left in a private folder stays there: other members see it at the organization root, and the owner sees it in the folder. Replace, rename, type change, organization share, and public share create or revoke leave `folderId` unchanged. Public artifact responses omit it.
+The creator always receives the stored `folderId`. Another member receives `null` when they cannot read that folder. An organization-shared artifact left in a private folder in that organization stays there: other members see it at the organization root, and the owner sees it in the folder. `folder` matches a UUID without regard to letter case. Sharing a private artifact into a different organization clears `folderId` in that same update when the folder no longer fits. Replace, rename, type change, and public share create or revoke leave `folderId` unchanged. Public artifact responses omit it.
 
 ```bash
 api=http://localhost:3001

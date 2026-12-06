@@ -7,6 +7,7 @@ import type {
   ListArtifactsInput,
   UpdateArtifactInput,
 } from "../types/artifact-record.js";
+import { clearFolderIfItNoLongerFits } from "../folder-placement.js";
 import { PrismaService } from "../prisma.service.js";
 
 function toArtifactRecord(row: Artifact): ArtifactRecord {
@@ -147,6 +148,8 @@ export class ArtifactsRepository {
   // path writes. The authorization check is a later statement, so it sees commits that landed while this
   // transaction waited on the artifact. An artifact that is already org_shared is returned
   // with no write and no organization check. Share columns, content, and createdAt are not written.
+  // folder_id is cleared in the same transaction when that folder does not fit the new
+  // organization and access. A folder that still fits is left in place.
   async shareWithOrganization(input: ShareAuthorizationInput): Promise<ShareWithOrganizationOutcome> {
     try {
       return await this.shareWithOrganizationOnce(input);
@@ -245,17 +248,27 @@ export class ArtifactsRepository {
   }
 
   async update(id: string, input: UpdateArtifactInput): Promise<ArtifactRecord> {
-    const row = await this.prisma.artifact.update({
-      where: { id },
-      data: {
-        organizationId: input.organizationId,
-        accessType: input.accessType,
-        mimeType: input.mimeType,
-        sizeBytes: input.sizeBytes,
-        uploadedAt: input.uploadedAt,
-      },
+    return this.prisma.$transaction(async (tx) => {
+      const row = await tx.artifact.update({
+        where: { id },
+        data: {
+          organizationId: input.organizationId,
+          accessType: input.accessType,
+          mimeType: input.mimeType,
+          sizeBytes: input.sizeBytes,
+          uploadedAt: input.uploadedAt,
+        },
+      });
+      if (input.organizationId !== undefined || input.accessType !== undefined) {
+        await clearFolderIfItNoLongerFits(tx, toArtifactRecord(row));
+        const current = await tx.artifact.findUnique({ where: { id } });
+        if (!current) {
+          return toArtifactRecord(row);
+        }
+        return toArtifactRecord(current);
+      }
+      return toArtifactRecord(row);
     });
-    return toArtifactRecord(row);
   }
 
   async delete(id: string): Promise<ArtifactRecord> {
@@ -474,7 +487,14 @@ async function shareWithOrganizationInTransaction(
     if (!saved || saved.creatorUserId !== input.creatorUserId) {
       return { outcome: "not-found" };
     }
-    return { outcome: "shared", record: toArtifactRecord(saved) };
+    await clearFolderIfItNoLongerFits(tx, toArtifactRecord(saved));
+    const current = saved.folderId === null
+      ? saved
+      : await tx.artifact.findUnique({ where: { id: input.id } });
+    if (!current || current.creatorUserId !== input.creatorUserId) {
+      return { outcome: "not-found" };
+    }
+    return { outcome: "shared", record: toArtifactRecord(current) };
   }
   return classifyShareRefusal(tx, input);
 }

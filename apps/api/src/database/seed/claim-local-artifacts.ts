@@ -1,4 +1,5 @@
 import type { PrismaClient } from "@prisma/client";
+import { clearFolderIfItNoLongerFits } from "../folder-placement.js";
 import { localUserFixture } from "./seed-local-identities.js";
 
 export class ClaimLocalArtifactsError extends Error {
@@ -62,10 +63,11 @@ export async function claimLocalArtifacts(prisma: PrismaClient, email: string): 
       throw new ClaimLocalArtifactsError("That account must belong to exactly one organization.");
     }
 
-    const pending = await tx.artifact.count({
+    const pending = await tx.artifact.findMany({
       where: { creatorUserId: localUserFixture.id },
+      select: { id: true, folderId: true, accessType: true },
     });
-    if (pending === 0) {
+    if (pending.length === 0) {
       return {
         userId: user.id,
         email: user.email,
@@ -78,6 +80,15 @@ export async function claimLocalArtifacts(prisma: PrismaClient, email: string): 
       where: { creatorUserId: localUserFixture.id },
       data: { creatorUserId: user.id, organizationId },
     });
+    for (const row of pending) {
+      await clearFolderIfItNoLongerFits(tx, {
+        id: row.id,
+        folderId: row.folderId,
+        organizationId,
+        creatorUserId: user.id,
+        accessType: row.accessType,
+      });
+    }
 
     return {
       userId: user.id,

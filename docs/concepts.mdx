@@ -138,7 +138,7 @@ Folders use the same access values as artifacts:
 
 A private folder named `Plans` and an organization folder named `Plans` can both exist. Names of sibling folders are unique ignoring case. A folder can sit inside another folder of the same access, up to five levels. One organization holds at most 200 folders.
 
-`GET /api/v1/artifacts` stays a flat list when `folder` is omitted. `folder=root` is the library root. `folder=<id>` is that folder. An `org_shared` artifact can stay in its creator's private folder. Other members see that artifact at the organization root. The creator sees it in the folder. Sharing a private artifact with the organization does not take it out of the folder. Public share responses do not include a folder.
+`GET /api/v1/artifacts` stays a flat list when `folder` is omitted. `folder=root` is the library root. `folder=<id>` is that folder. The id matches as a UUID, so letter case does not matter. An `org_shared` artifact can stay in its creator's private folder in that organization. Other members see that artifact at the organization root. The creator sees it in the folder. Sharing a private artifact with its current organization leaves it in a folder that still fits. Sharing it into a different organization returns it to the root. Public share responses do not include a folder.
 
 Create, rename, move, and delete are under `/api/v1/folders`. Deleting a folder that still contains a folder or an artifact is `409 FOLDER_NOT_EMPTY`.
 

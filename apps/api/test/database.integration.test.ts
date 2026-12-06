@@ -217,6 +217,45 @@ describe("PostgreSQL artifact persistence", () => {
     expect((await prisma.artifact.findUniqueOrThrow({ where: { id: created.id } })).objectKey).toBe(created.objectKey);
   });
 
+  it("clears folder_id when an update moves the artifact out of that folder's organization", async () => {
+    const createdAt = new Date("2026-03-01T00:00:00.000Z");
+    await prisma.organization.create({
+      data: { id: "folder-other-org", name: "Folder Other", slug: "folder-other", createdAt },
+    });
+    const folderId = randomUUID();
+    await prisma.folder.create({
+      data: {
+        id: folderId,
+        creatorUserId: localUserFixture.id,
+        organizationId: localOrganizationFixture.id,
+        accessType: "private",
+        name: "Kept",
+      },
+    });
+    const created = await repository.create(artifactInput({ folderId }));
+    const moved = await repository.update(created.id, { organizationId: "folder-other-org" });
+    expect(moved.organizationId).toBe("folder-other-org");
+    expect(moved.folderId).toBeNull();
+    expect(moved.objectKey).toBe(created.objectKey);
+    await prisma.folder.delete({ where: { id: folderId } });
+
+    const homeFolderId = randomUUID();
+    await prisma.folder.create({
+      data: {
+        id: homeFolderId,
+        creatorUserId: localUserFixture.id,
+        organizationId: localOrganizationFixture.id,
+        accessType: "private",
+        name: "Still",
+      },
+    });
+    const stayed = await repository.create(artifactInput({ folderId: homeFolderId }));
+    const shared = await repository.update(stayed.id, { accessType: "org_shared" });
+    expect(shared.organizationId).toBe(localOrganizationFixture.id);
+    expect(shared.accessType).toBe("org_shared");
+    expect(shared.folderId).toBe(homeFolderId);
+  });
+
   it("rejects a mime type other than html or markdown", async () => {
     const created = await repository.create(artifactInput());
     await expect(

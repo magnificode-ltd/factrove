@@ -37,6 +37,7 @@ import {
   type FolderRecord,
   type FolderTransaction,
 } from "../database/index.js";
+import { folderFitsArtifact } from "../database/folder-placement.js";
 import { ApiErrorException } from "./api-error.js";
 
 type FiledArtifact = {
@@ -366,22 +367,9 @@ export class FoldersService {
     if (!folder || !(await this.canReadFolder(actor, folder))) {
       throw folderNotFound();
     }
-    if (folder.organizationId !== artifact.organizationId) {
+    if (!folderFitsArtifact(artifact, folder)) {
       throw new ApiErrorException(400, "INVALID_REQUEST", ARTIFACT_FOLDER_MESSAGE);
     }
-    if (artifact.accessType === "private") {
-      if (folder.accessType === "private" && folder.creatorUserId === artifact.creatorUserId) {
-        return;
-      }
-      throw new ApiErrorException(400, "INVALID_REQUEST", ARTIFACT_FOLDER_MESSAGE);
-    }
-    if (folder.accessType === "org_shared") {
-      return;
-    }
-    if (folder.accessType === "private" && folder.creatorUserId === artifact.creatorUserId) {
-      return;
-    }
-    throw new ApiErrorException(400, "INVALID_REQUEST", ARTIFACT_FOLDER_MESSAGE);
   }
 
   private async canReadFolder(actor: ActorWithOrganization, folder: FolderRecord): Promise<boolean> {
