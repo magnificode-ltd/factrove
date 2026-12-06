@@ -31,6 +31,7 @@
             "pages": [
               "guides/cli",
               "guides/sharing-links",
+              "guides/mcp",
               "guides/troubleshooting"
             ]
           }

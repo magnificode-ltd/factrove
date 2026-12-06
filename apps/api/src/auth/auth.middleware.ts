@@ -10,8 +10,9 @@ const JSON_BODY_MAX_BYTES = 102_400;
 export class BetterAuthMiddleware implements NestMiddleware {
   use(request: IncomingMessage, response: ServerResponse, next: NextFunction): void {
     const url = "originalUrl" in request && typeof request.originalUrl === "string" ? request.originalUrl : request.url ?? "";
-    // Better Auth is mounted once in configureHttpApp. Leave these bodies unread.
-    if (isAuthPath(url)) {
+    // Better Auth is mounted once in configureHttpApp. /mcp parses its own JSON
+    // so an inline upload can reach the same 10 MiB content limit.
+    if (isAuthPath(url) || isMcpPath(url)) {
       next();
       return;
     }
@@ -60,4 +61,9 @@ function clientStatus(error: unknown): number | undefined {
 function isAuthPath(url: string): boolean {
   const path = url.split("?", 1)[0] ?? "";
   return path === "/api/auth" || path.startsWith("/api/auth/");
+}
+
+function isMcpPath(url: string): boolean {
+  const path = (url.split("?", 1)[0] ?? "").toLowerCase();
+  return path === "/mcp";
 }
