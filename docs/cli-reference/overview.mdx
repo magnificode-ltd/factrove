@@ -63,7 +63,9 @@ See [configure](/cli-reference/configure). The key is not printed.
 | [share](/cli-reference/share) | Create, password-protect, or revoke a public link |
 | [rename](/cli-reference/rename) | Change the library name |
 | [update](/cli-reference/update) | Change an artifact's type |
+| [move](/cli-reference/move) | File an artifact in a folder, or send it back to the root |
 | [delete](/cli-reference/delete) | Delete an artifact after confirmation, or with `--yes` |
+| [folder](/cli-reference/folder) | Create, list, rename, move, and delete folders |
 | [configure](/cli-reference/configure) | Save a profile key and API origin |
 
 `cp` is not a Factrove command. Precedence, `--endpoint-url`, `--output json`, and the differences from `aws s3` are in [CLI](/guides/cli).
@@ -71,9 +73,9 @@ See [configure](/cli-reference/configure). The key is not printed.
 ## Output and errors
 
 - Success exit code is `0`. Any failure is `1`.
-- Plain upload prints only the artifact id. A replace prints the same id. Plain get prints content bytes. Plain share prints the public URL and whether it is password protected. Plain list prints one artifact per line: id, type, access, then the library name. Plain rename prints `Renamed {id}.` Plain update prints `Updated the type for {id}.` Plain delete prints `Deleted {id}.` A coding agent should fetch `tech_spec` artifacts as context with `list --type tech_spec`. `general` is usually not that context.
+- Plain upload prints only the artifact id. A replace prints the same id. Plain get prints content bytes. Plain share prints the public URL and whether it is password protected. Plain list prints one artifact per line: id, type, stored format, access, folder id or `root`, then the library name. Omit `--folder` and that list stays flat. Plain rename prints `Renamed {id}.` Plain update prints `Updated the type for {id}.` Plain move prints `Moved {id}.` Plain delete prints `Deleted {id}.` Plain `folder create` prints the new folder id. Plain `folder list` prints a tree of ids. A coding agent should fetch `tech_spec` artifacts as context with `list --type tech_spec`. `general` is usually not that context.
 - `--json` and `--output json` print one JSON line on success. Errors then use `{"error":{"code":"...","message":"..."}}` on stderr.
-- `--quiet` is accepted on upload, get, share, list, rename, update, and delete. Help does not list it.
+- `--quiet` is accepted on upload, get, share, list, rename, update, move, delete, and folder. Help does not list it.
 - `--profile` is accepted on every command. Help lists it on configure.
 - `-v` and `--version` print the CLI package version and exit 0. They do not read credentials or call the API.
 - Local codes are `FILE_NOT_FOUND`, `INVALID_INPUT`, and `NETWORK_ERROR`. API codes pass through.

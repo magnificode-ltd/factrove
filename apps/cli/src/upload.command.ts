@@ -43,6 +43,7 @@ export class UploadCommand {
             accessType: invocation.access,
             name,
             type,
+            ...(invocation.folderId === null ? {} : { folderId: invocation.folderId }),
           })
         : this.client.replaceArtifactContent(artifactId, {
             file,

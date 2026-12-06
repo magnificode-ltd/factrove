@@ -16,7 +16,9 @@ Commands:
   share <id>                       Create a public link. Add --password, --remove-password or --revoke.
   rename <id> --name <name>        Change the name shown in the library.
   update <id> --type <type>        Change an artifact's type.
+  move <id> --folder <id>|root     Move an artifact into a folder, or back to the root.
   delete <id>                      Delete an artifact. --yes skips the confirmation.
+  folder                           Create, list, rename, move, and delete folders.
   configure                        Save your API key and API URL.
 
 Global options:
@@ -37,6 +39,10 @@ Examples:
   factrove share <artifact-id> --password
   factrove rename <artifact-id> --name "X launch calendar"
   factrove update <artifact-id> --type tech_spec
+  factrove move <artifact-id> --folder <folder-id>
+  factrove list --folder root
+  factrove folder create "Launch plans"
+  factrove folder list
   factrove delete <artifact-id> --yes
   factrove configure
 ```
