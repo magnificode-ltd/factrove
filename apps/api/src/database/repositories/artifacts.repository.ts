@@ -7,6 +7,7 @@ import type {
   ListArtifactsInput,
   UpdateArtifactInput,
 } from "../types/artifact-record.js";
+import { clearFolderIfItNoLongerFits } from "../folder-placement.js";
 import { PrismaService } from "../prisma.service.js";
 
 function toArtifactRecord(row: Artifact): ArtifactRecord {
@@ -16,6 +17,7 @@ function toArtifactRecord(row: Artifact): ArtifactRecord {
     organizationId: row.organizationId,
     accessType: row.accessType,
     type: row.type,
+    folderId: row.folderId,
     name: row.name,
     mimeType: row.mimeType,
     sizeBytes: row.sizeBytes,
@@ -45,11 +47,66 @@ export class ArtifactsRepository {
         mimeType: input.mimeType,
         sizeBytes: input.sizeBytes,
         name: input.name ?? null,
+        folderId: input.folderId ?? null,
         objectKey: input.objectKey ?? `${input.id}.html`,
         uploadedAt: input.uploadedAt ?? null,
       },
     });
     return toArtifactRecord(row);
+  }
+
+  async createInTransaction(tx: Prisma.TransactionClient, input: CreateArtifactInput): Promise<ArtifactRecord> {
+    const row = await tx.artifact.create({
+      data: {
+        id: input.id,
+        creatorUserId: input.creatorUserId,
+        organizationId: input.organizationId,
+        accessType: input.accessType,
+        type: input.type ?? "general",
+        mimeType: input.mimeType,
+        sizeBytes: input.sizeBytes,
+        name: input.name ?? null,
+        folderId: input.folderId ?? null,
+        objectKey: input.objectKey ?? `${input.id}.html`,
+        uploadedAt: input.uploadedAt ?? null,
+      },
+    });
+    return toArtifactRecord(row);
+  }
+
+  async lockById(tx: Prisma.TransactionClient, id: string): Promise<ArtifactRecord | null> {
+    const locked = await tx.$queryRaw<Array<{ id: string }>>`
+      SELECT id FROM artifact WHERE id = ${id}::uuid FOR UPDATE
+    `;
+    if (locked.length === 0) {
+      return null;
+    }
+    const row = await tx.artifact.findUnique({ where: { id } });
+    return row ? toArtifactRecord(row) : null;
+  }
+
+  // Writes folder_id only. Content, access, name, type, and share columns stay as they are.
+  async setFolderId(
+    tx: Prisma.TransactionClient,
+    input: { id: string; folderId: string | null; creatorUserId: string; organizationId: string },
+  ): Promise<ArtifactRecord | null> {
+    const updated = await tx.artifact.updateMany({
+      where: {
+        id: input.id,
+        creatorUserId: input.creatorUserId,
+        organizationId: input.organizationId,
+      },
+      data: { folderId: input.folderId },
+    });
+    if (updated.count !== 1) {
+      return null;
+    }
+    const row = await tx.artifact.findUnique({ where: { id: input.id } });
+    return row ? toArtifactRecord(row) : null;
+  }
+
+  async countByFolder(tx: Prisma.TransactionClient, folderId: string): Promise<number> {
+    return tx.artifact.count({ where: { folderId } });
   }
 
   // Commits one immutable object. Share columns, access, and createdAt stay as they are.
@@ -91,6 +148,8 @@ export class ArtifactsRepository {
   // path writes. The authorization check is a later statement, so it sees commits that landed while this
   // transaction waited on the artifact. An artifact that is already org_shared is returned
   // with no write and no organization check. Share columns, content, and createdAt are not written.
+  // folder_id is cleared in the same transaction when that folder does not fit the new
+  // organization and access. A folder that still fits is left in place.
   async shareWithOrganization(input: ShareAuthorizationInput): Promise<ShareWithOrganizationOutcome> {
     try {
       return await this.shareWithOrganizationOnce(input);
@@ -189,17 +248,27 @@ export class ArtifactsRepository {
   }
 
   async update(id: string, input: UpdateArtifactInput): Promise<ArtifactRecord> {
-    const row = await this.prisma.artifact.update({
-      where: { id },
-      data: {
-        organizationId: input.organizationId,
-        accessType: input.accessType,
-        mimeType: input.mimeType,
-        sizeBytes: input.sizeBytes,
-        uploadedAt: input.uploadedAt,
-      },
+    return this.prisma.$transaction(async (tx) => {
+      const row = await tx.artifact.update({
+        where: { id },
+        data: {
+          organizationId: input.organizationId,
+          accessType: input.accessType,
+          mimeType: input.mimeType,
+          sizeBytes: input.sizeBytes,
+          uploadedAt: input.uploadedAt,
+        },
+      });
+      if (input.organizationId !== undefined || input.accessType !== undefined) {
+        await clearFolderIfItNoLongerFits(tx, toArtifactRecord(row));
+        const current = await tx.artifact.findUnique({ where: { id } });
+        if (!current) {
+          return toArtifactRecord(row);
+        }
+        return toArtifactRecord(current);
+      }
+      return toArtifactRecord(row);
     });
-    return toArtifactRecord(row);
   }
 
   async delete(id: string): Promise<ArtifactRecord> {
@@ -300,6 +369,7 @@ export class ArtifactsRepository {
         organizationId: true,
         accessType: true,
         type: true,
+        folderId: true,
         name: true,
         mimeType: true,
         sizeBytes: true,
@@ -417,7 +487,14 @@ async function shareWithOrganizationInTransaction(
     if (!saved || saved.creatorUserId !== input.creatorUserId) {
       return { outcome: "not-found" };
     }
-    return { outcome: "shared", record: toArtifactRecord(saved) };
+    await clearFolderIfItNoLongerFits(tx, toArtifactRecord(saved));
+    const current = saved.folderId === null
+      ? saved
+      : await tx.artifact.findUnique({ where: { id: input.id } });
+    if (!current || current.creatorUserId !== input.creatorUserId) {
+      return { outcome: "not-found" };
+    }
+    return { outcome: "shared", record: toArtifactRecord(current) };
   }
   return classifyShareRefusal(tx, input);
 }

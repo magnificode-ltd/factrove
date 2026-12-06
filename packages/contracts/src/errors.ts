@@ -3,7 +3,7 @@ export const apiErrorCatalog = [
     status: [400, 404],
     code: "INVALID_REQUEST",
     description:
-      "The request is missing a required field, has the wrong shape, or failed validation. Typical causes are a missing file, an invalid access type, view, format, or artifact id, or invalid UTF-8. Unmatched non-public product routes also return 404 INVALID_REQUEST with message Not found."
+      "The request is missing a required field, has the wrong shape, or failed validation. Typical causes are a missing file, an invalid access type, view, format, folder, or artifact id, or invalid UTF-8. A folder nested deeper than 5 levels, a folder move that would contain itself, and an artifact placed in a folder the placement rules reject use this code. Unmatched non-public product routes also return 404 INVALID_REQUEST with message Not found."
   },
   {
     status: 400,
@@ -62,6 +62,30 @@ export const apiErrorCatalog = [
     code: "ARTIFACT_NOT_FOUND",
     description:
       "The artifact id is unknown, the caller cannot read it, or the public share token is not active. Rename and delete also use this body when the caller is not the creator, including an organization admin or another member who can read an org_shared artifact. Those cases share this body."
+  },
+  {
+    status: 404,
+    code: "FOLDER_NOT_FOUND",
+    description:
+      "The folder id is unknown, or the caller cannot read that folder. Rename, move, and delete use this same body when the caller is not the creator, including a member who can read an org_shared folder."
+  },
+  {
+    status: 409,
+    code: "FOLDER_NOT_EMPTY",
+    description:
+      "DELETE /api/v1/folders/{id} refuses a folder that still contains a child folder or an artifact. Nothing is deleted and no artifact is moved to the root."
+  },
+  {
+    status: 409,
+    code: "FOLDER_NAME_TAKEN",
+    description:
+      "A sibling folder in the same access scope already uses that name. The comparison is case-insensitive. A private folder and an org_shared folder may share a name, and the same name may exist under a different parent."
+  },
+  {
+    status: 400,
+    code: "FOLDER_LIMIT",
+    description:
+      "The organization already has 200 folders. Private folders and org_shared folders count together. The new folder is not stored."
   },
   {
     status: 409,

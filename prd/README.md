@@ -5,6 +5,7 @@
 | Document | Feature |
 | --- | --- |
 | [artifacts.md](artifacts.md) | HTML artifacts, the library, the viewer, replace, rename, and delete |
+| [folders.md](folders.md) | Personal and organization folders for artifact metadata |
 | [sharing.md](sharing.md) | Public links and optional link passwords |
 | [auth.md](auth.md) | Email and password sessions |
 | [organizations.md](organizations.md) | The first organization and membership |

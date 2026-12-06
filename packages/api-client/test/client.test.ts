@@ -494,6 +494,49 @@ describe("Factrove API client", () => {
     }
   });
 
+  it("files artifacts and folders without sending a folder on an ordinary upload", async () => {
+    const calls: Array<{ url: string; method: string | undefined; body: unknown }> = [];
+    const folder = {
+      id: "323e4567-e89b-42d3-a456-426614174000",
+      creatorUserId: "local-user",
+      organizationId: "local-org",
+      accessType: "private",
+      parentId: null,
+      name: "Plans",
+      createdAt: artifact.createdAt,
+      updatedAt: artifact.updatedAt
+    };
+    const fetchStub = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({ url: String(input), method: init?.method, body: init?.body });
+      const url = String(input);
+      if (url.endsWith("/folders") && init?.method === "POST") return jsonResponse({ folder }, 201);
+      if (url.includes("/folders?") && init?.method === "GET") return jsonResponse({ items: [folder] });
+      if (url.includes("/artifacts?") && init?.method === "GET") return jsonResponse({ items: [{ ...artifact, folderId: null }] });
+      if (url.endsWith("/folder")) return jsonResponse({ artifact: { ...artifact, folderId: null } });
+      return jsonResponse({ artifact });
+    });
+    const client = createFactroveClient({ baseUrl: "http://localhost:3001", fetch: fetchStub as typeof fetch });
+
+    await client.uploadArtifact({ file: new Blob(["<p>Hi</p>"]), filename: "hi.html" });
+    const uploadedForm = calls[0]?.body as FormData;
+    expect(uploadedForm.get("folderId")).toBeNull();
+
+    await expect(client.createFolder({ name: "Plans", accessType: "org_shared", parentId: null })).resolves.toEqual({
+      folder
+    });
+    expect(calls[1]?.body).toBe(JSON.stringify({ name: "Plans", accessType: "org_shared", parentId: null }));
+
+    await client.listFolders({ view: "org" });
+    expect(calls[2]?.url).toBe("http://localhost:3001/api/v1/folders?view=org");
+
+    await client.listArtifacts({ view: "mine", folder: "root" });
+    expect(calls[3]?.url).toBe("http://localhost:3001/api/v1/artifacts?view=mine&folder=root");
+
+    await client.moveArtifact(artifact.id, null);
+    expect(calls[4]?.url).toBe(`http://localhost:3001/api/v1/artifacts/${artifact.id}/folder`);
+    expect(calls[4]?.body).toBe(JSON.stringify({ folderId: null }));
+  });
+
   it("maps fetch/network failures without inventing an HTTP status", async () => {
     const client = createFactroveClient({
       baseUrl: "http://localhost:3001",

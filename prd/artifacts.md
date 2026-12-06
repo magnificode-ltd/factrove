@@ -20,7 +20,7 @@ The library name is optional, one line of 1 to 120 characters after NFC normaliz
 
 `PUT /api/v1/artifacts/{id}/content` replaces the HTML and keeps the id, access, and share token. An optional `name` is written in the same update. Omitting it leaves the current name, including null. `accessType` on replace is rejected. `PATCH /api/v1/artifacts/{id}/name` changes the name only. There is no request that clears a name. `DELETE /api/v1/artifacts/{id}` returns `204` and removes the row, the current object, and any public link. The object is deleted first. A missing object still deletes the row. `503 STORAGE_UNAVAILABLE` means storage failed before the row delete, and the row is kept. A replace that lands during delete is retried against the new revision, up to 8 attempts, then `409 CONTENT_CONFLICT`.
 
-`PATCH /api/v1/artifacts/{id}` with `{ "accessType": "org_shared", "organizationId": "<current organization id>" }` is the only access change. It moves a private artifact to `org_shared` in the organization the caller confirmed. The caller must be the creator. A different organization id is `409 ORGANIZATION_CHANGED` and does not write. An artifact that is already `org_shared` returns 200 and does not move. There is no route back to `private`.
+`PATCH /api/v1/artifacts/{id}` with `{ "accessType": "org_shared", "organizationId": "<current organization id>" }` is the only access change. It moves a private artifact to `org_shared` in the organization the caller confirmed. The caller must be the creator. A different organization id is `409 ORGANIZATION_CHANGED` and does not write. An artifact that is already `org_shared` returns 200 and does not move. There is no route back to `private`. Sharing with the organization keeps `folder_id` when that folder still fits, and clears it in the same transaction when the artifact moves to an organization where the folder does not fit. See [folders.md](folders.md).
 
 Rename, delete, replace, share management, and the access change are creator-only. Another member who can read an `org_shared` artifact receives the same `404 ARTIFACT_NOT_FOUND` body as an unknown id. A missing session or key on a product route is `401 UNAUTHENTICATED`. A present `Authorization` header that is not a valid key does not fall back to a session cookie.
 
@@ -42,4 +42,4 @@ Identity tables come from Better Auth. Artifact is Factrove's model and referenc
 
 ## Open items
 
-Factrove keeps the current HTML or Markdown only. Older bytes are not listed or returned. Pagination, search, grouping, a web upload form, and formats other than HTML and Markdown are not part of this feature.
+Factrove keeps the current HTML or Markdown only. Older bytes are not listed or returned. Pagination, search, a web upload form, and formats other than HTML and Markdown are not part of this feature. Folders are a separate feature: [folders.md](folders.md).

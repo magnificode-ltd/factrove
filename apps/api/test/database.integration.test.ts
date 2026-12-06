@@ -111,6 +111,7 @@ describe("PostgreSQL artifact persistence", () => {
 
   beforeEach(async () => {
     await prisma.artifact.deleteMany();
+    await prisma.folder.deleteMany();
     await prisma.apikey.deleteMany();
     await prisma.member.deleteMany();
     await prisma.invitation.deleteMany();
@@ -139,7 +140,120 @@ describe("PostgreSQL artifact persistence", () => {
       "20261123140000_invitation_tokens_and_api_key_creator",
       "20261129150000_add_artifact_type",
       "20261205120000_check_artifact_mime_type",
+      "20261206120000_add_folder",
     ]);
+  });
+
+  it("stores folder metadata without moving existing artifacts", async () => {
+    const created = await repository.create(artifactInput());
+    expect(created.folderId).toBeNull();
+
+    const indexes = await prisma.$queryRaw<{ indexname: string; indexdef: string }[]>`
+      SELECT indexname, indexdef
+      FROM pg_indexes
+      WHERE schemaname = 'public' AND tablename = 'folder'
+      ORDER BY indexname
+    `;
+    expect(indexes.map((row) => row.indexname)).toEqual([
+      "folder_org_access_parent_idx",
+      "folder_org_parent_name_idx",
+      "folder_org_root_name_idx",
+      "folder_pkey",
+      "folder_private_parent_name_idx",
+      "folder_private_root_name_idx",
+    ]);
+    const privateRoot = indexes.find((row) => row.indexname === "folder_private_root_name_idx");
+    expect(privateRoot?.indexdef.toLowerCase()).toContain("lower");
+    expect(privateRoot?.indexdef).toContain("parent_id IS NULL");
+    const orgNested = indexes.find((row) => row.indexname === "folder_org_parent_name_idx");
+    expect(orgNested?.indexdef).toContain("org_shared");
+    expect(orgNested?.indexdef).toContain("parent_id IS NOT NULL");
+
+    const folderId = randomUUID();
+    await prisma.folder.create({
+      data: {
+        id: folderId,
+        creatorUserId: localUserFixture.id,
+        organizationId: localOrganizationFixture.id,
+        accessType: "private",
+        name: "Plans",
+      },
+    });
+    await expect(
+      prisma.folder.create({
+        data: {
+          id: randomUUID(),
+          creatorUserId: localUserFixture.id,
+          organizationId: localOrganizationFixture.id,
+          accessType: "private",
+          name: "plans",
+        },
+      }),
+    ).rejects.toMatchObject({ code: "P2002" });
+    const shared = await prisma.folder.create({
+      data: {
+        id: randomUUID(),
+        creatorUserId: localUserFixture.id,
+        organizationId: localOrganizationFixture.id,
+        accessType: "org_shared",
+        name: "Plans",
+      },
+    });
+    expect(shared.accessType).toBe("org_shared");
+    const nested = await prisma.folder.create({
+      data: {
+        id: randomUUID(),
+        creatorUserId: localUserFixture.id,
+        organizationId: localOrganizationFixture.id,
+        accessType: "private",
+        parentId: folderId,
+        name: "Plans",
+      },
+    });
+    expect(nested.parentId).toBe(folderId);
+
+    await prisma.artifact.update({ where: { id: created.id }, data: { folderId } });
+    await expect(prisma.folder.delete({ where: { id: folderId } })).rejects.toMatchObject({ code: "P2003" });
+    expect((await prisma.artifact.findUniqueOrThrow({ where: { id: created.id } })).objectKey).toBe(created.objectKey);
+  });
+
+  it("clears folder_id when an update moves the artifact out of that folder's organization", async () => {
+    const createdAt = new Date("2026-03-01T00:00:00.000Z");
+    await prisma.organization.create({
+      data: { id: "folder-other-org", name: "Folder Other", slug: "folder-other", createdAt },
+    });
+    const folderId = randomUUID();
+    await prisma.folder.create({
+      data: {
+        id: folderId,
+        creatorUserId: localUserFixture.id,
+        organizationId: localOrganizationFixture.id,
+        accessType: "private",
+        name: "Kept",
+      },
+    });
+    const created = await repository.create(artifactInput({ folderId }));
+    const moved = await repository.update(created.id, { organizationId: "folder-other-org" });
+    expect(moved.organizationId).toBe("folder-other-org");
+    expect(moved.folderId).toBeNull();
+    expect(moved.objectKey).toBe(created.objectKey);
+    await prisma.folder.delete({ where: { id: folderId } });
+
+    const homeFolderId = randomUUID();
+    await prisma.folder.create({
+      data: {
+        id: homeFolderId,
+        creatorUserId: localUserFixture.id,
+        organizationId: localOrganizationFixture.id,
+        accessType: "private",
+        name: "Still",
+      },
+    });
+    const stayed = await repository.create(artifactInput({ folderId: homeFolderId }));
+    const shared = await repository.update(stayed.id, { accessType: "org_shared" });
+    expect(shared.organizationId).toBe(localOrganizationFixture.id);
+    expect(shared.accessType).toBe("org_shared");
+    expect(shared.folderId).toBe(homeFolderId);
   });
 
   it("rejects a mime type other than html or markdown", async () => {
@@ -164,6 +278,7 @@ describe("PostgreSQL artifact persistence", () => {
       "account",
       "apikey",
       "artifact",
+      "folder",
       "invitation",
       "member",
       "organization",
@@ -188,6 +303,7 @@ describe("PostgreSQL artifact persistence", () => {
     `;
     expect(foreignKeys).toEqual([
       { column_name: "creator_user_id", foreign_table: "user", delete_rule: "RESTRICT" },
+      { column_name: "folder_id", foreign_table: "folder", delete_rule: "RESTRICT" },
       { column_name: "organization_id", foreign_table: "organization", delete_rule: "RESTRICT" },
     ]);
 
@@ -208,6 +324,7 @@ describe("PostgreSQL artifact persistence", () => {
     `;
     expect(artifactIndexes.map((row) => row.indexname)).toEqual([
       "artifact_creator_created_id_idx",
+      "artifact_folder_id_idx",
       "artifact_org_access_created_id_idx",
       "artifact_pkey",
       "artifact_share_token_hash_key",

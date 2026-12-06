@@ -124,6 +124,33 @@ curl -sS -X DELETE "$api/api/v1/artifacts/$artifact_id" \
   -H "Authorization: Bearer $FACTROVE_API_KEY"
 ```
 
+## Folders
+
+Folders are library metadata. Creating, renaming, moving, or deleting a folder does not read or write object storage. Moving an artifact with `PATCH /api/v1/artifacts/{id}/folder` changes `folderId` only.
+
+`POST /api/v1/artifacts` accepts an optional multipart field `folderId`. Omit it and the artifact stays at the root. `GET /api/v1/artifacts` accepts optional `folder=root` or `folder=<id>`. Omit `folder` and the list stays flat. `type` and `view` still apply.
+
+The creator always receives the stored `folderId`. Another member receives `null` when they cannot read that folder. An organization-shared artifact left in a private folder in that organization stays there: other members see it at the organization root, and the owner sees it in the folder. `folder` matches a UUID without regard to letter case. Sharing a private artifact into a different organization clears `folderId` in that same update when the folder no longer fits. Replace, rename, type change, and public share create or revoke leave `folderId` unchanged. Public artifact responses omit it.
+
+```bash
+api=http://localhost:3001
+artifact_id=11111111-1111-4111-8111-111111111111
+
+curl -sS -X POST "$api/api/v1/folders" \
+  -H "Authorization: Bearer $FACTROVE_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"Plans","accessType":"private"}'
+
+curl -sS -X PATCH "$api/api/v1/artifacts/$artifact_id/folder" \
+  -H "Authorization: Bearer $FACTROVE_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"folderId":"22222222-2222-4222-8222-222222222222"}'
+```
+
+`POST /api/v1/folders` returns `201` and `{ folder }`. `accessType` defaults to `private`. `parentId` defaults to the root. `GET /api/v1/folders?view=mine|org` returns `{ items }`. `PATCH /api/v1/folders/{id}/name` and `PATCH /api/v1/folders/{id}/parent` rename and move. `parentId: null` moves a folder to the root. `DELETE /api/v1/folders/{id}` returns `204` when the folder is empty.
+
+A folder nests only under a folder in the same organization with the same access, at most five levels deep. A move into itself is `400 INVALID_REQUEST`. The 201st folder in one organization is `400 FOLDER_LIMIT`. A duplicate sibling name, ignoring case, is `409 FOLDER_NAME_TAKEN`. Deleting a folder that still holds a folder or an artifact is `409 FOLDER_NOT_EMPTY`. A missing folder, and a folder the caller cannot read, are `404 FOLDER_NOT_FOUND`. Only the creator can rename, move, or delete a folder. Another member gets that same 404.
+
 ## Public shares
 
 Anonymous detail, unlock, and HTML are under `/api/v1/public/artifacts/{id}/{token}`. Send an unlock grant in `X-Factrove-Share-Grant`. See [Sharing links](/guides/sharing-links).

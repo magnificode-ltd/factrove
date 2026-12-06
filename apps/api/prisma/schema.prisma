@@ -21,6 +21,7 @@ model User {
   members       Member[]
   invitations   Invitation[]
   artifacts     Artifact[]
+  folders       Folder[]
 
   @@unique([email])
   @@map("user")
@@ -85,6 +86,7 @@ model Organization {
   members     Member[]
   invitations Invitation[]
   artifacts   Artifact[]
+  folders     Folder[]
   apiKeys     Apikey[]
 
   @@unique([slug])
@@ -167,6 +169,10 @@ model Artifact {
   createdAt         DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt         DateTime     @updatedAt @map("updated_at") @db.Timestamptz(3)
   uploadedAt        DateTime?    @map("uploaded_at") @db.Timestamptz(3)
+  // Library folder. Null is the root of the artifact's organization. Metadata only:
+  // moving an artifact changes this column and does not change object_key.
+  folderId          String?      @map("folder_id") @db.Uuid
+  folder            Folder?      @relation(fields: [folderId], references: [id], onDelete: Restrict)
   // AES-256-GCM ciphertext for a public link. The hash is the lookup key.
   // A check requires both columns to be null or both to be set. Never log the token.
   shareToken        String?      @map("share_token")
@@ -177,7 +183,32 @@ model Artifact {
 
   @@index([creatorUserId, createdAt(sort: Desc), id(sort: Desc)], map: "artifact_creator_created_id_idx")
   @@index([organizationId, accessType, createdAt(sort: Desc), id(sort: Desc)], map: "artifact_org_access_created_id_idx")
+  @@index([folderId], map: "artifact_folder_id_idx")
   @@map("artifact")
+}
+
+// Sibling uniqueness is case-insensitive and partial. Those indexes are SQL-only:
+// private root and nested siblings include the creator; org_shared siblings do not.
+// A private name and an org_shared name may match. Do not drop the partial indexes.
+
+model Folder {
+  id             String       @id @db.Uuid
+  creatorUserId  String       @map("creator_user_id")
+  creator        User         @relation(fields: [creatorUserId], references: [id], onDelete: Restrict)
+  organizationId String       @map("organization_id")
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  accessType     AccessType   @map("access_type")
+  // Null is the root of this folder's organization and access type.
+  parentId       String?      @map("parent_id") @db.Uuid
+  parent         Folder?      @relation("FolderParent", fields: [parentId], references: [id], onDelete: Restrict)
+  children       Folder[]     @relation("FolderParent")
+  name           String       @db.VarChar(120)
+  createdAt      DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt      DateTime     @updatedAt @map("updated_at") @db.Timestamptz(3)
+  artifacts      Artifact[]
+
+  @@index([organizationId, accessType, parentId], map: "folder_org_access_parent_idx")
+  @@map("folder")
 }
 
 model Apikey {

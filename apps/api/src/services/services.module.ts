@@ -6,6 +6,7 @@ import { PublicViewLimiter } from "../sharing/public-view-limit.js";
 import { ShareTicketLedger } from "../sharing/share-grant.js";
 import { StorageModule } from "../storage/index.js";
 import { ArtifactsService } from "./artifacts.service.js";
+import { FoldersService } from "./folders.service.js";
 import { OrganizationMembershipService } from "./organization-membership.service.js";
 
 @Module({
@@ -24,8 +25,9 @@ import { OrganizationMembershipService } from "./organization-membership.service
       useFactory: () => new ShareTicketLedger(),
     },
     ArtifactsService,
+    FoldersService,
     OrganizationMembershipService,
   ],
-  exports: [ArtifactsService, OrganizationMembershipService, PublicViewLimiter, PasswordAttemptLimiter, ShareTicketLedger],
+  exports: [ArtifactsService, FoldersService, OrganizationMembershipService, PublicViewLimiter, PasswordAttemptLimiter, ShareTicketLedger],
 })
 export class ServicesModule {}
