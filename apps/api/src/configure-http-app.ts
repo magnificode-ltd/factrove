@@ -5,6 +5,7 @@ import { AuthService } from "./auth/auth.service.js";
 import { assignClientIp } from "./auth/client-ip.js";
 import { rejectCookieAuthenticatedWrite } from "./auth/cookie-origin.js";
 import { ApiExceptionFilter } from "./controllers/api-exception.filter.js";
+import { mountMcp } from "./mcp/mcp-http.js";
 import { API_CONFIG, type ApiConfig } from "./services/api-config.js";
 import { assignClientIpForPublicPath, isPublicApiPath, isPublicUnlockPath, requestPath } from "./sharing/public-api-path.js";
 import { browserOrigins } from "./sharing/public-origin.js";
@@ -78,6 +79,8 @@ export function configureHttpApp(app: INestApplication): void {
     response.setHeader("Cache-Control", "no-store");
     next();
   });
+  // After CORS and the cookie-origin check. The handler ends /mcp itself.
+  mountMcp(app);
 }
 
 function applyCors(request: IncomingMessage, response: ServerResponse, origins: readonly string[]): boolean {

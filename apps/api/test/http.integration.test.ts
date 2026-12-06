@@ -67,6 +67,7 @@ const config: ApiConfig = {
   trustedProxies: [],
   shareTokenKey: null,
   turnstileSecret: null,
+  mcpEnabled: false,
   emailTransport: "log",
   emailFromAddress: "library@example.com",
   emailFromName: "Factrove",
@@ -250,6 +251,19 @@ describe("API configuration", () => {
     expect(defaults.trustedProxies).toEqual([]);
     expect(defaults.shareTokenKey).toBeNull();
     expect(defaults.turnstileSecret).toBeNull();
+    expect(defaults.mcpEnabled).toBe(false);
+    expect(readApiConfig({
+      BETTER_AUTH_SECRET: TEST_AUTH_SECRET,
+      FACTROVE_MCP_ENABLED: "true",
+    }).mcpEnabled).toBe(true);
+    expect(readApiConfig({
+      BETTER_AUTH_SECRET: TEST_AUTH_SECRET,
+      FACTROVE_MCP_ENABLED: " TRUE ",
+    }).mcpEnabled).toBe(true);
+    expect(readApiConfig({
+      BETTER_AUTH_SECRET: TEST_AUTH_SECRET,
+      FACTROVE_MCP_ENABLED: "false",
+    }).mcpEnabled).toBe(false);
     expect(readApiConfig({
       BETTER_AUTH_SECRET: TEST_AUTH_SECRET,
       TURNSTILE_SECRET_KEY: "  ",

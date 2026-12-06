@@ -24,6 +24,7 @@
     "@better-auth/api-key": "1.7.7",
     "@better-auth/prisma-adapter": "1.7.7",
     "@factrove/contracts": "workspace:*",
+    "@modelcontextprotocol/sdk": "1.32.2",
     "@nestjs/common": "11.1.29",
     "@nestjs/core": "11.1.29",
     "@nestjs/platform-express": "11.1.29",
@@ -43,7 +44,8 @@
     "remark-parse": "11.0.0",
     "remark-rehype": "11.1.2",
     "rxjs": "7.8.2",
-    "unified": "11.0.5"
+    "unified": "11.0.5",
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "@nestjs/testing": "11.1.29",

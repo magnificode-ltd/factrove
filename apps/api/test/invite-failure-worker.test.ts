@@ -105,6 +105,7 @@ function workerConfig(): ApiConfig {
     trustedProxies: [],
     shareTokenKey: null,
     turnstileSecret: null,
+    mcpEnabled: false,
     emailTransport: "log",
     emailFromAddress: "library@example.com",
     emailFromName: "Factrove",

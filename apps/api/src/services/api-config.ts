@@ -31,6 +31,8 @@ export type ApiConfig = {
   smtp: SmtpConfig | null;
   // Cloudflare Turnstile secret. Null skips signup verification.
   turnstileSecret: string | null;
+  // Streamable HTTP MCP at /mcp. Off unless FACTROVE_MCP_ENABLED is true.
+  mcpEnabled: boolean;
 };
 
 export type EmailTransport = "log" | "smtp" | "brevo";
@@ -70,8 +72,13 @@ export function readApiConfig(env: NodeJS.ProcessEnv = process.env): ApiConfig {
     trustedProxies: readTrustedProxies(env.TRUSTED_PROXIES),
     shareTokenKey: readShareTokenKey(env.SHARE_TOKEN_KEY),
     turnstileSecret: readTurnstileSecret(env.TURNSTILE_SECRET_KEY),
+    mcpEnabled: readMcpEnabled(env.FACTROVE_MCP_ENABLED),
     ...readEmailConfig(env),
   };
+}
+
+export function readMcpEnabled(value: string | undefined): boolean {
+  return (value ?? "").trim().toLowerCase() === "true";
 }
 
 function readPublicBaseUrl(value: string | undefined, webOrigin: string): string {

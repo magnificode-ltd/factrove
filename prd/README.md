@@ -10,5 +10,6 @@
 | [organizations.md](organizations.md) | The first organization and membership |
 | [api-keys.md](api-keys.md) | Organization API keys |
 | [cli.md](cli.md) | CLI commands, config precedence, and differences from `aws s3` |
+| [mcp.md](mcp.md) | Opt-in Streamable HTTP MCP endpoint |
 | [storage.md](storage.md) | Object storage for artifact bytes |
 | [self-host.md](self-host.md) | Running this repository yourself |

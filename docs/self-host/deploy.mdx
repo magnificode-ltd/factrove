@@ -132,6 +132,7 @@ Compose reads `.env.docker` only when you pass `--env-file .env.docker`. A varia
 | `POSTHOG_HOST` | no | PostHog API host. Default `https://us.i.posthog.com`. An absolute `http` or `https` origin. Read when a page is rendered. Used only when `POSTHOG_KEY` is a public project key |
 | `TURNSTILE_SITE_KEY` | no | Public Turnstile site key for the signup form. Unset, empty, or invalid shows no widget. Read when `/signup` is rendered |
 | `TURNSTILE_SECRET_KEY` | no | Turnstile secret. Unset or empty skips the signup check. When set, a missing or rejected token is `400` `CAPTCHA_FAILED`, and a Siteverify failure is `503` `CAPTCHA_UNAVAILABLE` |
+| `FACTROVE_MCP_ENABLED` | no | Set to `true` to serve MCP at `/mcp`. Unset or any other value leaves that path as `404`. See the [MCP server guide](/guides/mcp) |
 | `WEB_PORT` | no | Host port published on `127.0.0.1` for the web app. Default `3000` |
 | `API_PORT` | no | Host port published on `127.0.0.1` for the API. Default `3001` |
 | `FACTROVE_IMAGE_TAG` | no | Tag for the published API and web images when you pass `-f docker-compose.published.yml`. Default `latest`. A full SHA, a 7-character SHA, `sha-` plus either SHA, or `latest`. `docker-compose.yml` alone ignores it |
@@ -585,6 +586,7 @@ Edit `apps/api/.env`. The API loads that file on startup and keeps variables tha
 | `POSTHOG_HOST` | Optional PostHog API host. Default `https://us.i.posthog.com`. An absolute `http` or `https` origin. The web process reads it when rendering a page. Used only when `POSTHOG_KEY` is a public project key |
 | `TURNSTILE_SITE_KEY` | Optional public Turnstile site key. The web process reads it when rendering `/signup`. Unset, empty, or invalid shows no widget and sends no token. `pnpm dev` does not copy it from `apps/api/.env` |
 | `TURNSTILE_SECRET_KEY` | Optional Turnstile secret. The API reads it. Unset or empty skips the check. When set, signup requires a valid token. The API does not log the secret |
+| `FACTROVE_MCP_ENABLED` | Optional. `true` serves MCP at `/mcp`. Unset or any other value leaves that path as `404`. See the [MCP server guide](/guides/mcp) |
 | `INTERNAL_API_URL` | Optional origin the Next.js server uses to reach the API. Unset, it follows the browser origin |
 | `BETTER_AUTH_SECRET` | Required, at least 32 characters. The example value is a local placeholder |
 | `SHARE_TOKEN_KEY`, `AUTH_COOKIE_DOMAIN`, `TRUSTED_PROXIES` | Same as the Compose table. Leave the cookie domain unset on localhost |

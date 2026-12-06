@@ -254,7 +254,8 @@ describe("local runtime", () => {
     const apiExample = readFileSync(join(repoRoot, "apps/api/.env.example"), "utf8");
     assert.match(apiExample, /^NEXT_PUBLIC_API_URL=http:\/\/localhost:3001$/m);
     assert.match(apiExample, /client bundle/);
-    assert.equal(apiExample.includes("FACTROVE_"), false);
+    assert.match(apiExample, /^# FACTROVE_MCP_ENABLED=true$/m);
+    assert.equal(apiExample.replace(/^# FACTROVE_MCP_ENABLED=true$/m, "").includes("FACTROVE_"), false);
     assert.match(apiExample, /^DATABASE_URL=postgresql:\/\/factrove:factrove@127\.0\.0\.1:5432\/factrove$/m);
     assert.match(apiExample, /^S3_BUCKET=factrove$/m);
     assert.match(apiExample, /^S3_REGION=us-east-1$/m);
@@ -423,6 +424,7 @@ describe("local runtime", () => {
     assert.match(compose, /POSTHOG_HOST: \$\{POSTHOG_HOST:-https:\/\/us\.i\.posthog\.com\}/);
     assert.match(compose, /TURNSTILE_SITE_KEY: \$\{TURNSTILE_SITE_KEY:-\}/);
     assert.match(compose, /TURNSTILE_SECRET_KEY: \$\{TURNSTILE_SECRET_KEY:-\}/);
+    assert.match(compose, /FACTROVE_MCP_ENABLED: \$\{FACTROVE_MCP_ENABLED:-\}/);
     assert.equal(compose.includes("phc_"), false);
     const apiExample = readFileSync(join(repoRoot, "apps/api/.env.example"), "utf8");
     assert.match(apiExample, /^# SOURCE_CODE_URL=https:\/\/github\.com\/magnificode-ltd\/factrove$/m);
