@@ -1,8 +1,11 @@
 export { DatabaseModule } from "./database.module.js";
 export { PrismaService } from "./prisma.service.js";
 export { ArtifactsRepository } from "./repositories/artifacts.repository.js";
+export { FoldersRepository } from "./repositories/folders.repository.js";
+export type { FolderTransaction } from "./repositories/folders.repository.js";
 export { OrganizationsRepository } from "./repositories/organizations.repository.js";
 export { claimLocalArtifacts, ClaimLocalArtifactsError } from "./seed/claim-local-artifacts.js";
 export type { ClaimLocalArtifactsResult } from "./seed/claim-local-artifacts.js";
 export { localOrganizationFixture, localUserFixture, seedLocalIdentities } from "./seed/seed-local-identities.js";
 export type { ArtifactRecord, CreateArtifactInput, ListArtifactsInput, UpdateArtifactInput } from "./types/artifact-record.js";
+export type { CreateFolderInput, FolderRecord, ListFoldersInput } from "./types/folder-record.js";

@@ -127,6 +127,21 @@ The library has two views:
 
 A private artifact can still record an organization. That does not put it in the organization list.
 
+## Folders
+
+A folder is a name in the library. It does not move the stored HTML or Markdown. Filing an artifact, or moving a folder, changes metadata only.
+
+Folders use the same access values as artifacts:
+
+- **private**: a personal folder. Only its creator can see it.
+- **org_shared**: a folder every member of that organization can see.
+
+A private folder named `Plans` and an organization folder named `Plans` can both exist. Names of sibling folders are unique ignoring case. A folder can sit inside another folder of the same access, up to five levels. One organization holds at most 200 folders.
+
+`GET /api/v1/artifacts` stays a flat list when `folder` is omitted. `folder=root` is the library root. `folder=<id>` is that folder. An `org_shared` artifact can stay in its creator's private folder. Other members see that artifact at the organization root. The creator sees it in the folder. Sharing a private artifact with the organization does not take it out of the folder. Public share responses do not include a folder.
+
+Create, rename, move, and delete are under `/api/v1/folders`. Deleting a folder that still contains a folder or an artifact is `409 FOLDER_NOT_EMPTY`.
+
 ## Organization membership
 
 User and Organization come from Better Auth. Runtime sign-in is email and password. The organization plugin's HTTP routes are mounted. Creating or deleting an organization, inviting or removing members, changing roles, leaving, renaming, and switching or clearing the active organization are rejected on those plugin paths. An owner sends an invitation from `/account/members`. On Factrove Cloud that page is [https://app.factrove.app/account/members](https://app.factrove.app/account/members). The invited person opens `/invites/accept`. On Factrove Cloud that page is [https://app.factrove.app/invites/accept](https://app.factrove.app/invites/accept). Accepting requires the invited email, that address already verified, and no existing membership. An unverified email is `403 EMAIL_VERIFICATION_REQUIRED`. A different signed-in address is `403 INVITATION_EMAIL_MISMATCH`. An account that already has an organization gets `409 ORGANIZATION_EXISTS`, and the invitation stays pending. Name an organization at `/onboarding` only when you are creating the first one. Doing that first blocks the invitation. `GET /api/v1/organization/members` lists members for anyone in the organization, and pending invitations for an owner. Reading another organization through the organization routes is rejected too. Membership is read from the `member` table.

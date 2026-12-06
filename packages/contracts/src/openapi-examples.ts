@@ -18,6 +18,7 @@ const artifact = {
   organizationId: null,
   accessType: "private",
   type: "general",
+  folderId: null,
   filename: `${ARTIFACT_ID}.html`,
   name: "hello",
   mimeType: "text/html",
@@ -98,6 +99,10 @@ const ERROR_BODIES: Record<string, { code: string; message: string }> = {
     code: "ORGANIZATION_CHANGED",
     message: ORGANIZATION_CHANGED_MESSAGE,
   },
+  FOLDER_NOT_FOUND: { code: "FOLDER_NOT_FOUND", message: "Folder was not found." },
+  FOLDER_NOT_EMPTY: { code: "FOLDER_NOT_EMPTY", message: "This folder is not empty." },
+  FOLDER_NAME_TAKEN: { code: "FOLDER_NAME_TAKEN", message: "A folder with that name already exists here." },
+  FOLDER_LIMIT: { code: "FOLDER_LIMIT", message: "This organization already has 200 folders." },
 };
 
 const REQUEST_EXAMPLES: Record<string, unknown> = {
@@ -115,7 +120,24 @@ const REQUEST_EXAMPLES: Record<string, unknown> = {
   CreateShareRequest: { password: "example-link-password" },
   ShareWithOrganizationRequest: { accessType: "org_shared", organizationId: "org_example" },
   RenameArtifactRequest: { name: "Launch notes" },
+  CreateFolderRequest: { name: "Plans", accessType: "private" },
+  RenameFolderRequest: { name: "Plans" },
+  MoveFolderRequest: { parentId: null },
+  MoveArtifactRequest: { folderId: null },
   PublicUnlockRequest: { password: "example-link-password" },
+};
+
+const FOLDER_ID = "22222222-2222-4222-8222-222222222222";
+
+const folder = {
+  id: FOLDER_ID,
+  creatorUserId: "user_example",
+  organizationId: "org_example",
+  accessType: "private",
+  parentId: null,
+  name: "Plans",
+  createdAt: UPLOADED_AT,
+  updatedAt: UPLOADED_AT,
 };
 
 export function requestExampleFor(schemaName: string): unknown | undefined {
@@ -185,6 +207,12 @@ function successExample(operationId: string, schemaName: string | undefined): un
   }
   if (schemaName === "ArtifactListEnvelope") {
     return { items: [artifact] };
+  }
+  if (schemaName === "FolderEnvelope") {
+    return { folder };
+  }
+  if (schemaName === "FolderListEnvelope") {
+    return { items: [folder] };
   }
   if (schemaName === "HealthEnvelope") {
     return { status: "ok" };

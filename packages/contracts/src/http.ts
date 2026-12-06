@@ -9,6 +9,7 @@ import {
   accessTypeSchema,
   artifactTypeSchema,
   artifactEnvelopeSchema,
+  artifactFolderQuerySchema,
   artifactListEnvelopeSchema,
   artifactViewSchema,
   contentFormatSchema,
@@ -16,10 +17,21 @@ import {
   createShareRequestSchema,
   healthEnvelopeSchema,
   ARTIFACT_TYPE_MESSAGE,
+  ARTIFACT_FOLDER_MESSAGE,
+  CREATE_FOLDER_REQUEST_MESSAGE,
+  MOVE_ARTIFACT_REQUEST_MESSAGE,
+  MOVE_FOLDER_REQUEST_MESSAGE,
   RENAME_ARTIFACT_REQUEST_MESSAGE,
+  RENAME_FOLDER_REQUEST_MESSAGE,
   SHARE_WITH_ORGANIZATION_REQUEST_MESSAGE,
   UPDATE_ARTIFACT_TYPE_REQUEST_MESSAGE,
+  createFolderRequestSchema,
+  folderEnvelopeSchema,
+  folderListEnvelopeSchema,
+  moveArtifactRequestSchema,
+  moveFolderRequestSchema,
   renameArtifactRequestSchema,
+  renameFolderRequestSchema,
   updateArtifactTypeRequestSchema,
   shareWithOrganizationRequestSchema,
   publicArtifactEnvelopeSchema,
@@ -165,6 +177,12 @@ const artifactIdParam: PathParameter = {
   schema: z.string().uuid()
 };
 
+const folderIdParam: PathParameter = {
+  name: "id",
+  description: "Folder UUID.",
+  schema: z.string().uuid()
+};
+
 const shareTokenParam: PathParameter = {
   name: "token",
   description: "Public share token from the owner share URL. The stored column is a hash, not this value.",
@@ -190,7 +208,10 @@ const uploadFormSchema = z.object({
   file: z.string().describe("One non-empty .html or .htm file, at most 10 MiB."),
   accessType: accessTypeSchema.optional(),
   type: artifactTypeSchema.optional().describe("Artifact type. Defaults to general when omitted. Unknown values are 400 INVALID_REQUEST."),
-  name: artifactNameField.optional()
+  name: artifactNameField.optional(),
+  folderId: z.string().uuid().optional().describe(
+    "Folder to file the new artifact in. Omit it to leave the artifact at the root. The folder must be in the current organization and allowed for this access type."
+  )
 });
 
 const replaceFormSchema = z.object({
@@ -239,6 +260,12 @@ export const namedSchemas: Record<string, z.ZodType> = {
   ShareWithOrganizationRequest: shareWithOrganizationRequestSchema,
   RenameArtifactRequest: renameArtifactRequestSchema,
   UpdateArtifactTypeRequest: updateArtifactTypeRequestSchema,
+  CreateFolderRequest: createFolderRequestSchema,
+  RenameFolderRequest: renameFolderRequestSchema,
+  MoveFolderRequest: moveFolderRequestSchema,
+  MoveArtifactRequest: moveArtifactRequestSchema,
+  FolderEnvelope: folderEnvelopeSchema,
+  FolderListEnvelope: folderListEnvelopeSchema,
   PublicArtifactEnvelope: publicArtifactEnvelopeSchema,
   PublicUnlockRequest: publicUnlockRequestSchema,
   PublicUnlockEnvelope: publicUnlockEnvelopeSchema,
@@ -493,12 +520,12 @@ export const httpOperations: HttpOperation[] = [
     tags: ["Artifacts"],
     summary: "Upload an HTML or Markdown file",
     description:
-      "Accepts one non-empty `.html`, `.htm`, `.md`, or `.markdown` file as multipart field `file`, optional `accessType` (`private` default, or `org_shared`), optional `type` (`general` default, or `tech_spec`), and optional `name`. The extension chooses the stored format. `.html` and `.htm` store `text/html`. `.md` and `.markdown` store `text/markdown`. The multipart part Content-Type is ignored. There is no `format` field. `type` is the purpose, not the file format. An unknown `type` is `400 INVALID_REQUEST` with message `type must be tech_spec or general.` and stores no row. `name` is one line of 1 to 120 characters. When `name` is omitted, the stored name is the file name without `.html`, `.htm`, `.md`, or `.markdown` when that stem is one line of 1 to 120 characters. An empty stem, a stem longer than 120 characters, or a stem that is not one line stores null, and the upload still succeeds. An invalid submitted `name` is `400 INVALID_REQUEST` and stores no row. An empty file, invalid UTF-8, or a NUL byte is `400 INVALID_REQUEST`. Maximum size is 10 MiB. Each request creates a new artifact. The object is written first, then the row. A storage failure leaves no row. Cookie-authenticated writes also require Origin or Referer to be WEB_ORIGIN or PUBLIC_BASE_URL.",
+      "Accepts one non-empty `.html`, `.htm`, `.md`, or `.markdown` file as multipart field `file`, optional `accessType` (`private` default, or `org_shared`), optional `type` (`general` default, or `tech_spec`), optional `name`, and optional `folderId`. Omit `folderId` and the artifact is stored at the root. A private artifact can be filed only in the creator's private folder. An org_shared artifact can be filed in an org_shared folder in that organization or in the creator's private folder. An unknown or unreadable folder is `404 FOLDER_NOT_FOUND`. A readable folder the placement rules reject is `400 INVALID_REQUEST`. Filing an artifact changes no object key. The extension chooses the stored format. `.html` and `.htm` store `text/html`. `.md` and `.markdown` store `text/markdown`. The multipart part Content-Type is ignored. There is no `format` field. `type` is the purpose, not the file format. An unknown `type` is `400 INVALID_REQUEST` with message `type must be tech_spec or general.` and stores no row. `name` is one line of 1 to 120 characters. When `name` is omitted, the stored name is the file name without `.html`, `.htm`, `.md`, or `.markdown` when that stem is one line of 1 to 120 characters. An empty stem, a stem longer than 120 characters, or a stem that is not one line stores null, and the upload still succeeds. An invalid submitted `name` is `400 INVALID_REQUEST` and stores no row. An empty file, invalid UTF-8, or a NUL byte is `400 INVALID_REQUEST`. Maximum size is 10 MiB. Each request creates a new artifact. The object is written first, then the row. A storage failure leaves no row. Cookie-authenticated writes also require Origin or Referer to be WEB_ORIGIN or PUBLIC_BASE_URL.",
     security: "sessionOrApiKey",
     requestBody: {
       contentType: "multipart/form-data",
       required: true,
-      description: "One file, an optional access type, an optional artifact type, and an optional library name.",
+      description: "One file, an optional access type, an optional artifact type, an optional library name, and an optional folder id.",
       schema: uploadFormSchema,
       schemaName: "UploadForm"
     },
@@ -529,7 +556,7 @@ export const httpOperations: HttpOperation[] = [
     tags: ["Artifacts"],
     summary: "Replace an artifact's stored content",
     description:
-      "Owner only. Multipart field `file` uses the same validation as create: one non-empty `.html`, `.htm`, `.md`, or `.markdown` file, at most 10 MiB, valid UTF-8, and no NUL byte. The extension may switch the stored format between HTML and Markdown. `mimeType` is updated in the same conditional write as the new object key, size, and content revision. Optional `name` is set in that same update. Omit `name` and that update does not change the column, so the current name stays. Optional `type` is set in that same update. Omit `type` and the current type stays. An invalid `name` or an unknown `type` is `400 INVALID_REQUEST` and leaves the current content in place. `accessType` is rejected. The id, current access, and any share token stay the same. The new object is written first, then the row points at it. Another replace of the same revision is `409 CONTENT_CONFLICT` and does not change the name or the stored format. An acknowledged or successfully reconciled update returns 200 even if a later replace has landed since. The 200 shows the artifact's current state, which may already include a later replace. A content commit that throws can still land later, and that landing sets the name when this request included one. If the client sees 500 it should GET the artifact before retrying. Cookie-authenticated writes need an allowed Origin.",
+      "Owner only. Multipart field `file` uses the same validation as create: one non-empty `.html`, `.htm`, `.md`, or `.markdown` file, at most 10 MiB, valid UTF-8, and no NUL byte. `folderId` is rejected and the stored folder is left unchanged. The extension may switch the stored format between HTML and Markdown. `mimeType` is updated in the same conditional write as the new object key, size, and content revision. Optional `name` is set in that same update. Omit `name` and that update does not change the column, so the current name stays. Optional `type` is set in that same update. Omit `type` and the current type stays. An invalid `name` or an unknown `type` is `400 INVALID_REQUEST` and leaves the current content in place. `accessType` is rejected. The id, current access, and any share token stay the same. The new object is written first, then the row points at it. Another replace of the same revision is `409 CONTENT_CONFLICT` and does not change the name or the stored format. An acknowledged or successfully reconciled update returns 200 even if a later replace has landed since. The 200 shows the artifact's current state, which may already include a later replace. A content commit that throws can still land later, and that landing sets the name when this request included one. If the client sees 500 it should GET the artifact before retrying. Cookie-authenticated writes need an allowed Origin.",
     security: "owner",
     pathParameters: [artifactIdParam],
     requestBody: {
@@ -579,7 +606,7 @@ export const httpOperations: HttpOperation[] = [
     tags: ["Artifacts"],
     summary: "Share a private artifact with the confirmed organization",
     description:
-      "Owner only. JSON body `{ \"accessType\": \"org_shared\", \"organizationId\": \"<current organization id>\" }` switches a private artifact to `org_shared` and sets `organizationId` to that id. The id must be the caller's current membership. The only explicit row lock is the artifact. The organization foreign-key check takes an implicit KEY SHARE lock on the organization row. The update does not lock the user, the session, or membership rows. It re-checks membership and, for a session, that the session is still present and unexpired, in the conditional UPDATE. That statement is the linearization point. A different current organization at that snapshot is `409 ORGANIZATION_CHANGED` and does not write. A membership removal, organization deletion, active-organization change, or session revocation that commits before the statement reads its rows returns 409, 400, or `401 UNAUTHENTICATED` with no write. An authorization change that commits after that snapshot can land before the transaction commits and does not cancel the share. A deadlock, serialization failure, or lock timeout retries once and then returns `409 ORGANIZATION_CHANGED` with no write. About 16 seconds is the budget for those two attempts, not a deadline for this endpoint. The update matches the id, the creator, and `accessType` private, so concurrent requests leave one organization-shared row. An artifact that is already `org_shared` returns 200 and does not change its organization, share token, or share password, for any confirmed organizationId and whether or not the caller has a current organization. This route does not create or remove a public share, and it does not change an organization-shared artifact back to private. Cookie-authenticated writes need Origin or Referer to be WEB_ORIGIN or PUBLIC_BASE_URL.",
+      "Owner only. JSON body `{ \"accessType\": \"org_shared\", \"organizationId\": \"<current organization id>\" }` switches a private artifact to `org_shared` and sets `organizationId` to that id. It does not change `folderId`. An org_shared artifact that stays in the creator's private folder is still listed in that folder for the creator. Another member sees `folderId` null and finds the artifact at the organization root. The id must be the caller's current membership. The only explicit row lock is the artifact. The organization foreign-key check takes an implicit KEY SHARE lock on the organization row. The update does not lock the user, the session, or membership rows. It re-checks membership and, for a session, that the session is still present and unexpired, in the conditional UPDATE. That statement is the linearization point. A different current organization at that snapshot is `409 ORGANIZATION_CHANGED` and does not write. A membership removal, organization deletion, active-organization change, or session revocation that commits before the statement reads its rows returns 409, 400, or `401 UNAUTHENTICATED` with no write. An authorization change that commits after that snapshot can land before the transaction commits and does not cancel the share. A deadlock, serialization failure, or lock timeout retries once and then returns `409 ORGANIZATION_CHANGED` with no write. About 16 seconds is the budget for those two attempts, not a deadline for this endpoint. The update matches the id, the creator, and `accessType` private, so concurrent requests leave one organization-shared row. An artifact that is already `org_shared` returns 200 and does not change its organization, share token, or share password, for any confirmed organizationId and whether or not the caller has a current organization. This route does not create or remove a public share, and it does not change an organization-shared artifact back to private. Cookie-authenticated writes need Origin or Referer to be WEB_ORIGIN or PUBLIC_BASE_URL.",
     security: "owner",
     pathParameters: [artifactIdParam],
     requestBody: {
@@ -626,7 +653,7 @@ export const httpOperations: HttpOperation[] = [
     tags: ["Artifacts"],
     summary: "Rename an artifact",
     description:
-      "Owner only. Changes the library name and leaves the HTML object, content revision, access, organization, and share columns unchanged. The creator is the only caller who can rename. Organization role is not consulted, so an organization admin who did not create the artifact cannot rename it. A missing id and a caller who is not the creator, including a member who can read an org_shared artifact, return the same 404 as an unknown id. Cookie-authenticated writes need an allowed Origin.",
+      "Owner only. Changes the library name and leaves the HTML object, content revision, folder, access, organization, and share columns unchanged. The creator is the only caller who can rename. Organization role is not consulted, so an organization admin who did not create the artifact cannot rename it. A missing id and a caller who is not the creator, including a member who can read an org_shared artifact, return the same 404 as an unknown id. Cookie-authenticated writes need an allowed Origin.",
     security: "owner",
     pathParameters: [artifactIdParam],
     requestBody: {
@@ -667,7 +694,7 @@ export const httpOperations: HttpOperation[] = [
     tags: ["Artifacts"],
     summary: "Change an artifact's type",
     description:
-      "Owner only. Changes the artifact type and leaves the HTML object, content revision, name, access, organization, and share columns unchanged. tech_spec is HTML a coding agent should retrieve as context: specs, design docs, and implementation plans. general is the default and is usually not that context, such as a document for a QA or marketing person. The creator is the only caller who can change the type. Organization role is not consulted, so an organization admin who did not create the artifact cannot change it. A missing id and a caller who is not the creator, including a member who can read an org_shared artifact, return the same 404 as an unknown id. Cookie-authenticated writes need an allowed Origin.",
+      "Owner only. Changes the artifact type and leaves the HTML object, content revision, name, folder, access, organization, and share columns unchanged. tech_spec is HTML a coding agent should retrieve as context: specs, design docs, and implementation plans. general is the default and is usually not that context, such as a document for a QA or marketing person. The creator is the only caller who can change the type. Organization role is not consulted, so an organization admin who did not create the artifact cannot change it. A missing id and a caller who is not the creator, including a member who can read an org_shared artifact, return the same 404 as an unknown id. Cookie-authenticated writes need an allowed Origin.",
     security: "owner",
     pathParameters: [artifactIdParam],
     requestBody: {
@@ -745,7 +772,7 @@ export const httpOperations: HttpOperation[] = [
     tags: ["Artifacts"],
     summary: "List artifacts for the caller",
     description:
-      "`view=mine` (default) is artifacts the caller created. A session lists those artifacts in every organization. An API key lists only the ones that already belong to the key's organization. `view=org` is org_shared artifacts in the caller's current organization, including other creators. For an API key that organization is the key's. Optional `type` is `tech_spec` or `general` and keeps only that type. Omit `type` to return every type. An unknown type is `400 INVALID_REQUEST` with message `type must be tech_spec or general.` A caller with no organization is `403 ORGANIZATION_SETUP_REQUIRED`. Several memberships and no active organization is `409 ORGANIZATION_SELECTION_REQUIRED`. Sorted by createdAt descending, then id descending. The whole list is returned.",
+      "`view=mine` (default) is artifacts the caller created. A session lists those artifacts in every organization. An API key lists only the ones that already belong to the key's organization. `view=org` is org_shared artifacts in the caller's current organization, including other creators. For an API key that organization is the key's. Optional `type` is `tech_spec` or `general` and keeps only that type. Omit `type` to return every type. Optional `folder` is a folder id or `root`. Omit `folder` and the list stays flat, with every matching artifact. `folder=root` keeps artifacts whose visible folder is the root. `folder=<id>` keeps artifacts visibly filed in that folder and is `404 FOLDER_NOT_FOUND` when the caller cannot read it. `folderId` on each item is null when the caller cannot read that folder. The creator of the artifact always receives the stored id. An org_shared artifact left in the creator's private folder is in that folder for the creator and at the organization root for other members. An unknown type is `400 INVALID_REQUEST` with message `type must be tech_spec or general.` A caller with no organization is `403 ORGANIZATION_SETUP_REQUIRED`. Several memberships and no active organization is `409 ORGANIZATION_SELECTION_REQUIRED`. Sorted by createdAt descending, then id descending. The whole list is returned.",
     security: "sessionOrApiKey",
     queryParameters: [
       {
@@ -759,6 +786,12 @@ export const httpOperations: HttpOperation[] = [
         required: false,
         description: "`tech_spec` or `general`. Omit it to return every type.",
         schema: artifactTypeSchema
+      },
+      {
+        name: "folder",
+        required: false,
+        description: "A folder UUID, or `root` for artifacts whose visible folder is the root. Omit it for a flat list.",
+        schema: artifactFolderQuerySchema
       }
     ],
     responses: {
@@ -786,7 +819,7 @@ export const httpOperations: HttpOperation[] = [
     tags: ["Artifacts"],
     summary: "Get artifact metadata",
     description:
-      "Owner and, for org_shared artifacts, organization members can read this. Missing credentials, an invalid key, and anyone who cannot read the artifact get the same 404 as an unknown id. This route does not return 401. An authenticated caller with no organization gets `403 ORGANIZATION_SETUP_REQUIRED` before the artifact is loaded. A session-authenticated response may append `?access=` on `contentUrl` so the sandboxed iframe can load the viewer HTML without cookies. Stored Markdown also adds `format=html` so that URL is rendered HTML. The grant is tied to that session and the current content revision. API-key responses omit that grant.",
+      "Owner and, for org_shared artifacts, organization members can read this. `folderId` is the stored folder for the creator. It is null when another caller cannot read that folder, including an org_shared artifact that remains in the creator's private folder. Missing credentials, an invalid key, and anyone who cannot read the artifact get the same 404 as an unknown id. This route does not return 401. An authenticated caller with no organization gets `403 ORGANIZATION_SETUP_REQUIRED` before the artifact is loaded. A session-authenticated response may append `?access=` on `contentUrl` so the sandboxed iframe can load the viewer HTML without cookies. Stored Markdown also adds `format=html` so that URL is rendered HTML. The grant is tied to that session and the current content revision. API-key responses omit that grant.",
     security: "sessionOrApiKey",
     pathParameters: [artifactIdParam],
     responses: {
@@ -849,6 +882,213 @@ export const httpOperations: HttpOperation[] = [
     }
   },
   {
+    operationId: "moveArtifact",
+    method: "patch",
+    path: "/api/v1/artifacts/{id}/folder",
+    tags: ["Artifacts"],
+    summary: "Move an artifact into a folder or to the root",
+    description:
+      "Creator only, and only within the artifact's organization. JSON body `{ \"folderId\": \"<folder id>\" }` files the artifact in that folder. `{ \"folderId\": null }` moves it to the root. A private artifact can live only in the creator's private folder or at the root. An org_shared artifact can live in an org_shared folder in that organization, in the creator's private folder, or at the root. This changes `artifact.folder_id` only. The object key, bytes, name, type, access, and share are left unchanged. An unknown folder, or a folder the creator cannot read, is `404 FOLDER_NOT_FOUND`. A readable folder the placement rules reject is `400 INVALID_REQUEST`. A caller who is not the creator gets `404 ARTIFACT_NOT_FOUND`. Cookie-authenticated writes need an allowed Origin.",
+    security: "owner",
+    pathParameters: [artifactIdParam],
+    requestBody: {
+      contentType: "application/json",
+      required: true,
+      description: "The destination folder, or null for the root.",
+      schema: moveArtifactRequestSchema,
+      schemaName: "MoveArtifactRequest"
+    },
+    responses: {
+      "200": {
+        description: "The artifact with its visible folderId. The creator receives the stored id.",
+        schema: artifactEnvelopeSchema,
+        schemaName: "ArtifactEnvelope"
+      },
+      "400": {
+        description: `The body must be { "folderId": "<folder id>" } or { "folderId": null } and nothing else. A readable folder the placement rules reject is \`400 INVALID_REQUEST\` with message \`${ARTIFACT_FOLDER_MESSAGE}\` A JSON array or any other object shape is \`400 INVALID_REQUEST\` with message \`${MOVE_ARTIFACT_REQUEST_MESSAGE}\` Malformed JSON, null, and JSON primitives are \`400 INVALID_REQUEST\` with message \`The request is invalid.\` A body whose media type is not application/json is \`400 INVALID_REQUEST\` with message \`Send JSON with Content-Type application/json.\``,
+        schemaName: "ApiError"
+      },
+      "401": { description: "Missing credentials. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
+      "403": { description: "No organization membership is `ORGANIZATION_SETUP_REQUIRED`. A cookie write from a disallowed origin is `FORBIDDEN`.", schemaName: "ApiError" },
+      "404": {
+        description: "Unknown artifact, a caller who is not the creator (`ARTIFACT_NOT_FOUND`), or an unknown or unreadable folder (`FOLDER_NOT_FOUND`).",
+        schemaName: "ApiError"
+      },
+      "413": {
+        description: "The JSON body is larger than 102,400 bytes. Code `FILE_TOO_LARGE` with message `The request is too large.`",
+        schemaName: "ApiError"
+      },
+      "500": apiErrorResponse
+    }
+  },
+  {
+    operationId: "createFolder",
+    method: "post",
+    path: "/api/v1/folders",
+    tags: ["Folders"],
+    summary: "Create a folder",
+    description:
+      "Creates a private or org_shared folder in the caller's current organization. `accessType` defaults to `private`. `parentId` null or omitted is the root of that access scope. A folder nests only under a parent in the same organization with the same access type. A folder at the root is depth 1. Depth greater than 5 is `400 INVALID_REQUEST`. The 201st folder in an organization is `400 FOLDER_LIMIT`. Private and org_shared folders count together. Sibling names are unique case-insensitively in that scope. A private name and an org_shared name may match. A duplicate is `409 FOLDER_NAME_TAKEN`. The name is one line of 1 to 120 characters. The response is the whole folder list's shape for one folder. Cookie-authenticated writes need an allowed Origin.",
+    security: "sessionOrApiKey",
+    requestBody: {
+      contentType: "application/json",
+      required: true,
+      description: "Folder name, optional access type, and optional parent.",
+      schema: createFolderRequestSchema,
+      schemaName: "CreateFolderRequest"
+    },
+    responses: {
+      "201": {
+        description: "The new folder.",
+        schema: folderEnvelopeSchema,
+        schemaName: "FolderEnvelope"
+      },
+      "400": {
+        description: `Invalid name, access type, parent, depth, or the organization folder cap. Depth and a parent in a different organization or access scope are \`400 INVALID_REQUEST\`. The 201st folder is \`400 FOLDER_LIMIT\`. An invalid name is \`400 INVALID_REQUEST\` with message \`${ARTIFACT_NAME_MESSAGE}\` A JSON array or any other object shape is \`400 INVALID_REQUEST\` with message \`${CREATE_FOLDER_REQUEST_MESSAGE}\``,
+        schemaName: "ApiError"
+      },
+      "401": { description: "Missing credentials. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
+      "403": { description: "No organization membership is `ORGANIZATION_SETUP_REQUIRED`. A cookie write from a disallowed origin is `FORBIDDEN`.", schemaName: "ApiError" },
+      "404": { description: "The parent folder is unknown or not readable. Code `FOLDER_NOT_FOUND`.", schemaName: "ApiError" },
+      "409": { description: "A sibling in the same access scope already has that name, ignoring case. Code `FOLDER_NAME_TAKEN`.", schemaName: "ApiError" },
+      "413": {
+        description: "The JSON body is larger than 102,400 bytes. Code `FILE_TOO_LARGE` with message `The request is too large.`",
+        schemaName: "ApiError"
+      },
+      "500": apiErrorResponse
+    }
+  },
+  {
+    operationId: "listFolders",
+    method: "get",
+    path: "/api/v1/folders",
+    tags: ["Folders"],
+    summary: "List folders for the caller",
+    description:
+      "`view=mine` (default) is folders the caller created. A session lists those folders in every organization. An API key lists only folders in the key's organization. `view=org` is org_shared folders in the caller's current organization, including other creators. The list is not paginated. Sorted by createdAt descending, then id descending.",
+    security: "sessionOrApiKey",
+    queryParameters: [
+      {
+        name: "view",
+        required: false,
+        description: "`mine` or `org`. Defaults to `mine`.",
+        schema: artifactViewSchema
+      }
+    ],
+    responses: {
+      "200": {
+        description: "Matching folders.",
+        schema: folderListEnvelopeSchema,
+        schemaName: "FolderListEnvelope"
+      },
+      "400": { description: "Invalid view. Code `INVALID_REQUEST`.", schemaName: "ApiError" },
+      "401": { description: "Missing credentials. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
+      "403": {
+        description: "Authenticated, with no organization membership. Code `ORGANIZATION_SETUP_REQUIRED`.",
+        schemaName: "ApiError"
+      },
+      "409": {
+        description: "Authenticated, with several memberships and no active organization that matches one of them. Code `ORGANIZATION_SELECTION_REQUIRED`.",
+        schemaName: "ApiError"
+      }
+    }
+  },
+  {
+    operationId: "renameFolder",
+    method: "patch",
+    path: "/api/v1/folders/{id}/name",
+    tags: ["Folders"],
+    summary: "Rename a folder",
+    description:
+      "Creator only. Changes the name and leaves the parent, access, and organization unchanged. A sibling in the same scope with that name, ignoring case, is `409 FOLDER_NAME_TAKEN`. A caller who is not the creator gets the same `404 FOLDER_NOT_FOUND` as an unknown id. Cookie-authenticated writes need an allowed Origin.",
+    security: "owner",
+    pathParameters: [folderIdParam],
+    requestBody: {
+      contentType: "application/json",
+      required: true,
+      description: "The new folder name.",
+      schema: renameFolderRequestSchema,
+      schemaName: "RenameFolderRequest"
+    },
+    responses: {
+      "200": {
+        description: "The folder with the new name.",
+        schema: folderEnvelopeSchema,
+        schemaName: "FolderEnvelope"
+      },
+      "400": {
+        description: `The body must be { "name": "<folder name>" } and nothing else. An invalid name is \`400 INVALID_REQUEST\` with message \`${ARTIFACT_NAME_MESSAGE}\` Any other object shape is \`400 INVALID_REQUEST\` with message \`${RENAME_FOLDER_REQUEST_MESSAGE}\``,
+        schemaName: "ApiError"
+      },
+      "401": { description: "Missing credentials. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
+      "403": { description: "No organization membership is `ORGANIZATION_SETUP_REQUIRED`. A cookie write from a disallowed origin is `FORBIDDEN`.", schemaName: "ApiError" },
+      "404": { description: "Unknown folder, or the caller is not the creator. Code `FOLDER_NOT_FOUND`.", schemaName: "ApiError" },
+      "409": { description: "A sibling in the same access scope already has that name, ignoring case. Code `FOLDER_NAME_TAKEN`.", schemaName: "ApiError" },
+      "413": {
+        description: "The JSON body is larger than 102,400 bytes. Code `FILE_TOO_LARGE` with message `The request is too large.`",
+        schemaName: "ApiError"
+      },
+      "500": apiErrorResponse
+    }
+  },
+  {
+    operationId: "moveFolder",
+    method: "patch",
+    path: "/api/v1/folders/{id}/parent",
+    tags: ["Folders"],
+    summary: "Move a folder under a parent or to the root",
+    description:
+      "Creator only. `{ \"parentId\": \"<folder id>\" }` nests the folder under that parent. `{ \"parentId\": null }` moves it to the root of its access scope. The parent must be in the same organization and have the same access type. A move that would make the folder contain itself, or that would nest any folder in the subtree deeper than 5, is `400 INVALID_REQUEST`. A name collision with a sibling at the destination is `409 FOLDER_NAME_TAKEN`. Artifacts filed in the folder stay filed in it. Object keys are not changed. A caller who is not the creator gets `404 FOLDER_NOT_FOUND`. Cookie-authenticated writes need an allowed Origin.",
+    security: "owner",
+    pathParameters: [folderIdParam],
+    requestBody: {
+      contentType: "application/json",
+      required: true,
+      description: "The new parent, or null for the root.",
+      schema: moveFolderRequestSchema,
+      schemaName: "MoveFolderRequest"
+    },
+    responses: {
+      "200": {
+        description: "The folder with its new parentId.",
+        schema: folderEnvelopeSchema,
+        schemaName: "FolderEnvelope"
+      },
+      "400": {
+        description: `The body must be { "parentId": "<folder id>" } or { "parentId": null }. A cycle or a depth greater than 5 is \`400 INVALID_REQUEST\`. A parent in another organization or with a different access type is \`400 INVALID_REQUEST\`. Any other object shape is \`400 INVALID_REQUEST\` with message \`${MOVE_FOLDER_REQUEST_MESSAGE}\``,
+        schemaName: "ApiError"
+      },
+      "401": { description: "Missing credentials. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
+      "403": { description: "No organization membership is `ORGANIZATION_SETUP_REQUIRED`. A cookie write from a disallowed origin is `FORBIDDEN`.", schemaName: "ApiError" },
+      "404": { description: "Unknown folder, a caller who is not the creator, or an unknown or unreadable parent. Code `FOLDER_NOT_FOUND`.", schemaName: "ApiError" },
+      "409": { description: "A sibling under the destination already has that name, ignoring case. Code `FOLDER_NAME_TAKEN`.", schemaName: "ApiError" },
+      "413": {
+        description: "The JSON body is larger than 102,400 bytes. Code `FILE_TOO_LARGE` with message `The request is too large.`",
+        schemaName: "ApiError"
+      },
+      "500": apiErrorResponse
+    }
+  },
+  {
+    operationId: "deleteFolder",
+    method: "delete",
+    path: "/api/v1/folders/{id}",
+    tags: ["Folders"],
+    summary: "Delete an empty folder",
+    description:
+      "Creator only. Deletes the folder when it has no child folders and no artifacts. A folder that still contains either is `409 FOLDER_NOT_EMPTY`. Nothing is cascaded and no artifact is moved to the root. A caller who is not the creator gets the same `404 FOLDER_NOT_FOUND` as an unknown id. Cookie-authenticated writes need an allowed Origin.",
+    security: "owner",
+    pathParameters: [folderIdParam],
+    responses: {
+      "204": { description: "The empty folder is gone. The response has no body." },
+      "401": { description: "Missing credentials. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
+      "403": { description: "No organization membership is `ORGANIZATION_SETUP_REQUIRED`. A cookie write from a disallowed origin is `FORBIDDEN`.", schemaName: "ApiError" },
+      "404": { description: "Unknown folder, or the caller is not the creator. Code `FOLDER_NOT_FOUND`.", schemaName: "ApiError" },
+      "409": { description: "The folder still contains a child folder or an artifact. Code `FOLDER_NOT_EMPTY`.", schemaName: "ApiError" },
+      "500": apiErrorResponse
+    }
+  },
+  {
     operationId: "getArtifactShare",
     method: "get",
     path: "/api/v1/artifacts/{id}/share",
@@ -874,7 +1114,7 @@ export const httpOperations: HttpOperation[] = [
     tags: ["Shares"],
     summary: "Create or update a public share",
     description:
-      "Creates a public link, or returns the existing one while the current key can still read the token. An optional JSON body `{ password }` sets or replaces the link password. Omitting the password keeps the current one. Passwords are 10 to 128 NFC characters, at least four distinct characters, not all whitespace, and not on the bundled common-password list. Repeating the request without a password returns the same link. Cookie writes require an allowed Origin.",
+      "Creates a public link, or returns the existing one while the current key can still read the token. The folder is left unchanged. An optional JSON body `{ password }` sets or replaces the link password. Omitting the password keeps the current one. Passwords are 10 to 128 NFC characters, at least four distinct characters, not all whitespace, and not on the bundled common-password list. Repeating the request without a password returns the same link. Cookie writes require an allowed Origin.",
     security: "owner",
     pathParameters: [artifactIdParam],
     requestBody: {
@@ -899,7 +1139,7 @@ export const httpOperations: HttpOperation[] = [
     path: "/api/v1/artifacts/{id}/share",
     tags: ["Shares"],
     summary: "Revoke the public share",
-    description: "Clears the share token and the password. The previous URL becomes the same 404 as a missing artifact.",
+    description: "Clears the share token and the password. The folder is left unchanged. The previous URL becomes the same 404 as a missing artifact.",
     security: "owner",
     pathParameters: [artifactIdParam],
     responses: {

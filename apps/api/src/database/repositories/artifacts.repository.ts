@@ -16,6 +16,7 @@ function toArtifactRecord(row: Artifact): ArtifactRecord {
     organizationId: row.organizationId,
     accessType: row.accessType,
     type: row.type,
+    folderId: row.folderId,
     name: row.name,
     mimeType: row.mimeType,
     sizeBytes: row.sizeBytes,
@@ -45,11 +46,66 @@ export class ArtifactsRepository {
         mimeType: input.mimeType,
         sizeBytes: input.sizeBytes,
         name: input.name ?? null,
+        folderId: input.folderId ?? null,
         objectKey: input.objectKey ?? `${input.id}.html`,
         uploadedAt: input.uploadedAt ?? null,
       },
     });
     return toArtifactRecord(row);
+  }
+
+  async createInTransaction(tx: Prisma.TransactionClient, input: CreateArtifactInput): Promise<ArtifactRecord> {
+    const row = await tx.artifact.create({
+      data: {
+        id: input.id,
+        creatorUserId: input.creatorUserId,
+        organizationId: input.organizationId,
+        accessType: input.accessType,
+        type: input.type ?? "general",
+        mimeType: input.mimeType,
+        sizeBytes: input.sizeBytes,
+        name: input.name ?? null,
+        folderId: input.folderId ?? null,
+        objectKey: input.objectKey ?? `${input.id}.html`,
+        uploadedAt: input.uploadedAt ?? null,
+      },
+    });
+    return toArtifactRecord(row);
+  }
+
+  async lockById(tx: Prisma.TransactionClient, id: string): Promise<ArtifactRecord | null> {
+    const locked = await tx.$queryRaw<Array<{ id: string }>>`
+      SELECT id FROM artifact WHERE id = ${id}::uuid FOR UPDATE
+    `;
+    if (locked.length === 0) {
+      return null;
+    }
+    const row = await tx.artifact.findUnique({ where: { id } });
+    return row ? toArtifactRecord(row) : null;
+  }
+
+  // Writes folder_id only. Content, access, name, type, and share columns stay as they are.
+  async setFolderId(
+    tx: Prisma.TransactionClient,
+    input: { id: string; folderId: string | null; creatorUserId: string; organizationId: string },
+  ): Promise<ArtifactRecord | null> {
+    const updated = await tx.artifact.updateMany({
+      where: {
+        id: input.id,
+        creatorUserId: input.creatorUserId,
+        organizationId: input.organizationId,
+      },
+      data: { folderId: input.folderId },
+    });
+    if (updated.count !== 1) {
+      return null;
+    }
+    const row = await tx.artifact.findUnique({ where: { id: input.id } });
+    return row ? toArtifactRecord(row) : null;
+  }
+
+  async countByFolder(tx: Prisma.TransactionClient, folderId: string): Promise<number> {
+    return tx.artifact.count({ where: { folderId } });
   }
 
   // Commits one immutable object. Share columns, access, and createdAt stay as they are.
@@ -300,6 +356,7 @@ export class ArtifactsRepository {
         organizationId: true,
         accessType: true,
         type: true,
+        folderId: true,
         name: true,
         mimeType: true,
         sizeBytes: true,

@@ -56,6 +56,38 @@ export {
 
 export { invitationReturnPath, safeNextPath } from "./return-path.js";
 
+export {
+  ARTIFACT_FOLDER_MESSAGE,
+  CREATE_FOLDER_REQUEST_MESSAGE,
+  FOLDER_CYCLE_MESSAGE,
+  FOLDER_DEPTH_MESSAGE,
+  FOLDER_LIMIT_MESSAGE,
+  FOLDER_NAME_TAKEN_MESSAGE,
+  FOLDER_NOT_EMPTY_MESSAGE,
+  FOLDER_NOT_FOUND_MESSAGE,
+  FOLDER_PARENT_MESSAGE,
+  MAX_FOLDER_DEPTH,
+  MAX_FOLDERS_PER_ORGANIZATION,
+  MOVE_ARTIFACT_REQUEST_MESSAGE,
+  MOVE_FOLDER_REQUEST_MESSAGE,
+  RENAME_FOLDER_REQUEST_MESSAGE,
+  artifactFolderQuerySchema,
+  createFolderRequestSchema,
+  folderDtoSchema,
+  folderEnvelopeSchema,
+  folderListEnvelopeSchema,
+  moveArtifactRequestSchema,
+  moveFolderRequestSchema,
+  renameFolderRequestSchema,
+  type CreateFolderRequest,
+  type FolderDto,
+  type FolderEnvelope,
+  type FolderListEnvelope,
+  type MoveArtifactRequest,
+  type MoveFolderRequest,
+  type RenameFolderRequest
+} from "./folders.js";
+
 export const accessTypeSchema = z.enum(["private", "org_shared"]);
 // Add a value here and in the artifact_type enum in apps/api/prisma/schema.prisma.
 export const ARTIFACT_TYPES = ["tech_spec", "general"] as const;
@@ -102,6 +134,14 @@ export const artifactDtoSchema = z.object({
   organizationId: z.string().nullable(),
   accessType: accessTypeSchema,
   type: artifactTypeSchema,
+  folderId: z
+    .string()
+    .uuid()
+    .nullable()
+    .optional()
+    .describe(
+      "Folder that contains this artifact. Null at the root, or when the caller cannot read that folder. The creator always receives the stored id. Public responses omit this field."
+    ),
   filename: z.string(),
   name: artifactNameValueSchema()
     .nullable()

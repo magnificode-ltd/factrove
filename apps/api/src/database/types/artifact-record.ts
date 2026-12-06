@@ -6,6 +6,7 @@ export type ArtifactRecord = {
   organizationId: string;
   accessType: AccessType;
   type: ArtifactType;
+  folderId: string | null;
   name: string | null;
   mimeType: string;
   sizeBytes: number;
@@ -28,6 +29,7 @@ export type CreateArtifactInput = {
   mimeType: string;
   sizeBytes: number;
   name?: string | null;
+  folderId?: string | null;
   objectKey?: string;
   uploadedAt?: Date | null;
 };
