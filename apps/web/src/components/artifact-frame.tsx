@@ -8,7 +8,7 @@ export const CONTENT_LOAD_FAILURE = "The artifact content could not be loaded. R
 
 // Same tokens as HTML_FRAME_SANDBOX and MARKDOWN_FRAME_SANDBOX in the API CSP.
 // The two lists intersect. allow-same-origin and allow-top-navigation stay off.
-export const HTML_FRAME_SANDBOX = "allow-scripts allow-popups allow-popups-to-escape-sandbox";
+export const HTML_FRAME_SANDBOX = "allow-scripts allow-popups";
 export const MARKDOWN_FRAME_SANDBOX = "allow-popups allow-popups-to-escape-sandbox";
 
 // Appends the viewer query without re-encoding the grant or ticket already on the URL.
@@ -80,8 +80,8 @@ export function ArtifactFrame({ contentUrl, allowScripts = true }: { contentUrl:
       className="block h-full w-full border-0 bg-white"
       title={allowScripts ? "Uploaded HTML" : "Rendered Markdown"}
       src={framedUrl}
-      // HTML keeps allow-scripts. Rendered Markdown does not.
-      // Popups escape the sandbox so the new tab is a normal page. Neither token grants same-origin or top navigation.
+      // HTML keeps allow-scripts, so its popups stay inside the sandbox.
+      // Rendered Markdown has no scripts, and its popups may leave the sandbox.
       sandbox={allowScripts ? HTML_FRAME_SANDBOX : MARKDOWN_FRAME_SANDBOX}
       referrerPolicy="no-referrer"
     />

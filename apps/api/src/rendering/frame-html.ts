@@ -19,7 +19,8 @@ const LINK_TAGS = new Set(["a", "area"]);
 export function rewriteStoredHtmlForViewer(html: string): string {
   const document = parse(html);
   walk(document);
-  insertGuard(document);
+  stripReferrerMetas(document);
+  insertViewerHead(document);
   return serialize(document);
 }
 
@@ -40,12 +41,32 @@ function walk(parent: ParentNode): void {
   }
 }
 
+function isHrefAttribute(attribute: ElementNode["attrs"][number]): boolean {
+  return attribute.name === "href" || attribute.name.endsWith(":href");
+}
+
 function rewriteLink(element: ElementNode): void {
-  const href = element.attrs.find((attribute) => attribute.name === "href" || attribute.name.endsWith(":href"));
-  if (!href) {
+  const hrefs = element.attrs.filter(isHrefAttribute);
+  if (hrefs.length === 0) {
     return;
   }
-  const kind = classifyArtifactLink(href.value);
+  const dropped = new Set<ElementNode["attrs"][number]>();
+  for (const href of hrefs) {
+    if (classifyArtifactLink(href.value) === "inert") {
+      dropped.add(href);
+    }
+  }
+  if (dropped.size > 0) {
+    element.attrs = element.attrs.filter((attribute) => !dropped.has(attribute));
+  }
+  const remaining = element.attrs.filter(isHrefAttribute);
+  // The un-namespaced href is the one the browser follows. xlink:href is the fallback.
+  const primary = remaining.find((attribute) => !attribute.prefix && !attribute.namespace) ?? remaining[0];
+  if (!primary) {
+    element.attrs = element.attrs.filter((attribute) => attribute.name !== "target");
+    return;
+  }
+  const kind = classifyArtifactLink(primary.value);
   if (kind === "external") {
     setAttribute(element, "target", "_blank");
     setAttribute(element, "rel", "noopener noreferrer");
@@ -54,9 +75,7 @@ function rewriteLink(element: ElementNode): void {
   }
   if (kind === "fragment") {
     setAttribute(element, "target", "_self");
-    return;
   }
-  element.attrs = element.attrs.filter((attribute) => attribute !== href && attribute.name !== "target");
 }
 
 function setAttribute(element: ElementNode, name: string, value: string): void {
@@ -68,7 +87,33 @@ function setAttribute(element: ElementNode, name: string, value: string): void {
   element.attrs.push({ name, value });
 }
 
-function insertGuard(document: DocumentNode): void {
+function stripReferrerMetas(parent: ParentNode): void {
+  for (let index = parent.childNodes.length - 1; index >= 0; index -= 1) {
+    const child = parent.childNodes[index];
+    if (!child || !isElement(child)) {
+      continue;
+    }
+    if (isReferrerMeta(child)) {
+      parent.childNodes.splice(index, 1);
+      continue;
+    }
+    if (isTemplate(child)) {
+      stripReferrerMetas(child.content);
+    }
+    stripReferrerMetas(child);
+  }
+}
+
+function isReferrerMeta(element: ElementNode): boolean {
+  if (element.tagName !== "meta") {
+    return false;
+  }
+  return element.attrs.some((attribute) => attribute.name === "name" && attribute.value.toLowerCase() === "referrer");
+}
+
+// The referrer meta is first so it applies before the guard and before author scripts.
+// The viewer response also sends Referrer-Policy: no-referrer.
+function insertViewerHead(document: DocumentNode): void {
   const html = findChild(document, "html") ?? document;
   const head = findChild(html, "head");
   if (!head || !isElement(head)) {
@@ -88,7 +133,19 @@ function insertGuard(document: DocumentNode): void {
     parentNode: head,
   };
   text.parentNode = script;
+  const meta: ElementNode = {
+    nodeName: "meta",
+    tagName: "meta",
+    attrs: [
+      { name: "name", value: "referrer" },
+      { name: "content", value: "no-referrer" },
+    ],
+    namespaceURI: head.namespaceURI,
+    childNodes: [],
+    parentNode: head,
+  };
   head.childNodes.unshift(script);
+  head.childNodes.unshift(meta);
 }
 
 function findChild(parent: ParentNode, tagName: string): ElementNode | undefined {

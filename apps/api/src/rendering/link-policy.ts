@@ -3,7 +3,7 @@
 // Every other URL is inert so it cannot navigate or run.
 
 const LINK_BASE = "https://factrove.invalid/viewer.html";
-const EXTERNAL_PROTOCOLS = new Set(["http:", "https:", "mailto:"]);
+const OTHER_LINK_BASE = "http://factrove-other.invalid/other";
 
 export type ArtifactLinkKind = "external" | "fragment" | "inert";
 
@@ -28,15 +28,37 @@ export function classifyArtifactLink(href: string): ArtifactLinkKind {
   if (value.startsWith("#")) {
     return "fragment";
   }
-  if (!EXTERNAL_PROTOCOLS.has(parsed.protocol)) {
-    return "inert";
-  }
-  // Protocol-relative URLs resolve to http(s). A path, query, or bare word does not,
-  // even though the URL parser joins it to the base.
-  if (value.startsWith("//") || /^[a-z][a-z0-9+.-]*:/i.test(value)) {
+  if (parsed.protocol === "mailto:") {
+    // "mailto:" with no address is scheme-only. Anything else that merely
+    // parses as mailto was not an absolute mailto URL.
+    if (!/^mailto:/i.test(value) || parsed.pathname.length === 0) {
+      return "inert";
+    }
     return "external";
   }
-  return "inert";
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return "inert";
+  }
+  // An absolute http(s) URL names its own host. A scheme-only value such as
+  // "https:", or "https:example.com" when the document is already https, is
+  // resolved against the content URL and would carry the access grant or ticket.
+  if (!hasOwnHttpHost(value, parsed)) {
+    return "inert";
+  }
+  return "external";
+}
+
+function hasOwnHttpHost(value: string, parsed: URL): boolean {
+  if (parsed.host.length === 0) {
+    return false;
+  }
+  let other: URL;
+  try {
+    other = new URL(value, OTHER_LINK_BASE);
+  } catch {
+    return false;
+  }
+  return other.host === parsed.host;
 }
 
 export function applyMarkdownLinkPolicy(tree: LinkPolicyNode): void {
@@ -58,6 +80,7 @@ export const ARTIFACT_LINK_GUARD_SCRIPT = String.raw`(function () {
   function preprocess(value) {
     return String(value).replace(/[\u0009\u000A\u000D]/g, "").replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, "");
   }
+  var OTHER = "http://factrove-other.invalid/other";
   function kind(href) {
     var value = preprocess(href);
     if (!value) return "inert";
@@ -68,9 +91,20 @@ export const ARTIFACT_LINK_GUARD_SCRIPT = String.raw`(function () {
       return "inert";
     }
     if (value.charAt(0) === "#") return "fragment";
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:" && parsed.protocol !== "mailto:") return "inert";
-    if (value.slice(0, 2) === "//" || /^[a-z][a-z0-9+.-]*:/i.test(value)) return "external";
-    return "inert";
+    if (parsed.protocol === "mailto:") {
+      if (!/^mailto:/i.test(value) || !parsed.pathname) return "inert";
+      return "external";
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "inert";
+    if (!parsed.host) return "inert";
+    var other;
+    try {
+      other = new URL(value, OTHER);
+    } catch (error) {
+      return "inert";
+    }
+    if (other.host !== parsed.host) return "inert";
+    return "external";
   }
   function findLink(event) {
     var node = event.target;
@@ -78,6 +112,18 @@ export const ARTIFACT_LINK_GUARD_SCRIPT = String.raw`(function () {
     if (node.nodeType === 3) node = node.parentElement;
     if (!node || !node.closest) return null;
     return node.closest("a, area");
+  }
+  function linkHref(link) {
+    if (!link || !link.getAttribute) return null;
+    if (link.hasAttribute("href")) return link.getAttribute("href");
+    if (link.hasAttribute("xlink:href")) return link.getAttribute("xlink:href");
+    if (link.getAttributeNS) return link.getAttributeNS("http://www.w3.org/1999/xlink", "href");
+    return null;
+  }
+  function dropHref(link) {
+    link.removeAttribute("href");
+    link.removeAttribute("xlink:href");
+    if (link.removeAttributeNS) link.removeAttributeNS("http://www.w3.org/1999/xlink", "href");
   }
   function lockExternal(link) {
     link.setAttribute("target", "_blank");
@@ -101,8 +147,8 @@ export const ARTIFACT_LINK_GUARD_SCRIPT = String.raw`(function () {
   }
   function onClick(event) {
     var link = findLink(event);
-    if (!link || !link.hasAttribute("href")) return;
-    var href = link.getAttribute("href");
+    var href = linkHref(link);
+    if (href == null) return;
     var result = kind(href);
     if (result === "fragment") {
       event.preventDefault();
@@ -115,24 +161,41 @@ export const ARTIFACT_LINK_GUARD_SCRIPT = String.raw`(function () {
       window.open(href, "_blank", "noopener,noreferrer");
       return;
     }
-    link.removeAttribute("href");
+    dropHref(link);
   }
   function onAux(event) {
     var link = findLink(event);
-    if (!link || !link.hasAttribute("href")) return;
-    var result = kind(link.getAttribute("href"));
+    var href = linkHref(link);
+    if (href == null) return;
+    var result = kind(href);
+    event.preventDefault();
+    if (result === "external") {
+      lockExternal(link);
+      window.open(href, "_blank", "noopener,noreferrer");
+      return;
+    }
+    if (result !== "fragment") dropHref(link);
+  }
+  function onContext(event) {
+    var link = findLink(event);
+    var href = linkHref(link);
+    if (href == null) return;
+    var result = kind(href);
     if (result === "external") {
       lockExternal(link);
       return;
     }
     event.preventDefault();
+    if (result !== "fragment") dropHref(link);
   }
   window.addEventListener("click", onClick, true);
   window.addEventListener("auxclick", onAux, true);
+  window.addEventListener("contextmenu", onContext, true);
   var nativeOpen = window.open;
   function safeOpen(url) {
-    if (kind(url) !== "external") return null;
-    return nativeOpen.call(window, String(url), "_blank", "noopener,noreferrer");
+    var value = String(url);
+    if (kind(value) !== "external") return null;
+    return nativeOpen.call(window, value, "_blank", "noopener,noreferrer");
   }
   try {
     Object.defineProperty(window, "open", { configurable: false, writable: false, value: safeOpen });

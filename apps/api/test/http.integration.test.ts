@@ -2484,8 +2484,12 @@ describe("HTTP API", () => {
     expect(Buffer.from(await stored.arrayBuffer())).toEqual(bytes);
     const framed = await ownerFetch(`${baseUrl}/api/v1/artifacts/${artifact.id}/content?presentation=viewer`);
     expect(framed.status).toBe(200);
-    expectHtmlHeaders(framed.headers);
+    expectViewerHtmlHeaders(framed.headers);
+    const storedPolicy = stored.headers.get("content-security-policy") ?? "";
+    expect(storedPolicy).toContain("sandbox allow-scripts;");
+    expect(storedPolicy).not.toContain("allow-popups");
     const html = await framed.text();
+    expect(html).toContain('<meta name="referrer" content="no-referrer">');
     expect(html).toContain('href="https://example.com/docs"');
     expect(html).toContain('target="_blank"');
     expect(html).toContain('rel="noopener noreferrer"');
@@ -2502,7 +2506,12 @@ describe("HTTP API", () => {
       `${baseUrl}/api/v1/public/artifacts/${artifact.id}/${token}/content?presentation=viewer`,
     );
     expect(publicFramed.status).toBe(200);
-    expect(await publicFramed.text()).toContain('rel="noopener noreferrer"');
+    expectViewerHtmlHeaders(publicFramed.headers);
+    const publicHtml = await publicFramed.text();
+    expect(publicHtml).toContain('rel="noopener noreferrer"');
+    expect(publicHtml).toContain('<meta name="referrer" content="no-referrer">');
+    const publicRawPolicy = publicRaw.headers.get("content-security-policy") ?? "";
+    expect(publicRawPolicy).not.toContain("allow-popups");
   });
 
   it("returns CONTENT_TOO_COMPLEX when Markdown output exceeds the conversion limit", async () => {
@@ -4242,7 +4251,8 @@ describe("HTTP API", () => {
       expect(content.status).toBe(200);
       const policy = content.headers.get("content-security-policy") ?? "";
       expect(policy).toContain("frame-ancestors https://library.example.com http://localhost:3000");
-      expect(policy).toContain("sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox");
+      expect(policy).toContain("sandbox allow-scripts;");
+      expect(policy).not.toContain("allow-popups");
       expect(policy).not.toContain("allow-same-origin");
 
       const allowed = await globalThis.fetch(`${baseUrl}/api/v1/public/artifacts/${artifact.id}/${token}/content`, {
@@ -5926,13 +5936,23 @@ function expectMarkdownHeaders(headers: Headers, sizeBytes: number): void {
   expect(policy).not.toContain("allow-scripts");
 }
 
-function expectHtmlHeaders(headers: Headers): void {
+function expectViewerHtmlHeaders(headers: Headers): void {
+  expectHtmlHeaders(headers, true);
+}
+
+function expectHtmlHeaders(headers: Headers, presentForViewer = false): void {
   expect(headers.get("content-type")).toBe("text/html; charset=utf-8");
   expect(headers.get("cache-control")).toContain("no-store");
   expect(headers.get("x-content-type-options")).toBe("nosniff");
   expect(headers.get("referrer-policy")).toBe("no-referrer");
   const policy = headers.get("content-security-policy") ?? "";
-  expect(policy).toContain("sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox");
+  if (presentForViewer) {
+    expect(policy).toContain("sandbox allow-scripts allow-popups;");
+    expect(policy).not.toContain("allow-popups-to-escape-sandbox");
+  } else {
+    expect(policy).toContain("sandbox allow-scripts;");
+    expect(policy).not.toContain("allow-popups");
+  }
   expect(policy).not.toContain("allow-same-origin");
   expect(policy).not.toContain("allow-top-navigation");
   expect(policy).not.toContain("allow-forms");

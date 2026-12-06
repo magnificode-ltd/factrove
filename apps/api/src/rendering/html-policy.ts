@@ -58,14 +58,25 @@ export function storedObjectKey(artifactId: string, objectKey: string | null | u
 
 // Keep these aligned with the iframe sandbox in apps/web/src/components/artifact-frame.tsx.
 // The CSP sandbox directive and the iframe attribute intersect.
-// Popups may escape so an http(s) or mailto link opens a normal tab.
 // allow-same-origin and allow-top-navigation stay off.
-export const HTML_FRAME_SANDBOX = "allow-scripts allow-popups allow-popups-to-escape-sandbox";
+// Raw stored HTML has no popup tokens. The viewer response adds allow-popups only.
+// allow-popups-to-escape-sandbox is not granted for uploaded HTML: a script could open
+// a normal tab that keeps an opener. Rendered Markdown has no scripts, so its popups may leave the sandbox.
+export const STORED_HTML_SANDBOX = "allow-scripts";
+export const HTML_FRAME_SANDBOX = "allow-scripts allow-popups";
 export const MARKDOWN_FRAME_SANDBOX = "allow-popups allow-popups-to-escape-sandbox";
 
 export function contentSecurityPolicy(frameAncestors: readonly string[]): string {
+  return htmlDocumentPolicy(STORED_HTML_SANDBOX, frameAncestors);
+}
+
+export function viewerHtmlContentSecurityPolicy(frameAncestors: readonly string[]): string {
+  return htmlDocumentPolicy(HTML_FRAME_SANDBOX, frameAncestors);
+}
+
+function htmlDocumentPolicy(sandbox: string, frameAncestors: readonly string[]): string {
   return [
-    `sandbox ${HTML_FRAME_SANDBOX}`,
+    `sandbox ${sandbox}`,
     "default-src 'none'",
     "script-src 'unsafe-inline'",
     "style-src 'unsafe-inline'",
@@ -82,14 +93,21 @@ export function contentSecurityPolicy(frameAncestors: readonly string[]): string
   ].join("; ");
 }
 
-export function htmlContentHeaders(frameAncestors: readonly string[], sizeBytes: number): Array<[string, string]> {
+export function htmlContentHeaders(
+  frameAncestors: readonly string[],
+  sizeBytes: number,
+  presentForViewer = false,
+): Array<[string, string]> {
+  const policy = presentForViewer
+    ? viewerHtmlContentSecurityPolicy(frameAncestors)
+    : contentSecurityPolicy(frameAncestors);
   return [
     ["Content-Type", HTML_CONTENT_TYPE],
     ["Content-Length", String(sizeBytes)],
     ["Cache-Control", "no-store"],
     ["X-Content-Type-Options", "nosniff"],
     ["Referrer-Policy", "no-referrer"],
-    ["Content-Security-Policy", contentSecurityPolicy(frameAncestors)],
+    ["Content-Security-Policy", policy],
   ];
 }
 

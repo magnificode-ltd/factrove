@@ -14,9 +14,10 @@ describe("viewerContentUrl", () => {
 });
 
 describe("frame sandbox", () => {
-  it("adds popup tokens and keeps same-origin and top navigation off", () => {
-    expect(HTML_FRAME_SANDBOX).toBe("allow-scripts allow-popups allow-popups-to-escape-sandbox");
+  it("keeps HTML popups inside the sandbox and lets Markdown popups leave it", () => {
+    expect(HTML_FRAME_SANDBOX).toBe("allow-scripts allow-popups");
     expect(MARKDOWN_FRAME_SANDBOX).toBe("allow-popups allow-popups-to-escape-sandbox");
+    expect(HTML_FRAME_SANDBOX).not.toContain("allow-popups-to-escape-sandbox");
     expect(HTML_FRAME_SANDBOX).not.toContain("allow-same-origin");
     expect(HTML_FRAME_SANDBOX).not.toContain("allow-top-navigation");
     expect(MARKDOWN_FRAME_SANDBOX).not.toContain("allow-scripts");

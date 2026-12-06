@@ -9,6 +9,7 @@ Reflect.set(globalThis, "IS_REACT_ACT_ENVIRONMENT", true);
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createPublicBrowserClient } from "../src/api/client";
+import { viewerContentUrl } from "../src/components/artifact-frame";
 import { PublicShareLoader } from "../src/share/public-share-loader";
 import { readShareGrant, saveShareGrant } from "../src/share/share-grant-store";
 
@@ -240,7 +241,11 @@ describe("password-protected public share page", () => {
     expect(container.textContent).not.toContain("secret-plan.html");
     expect(container.textContent).toContain("Unlocked with password");
     expect(container.querySelector('[data-testid="share-content"]')).not.toBeNull();
-    expect(frameRequests).toEqual([{ url: unlockedArtifact.contentUrl, credentials: "omit" }]);
+    expect(frameRequests).toEqual([
+      { url: viewerContentUrl(unlockedArtifact.contentUrl), credentials: "omit" },
+    ]);
+    expect(frameRequests[0]?.url).toContain("presentation=viewer");
+    expect(frameRequests[0]?.url).toContain("ticket=");
     for (const call of [...api.calls, ...frameRequests]) {
       expect(call.url).not.toContain(grant.token);
       expect(call.url).not.toContain("correct");

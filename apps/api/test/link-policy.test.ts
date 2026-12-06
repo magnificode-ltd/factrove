@@ -14,6 +14,11 @@ describe("classifyArtifactLink", () => {
     expect(classifyArtifactLink("mailto:person@example.com")).toBe("external");
     expect(classifyArtifactLink("//github.com/factrove/factrove")).toBe("external");
     expect(classifyArtifactLink("  https://example.com")).toBe("external");
+    expect(classifyArtifactLink("https:")).toBe("inert");
+    expect(classifyArtifactLink("http:")).toBe("inert");
+    expect(classifyArtifactLink("https:example.com")).toBe("inert");
+    expect(classifyArtifactLink("https:/example.com")).toBe("inert");
+    expect(classifyArtifactLink("mailto:")).toBe("inert");
   });
 
   it("keeps fragment URLs and rejects every other scheme", () => {
@@ -76,6 +81,7 @@ describe("rendered markdown links", () => {
     expect(links.some((link) => link.href?.startsWith("data:"))).toBe(false);
     expect(links.some((link) => link.href === "./other.md")).toBe(false);
     expect(html).not.toContain("javascript:");
+    expect(html).toContain('<meta name="referrer" content="no-referrer">');
     expect(html).not.toContain("<script");
     expect(html).toContain("Bad");
     expect(html).toContain("Local");
@@ -97,6 +103,10 @@ describe("stored HTML viewer rewrite", () => {
       "<a href=\"file:///tmp/x\">File</a>",
       "<a href=\"/local\">Local</a>",
       "<a href=\"#heading\" target=\"_blank\">Jump</a>",
+      "<a href=\"https:\">Scheme</a>",
+      "<a href=\"https:example.com\">Scheme path</a>",
+      "<meta name=\"referrer\" content=\"unsafe-url\">",
+      "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\"><a xlink:href=\"https://example.com/svg\">SVG</a></svg>",
       "<h2 id=\"heading\">Heading</h2>",
       "<template><a href=\"javascript:alert(2)\">Hidden</a></template>",
       "<script>window.__marker = \"a < b && c\";</script>",
@@ -116,7 +126,16 @@ describe("stored HTML viewer rewrite", () => {
     expect(links.find((link) => link.href === "#heading")).toMatchObject({ target: "_self" });
     expect(links.some((link) => /^(javascript:|data:|vbscript:|file:)/i.test(link.href ?? ""))).toBe(false);
     expect(links.some((link) => link.href === "/local")).toBe(false);
+    expect(links.find((link) => link["xlink:href"] === "https://example.com/svg")).toMatchObject({
+      target: "_blank",
+      rel: "noopener noreferrer",
+      referrerpolicy: "no-referrer",
+    });
     expect(html).not.toContain("javascript:");
+    expect(html).not.toContain('href="https:"');
+    expect(html).not.toContain("https:example.com");
+    expect(html).not.toContain("unsafe-url");
+    expect(html.match(/<meta name="referrer"/g)).toEqual(['<meta name="referrer"']);
     expect(html).not.toContain('rel="opener"');
     expect(html).not.toMatch(/<base[^>]*\starget=/i);
     expect(html).toContain("window.__marker = \"a < b && c\";");
@@ -136,7 +155,8 @@ function linkRecords(html: string): Array<Record<string, string>> {
       if ((child.tagName === "a" || child.tagName === "area") && child.attrs.length > 0) {
         const record: Record<string, string> = {};
         for (const attribute of child.attrs) {
-          record[attribute.name] = attribute.value;
+          const key = attribute.prefix ? `${attribute.prefix}:${attribute.name}` : attribute.name;
+          record[key] = attribute.value;
         }
         if (record.href || record.target) {
           found.push(record);

@@ -22,7 +22,7 @@ export async function sendOpenedContent(
     const bytes = await readContentBytes(opened.body, MAX_UPLOAD_BYTES);
     const html = rewriteStoredHtmlForViewer(decodeViewerHtml(bytes));
     const body = Buffer.from(html, "utf8");
-    for (const [name, value] of htmlContentHeaders(frameAncestors, body.byteLength)) {
+    for (const [name, value] of htmlContentHeaders(frameAncestors, body.byteLength, true)) {
       response.setHeader(name, value);
     }
     return new StreamableFile(body);
