@@ -108,6 +108,14 @@ With the secret set, a missing or rejected token is `400` and code `CAPTCHA_FAIL
 
 Cloudflare publishes test keys that work on any host. Site key `1x00000000000000000000AA` with secret `1x0000000000000000000000000000000AA` always passes. Site key `2x00000000000000000000AB` with secret `2x0000000000000000000000000000000AA` always fails. Do not use test keys on a server other people can reach.
 
+## MCP endpoint
+
+`/mcp` is off unless the API process has `FACTROVE_MCP_ENABLED=true`. Any other value, including empty, leaves the path as `404`. Restart the API after changing it. The [MCP server guide](/guides/mcp) covers the API key, the clients, and the tools.
+
+| Variable | Required | Role |
+| --- | --- | --- |
+| `FACTROVE_MCP_ENABLED` | no | Set to `true` to serve Streamable HTTP MCP at `/mcp`. Unset or any other value keeps it off |
+
 ## Secrets required by Compose
 
 Compose will not start until these are set. Generate each with `openssl rand -hex 32`. The output is 64 hex characters. Use it as-is.

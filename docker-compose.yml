@@ -95,6 +95,7 @@ services:
       SMTP_PASSWORD: ${SMTP_PASSWORD:-}
       BREVO_API_KEY: ${BREVO_API_KEY:-}
       TURNSTILE_SECRET_KEY: ${TURNSTILE_SECRET_KEY:-}
+      FACTROVE_MCP_ENABLED: ${FACTROVE_MCP_ENABLED:-}
       S3_BUCKET: ${S3_BUCKET:-factrove}
       S3_REGION: ${S3_REGION:-us-east-1}
       S3_ENDPOINT: http://garage:3900
