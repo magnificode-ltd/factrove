@@ -79,6 +79,8 @@
               "cli-reference/rename",
               "cli-reference/update",
               "cli-reference/delete",
+              "cli-reference/move",
+              "cli-reference/folder",
               "cli-reference/configure"
             ]
           }

@@ -7,8 +7,10 @@ import { CliError, formatFailure } from "./cli-error.js";
 import { cliPackageVersion } from "./cli-version.js";
 import { ConfigureCommand } from "./configure.command.js";
 import { DeleteCommand } from "./delete.command.js";
+import { FolderCommand } from "./folder.command.js";
 import { GetCommand } from "./get.command.js";
 import { ListCommand } from "./list.command.js";
+import { MoveCommand } from "./move.command.js";
 import { cliWantsJson, helpText } from "./parse-args.js";
 import { RenameCommand } from "./rename.command.js";
 import { ShareCommand } from "./share.command.js";
@@ -39,6 +41,16 @@ async function run(): Promise<void> {
       await app.get(ShareCommand).execute();
     } else if (invocation.kind === "list") {
       await app.get(ListCommand).execute();
+    } else if (invocation.kind === "move") {
+      await app.get(MoveCommand).execute();
+    } else if (
+      invocation.kind === "folder-create"
+      || invocation.kind === "folder-list"
+      || invocation.kind === "folder-rename"
+      || invocation.kind === "folder-move"
+      || invocation.kind === "folder-delete"
+    ) {
+      await app.get(FolderCommand).execute();
     } else if (invocation.kind === "rename") {
       await app.get(RenameCommand).execute();
     } else if (invocation.kind === "update") {

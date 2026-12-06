@@ -47,7 +47,7 @@ Folder writes for one organization take a transaction advisory lock on that orga
 
 Delete checks for child folders and filed artifacts, then deletes the folder. A concurrent file or nest that lands first hits `ON DELETE RESTRICT` and is returned as `409 FOLDER_NOT_EMPTY`. The cap is counted under the same advisory lock.
 
-The web library and the CLI do not grow folder commands in this change. A client that already uploads, lists, renames, replaces, and shares keeps working. `folderId` on the artifact DTO is optional for those clients. The API still sends it.
+The web library does not show folders yet. The CLI creates, lists, renames, moves, and deletes folders, and it files artifacts with `upload --folder`, `list --folder`, and `move`. See [cli.md](cli.md). A client that already uploads, lists, renames, replaces, and shares keeps working when it omits the new flags. `folderId` on the artifact DTO is optional for those clients. The API still sends it.
 
 ## Open items
 

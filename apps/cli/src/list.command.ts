@@ -22,10 +22,12 @@ export class ListCommand {
       this.client.listArtifacts({
         view: invocation.view,
         ...(invocation.type === null ? {} : { type: invocation.type }),
+        ...(invocation.folder === null ? {} : { folder: invocation.folder }),
       }),
     );
     if (invocation.json) {
-      process.stdout.write(`${JSON.stringify(envelope)}\n`);
+      const items = envelope.items.map((artifact) => ({ ...artifact, folderId: artifact.folderId ?? null }));
+      process.stdout.write(`${JSON.stringify({ items })}\n`);
       return;
     }
     for (const artifact of envelope.items) {
@@ -37,5 +39,6 @@ export class ListCommand {
 function listLine(artifact: ArtifactDto): string {
   const label = artifact.name ?? artifact.filename;
   const stored = artifact.storedFormat ?? (artifact.mimeType === "text/markdown" ? "markdown" : "html");
-  return `${artifact.id}  ${artifact.type}  ${stored}  ${artifact.accessType}  ${label}\n`;
+  const folder = artifact.folderId ?? "root";
+  return `${artifact.id}  ${artifact.type}  ${stored}  ${artifact.accessType}  ${folder}  ${label}\n`;
 }
