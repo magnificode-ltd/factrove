@@ -56,10 +56,16 @@ export function storedObjectKey(artifactId: string, objectKey: string | null | u
   return artifactObjectKey(artifactId);
 }
 
+// Keep these aligned with the iframe sandbox in apps/web/src/components/artifact-frame.tsx.
+// The CSP sandbox directive and the iframe attribute intersect.
+// Popups may escape so an http(s) or mailto link opens a normal tab.
+// allow-same-origin and allow-top-navigation stay off.
+export const HTML_FRAME_SANDBOX = "allow-scripts allow-popups allow-popups-to-escape-sandbox";
+export const MARKDOWN_FRAME_SANDBOX = "allow-popups allow-popups-to-escape-sandbox";
+
 export function contentSecurityPolicy(frameAncestors: readonly string[]): string {
   return [
-    // allow-scripts only: no same-origin access, forms, or top-level navigation.
-    "sandbox allow-scripts",
+    `sandbox ${HTML_FRAME_SANDBOX}`,
     "default-src 'none'",
     "script-src 'unsafe-inline'",
     "style-src 'unsafe-inline'",
@@ -90,7 +96,7 @@ export function htmlContentHeaders(frameAncestors: readonly string[], sizeBytes:
 // Rendered Markdown is HTML for the viewer, with no scripts. Frame ancestors match uploaded HTML.
 export function renderedMarkdownContentSecurityPolicy(frameAncestors: readonly string[]): string {
   return [
-    "sandbox",
+    `sandbox ${MARKDOWN_FRAME_SANDBOX}`,
     "default-src 'none'",
     "script-src 'none'",
     "style-src 'unsafe-inline'",

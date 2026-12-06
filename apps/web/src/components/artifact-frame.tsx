@@ -6,6 +6,20 @@ import { Skeleton } from "@/components/ui/skeleton";
 
 export const CONTENT_LOAD_FAILURE = "The artifact content could not be loaded. Refresh to try again.";
 
+// Same tokens as HTML_FRAME_SANDBOX and MARKDOWN_FRAME_SANDBOX in the API CSP.
+// The two lists intersect. allow-same-origin and allow-top-navigation stay off.
+export const HTML_FRAME_SANDBOX = "allow-scripts allow-popups allow-popups-to-escape-sandbox";
+export const MARKDOWN_FRAME_SANDBOX = "allow-popups allow-popups-to-escape-sandbox";
+
+// Appends the viewer query without re-encoding the grant or ticket already on the URL.
+export function viewerContentUrl(contentUrl: string): string {
+  const hashAt = contentUrl.indexOf("#");
+  const beforeHash = hashAt === -1 ? contentUrl : contentUrl.slice(0, hashAt);
+  const hash = hashAt === -1 ? "" : contentUrl.slice(hashAt);
+  const separator = beforeHash.includes("?") ? "&" : "?";
+  return `${beforeHash}${separator}presentation=viewer${hash}`;
+}
+
 type ContentStatus = "checking" | "ready" | "failed";
 
 export function artifactAllowsScripts(artifact: { mimeType: string; storedFormat?: string }): boolean {
@@ -14,11 +28,12 @@ export function artifactAllowsScripts(artifact: { mimeType: string; storedFormat
 
 export function ArtifactFrame({ contentUrl, allowScripts = true }: { contentUrl: string; allowScripts?: boolean }) {
   const [status, setStatus] = useState<ContentStatus>("checking");
+  const framedUrl = viewerContentUrl(contentUrl);
 
   useEffect(() => {
     const controller = new AbortController();
     setStatus("checking");
-    void confirmHtmlContent(contentUrl, controller.signal).then(
+    void confirmHtmlContent(framedUrl, controller.signal).then(
       (ready) => {
         if (!controller.signal.aborted) {
           setStatus(ready ? "ready" : "failed");
@@ -31,7 +46,7 @@ export function ArtifactFrame({ contentUrl, allowScripts = true }: { contentUrl:
       }
     );
     return () => controller.abort();
-  }, [contentUrl]);
+  }, [framedUrl]);
 
   if (status === "checking") {
     return (
@@ -64,9 +79,10 @@ export function ArtifactFrame({ contentUrl, allowScripts = true }: { contentUrl:
     <iframe
       className="block h-full w-full border-0 bg-white"
       title={allowScripts ? "Uploaded HTML" : "Rendered Markdown"}
-      src={contentUrl}
-      // HTML keeps allow-scripts. Rendered Markdown does not. Neither token grants same-origin access.
-      sandbox={allowScripts ? "allow-scripts" : ""}
+      src={framedUrl}
+      // HTML keeps allow-scripts. Rendered Markdown does not.
+      // Popups escape the sandbox so the new tab is a normal page. Neither token grants same-origin or top navigation.
+      sandbox={allowScripts ? HTML_FRAME_SANDBOX : MARKDOWN_FRAME_SANDBOX}
       referrerPolicy="no-referrer"
     />
   );

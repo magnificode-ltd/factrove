@@ -31,7 +31,9 @@ describe("stored markdown rendering", () => {
     expect(html).toContain("&#x3C;script");
     expect(html).not.toContain("javascript:");
     expect(html).not.toMatch(/<img[^>]*onerror/i);
-    expect(html).toContain("https://example.com");
+    expect(html).toContain('href="https://example.com"');
+    expect(html).toContain('target="_blank"');
+    expect(html).toContain('rel="noopener noreferrer"');
     expect(html).toContain("https://evil.example/a.png");
     expect(html).toContain("graph TD");
     expect(html).toContain("<pre");

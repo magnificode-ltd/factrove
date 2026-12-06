@@ -1383,7 +1383,7 @@ async function assertIsolatedFrame(page, fixture) {
   await frame.waitFor({ timeout: 20000 });
   const sandbox = await frame.getAttribute("sandbox");
   const referrer = await frame.getAttribute("referrerpolicy");
-  if (sandbox !== "allow-scripts" || referrer !== "no-referrer") {
+  if (sandbox !== "allow-scripts allow-popups allow-popups-to-escape-sandbox" || referrer !== "no-referrer") {
     throw new Error(`iframe sandbox=${sandbox} referrerpolicy=${referrer}`);
   }
   const parent = await page.content();

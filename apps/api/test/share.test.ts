@@ -41,7 +41,7 @@ describe("public base URL links", () => {
       "http://localhost:3000",
     ]);
     const policy = contentSecurityPolicy(browserOrigins("http://localhost:3000", "https://library.example.com"));
-    expect(policy).toContain("sandbox allow-scripts");
+    expect(policy).toContain("sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox");
     expect(policy).not.toContain("allow-same-origin");
     expect(policy).toContain("frame-ancestors https://library.example.com http://localhost:3000");
     expect(policy).not.toContain("*");
