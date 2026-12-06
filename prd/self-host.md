@@ -30,6 +30,8 @@ Self-host Compose is `docker-compose.yml`: PostgreSQL, Garage, a one-shot `migra
 
 `TURNSTILE_SITE_KEY` and `TURNSTILE_SECRET_KEY` are optional. The site key is read by the web process when it renders `/signup`. `pnpm dev` does not copy it from the application env file. The secret is read by the API. Unset, signup does not call Cloudflare. See [auth.md](auth.md).
 
+`FACTROVE_MCP_ENABLED=true` serves Streamable HTTP MCP at `/mcp`. Any other value, including unset, leaves that path as `404`. See [mcp.md](mcp.md).
+
 The API binds `HOST` `127.0.0.1` by default. Auth cookie, share-token, email, and proxy settings are in [auth.md](auth.md) and [sharing.md](sharing.md). `BETTER_AUTH_SECRET` is required before the API serves. The committed example is a local placeholder.
 
 `pnpm db:seed` creates `local-user` (`local@example.invalid`, no password, no membership) and `local-org` (slug `local`). That user cannot sign in. `pnpm db:claim-local-artifacts -- --email …` attaches that user's artifacts to an account that already has a password and exactly one organization. See [organizations.md](organizations.md).

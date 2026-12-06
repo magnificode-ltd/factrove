@@ -42,6 +42,7 @@ factrove upload ./file.html
 - `factrove share` prints a public link. Anyone with the link can open it without an account.
 - A later agent can `factrove get` the artifact, including as Markdown, and reuse that context.
 - Private artifacts stay with their owner. Organization-shared artifacts are visible to members of that organization.
+- An opt-in MCP endpoint at `/mcp` exposes the same library to an API-key client. It is off until `FACTROVE_MCP_ENABLED=true`. See the [MCP server guide](https://docs.factrove.app/guides/mcp).
 
 ## Docs
 

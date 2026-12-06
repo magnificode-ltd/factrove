@@ -34,6 +34,7 @@ const config: ApiConfig = {
   trustedProxies: ["127.0.0.1"],
   shareTokenKey: null,
   turnstileSecret: null,
+  mcpEnabled: false,
   emailTransport: "log",
   emailFromAddress: "library@example.com",
   emailFromName: "Factrove",
