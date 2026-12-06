@@ -16,6 +16,7 @@ const redirect = vi.hoisted(() => vi.fn((path: string) => {
 const api = vi.hoisted(() => ({
   getContext: vi.fn(),
   listArtifacts: vi.fn(),
+  listFolders: vi.fn(async () => ({ items: [] })),
   getArtifact: vi.fn(),
   previewInvitation: vi.fn()
 }));
@@ -65,6 +66,8 @@ afterEach(() => {
   redirect.mockClear();
   api.getContext.mockReset();
   api.listArtifacts.mockReset();
+  api.listFolders.mockReset();
+  api.listFolders.mockResolvedValue({ items: [] });
   api.getArtifact.mockReset();
   api.previewInvitation.mockReset();
   inviteCookie.value = undefined;

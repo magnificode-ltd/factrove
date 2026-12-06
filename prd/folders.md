@@ -37,6 +37,8 @@ The creator always receives the stored `folderId`. Another caller who can read t
 
 Signed-in artifact responses include `folderId`. It is a UUID or null. Older clients can ignore it.
 
+The web library shows the folder tree beside My artifacts and Organization artifacts. My artifacts lists the caller's private folders in the current organization. Organization artifacts lists that organization's `org_shared` folders. All artifacts is the flat list, with no `folder` query, and stays the default. All unfiled is `?folder=root`. A folder is `?folder=<id>`. Those links are the back and forward history. New folder creates a private folder in My artifacts and an `org_shared` folder in Organization artifacts, inside the open folder, or at the top when All artifacts or All unfiled is open. Rename and delete sit on each folder the caller created. Delete asks for confirmation. `409 FOLDER_NOT_EMPTY` is shown as "Move or delete what's inside first". The row menu's Move to folder is creator-only. A private artifact can move to that person's private folders or All unfiled. An `org_shared` artifact can also move to an organization folder. The type, format, and access badges stay on one line.
+
 ## Decisions
 
 Folders do not own bytes. There is no folder object key, no copy, and no prefix in the bucket. A move is one column update.
@@ -47,8 +49,8 @@ Folder writes for one organization take a transaction advisory lock on that orga
 
 Delete checks for child folders and filed artifacts, then deletes the folder. A concurrent file or nest that lands first hits `ON DELETE RESTRICT` and is returned as `409 FOLDER_NOT_EMPTY`. The cap is counted under the same advisory lock.
 
-The web library and the CLI do not grow folder commands in this change. A client that already uploads, lists, renames, replaces, and shares keeps working. `folderId` on the artifact DTO is optional for those clients. The API still sends it.
+The CLI does not grow folder commands in this change. A client that already uploads, lists, renames, replaces, and shares keeps working. `folderId` on the artifact DTO is optional for those clients. The API still sends it.
 
 ## Open items
 
-The library pages do not show folders yet. Pagination and search stay out of this feature.
+The CLI does not show folders yet. Pagination and search stay out of this feature.

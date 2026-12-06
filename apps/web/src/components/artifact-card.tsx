@@ -3,8 +3,10 @@
 import { useEffect, useRef, useState } from "react";
 import { MoreHorizontal } from "lucide-react";
 import { DropdownMenu } from "radix-ui";
+import type { FactroveClient } from "@factrove/api-client";
 import type { AccessType, ArtifactDto, ArtifactType, ContextEnvelope } from "@factrove/contracts";
 import { ArtifactActions, type ArtifactActionHandle } from "@/components/artifact-actions";
+import { MoveArtifactDialog } from "@/components/move-artifact";
 import { copyToClipboard, CopyButton } from "@/components/copy-button";
 import { FormatBadge } from "@/components/format-badge";
 import { OrgShareControl, type OrgShareHandle } from "@/components/org-share-control";
@@ -21,12 +23,16 @@ export function ArtifactCard({
   artifact,
   now,
   canShare = false,
-  organization = null
+  organization = null,
+  returnTo = "/",
+  client
 }: {
   artifact: ArtifactDto;
   now: number;
   canShare?: boolean;
   organization?: ContextEnvelope["organization"];
+  returnTo?: string;
+  client?: FactroveClient;
 }) {
   const [accessType, setAccessType] = useState<AccessType>(artifact.accessType);
   const [name, setName] = useState(artifact.name);
@@ -64,6 +70,11 @@ export function ArtifactCard({
             artifactId={artifact.id}
             name={name}
             artifactType={artifactType}
+            accessType={accessType}
+            folderId={artifact.folderId ?? null}
+            organizationId={audience?.id ?? artifact.organizationId}
+            returnTo={returnTo}
+            client={client}
             canShare={canShare}
             audience={showOrgShare ? audience : null}
             onRenamed={(next) => setName(next.name)}
@@ -88,7 +99,7 @@ export function ArtifactCard({
               value={artifact.id}
             />
           </span>
-          <span className="ft-meta-badge inline-flex max-w-full flex-wrap items-center gap-1.5">
+          <span className="ft-meta-badge inline-flex flex-nowrap items-center gap-1.5 whitespace-nowrap">
             <span data-testid="artifact-type" data-type={artifactType} className="text-[13px] leading-5 text-ink">
               {artifactTypeLabel(artifactType)}
             </span>
@@ -119,6 +130,11 @@ function RowMenu({
   artifactId,
   name,
   artifactType,
+  accessType,
+  folderId,
+  organizationId,
+  returnTo,
+  client,
   canShare,
   audience,
   onRenamed,
@@ -130,6 +146,11 @@ function RowMenu({
   artifactId: string;
   name: string | null;
   artifactType: ArtifactType;
+  accessType: AccessType;
+  folderId: string | null;
+  organizationId: string | null;
+  returnTo: string;
+  client?: FactroveClient;
   canShare: boolean;
   audience: ContextEnvelope["organization"];
   onRenamed: (artifact: ArtifactDto) => void;
@@ -141,6 +162,7 @@ function RowMenu({
   const menuRef = useRef<HTMLButtonElement>(null);
   const actionsRef = useRef<ArtifactActionHandle>(null);
   const orgRef = useRef<OrgShareHandle>(null);
+  const [moveOpen, setMoveOpen] = useState(false);
 
   function openFromMenu(run: (trigger: HTMLButtonElement | null) => void) {
     const trigger = menuRef.current;
@@ -175,6 +197,11 @@ function RowMenu({
                 onSelect={() => openFromMenu((trigger) => actionsRef.current?.openChangeType(trigger))}
               >
                 Change type
+              </DropdownMenu.Item>
+            ) : null}
+            {canShare ? (
+              <DropdownMenu.Item className={menuItemClass} onSelect={() => setMoveOpen(true)}>
+                Move to folder
               </DropdownMenu.Item>
             ) : null}
             <DropdownMenu.Item
@@ -216,10 +243,22 @@ function RowMenu({
           name={name}
           artifactType={artifactType}
           buttons={false}
-          returnTo="/"
+          returnTo={returnTo}
           onRenamed={onRenamed}
           onDeleted={onDeleted}
           onTypeChanged={onTypeChanged}
+        />
+      ) : null}
+      {canShare ? (
+        <MoveArtifactDialog
+          open={moveOpen}
+          artifactId={artifactId}
+          accessType={accessType}
+          folderId={folderId}
+          organizationId={organizationId}
+          returnTo={returnTo}
+          client={client}
+          onClose={() => setMoveOpen(false)}
         />
       ) : null}
       {audience ? (

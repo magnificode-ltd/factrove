@@ -1,12 +1,23 @@
 import { FactroveApiError, type FactroveClient } from "@factrove/api-client";
-import type { ArtifactDto, ArtifactView, ContextEnvelope } from "@factrove/contracts";
+import type { ArtifactDto, ArtifactView, ContextEnvelope, FolderDto } from "@factrove/contracts";
 import { unavailableMessage } from "@/api/errors";
+import { foldersForLibrary, type FolderSelection } from "@/library/folders";
+
+export type { FolderSelection } from "@/library/folders";
+export { libraryFolderFromParam, libraryHref } from "@/library/folders";
 
 export type LibraryView = ArtifactView;
 
 export type LibraryModel =
-  | { status: "ready"; view: LibraryView; context: ContextEnvelope; items: ArtifactDto[] }
-  | { status: "empty"; view: LibraryView; context: ContextEnvelope }
+  | {
+      status: "ready";
+      view: LibraryView;
+      context: ContextEnvelope;
+      items: ArtifactDto[];
+      folders?: FolderDto[];
+      folder?: FolderSelection;
+    }
+  | { status: "empty"; view: LibraryView; context: ContextEnvelope; folders?: FolderDto[]; folder?: FolderSelection }
   | { status: "no-organization"; view: "org"; context: ContextEnvelope }
   | { status: "setup-required"; view: LibraryView }
   | { status: "signed-out"; view: LibraryView }
@@ -17,14 +28,23 @@ export function libraryViewFromParam(value: string | string[] | undefined): Libr
   return raw === "org" ? "org" : "mine";
 }
 
-export async function loadLibrary(client: FactroveClient, view: LibraryView): Promise<LibraryModel> {
+export async function loadLibrary(
+  client: FactroveClient,
+  view: LibraryView,
+  folder: FolderSelection = "all"
+): Promise<LibraryModel> {
   try {
-    const [context, list] = await Promise.all([client.getContext(), client.listArtifacts({ view })]);
+    const [context, list, folderList] = await Promise.all([
+      client.getContext(),
+      client.listArtifacts(folder === "all" ? { view } : { view, folder }),
+      client.listFolders({ view: view === "org" ? "org" : "mine" })
+    ]);
     if (view === "org" && context.organization === null) {
       return { status: "no-organization", view, context };
     }
-    if (list.items.length === 0) return { status: "empty", view, context };
-    return { status: "ready", view, context, items: list.items };
+    const folders = foldersForLibrary(folderList.items, view, context.organization?.id ?? null);
+    if (list.items.length === 0 && folder === "all") return { status: "empty", view, context, folders, folder };
+    return { status: "ready", view, context, items: list.items, folders, folder };
   } catch (error) {
     if (error instanceof FactroveApiError && error.status === 401) {
       return { status: "signed-out", view };

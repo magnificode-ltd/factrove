@@ -9,9 +9,11 @@ import { SourceCodeLink } from "@/components/source-code-link";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Card, CardContent } from "@/components/ui/card";
 import { cn } from "@/lib/utils";
+import { FolderBreadcrumbs } from "@/library/folder-breadcrumbs";
+import { FolderSidebar } from "@/library/folder-sidebar";
 import { gettingStartedCopy } from "@/library/getting-started";
 import { GettingStarted, OrganizationEmpty } from "@/library/getting-started-card";
-import type { LibraryModel } from "@/library/load-library";
+import { libraryHref, type LibraryModel } from "@/library/load-library";
 import { cliApiOrigin } from "@/public-config";
 
 function contextLabel(context: ContextEnvelope): string {
@@ -26,6 +28,9 @@ function accountContext(state: LibraryModel): ContextEnvelope | null {
 }
 
 function refreshHref(state: LibraryModel): string {
+  if (state.status === "ready" || state.status === "empty") {
+    return libraryHref(state.view, state.folder ?? "all");
+  }
   return state.view === "org" ? "/?view=org" : "/";
 }
 
@@ -119,30 +124,50 @@ function LibraryBody({ state, now }: { state: LibraryModel; now: number }) {
       </Card>
     );
   }
-  if (state.status === "empty") {
+  if (state.status === "empty" || state.status === "ready") {
     const copy = gettingStartedCopy({ apiOrigin: cliApiOrigin() });
-    if (state.view === "mine") {
-      return <GettingStarted copy={copy} />;
+    const selection = state.folder ?? "all";
+    const folders = state.folders ?? [];
+    const returnTo = libraryHref(state.view, selection);
+    let list = null;
+    if (state.status === "empty") {
+      list = state.view === "mine" ? (
+        <GettingStarted copy={copy} />
+      ) : (
+        <OrganizationEmpty organizationName={state.context.organization?.name ?? "this organization"} copy={copy} />
+      );
+    } else if (state.items.length === 0) {
+      list = (
+        <p role="status" className="text-base text-muted-foreground">
+          {selection === "root" ? "Nothing unfiled." : "Nothing in this folder."}
+        </p>
+      );
+    } else {
+      list = (
+        <ul data-testid="artifact-list" className="grid list-none gap-3 p-0">
+          {state.items.map((artifact) => (
+            <ArtifactCard
+              key={artifact.id}
+              artifact={artifact}
+              now={now}
+              canShare={artifact.creatorUserId === state.context.user.id}
+              organization={state.context.organization}
+              returnTo={returnTo}
+            />
+          ))}
+        </ul>
+      );
     }
     return (
-      <OrganizationEmpty
-        organizationName={state.context.organization?.name ?? "this organization"}
-        copy={copy}
-      />
+      <div className="mt-8 flex flex-col items-start gap-6 lg:flex-row">
+        <FolderSidebar view={state.view} folders={folders} selection={selection} userId={state.context.user.id} />
+        <div className="min-w-0 w-full flex-1">
+          <FolderBreadcrumbs folders={folders} view={state.view} selection={selection} />
+          {list}
+        </div>
+      </div>
     );
   }
 
-  return (
-    <ul className="mt-10 grid list-none gap-3 p-0">
-      {state.items.map((artifact) => (
-        <ArtifactCard
-          key={artifact.id}
-          artifact={artifact}
-          now={now}
-          canShare={artifact.creatorUserId === state.context.user.id}
-          organization={state.context.organization}
-        />
-      ))}
-    </ul>
-  );
+  return null;
 }

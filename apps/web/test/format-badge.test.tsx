@@ -95,6 +95,10 @@ describe("format badge", () => {
     expect(type).toContain(">Tech spec</span>");
     expect(type).not.toContain("ft-format");
     expect(type).not.toContain("data-variant");
+    const metaBadge = html.match(/class="[^"]*ft-meta-badge[^"]*"/)?.[0] ?? "";
+    expect(metaBadge).toContain("flex-nowrap");
+    expect(metaBadge).toContain("whitespace-nowrap");
+    expect(metaBadge).not.toContain("flex-wrap");
     expect(html.indexOf('class="ft-artifact-title')).toBeLessThan(html.indexOf('data-testid="artifact-format"'));
     expect(html.indexOf('data-testid="artifact-format"')).toBeLessThan(html.indexOf('class="ft-artifact-meta'));
     expect(html.indexOf(">Launch notes</a>")).toBeLessThan(html.indexOf('data-testid="artifact-format"'));
