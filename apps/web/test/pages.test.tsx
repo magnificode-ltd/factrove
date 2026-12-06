@@ -12,6 +12,7 @@ import ArtifactPage from "../src/app/(browse)/artifacts/[id]/page";
 const api = vi.hoisted(() => ({
   getContext: vi.fn(),
   listArtifacts: vi.fn(),
+  listFolders: vi.fn(),
   getArtifact: vi.fn(),
   getArtifactShare: vi.fn(),
   uploadArtifact: vi.fn()
@@ -43,6 +44,8 @@ const artifact: ArtifactDto = {
 beforeEach(() => {
   api.getContext.mockReset();
   api.listArtifacts.mockReset();
+  api.listFolders.mockReset();
+  api.listFolders.mockResolvedValue({ items: [] });
   api.getArtifact.mockReset();
   api.getArtifactShare.mockReset();
   api.getArtifactShare.mockResolvedValue({ share: { shared: false, shareUrl: null, passwordProtected: false } });
@@ -72,6 +75,18 @@ describe("library page", () => {
     await HomePage({ searchParams: Promise.resolve({ view: ["nope"] }) });
     expect(api.listArtifacts).toHaveBeenNthCalledWith(1, { view: "mine" });
     expect(api.listArtifacts).toHaveBeenNthCalledWith(2, { view: "mine" });
+    expect(api.listFolders).toHaveBeenCalledWith({ view: "mine" });
+  });
+
+  it("filters by the folder query and keeps an omitted folder as the flat list", async () => {
+    const folderId = "123e4567-e89b-42d3-a456-426614174010";
+    await HomePage({ searchParams: Promise.resolve({ view: "org", folder: folderId }) });
+    await HomePage({ searchParams: Promise.resolve({ folder: "root" }) });
+    await HomePage({ searchParams: Promise.resolve({ folder: "not-a-folder" }) });
+    expect(api.listArtifacts).toHaveBeenNthCalledWith(1, { view: "org", folder: folderId });
+    expect(api.listFolders).toHaveBeenNthCalledWith(1, { view: "org" });
+    expect(api.listArtifacts).toHaveBeenNthCalledWith(2, { view: "mine", folder: "root" });
+    expect(api.listArtifacts).toHaveBeenNthCalledWith(3, { view: "mine" });
   });
 
   it("renders the loading and unexpected-error states", () => {

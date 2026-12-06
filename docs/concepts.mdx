@@ -140,6 +140,8 @@ A private folder named `Plans` and an organization folder named `Plans` can both
 
 `GET /api/v1/artifacts` stays a flat list when `folder` is omitted. `folder=root` is the library root. `folder=<id>` is that folder. The id matches as a UUID, so letter case does not matter. An `org_shared` artifact can stay in its creator's private folder in that organization. Other members see that artifact at the organization root. The creator sees it in the folder. Sharing a private artifact with its current organization leaves it in a folder that still fits. Sharing it into a different organization returns it to the root. Public share responses do not include a folder.
 
+The web library puts that tree next to both lists. My artifacts shows your private folders. Organization artifacts shows the organization's folders. All artifacts is the flat list and is what you see when you open the library. All unfiled is the root. Opening a folder sets `?folder=` so the address, back, and forward follow the folder. New folder creates one in the folder you are viewing: private on My artifacts, organization-shared on Organization artifacts. Rename and delete are on each folder you created. A folder that still has something inside is not deleted, and the page says to move or delete what's inside first. Move to folder is on the owner's row menu. A private artifact moves only among that person's private folders and All unfiled. An organization-shared artifact can also move to an organization folder.
+
 Create, rename, move, and delete are under `/api/v1/folders`. Deleting a folder that still contains a folder or an artifact is `409 FOLDER_NOT_EMPTY`.
 
 ## Organization membership
