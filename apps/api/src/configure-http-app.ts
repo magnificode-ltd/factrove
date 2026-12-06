@@ -5,7 +5,7 @@ import { AuthService } from "./auth/auth.service.js";
 import { assignClientIp } from "./auth/client-ip.js";
 import { rejectCookieAuthenticatedWrite } from "./auth/cookie-origin.js";
 import { ApiExceptionFilter } from "./controllers/api-exception.filter.js";
-import { mountMcp } from "./mcp/mcp-http.js";
+import { isMcpPath, mountMcp } from "./mcp/mcp-http.js";
 import { API_CONFIG, type ApiConfig } from "./services/api-config.js";
 import { assignClientIpForPublicPath, isPublicApiPath, isPublicUnlockPath, requestPath } from "./sharing/public-api-path.js";
 import { browserOrigins } from "./sharing/public-origin.js";
@@ -19,6 +19,8 @@ const PUBLIC_METHODS = "GET,HEAD,OPTIONS";
 // Only the password unlock route under /api/v1/public accepts a write, still without credentials.
 const PUBLIC_UNLOCK_METHODS = "POST,OPTIONS";
 const CREDENTIALED_HEADERS = "Content-Type,Accept,Authorization";
+// Streamable HTTP sends MCP-Protocol-Version after initialize. Only /mcp needs it.
+const MCP_CREDENTIALED_HEADERS = `${CREDENTIALED_HEADERS},MCP-Protocol-Version`;
 const PUBLIC_HEADERS = "Content-Type,Accept,X-Factrove-Share-Grant";
 const PUBLIC_EXPOSED_HEADERS = "Retry-After";
 
@@ -105,11 +107,18 @@ function applyCors(request: IncomingMessage, response: ServerResponse, origins: 
   }
   if (allowed) {
     response.setHeader("Access-Control-Allow-Methods", allowedMethods(publicApi, requestPath(request)));
-    response.setHeader("Access-Control-Allow-Headers", publicApi ? PUBLIC_HEADERS : CREDENTIALED_HEADERS);
+    response.setHeader("Access-Control-Allow-Headers", allowedHeaders(publicApi, requestPath(request)));
   }
   response.statusCode = 204;
   response.end();
   return true;
+}
+
+function allowedHeaders(publicApi: boolean, path: string): string {
+  if (publicApi) {
+    return PUBLIC_HEADERS;
+  }
+  return isMcpPath(path) ? MCP_CREDENTIALED_HEADERS : CREDENTIALED_HEADERS;
 }
 
 function allowedMethods(publicApi: boolean, path: string): string {

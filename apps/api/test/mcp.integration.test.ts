@@ -381,6 +381,30 @@ describe("MCP endpoint", () => {
     expect(status).toBe(413);
   });
 
+  it("allows MCP-Protocol-Version on a preflight from the instance origin", async () => {
+    const preflight = await fetch(`${baseUrl}/mcp`, {
+      method: "OPTIONS",
+      headers: {
+        origin: "http://localhost:3000",
+        "access-control-request-method": "POST",
+        "access-control-request-headers": "content-type,accept,authorization,mcp-protocol-version",
+      },
+    });
+    expect(preflight.status).toBe(204);
+    expect(preflight.headers.get("access-control-allow-origin")).toBe("http://localhost:3000");
+    expect(headerNames(preflight.headers.get("access-control-allow-headers"))).toContain("mcp-protocol-version");
+
+    const product = await fetch(`${baseUrl}/api/v1/artifacts`, {
+      method: "OPTIONS",
+      headers: {
+        origin: "http://localhost:3000",
+        "access-control-request-method": "POST",
+        "access-control-request-headers": "content-type,accept,authorization,mcp-protocol-version",
+      },
+    });
+    expect(headerNames(product.headers.get("access-control-allow-headers"))).not.toContain("mcp-protocol-version");
+  });
+
   it("returns 405 for GET and 404 when the endpoint is disabled", async () => {
     const get = await fetch(`${baseUrl}/mcp`, { headers: { authorization: `Bearer ${owner.apiKey}` } });
     expect(get.status).toBe(405);
@@ -463,6 +487,10 @@ async function call(baseUrl: string, apiKey: string, name: string, args: Record<
     text: body.result?.content?.map((block) => block.text ?? "").join("\n") ?? "",
     rpcError: body.error,
   };
+}
+
+function headerNames(value: string | null): string[] {
+  return (value ?? "").split(",").map((name) => name.trim().toLowerCase()).filter((name) => name.length > 0);
 }
 
 function toolNames(body: unknown): string[] {
