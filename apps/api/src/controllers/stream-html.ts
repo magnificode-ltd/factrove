@@ -1,6 +1,7 @@
 import { Readable } from "node:stream";
 import { StreamableFile } from "@nestjs/common";
-import { rewriteStoredHtmlForViewer } from "../rendering/frame-html.js";
+import { HtmlViewerRewriteError } from "../rendering/frame-html.js";
+import { rewriteStoredHtmlForViewerOffThread } from "../rendering/html-viewer-rewrite.js";
 import {
   htmlContentHeaders,
   markdownContentHeaders,
@@ -18,9 +19,11 @@ export async function sendOpenedContent(
   presentForViewer = false,
 ): Promise<StreamableFile> {
   // Downloads stay the stored bytes. The viewer asks for presentation=viewer.
+  // The rewrite runs in a worker. A failure is an error response, never the
+  // stored HTML with the viewer popup tokens.
   if (presentForViewer && opened.delivery === "stored-html") {
     const bytes = await readContentBytes(opened.body, MAX_UPLOAD_BYTES);
-    const html = rewriteStoredHtmlForViewer(decodeViewerHtml(bytes));
+    const html = await rewriteForViewer(decodeViewerHtml(bytes));
     const body = Buffer.from(html, "utf8");
     for (const [name, value] of htmlContentHeaders(frameAncestors, body.byteLength, true)) {
       response.setHeader(name, value);
@@ -91,6 +94,20 @@ async function readContentBytes(body: AsyncIterable<Uint8Array>, maxBytes: numbe
     offset += chunk.byteLength;
   }
   return bytes;
+}
+
+async function rewriteForViewer(html: string): Promise<string> {
+  try {
+    return await rewriteStoredHtmlForViewerOffThread(html);
+  } catch (error) {
+    if (error instanceof HtmlViewerRewriteError) {
+      if (error.limit === "busy") {
+        throw new ApiErrorException(503, "RENDER_UNAVAILABLE", error.message);
+      }
+      throw new ApiErrorException(422, "CONTENT_TOO_COMPLEX", error.message);
+    }
+    throw error;
+  }
 }
 
 function decodeViewerHtml(bytes: Uint8Array): string {

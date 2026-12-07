@@ -828,7 +828,7 @@ export const httpOperations: HttpOperation[] = [
       {
         name: "presentation",
         required: false,
-        description: "`viewer` rewrites links in stored HTML for the sandboxed iframe. Omit it to receive the stored bytes. Ignored for Markdown bytes and for rendered Markdown.",
+        description: "`viewer` rewrites links in stored HTML for the sandboxed iframe. Omit it to receive the stored bytes. Ignored for Markdown bytes and for rendered Markdown. HTML nested too deeply, or with too many elements, is `422 CONTENT_TOO_COMPLEX` and is not served with popup tokens.",
         schema: z.literal("viewer")
       }
     ],
@@ -846,10 +846,10 @@ export const httpOperations: HttpOperation[] = [
         description: "Stored HTML exceeds the Markdown input limit. Code `CONTENT_TOO_LARGE`.",
         schemaName: "ApiError"
       },
-      "422": { description: "Conversion or render limits exceeded. Code `CONTENT_TOO_COMPLEX`.", schemaName: "ApiError" },
+      "422": { description: "Conversion, Markdown render, or viewer HTML rewrite limits exceeded. Code `CONTENT_TOO_COMPLEX`.", schemaName: "ApiError" },
       "503": {
         description:
-          "Object storage failed (`STORAGE_UNAVAILABLE`), the HTML-to-Markdown pool is full (`CONVERSION_UNAVAILABLE`), or the Markdown render pool is full (`RENDER_UNAVAILABLE`). None of these set Retry-After.",
+          "Object storage failed (`STORAGE_UNAVAILABLE`), the HTML-to-Markdown pool is full (`CONVERSION_UNAVAILABLE`), the Markdown render pool is full (`RENDER_UNAVAILABLE`), or the viewer HTML rewrite pool is full (`RENDER_UNAVAILABLE`). None of these set Retry-After.",
         schemaName: "ApiError"
       }
     }
@@ -1041,7 +1041,7 @@ export const httpOperations: HttpOperation[] = [
       {
         name: "presentation",
         required: false,
-        description: "`viewer` rewrites links in stored HTML for the sandboxed iframe. Omit it to receive the stored bytes. Ignored for stored Markdown and for rendered Markdown.",
+        description: "`viewer` rewrites links in stored HTML for the sandboxed iframe. Omit it to receive the stored bytes. Ignored for stored Markdown and for rendered Markdown. HTML nested too deeply, or with too many elements, is `422 CONTENT_TOO_COMPLEX` and is not served with popup tokens.",
         schema: z.literal("viewer")
       }
     ],
@@ -1064,9 +1064,9 @@ export const httpOperations: HttpOperation[] = [
         description: "Invalid format, or `format=markdown` on a public HTML artifact. Code `INVALID_REQUEST`.",
         schemaName: "ApiError"
       },
-      "422": { description: "Markdown render limits exceeded. Code `CONTENT_TOO_COMPLEX`.", schemaName: "ApiError" },
+      "422": { description: "Markdown render or viewer HTML rewrite limits exceeded. Code `CONTENT_TOO_COMPLEX`.", schemaName: "ApiError" },
       "503": {
-        description: "Object storage failed (`STORAGE_UNAVAILABLE`) or the Markdown render pool is full (`RENDER_UNAVAILABLE`). Neither sets Retry-After.",
+        description: "Object storage failed (`STORAGE_UNAVAILABLE`), the Markdown render pool is full (`RENDER_UNAVAILABLE`), or the viewer HTML rewrite pool is full (`RENDER_UNAVAILABLE`). None of these set Retry-After.",
         schemaName: "ApiError"
       }
     }
