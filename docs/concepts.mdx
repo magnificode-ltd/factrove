@@ -29,9 +29,9 @@ Each artifact has:
 
 Uploads are one non-empty UTF-8 `.html`, `.htm`, `.md`, or `.markdown` file of at most 10,485,760 bytes. The extension chooses the stored format. The multipart part Content-Type is ignored. There is no upload field named `format`. The API rejects an empty file, a file that is not valid UTF-8, and a file that contains a NUL byte (`400 INVALID_REQUEST`). A UTF-8 BOM is accepted. A larger file is `413 FILE_TOO_LARGE`. Any other extension is `415 UNSUPPORTED_FILE_TYPE`. The API does not reject an HTML document stored under a Markdown extension, or an HTML file that contains no tags. The CLI does, unless `--force` is set.
 
-The viewer iframe uses `sandbox="allow-scripts"`. The HTML response sends this content security policy:
+A download of stored HTML uses `sandbox allow-scripts` and does not allow popups. The viewer iframe loads that HTML with `presentation=viewer` and `sandbox="allow-scripts allow-popups"`. `allow-popups-to-escape-sandbox` is not set. The viewer response sends this content security policy:
 
-- `sandbox allow-scripts`
+- `sandbox allow-scripts allow-popups`
 - `default-src 'none'`
 - `script-src 'unsafe-inline'`
 - `style-src 'unsafe-inline'`
@@ -46,17 +46,19 @@ The viewer iframe uses `sandbox="allow-scripts"`. The HTML response sends this c
 - `base-uri 'none'`
 - `frame-ancestors` set to `PUBLIC_BASE_URL`, plus `WEB_ORIGIN` when that origin is different
 
-A self-contained HTML file with inline scripts, inline styles, and images or fonts embedded as `data:` or `blob:` URLs can render. A CDN library, a linked stylesheet, a relative asset, an API request, a form, and a nested frame do not work under this policy. `frame-ancestors` keeps an arbitrary third-party site from framing the artifact. These are the delivery rules for uploaded HTML. They are not a broader security guarantee. Stored Markdown uses a tighter policy, described below.
+A self-contained HTML file with inline scripts, inline styles, and images or fonts embedded as `data:` or `blob:` URLs can render. A CDN library, a linked stylesheet, a relative asset, an API request, a form, and a nested frame do not work under this policy. `frame-ancestors` keeps an arbitrary third-party site from framing the artifact. These are the delivery rules for uploaded HTML. They are not a broader security guarantee.
+
+The viewer loads stored HTML with `presentation=viewer`. That response rewrites each link and does not change the stored bytes. A request without `presentation=viewer`, including `factrove get`, is the original file and its CSP has no popup tokens. An absolute `http` or `https` URL, and a `mailto` address, open in a new tab. The response sends `Referrer-Policy: no-referrer` and a matching meta element, so the content URL is not sent as the referrer. A `#fragment` link scrolls inside the artifact. Any other URL is inert, including `javascript:`, `data:`, `vbscript:`, `file:`, a scheme-only value such as `https:`, and a URL that resolves against the content address. The new tab stays sandboxed. `allow-popups-to-escape-sandbox` is omitted because uploaded HTML can run scripts, and a popup that left the sandbox could keep an opener. The sandbox still has no `allow-same-origin` and no `allow-top-navigation`, so a script cannot read the Factrove page or navigate its tab. A script can still assign `location` and navigate the frame, and it can put the content address into the query of an external URL it opens, because the script can read its own location. The rewrite runs in a worker, and an iterative scan rejects the document before it is parsed when nesting is deeper than 100 or the document has more than 100,000 elements. A rewrite past 2 seconds, or a worker that runs out of memory, fails the same way. Those cases are `422 CONTENT_TOO_COMPLEX`. A full queue is `503 RENDER_UNAVAILABLE`. The stored HTML is not sent with popup tokens when the rewrite cannot finish. `HTML_VIEWER_REWRITE_TIMEOUT_MS` (250 ms to 60 seconds, default 2 seconds), `HTML_VIEWER_REWRITE_WORKER_MEMORY_MB` (64 to 512, default 128), `HTML_VIEWER_REWRITE_CONCURRENCY` (1 to 4, default 2), and `HTML_VIEWER_REWRITE_QUEUE` (0 to 8, default 2) are the settings. Stored Markdown uses a tighter policy, described below.
 
 ## Stored markdown
 
 `.md` and `.markdown` uploads are stored as `text/markdown`. That is separate from [Markdown conversion](#markdown-conversion), which turns stored HTML into Markdown on the way out and does not save the result.
 
-`GET /api/v1/artifacts/{id}/content` with `format` omitted returns the stored bytes. For a Markdown artifact, `format=markdown` is those bytes and `format=html` is sanitized HTML rendered on the server for the viewer. `contentUrl` on a Markdown artifact includes `format=html` so the existing iframe can load that HTML. The viewer iframe for a Markdown artifact uses `sandbox` without `allow-scripts`. Uploaded HTML keeps `sandbox="allow-scripts"`.
+`GET /api/v1/artifacts/{id}/content` with `format` omitted returns the stored bytes. For a Markdown artifact, `format=markdown` is those bytes and `format=html` is sanitized HTML rendered on the server for the viewer. `contentUrl` on a Markdown artifact includes `format=html` so the existing iframe can load that HTML. The viewer iframe for a Markdown artifact uses `sandbox="allow-popups allow-popups-to-escape-sandbox"` without `allow-scripts`. Those popups may leave the sandbox: the HTML is produced by the renderer, and it does not run scripts. Uploaded HTML keeps `sandbox="allow-scripts allow-popups"` and does not let popups leave the sandbox.
 
 The rendered response is `text/html` with this content security policy. `frame-ancestors` matches uploaded HTML. The other directives are tighter:
 
-- `sandbox` (no `allow-scripts`)
+- `sandbox allow-popups allow-popups-to-escape-sandbox` (no `allow-scripts`)
 - `default-src 'none'`
 - `script-src 'none'`
 - `style-src 'unsafe-inline'`
@@ -71,7 +73,7 @@ The rendered response is `text/html` with this content security policy. `frame-a
 - `base-uri 'none'`
 - the same `frame-ancestors` list as uploaded HTML
 
-Rendering uses remark and rehype on the server. Raw HTML in the Markdown is shown as text and is not executed. Links other than `http`, `https`, and `mailto` are removed. GitHub-flavored Markdown tables, task lists, strikethrough, autolinks, and fenced code are rendered. A fenced `mermaid` block stays a code block. Remote images are not loaded: `img-src` allows only `data:` and `blob:`. A Markdown image whose URL is `https` can appear in the HTML and still will not load. Highlight styles are inlined. The web app does not parse Markdown.
+Rendering uses remark and rehype on the server. Raw HTML in the Markdown is shown as text and is not executed. `http`, `https`, and `mailto` links open in a new tab with `rel="noopener noreferrer"`. A `#fragment` link stays in the document. Other link URLs are removed. GitHub-flavored Markdown tables, task lists, strikethrough, autolinks, and fenced code are rendered. A fenced `mermaid` block stays a code block. Remote images are not loaded: `img-src` allows only `data:` and `blob:`. A Markdown image whose URL is `https` can appear in the HTML and still will not load. Highlight styles are inlined. The web app does not parse Markdown.
 
 The short-lived `access` grant on a session `contentUrl` can load rendered HTML of a Markdown artifact and the stored Markdown (`format=markdown`). It cannot load HTML-to-Markdown conversion. A public link works the same way: the share page frames rendered HTML, and `format=markdown` on that public content URL returns the stored source. `format=markdown` on a public HTML artifact is `400 INVALID_REQUEST` and does not convert.
 

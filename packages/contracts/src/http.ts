@@ -809,7 +809,7 @@ export const httpOperations: HttpOperation[] = [
     tags: ["Artifacts"],
     summary: "Download artifact content",
     description:
-      "Omitted `format` returns the stored bytes: `text/html` for an HTML artifact and `text/markdown` for a Markdown artifact. For stored HTML, `format=html` is those bytes and `format=markdown` converts them on a worker. That conversion is not saved. For stored Markdown, `format=markdown` is the stored bytes and `format=html` is sanitized HTML rendered on a worker for the viewer. `Accept` does not choose the format. Optional `access` is a short-lived HMAC grant. It authenticates stored HTML, rendered HTML of a Markdown artifact, and stored Markdown. It does not authenticate HTML-to-Markdown conversion. A present Authorization or x-api-key header disables the grant. Missing credentials without a valid grant are the same 404 as an unknown id.",
+      "Omitted `format` returns the stored bytes: `text/html` for an HTML artifact and `text/markdown` for a Markdown artifact. For stored HTML, `format=html` is those bytes and `format=markdown` converts them on a worker. That conversion is not saved. For stored Markdown, `format=markdown` is the stored bytes and `format=html` is sanitized HTML rendered on a worker for the viewer. `Accept` does not choose the format. Optional `presentation=viewer` rewrites links in stored HTML for the viewer iframe and leaves a download without that query unchanged. Rendered Markdown already rewrites links and ignores `presentation`. Optional `access` is a short-lived HMAC grant. It authenticates stored HTML, rendered HTML of a Markdown artifact, and stored Markdown. It does not authenticate HTML-to-Markdown conversion. A present Authorization or x-api-key header disables the grant. Missing credentials without a valid grant are the same 404 as an unknown id.",
     security: "sessionOrApiKeyOrContentGrant",
     pathParameters: [artifactIdParam],
     queryParameters: [
@@ -824,6 +824,12 @@ export const httpOperations: HttpOperation[] = [
         required: false,
         description: "Viewer content grant. At most five minutes. Authenticates stored HTML, rendered HTML of stored Markdown, and stored Markdown. HTML-to-Markdown conversion ignores it. Ignored when a credential header is present. A valid grant returns 200 with no cookie or bearer key.",
         schema: z.string().min(1)
+      },
+      {
+        name: "presentation",
+        required: false,
+        description: "`viewer` rewrites links in stored HTML for the sandboxed iframe. Omit it to receive the stored bytes. Ignored for Markdown bytes and for rendered Markdown. HTML nested too deeply, or with too many elements, is `422 CONTENT_TOO_COMPLEX` and is not served with popup tokens.",
+        schema: z.literal("viewer")
       }
     ],
     responses: {
@@ -840,10 +846,10 @@ export const httpOperations: HttpOperation[] = [
         description: "Stored HTML exceeds the Markdown input limit. Code `CONTENT_TOO_LARGE`.",
         schemaName: "ApiError"
       },
-      "422": { description: "Conversion or render limits exceeded. Code `CONTENT_TOO_COMPLEX`.", schemaName: "ApiError" },
+      "422": { description: "Conversion, Markdown render, or viewer HTML rewrite limits exceeded. Code `CONTENT_TOO_COMPLEX`.", schemaName: "ApiError" },
       "503": {
         description:
-          "Object storage failed (`STORAGE_UNAVAILABLE`), the HTML-to-Markdown pool is full (`CONVERSION_UNAVAILABLE`), or the Markdown render pool is full (`RENDER_UNAVAILABLE`). None of these set Retry-After.",
+          "Object storage failed (`STORAGE_UNAVAILABLE`), the HTML-to-Markdown pool is full (`CONVERSION_UNAVAILABLE`), the Markdown render pool is full (`RENDER_UNAVAILABLE`), or the viewer HTML rewrite pool is full (`RENDER_UNAVAILABLE`). None of these set Retry-After.",
         schemaName: "ApiError"
       }
     }
@@ -1016,7 +1022,7 @@ export const httpOperations: HttpOperation[] = [
     tags: ["Public"],
     summary: "Download public share content",
     description:
-      "No session. Omitted `format` returns the stored bytes. `format=html` returns stored HTML, or sanitized HTML rendered from stored Markdown. `format=markdown` returns stored Markdown. It does not convert stored HTML. A password-protected link needs a `ticket` query minted on a granted detail response. The ticket lasts 60 seconds and is honored at most 3 times per API process. Content on a protected link without a valid ticket is `401 PASSWORD_REQUIRED`. A Markdown artifact's public `contentUrl` includes `format=html` so the share page can frame rendered HTML. Reverse proxies should not log `?ticket=`.",
+      "No session. Omitted `format` returns the stored bytes. `format=html` returns stored HTML, or sanitized HTML rendered from stored Markdown. `format=markdown` returns stored Markdown. It does not convert stored HTML. Optional `presentation=viewer` rewrites links in stored HTML for the viewer iframe. Rendered Markdown already rewrites links and ignores `presentation`. A password-protected link needs a `ticket` query minted on a granted detail response. The ticket lasts 60 seconds and is honored at most 3 times per API process. Content on a protected link without a valid ticket is `401 PASSWORD_REQUIRED`. A Markdown artifact's public `contentUrl` includes `format=html` so the share page can frame rendered HTML. Reverse proxies should not log `?ticket=`.",
     security: "none",
     pathParameters: [artifactIdParam, shareTokenParam],
     queryParameters: [
@@ -1031,6 +1037,12 @@ export const httpOperations: HttpOperation[] = [
         required: false,
         description: "`html` or `markdown`. Omitted means the stored bytes. `markdown` is stored Markdown only.",
         schema: contentFormatSchema
+      },
+      {
+        name: "presentation",
+        required: false,
+        description: "`viewer` rewrites links in stored HTML for the sandboxed iframe. Omit it to receive the stored bytes. Ignored for stored Markdown and for rendered Markdown. HTML nested too deeply, or with too many elements, is `422 CONTENT_TOO_COMPLEX` and is not served with popup tokens.",
+        schema: z.literal("viewer")
       }
     ],
     responses: {
@@ -1052,9 +1064,9 @@ export const httpOperations: HttpOperation[] = [
         description: "Invalid format, or `format=markdown` on a public HTML artifact. Code `INVALID_REQUEST`.",
         schemaName: "ApiError"
       },
-      "422": { description: "Markdown render limits exceeded. Code `CONTENT_TOO_COMPLEX`.", schemaName: "ApiError" },
+      "422": { description: "Markdown render or viewer HTML rewrite limits exceeded. Code `CONTENT_TOO_COMPLEX`.", schemaName: "ApiError" },
       "503": {
-        description: "Object storage failed (`STORAGE_UNAVAILABLE`) or the Markdown render pool is full (`RENDER_UNAVAILABLE`). Neither sets Retry-After.",
+        description: "Object storage failed (`STORAGE_UNAVAILABLE`), the Markdown render pool is full (`RENDER_UNAVAILABLE`), or the viewer HTML rewrite pool is full (`RENDER_UNAVAILABLE`). None of these set Retry-After.",
         schemaName: "ApiError"
       }
     }

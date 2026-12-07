@@ -123,11 +123,12 @@ export class ArtifactsController {
     @Param("id") id: string,
     @Query("format") format: unknown,
     @Query("access") access: unknown,
+    @Query("presentation") presentation: unknown,
     @Res({ passthrough: true }) response: HeaderResponse,
   ): Promise<StreamableFile> {
     const requested = parseContentFormat(format);
     const opened = await this.artifacts.openContent(request, parseArtifactId(id), requested, access);
-    return sendOpenedContent(response, opened, this.artifacts.framingOrigins());
+    return sendOpenedContent(response, opened, this.artifacts.framingOrigins(), presentation === "viewer");
   }
 
   @Get(":id/share")

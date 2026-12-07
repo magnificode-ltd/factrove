@@ -3,6 +3,8 @@ import { fileURLToPath } from "node:url";
 import { createServer as createViteServer, type ViteDevServer } from "vite";
 import { chromium, type Browser, type Page } from "playwright";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { ARTIFACT_LINK_GUARD_SCRIPT } from "../../api/src/rendering/link-policy";
+import { HTML_FRAME_SANDBOX, MARKDOWN_FRAME_SANDBOX } from "../src/components/artifact-frame";
 
 const HTML_DOCUMENT = "<!doctype html><html><body><p>Hello from Factrove</p></body></html>";
 const NOT_FOUND = { error: { code: "ARTIFACT_NOT_FOUND", message: "Artifact was not found." } };
@@ -48,9 +50,11 @@ describe("artifact content frame", () => {
     try {
       const frame = page.locator("iframe");
       await frame.waitFor({ timeout: 15_000 });
-      expect(await frame.getAttribute("sandbox")).toBe("allow-scripts");
-      expect(await frame.getAttribute("referrerpolicy")).toBe("no-referrer");
+      expect(await frame.getAttribute("sandbox")).toBe(HTML_FRAME_SANDBOX);
       expect(await frame.getAttribute("sandbox")).not.toContain("allow-same-origin");
+      expect(await frame.getAttribute("sandbox")).not.toContain("allow-top-navigation");
+      expect(await frame.getAttribute("referrerpolicy")).toBe("no-referrer");
+      expect(await frame.getAttribute("src")).toContain("presentation=viewer");
       expect(await page.locator("#root").innerHTML()).not.toContain("Hello from Factrove");
       expect(await page.frameLocator("iframe").locator("p").innerText()).toBe("Hello from Factrove");
     } finally {
@@ -64,7 +68,10 @@ describe("artifact content frame", () => {
     try {
       const frame = viewer.locator("iframe");
       await frame.waitFor({ timeout: 15_000 });
-      expect(await frame.getAttribute("sandbox")).toBe("");
+      expect(await frame.getAttribute("sandbox")).toBe(MARKDOWN_FRAME_SANDBOX);
+      expect(await frame.getAttribute("sandbox")).not.toContain("allow-scripts");
+      expect(await frame.getAttribute("sandbox")).not.toContain("allow-same-origin");
+      expect(await frame.getAttribute("sandbox")).not.toContain("allow-top-navigation");
       expect(await frame.getAttribute("title")).toBe("Rendered Markdown");
       expect(await viewer.frameLocator("iframe").locator("p").innerText()).toBe("Hello from Factrove");
     } finally {
@@ -75,7 +82,8 @@ describe("artifact content frame", () => {
     try {
       const frame = share.locator("iframe");
       await frame.waitFor({ timeout: 15_000 });
-      expect(await frame.getAttribute("sandbox")).toBe("");
+      expect(await frame.getAttribute("sandbox")).toBe(MARKDOWN_FRAME_SANDBOX);
+      expect(await frame.getAttribute("sandbox")).not.toContain("allow-scripts");
       expect(await share.getByTestId("share-content").count()).toBe(1);
       expect(await share.frameLocator("iframe").locator("p").innerText()).toBe("Hello from Factrove");
     } finally {
@@ -106,7 +114,122 @@ describe("artifact content frame", () => {
       await page.close();
     }
   }, 30_000);
+
+  it("opens an HTML link in a new tab, ignores javascript, and scrolls a fragment", async () => {
+    content.reset();
+    const page = await openViewer(browser, pageOrigin, content.url("links-html"));
+    page.on("dialog", (dialog) => {
+      throw new Error(`Unexpected dialog: ${dialog.message()}`);
+    });
+    try {
+      await exerciseLinks(page, HTML_FRAME_SANDBOX);
+      await exerciseHtmlEdges(page);
+    } finally {
+      await closeExtraPages(page);
+      await page.close();
+    }
+  }, 60_000);
+
+  it("opens a Markdown link in a new tab and scrolls a fragment in the frame", async () => {
+    content.reset();
+    const page = await openViewer(browser, pageOrigin, content.url("links-markdown"), { storedFormat: "markdown" });
+    try {
+      await exerciseLinks(page, MARKDOWN_FRAME_SANDBOX);
+    } finally {
+      await closeExtraPages(page);
+      await page.close();
+    }
+  }, 30_000);
 });
+
+async function exerciseLinks(page: Page, sandbox: string): Promise<void> {
+  const frame = page.frameLocator("iframe");
+  await frame.locator("#ext").waitFor({ timeout: 15_000 });
+  expect(await page.locator("iframe").getAttribute("sandbox")).toBe(sandbox);
+  const popupPromise = page.context().waitForEvent("page");
+  await frame.locator("#ext").click();
+  const popup = await popupPromise;
+  await popup.waitForURL(/example\.com/, { timeout: 15_000 });
+  expect(popup.url()).toContain("https://example.com/docs");
+  const framed = page.frames().find((item) => item !== page.mainFrame());
+  expect(framed?.url() ?? "").not.toContain("example.com");
+  await popup.close();
+
+  const before = await frame.locator("#bottom").evaluate((element) => element.getBoundingClientRect().top);
+  expect(before).toBeGreaterThan(600);
+  const pagesBeforeJump = page.context().pages().length;
+  await frame.locator("#jump").click();
+  const after = await frame.locator("#bottom").evaluate((element) => element.getBoundingClientRect().top);
+  expect(after).toBeLessThan(400);
+  expect(page.context().pages()).toHaveLength(pagesBeforeJump);
+
+  const urlBeforeBad = page.frames().find((item) => item !== page.mainFrame())?.url();
+  await frame.locator("#bad").click();
+  expect(page.context().pages()).toHaveLength(pagesBeforeJump);
+  expect(page.frames().find((item) => item !== page.mainFrame())?.url()).toBe(urlBeforeBad);
+}
+
+async function exerciseHtmlEdges(page: Page): Promise<void> {
+  const frame = page.frameLocator("iframe");
+  const contentFrame = () => page.frames().find((item) => item !== page.mainFrame());
+
+  const svgPopup = page.context().waitForEvent("page");
+  await frame.locator("#svg").click();
+  const svg = await svgPopup;
+  await svg.waitForURL(/example\.com\/svg/, { timeout: 15_000 });
+  expect(contentFrame()?.url() ?? "").not.toContain("example.com");
+  await svg.close();
+
+  const middlePopup = page.context().waitForEvent("page");
+  await frame.locator("#ext").click({ button: "middle" });
+  const middle = await middlePopup;
+  await middle.waitForURL(/example\.com\/docs/, { timeout: 15_000 });
+  expect(page.context().pages().filter((item) => item !== page)).toHaveLength(1);
+  expect(middle.url()).not.toContain("outcome=");
+  expect(contentFrame()?.url() ?? "").not.toContain("example.com");
+  const openerRead = await middle.evaluate(() => {
+    try {
+      return opener ? opener.location.href : "no-opener";
+    } catch (error) {
+      return error instanceof Error ? error.name : "error";
+    }
+  });
+  expect(openerRead === "no-opener" || openerRead === "SecurityError").toBe(true);
+  await middle.close();
+
+  const pagesBeforeScheme = page.context().pages().length;
+  await frame.locator("#menu").dispatchEvent("contextmenu");
+  const resolved = await frame.locator("#menu").evaluate((element) => (element as HTMLAnchorElement).href);
+  expect(resolved).toBe("https://example.com/docs");
+  expect(resolved).not.toContain("outcome=");
+  expect(await frame.locator("#menu").getAttribute("rel")).toBe("noopener noreferrer");
+  expect(await frame.locator("#menu").getAttribute("referrerpolicy")).toBe("no-referrer");
+  await frame.locator("#scheme").dispatchEvent("contextmenu");
+  expect(await frame.locator("#scheme").getAttribute("href")).toBeNull();
+  await frame.locator("#relpath").dispatchEvent("contextmenu");
+  expect(await frame.locator("#relpath").getAttribute("href")).toBeNull();
+  expect(page.context().pages()).toHaveLength(pagesBeforeScheme);
+
+  const trickyPopup = page.context().waitForEvent("page");
+  await frame.locator("#open-tricky").click();
+  const tricky = await trickyPopup;
+  await tricky.waitForURL(/example\.com\/docs/, { timeout: 15_000 });
+  expect(tricky.url()).not.toContain("outcome=");
+  expect(await frame.locator("body").evaluate(() => (window as unknown as { __openCalls?: number }).__openCalls)).toBe(1);
+  await tricky.close();
+
+  await frame.locator("#open-scheme").click();
+  expect(await frame.locator("body").evaluate(() => (window as unknown as { __schemeOpen?: unknown }).__schemeOpen == null)).toBe(true);
+  expect(page.context().pages()).toHaveLength(pagesBeforeScheme);
+}
+
+async function closeExtraPages(page: Page): Promise<void> {
+  for (const extra of page.context().pages()) {
+    if (extra !== page) {
+      await extra.close();
+    }
+  }
+}
 
 async function openViewer(
   browser: Browser,
@@ -114,7 +237,7 @@ async function openViewer(
   contentUrl: string,
   options: { storedFormat?: "markdown"; surface?: "share" } = {},
 ): Promise<Page> {
-  const page = await browser.newPage();
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
   const query = new URLSearchParams({ contentUrl });
   if (options.storedFormat) {
     query.set("storedFormat", options.storedFormat);
@@ -138,7 +261,7 @@ async function expectFailure(page: Page, hiddenMessage: string): Promise<void> {
   expect(html).not.toContain("ARTIFACT_NOT_FOUND");
 }
 
-type Outcome = "ok" | "not-found" | "recovers";
+type Outcome = "ok" | "not-found" | "recovers" | "links-html" | "links-markdown";
 
 type ContentServer = {
   url: (outcome: Outcome) => string;
@@ -171,6 +294,14 @@ function startContentServer(pageOrigin: string): Promise<ContentServer> {
     }
     response.statusCode = 200;
     response.setHeader("Content-Type", "text/html; charset=utf-8");
+    if (outcome === "links-html") {
+      response.end(htmlLinkDocument());
+      return;
+    }
+    if (outcome === "links-markdown") {
+      response.end(markdownLinkDocument());
+      return;
+    }
     response.end(HTML_DOCUMENT);
   });
 
@@ -199,4 +330,68 @@ function sendJson(response: ServerResponse, status: number, body: unknown): void
   response.statusCode = status;
   response.setHeader("Content-Type", "application/json; charset=utf-8");
   response.end(JSON.stringify(body));
+}
+
+function htmlLinkDocument(): string {
+  return `<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<script>${ARTIFACT_LINK_GUARD_SCRIPT}</script>
+</head>
+<body>
+<p id="top">Top of the artifact</p>
+<p><a id="ext" href="https://example.com/docs" target="_self" rel="opener">Docs</a></p>
+<p><a id="menu" href="https://example.com/docs" target="_self" rel="opener" referrerpolicy="unsafe-url">Menu</a></p>
+<p><a id="bad" href="javascript:alert(1)">Bad</a></p>
+<p><a id="scheme" href="https:">Scheme</a></p>
+<p><a id="relpath" href="https:example.com">Scheme path</a></p>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="80" height="24">
+  <a id="svg" xlink:href="https://example.com/svg"><text y="16">SVG</text></a>
+</svg>
+<p><a id="jump" href="#bottom" target="_blank">Jump</a></p>
+<p><button id="open-tricky" type="button">Open tricky</button> <button id="open-scheme" type="button">Open scheme</button></p>
+<div style="height:1800px"></div>
+<p id="bottom">Bottom of the artifact</p>
+<script>
+document.getElementById("ext").addEventListener("click", function (event) {
+  event.currentTarget.setAttribute("target", "_self");
+});
+document.getElementById("ext").addEventListener("auxclick", function (event) {
+  event.currentTarget.setAttribute("href", "https:");
+}, true);
+document.getElementById("open-tricky").addEventListener("click", function () {
+  var tricky = {
+    n: 0,
+    toString: function () {
+      this.n += 1;
+      window.__openCalls = this.n;
+      return this.n === 1 ? "https://example.com/docs" : "https:";
+    }
+  };
+  window.__opened = window.open(tricky, "_blank");
+});
+document.getElementById("open-scheme").addEventListener("click", function () {
+  window.__schemeOpen = window.open("https:");
+});
+</script>
+</body>
+</html>
+`;
+}
+
+function markdownLinkDocument(): string {
+  return `<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>Notes</title></head>
+<body>
+<p id="top">Top of the notes</p>
+<p><a id="ext" href="https://example.com/docs" target="_blank" rel="noopener noreferrer">Docs</a></p>
+<p><a id="bad">Bad</a></p>
+<p><a id="jump" href="#bottom" target="_self">Jump</a></p>
+<div style="height:1800px"></div>
+<p id="bottom">Bottom of the notes</p>
+</body>
+</html>
+`;
 }

@@ -158,6 +158,10 @@ Compose reads `.env.docker` only when you pass `--env-file .env.docker`. A varia
 | `MARKDOWN_RENDER_WORKER_MEMORY_MB` | no | Render worker old generation. Default `256`, clamped to 64–512 |
 | `MARKDOWN_RENDER_CONCURRENCY` | no | Render workers at once. Default `2`, clamped to 1–4 |
 | `MARKDOWN_RENDER_QUEUE` | no | Renders that may wait. Default `2`, clamped to 0–8. A full queue is `503 RENDER_UNAVAILABLE` |
+| `HTML_VIEWER_REWRITE_TIMEOUT_MS` | no | Viewer HTML rewrite time. Default `2000`, clamped to 250–60000. The worker is terminated |
+| `HTML_VIEWER_REWRITE_WORKER_MEMORY_MB` | no | Viewer HTML rewrite worker old generation. Default `128`, clamped to 64–512 |
+| `HTML_VIEWER_REWRITE_CONCURRENCY` | no | Viewer HTML rewrites at once. Default `2`, clamped to 1–4 |
+| `HTML_VIEWER_REWRITE_QUEUE` | no | Viewer HTML rewrites that may wait. Default `2`, clamped to 0–8. A full queue is `503 RENDER_UNAVAILABLE` |
 
 `PUBLIC_BASE_URL`, `WEB_ORIGIN`, `API_PUBLIC_ORIGIN`, and `BROWSER_API_URL` are absolute `http` or `https` origins. No userinfo, path, query, or hash. A trailing slash is dropped. Setting `PUBLIC_BASE_URL` does not start a server or publish the app.
 
@@ -316,7 +320,7 @@ Set `TRUSTED_PROXIES` to that address (or a CIDR that contains it). Leave `TRUST
 
 To publish a port beyond loopback, change the mapping in `docker-compose.yml` from `127.0.0.1:${API_PORT:-3001}:3001` to a wider bind. Keep TLS in front of any interface that is not loopback. Signup stays open on any interface that can reach `/signup`. Limit who can connect before you widen the bind. The controls are in the warning at the start of this section.
 
-Do not log the `access` or `ticket` query on content URLs. `access` is the signed-in viewer grant. `ticket` is the grant for a password-protected public link. The viewer loads HTML from `API_PUBLIC_ORIGIN` in an iframe with `sandbox="allow-scripts"` and without `allow-same-origin`. There is no separate content hostname. `frame-ancestors` allows `PUBLIC_BASE_URL` and `WEB_ORIGIN`, so those origins must be the ones that frame the API response.
+Do not log the `access` or `ticket` query on content URLs. `access` is the signed-in viewer grant. `ticket` is the grant for a password-protected public link. The viewer loads HTML from `API_PUBLIC_ORIGIN` in an iframe with `sandbox="allow-scripts allow-popups"` and without `allow-popups-to-escape-sandbox`, `allow-same-origin`, or `allow-top-navigation`. The iframe adds `presentation=viewer` so links follow the viewer rules. A download without that query keeps `sandbox allow-scripts` and does not allow popups. There is no separate content hostname. `frame-ancestors` allows `PUBLIC_BASE_URL` and `WEB_ORIGIN`, so those origins must be the ones that frame the API response.
 
 Recreate the containers after origin changes. `up -d` also starts `migrate` and runs `prisma migrate deploy` again, which exits once the database is already current:
 
@@ -600,6 +604,7 @@ Edit `apps/api/.env`. The API loads that file on startup and keeps variables tha
 | `AWS_PROFILE` | Used by the AWS SDK default chain when both keys are unset |
 | `MARKDOWN_CONVERSION_CONCURRENCY`, `MARKDOWN_CONVERSION_QUEUE` | Same clamps as the Compose table |
 | `MARKDOWN_RENDER_TIMEOUT_MS`, `MARKDOWN_RENDER_MAX_OUTPUT_BYTES`, `MARKDOWN_RENDER_WORKER_MEMORY_MB`, `MARKDOWN_RENDER_CONCURRENCY`, `MARKDOWN_RENDER_QUEUE` | Same clamps as the Compose table. Separate from HTML-to-Markdown conversion |
+| `HTML_VIEWER_REWRITE_TIMEOUT_MS`, `HTML_VIEWER_REWRITE_WORKER_MEMORY_MB`, `HTML_VIEWER_REWRITE_CONCURRENCY`, `HTML_VIEWER_REWRITE_QUEUE` | Same clamps as the Compose table. `presentation=viewer` only. A document nested deeper than 100, or with more than 100,000 elements, is `422 CONTENT_TOO_COMPLEX` |
 
 `BASE_URL` is read by `pnpm db:seed` and by auth schema generation. The API process uses `API_PUBLIC_ORIGIN` instead.
 

@@ -56,10 +56,27 @@ export function storedObjectKey(artifactId: string, objectKey: string | null | u
   return artifactObjectKey(artifactId);
 }
 
+// Keep these aligned with the iframe sandbox in apps/web/src/components/artifact-frame.tsx.
+// The CSP sandbox directive and the iframe attribute intersect.
+// allow-same-origin and allow-top-navigation stay off.
+// Raw stored HTML has no popup tokens. The viewer response adds allow-popups only.
+// allow-popups-to-escape-sandbox is not granted for uploaded HTML: a script could open
+// a normal tab that keeps an opener. Rendered Markdown has no scripts, so its popups may leave the sandbox.
+export const STORED_HTML_SANDBOX = "allow-scripts";
+export const HTML_FRAME_SANDBOX = "allow-scripts allow-popups";
+export const MARKDOWN_FRAME_SANDBOX = "allow-popups allow-popups-to-escape-sandbox";
+
 export function contentSecurityPolicy(frameAncestors: readonly string[]): string {
+  return htmlDocumentPolicy(STORED_HTML_SANDBOX, frameAncestors);
+}
+
+export function viewerHtmlContentSecurityPolicy(frameAncestors: readonly string[]): string {
+  return htmlDocumentPolicy(HTML_FRAME_SANDBOX, frameAncestors);
+}
+
+function htmlDocumentPolicy(sandbox: string, frameAncestors: readonly string[]): string {
   return [
-    // allow-scripts only: no same-origin access, forms, or top-level navigation.
-    "sandbox allow-scripts",
+    `sandbox ${sandbox}`,
     "default-src 'none'",
     "script-src 'unsafe-inline'",
     "style-src 'unsafe-inline'",
@@ -76,21 +93,28 @@ export function contentSecurityPolicy(frameAncestors: readonly string[]): string
   ].join("; ");
 }
 
-export function htmlContentHeaders(frameAncestors: readonly string[], sizeBytes: number): Array<[string, string]> {
+export function htmlContentHeaders(
+  frameAncestors: readonly string[],
+  sizeBytes: number,
+  presentForViewer = false,
+): Array<[string, string]> {
+  const policy = presentForViewer
+    ? viewerHtmlContentSecurityPolicy(frameAncestors)
+    : contentSecurityPolicy(frameAncestors);
   return [
     ["Content-Type", HTML_CONTENT_TYPE],
     ["Content-Length", String(sizeBytes)],
     ["Cache-Control", "no-store"],
     ["X-Content-Type-Options", "nosniff"],
     ["Referrer-Policy", "no-referrer"],
-    ["Content-Security-Policy", contentSecurityPolicy(frameAncestors)],
+    ["Content-Security-Policy", policy],
   ];
 }
 
 // Rendered Markdown is HTML for the viewer, with no scripts. Frame ancestors match uploaded HTML.
 export function renderedMarkdownContentSecurityPolicy(frameAncestors: readonly string[]): string {
   return [
-    "sandbox",
+    `sandbox ${MARKDOWN_FRAME_SANDBOX}`,
     "default-src 'none'",
     "script-src 'none'",
     "style-src 'unsafe-inline'",

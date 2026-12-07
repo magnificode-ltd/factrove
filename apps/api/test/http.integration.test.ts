@@ -2474,6 +2474,46 @@ describe("HTTP API", () => {
     expectHtmlHeaders(response.headers);
   });
 
+  it("rewrites links for presentation=viewer and leaves stored HTML bytes unchanged", async () => {
+    const bytes = Buffer.from(
+      "<p><a href=\"https://example.com/docs\" target=\"_self\">Docs</a> <a href=\"javascript:alert(1)\">Bad</a> <a href=\"#section\">Section</a></p>",
+      "utf8",
+    );
+    const artifact = await upload(baseUrl, "links.html", bytes);
+    const stored = await ownerFetch(`${baseUrl}/api/v1/artifacts/${artifact.id}/content`);
+    expect(Buffer.from(await stored.arrayBuffer())).toEqual(bytes);
+    const framed = await ownerFetch(`${baseUrl}/api/v1/artifacts/${artifact.id}/content?presentation=viewer`);
+    expect(framed.status).toBe(200);
+    expectViewerHtmlHeaders(framed.headers);
+    const storedPolicy = stored.headers.get("content-security-policy") ?? "";
+    expect(storedPolicy).toContain("sandbox allow-scripts;");
+    expect(storedPolicy).not.toContain("allow-popups");
+    const html = await framed.text();
+    expect(html).toContain('<meta name="referrer" content="no-referrer">');
+    expect(html).toContain('href="https://example.com/docs"');
+    expect(html).toContain('target="_blank"');
+    expect(html).toContain('rel="noopener noreferrer"');
+    expect(html).toContain('href="#section"');
+    expect(html).toContain('target="_self"');
+    expect(html).not.toContain("javascript:");
+    const created = shareEnvelopeSchema.parse(await (await ownerFetch(`${baseUrl}/api/v1/artifacts/${artifact.id}/share`, {
+      method: "POST",
+    })).json());
+    const token = created.share.shareUrl?.split("/").at(-1) ?? "";
+    const publicRaw = await globalThis.fetch(`${baseUrl}/api/v1/public/artifacts/${artifact.id}/${token}/content`);
+    expect(Buffer.from(await publicRaw.arrayBuffer())).toEqual(bytes);
+    const publicFramed = await globalThis.fetch(
+      `${baseUrl}/api/v1/public/artifacts/${artifact.id}/${token}/content?presentation=viewer`,
+    );
+    expect(publicFramed.status).toBe(200);
+    expectViewerHtmlHeaders(publicFramed.headers);
+    const publicHtml = await publicFramed.text();
+    expect(publicHtml).toContain('rel="noopener noreferrer"');
+    expect(publicHtml).toContain('<meta name="referrer" content="no-referrer">');
+    const publicRawPolicy = publicRaw.headers.get("content-security-policy") ?? "";
+    expect(publicRawPolicy).not.toContain("allow-popups");
+  });
+
   it("returns CONTENT_TOO_COMPLEX when Markdown output exceeds the conversion limit", async () => {
     const html = `<p>${"<".repeat(4_500_000)}</p>`;
     const artifact = await upload(baseUrl, "wide.html", Buffer.from(html, "utf8"));
@@ -2589,8 +2629,10 @@ describe("HTTP API", () => {
     expect(rendered.headers.get("content-type")).toBe("text/html; charset=utf-8");
     const renderedPolicy = rendered.headers.get("content-security-policy") ?? "";
     expect(renderedPolicy).toBe(renderedMarkdownContentSecurityPolicy(["http://localhost:3000"]));
-    expect(renderedPolicy.startsWith("sandbox;")).toBe(true);
+    expect(renderedPolicy.startsWith("sandbox allow-popups allow-popups-to-escape-sandbox;")).toBe(true);
     expect(renderedPolicy).not.toContain("allow-scripts");
+    expect(renderedPolicy).not.toContain("allow-same-origin");
+    expect(renderedPolicy).not.toContain("allow-top-navigation");
     expect(renderedPolicy).toContain("script-src 'none'");
     expect(renderedPolicy).toContain("style-src 'unsafe-inline'");
     const html = Buffer.from(await rendered.arrayBuffer()).toString("utf8");
@@ -2598,7 +2640,9 @@ describe("HTTP API", () => {
     expect(html).toContain("&#x3C;script");
     expect(html).not.toContain("javascript:");
     expect(html).not.toMatch(/<img[^>]*onerror/i);
-    expect(html).toContain("https://example.com");
+    expect(html).toContain('href="https://example.com"');
+    expect(html).toContain('target="_blank"');
+    expect(html).toContain('rel="noopener noreferrer"');
     expect(html).toContain("mailto:person@example.com");
     expect(html).toContain("https://evil.example/a.png");
     expect(html).toContain("<table");
@@ -4207,7 +4251,8 @@ describe("HTTP API", () => {
       expect(content.status).toBe(200);
       const policy = content.headers.get("content-security-policy") ?? "";
       expect(policy).toContain("frame-ancestors https://library.example.com http://localhost:3000");
-      expect(policy).toContain("sandbox allow-scripts");
+      expect(policy).toContain("sandbox allow-scripts;");
+      expect(policy).not.toContain("allow-popups");
       expect(policy).not.toContain("allow-same-origin");
 
       const allowed = await globalThis.fetch(`${baseUrl}/api/v1/public/artifacts/${artifact.id}/${token}/content`, {
@@ -5891,13 +5936,23 @@ function expectMarkdownHeaders(headers: Headers, sizeBytes: number): void {
   expect(policy).not.toContain("allow-scripts");
 }
 
-function expectHtmlHeaders(headers: Headers): void {
+function expectViewerHtmlHeaders(headers: Headers): void {
+  expectHtmlHeaders(headers, true);
+}
+
+function expectHtmlHeaders(headers: Headers, presentForViewer = false): void {
   expect(headers.get("content-type")).toBe("text/html; charset=utf-8");
   expect(headers.get("cache-control")).toContain("no-store");
   expect(headers.get("x-content-type-options")).toBe("nosniff");
   expect(headers.get("referrer-policy")).toBe("no-referrer");
   const policy = headers.get("content-security-policy") ?? "";
-  expect(policy).toContain("sandbox allow-scripts");
+  if (presentForViewer) {
+    expect(policy).toContain("sandbox allow-scripts allow-popups;");
+    expect(policy).not.toContain("allow-popups-to-escape-sandbox");
+  } else {
+    expect(policy).toContain("sandbox allow-scripts;");
+    expect(policy).not.toContain("allow-popups");
+  }
   expect(policy).not.toContain("allow-same-origin");
   expect(policy).not.toContain("allow-top-navigation");
   expect(policy).not.toContain("allow-forms");

@@ -6,6 +6,7 @@ import remarkParse from "remark-parse";
 import remarkRehype from "remark-rehype";
 import { unified, type Processor } from "unified";
 import { HIGHLIGHT_GITHUB_CSS } from "./highlight-github.js";
+import { applyMarkdownLinkPolicy, type LinkPolicyNode } from "./link-policy.js";
 
 type MarkdownNode = {
   type: string;
@@ -33,10 +34,8 @@ const HIGHLIGHT_CLASS = /^(?:language-.+|hljs[\w-]*)$/;
 
 const CLOBBER_PREFIX = "user-content-";
 
-type HastNode = {
-  type: string;
+type HastNode = LinkPolicyNode & {
   properties?: Record<string, unknown>;
-  children?: HastNode[];
 };
 
 // remark-rehype already prefixes footnote ids. rehype-sanitize adds the same
@@ -112,6 +111,7 @@ function documentShell(body: string): string {
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<meta name="referrer" content="no-referrer">
 <title>Markdown</title>
 <style>
 ${HIGHLIGHT_GITHUB_CSS}
@@ -142,6 +142,9 @@ export async function renderMarkdownToHtml(markdown: string, maxOutputBytes: num
       .use(rehypeHighlight)
       .use(undoClobberPrefix)
       .use(rehypeSanitize, markdownSanitizeSchema())
+      .use(() => (tree: HastNode) => {
+        applyMarkdownLinkPolicy(tree);
+      })
       .use(rehypeStringify)
       .process(markdown);
     body = String(file);
