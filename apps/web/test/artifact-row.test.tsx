@@ -65,6 +65,10 @@ async function openMenu(scope: ParentNode) {
   });
 }
 
+function follows(earlier: Element, later: Element): boolean {
+  return (earlier.compareDocumentPosition(later) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+}
+
 function itemNames(): string[] {
   return [...document.querySelectorAll('[role="menuitem"]')].map((item) => item.textContent?.replace(/\s+/g, " ").trim() ?? "");
 }
@@ -99,7 +103,8 @@ describe("artifact row menu", () => {
       expect(row.querySelector(".ft-artifact-row")).toBeTruthy();
       expect(row.querySelector(".ft-artifact-meta")).toBeTruthy();
       expect(row.querySelector(".ft-artifact-actions")).toBeTruthy();
-      expect(row.querySelector("button")?.textContent).toContain("Share");
+      const share = [...row.querySelectorAll("button")].find((button) => button.textContent?.includes("Share"));
+      expect(share).toBeTruthy();
       expect(row.textContent).not.toContain("Share with Local Organization");
       expect(row.textContent).not.toContain("Rename");
       expect(row.textContent).not.toContain("Delete");
@@ -121,8 +126,13 @@ describe("artifact row menu", () => {
     expect(itemNames()).toEqual(["Rename", "Change type", "Copy ID", "Delete"]);
   });
 
-  it("keeps the type and access badges on one line so date and size stay aligned", () => {
-    const techSpec = { ...artifact(sharedId, "org_shared", "Platform technical specification"), type: "tech_spec" as const };
+  it("keeps type, format, access, time, and size together on the meta line", () => {
+    const techSpec = {
+      ...artifact(sharedId, "org_shared", "Platform technical specification"),
+      type: "tech_spec" as const,
+      mimeType: "text/markdown" as const,
+      storedFormat: "markdown" as const
+    };
     const container = render(
       <ul>
         <ArtifactCard artifact={artifact(privateId, "private", "Launch notes")} now={now} canShare organization={organization} />
@@ -134,35 +144,63 @@ describe("artifact row menu", () => {
     expect(rows).toHaveLength(2);
     for (const row of rows) {
       const title = row.querySelector(".ft-artifact-title");
-      const badges = row.querySelector(".ft-meta-badge");
+      const meta = row.querySelector(".ft-artifact-meta");
       expect(title?.classList.contains("flex-nowrap")).toBe(true);
       expect(title?.querySelector("a")?.classList.contains("truncate")).toBe(true);
-      expect(title?.querySelector("[data-testid='artifact-format']")).toBeTruthy();
-      expect(badges?.classList.contains("flex-nowrap")).toBe(true);
-      expect(badges?.classList.contains("whitespace-nowrap")).toBe(true);
-      expect(badges?.classList.contains("min-w-56")).toBe(true);
-      expect(badges?.classList.contains("flex-wrap")).toBe(false);
-      expect(badges?.querySelector("[data-testid='artifact-type']")?.className).toContain("whitespace-nowrap");
-      expect(badges?.querySelector("[data-testid='artifact-access']")?.className).toContain("whitespace-nowrap");
+      expect(title?.querySelector("[data-testid='artifact-format']")).toBeNull();
+      expect(meta?.className).toContain("text-[13px]");
+      const type = meta?.querySelector("[data-testid='artifact-type']");
+      const format = meta?.querySelector("[data-testid='artifact-format']");
+      const access = meta?.querySelector("[data-testid='artifact-access']");
+      const time = meta?.querySelector("time");
+      const size = meta?.querySelector(".ft-meta-size");
+      expect(type?.className).toContain("whitespace-nowrap");
+      expect(access?.className).toContain("whitespace-nowrap");
+      expect(time?.className).toContain("whitespace-nowrap");
+      expect(size?.className).toContain("whitespace-nowrap");
+      expect(meta && type && format && access && time && size).toBeTruthy();
+      if (type && format && access && time && size) {
+        expect(follows(type, format)).toBe(true);
+        expect(follows(format, access)).toBe(true);
+        expect(follows(access, time)).toBe(true);
+        expect(follows(time, size)).toBe(true);
+      }
     }
     expect(rows[0]?.querySelector("[data-testid='artifact-access']")?.textContent).toBe("Private");
+    expect(rows[0]?.querySelector("[data-testid='artifact-file']")?.getAttribute("data-file")).toBe("html");
     expect(rows[1]?.querySelector("[data-testid='artifact-access']")?.textContent).toBe("Organization shared");
     expect(rows[1]?.querySelector("[data-testid='artifact-type']")?.textContent).toBe("Tech spec");
+    expect(rows[1]?.querySelector("[data-testid='artifact-file']")?.getAttribute("data-file")).toBe("markdown");
 
     const cssPath = existsSync(join(process.cwd(), "src/app/globals.css"))
       ? join(process.cwd(), "src/app/globals.css")
       : join(process.cwd(), "apps/web/src/app/globals.css");
     const css = readFileSync(cssPath, "utf8");
-    const badgeRule = css.slice(css.indexOf(".ft-meta-badge {"), css.indexOf(".ft-meta-time {"));
-    const timeRule = css.slice(css.indexOf(".ft-meta-time {"), css.indexOf(".ft-meta-size {"));
-    const sizeRule = css.slice(css.indexOf(".ft-meta-size {"), css.indexOf(".ft-format {"));
-    expect(badgeRule).toContain("flex: 0 0 14rem");
-    expect(badgeRule).toContain("min-width: 14rem");
-    expect(badgeRule).toContain("flex-wrap: nowrap");
-    expect(badgeRule).toContain("white-space: nowrap");
-    expect(timeRule).toContain("flex: 0 0 11rem");
-    expect(sizeRule).toContain("flex: 0 0 4.75rem");
+    const metaRule = css.slice(css.indexOf(".ft-artifact-meta {"), css.indexOf(".ft-meta-part {"));
+    expect(metaRule).toContain("flex-wrap: wrap");
+    expect(css).not.toContain("flex: 0 0 14rem");
     expect(css).not.toContain("grid-template-columns: 9ch 1.75rem 10rem");
+    expect(css).toContain("translate3d(var(--ft-page-x), var(--ft-page-y), 0) rotate(-8deg)");
+    expect(css).toContain("220ms cubic-bezier(0.22, 1, 0.36, 1)");
+    const reduceStart = css.lastIndexOf("@media (prefers-reduced-motion: reduce)");
+    const reduceEnd = css.indexOf("@media", reduceStart + 10);
+    const reduce = css.slice(reduceStart, reduceEnd);
+    expect(reduce).toContain(".ft-file-page");
+    expect(reduce).toContain("transform: none");
+    expect(reduce).not.toContain("translate3d");
+    const quiet = css.slice(css.indexOf("@media (hover: hover) and (pointer: fine)"));
+    expect(quiet).toContain(".ft-artifact-actions");
+    expect(quiet).toContain("opacity: 1");
+  });
+
+  it("uses a generic file tile when the format is unknown", () => {
+    const unknown = {
+      ...artifact(privateId, "private", "Loose notes"),
+      storedFormat: "pdf",
+      mimeType: "application/pdf"
+    } as unknown as ReturnType<typeof artifact>;
+    const container = render(<ArtifactCard artifact={unknown} now={now} />);
+    expect(container.querySelector("[data-testid='artifact-file']")?.getAttribute("data-file")).toBe("file");
   });
 
   it("hides owner actions when the viewer cannot share", async () => {
