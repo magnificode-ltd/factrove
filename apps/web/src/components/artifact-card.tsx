@@ -91,9 +91,9 @@ export function ArtifactCard({
     <li className="ft-card ft-artifact-card relative">
       <div className="ft-artifact-row">
         <ArtifactFileMark artifact={artifact} />
-        <div className="ft-artifact-title flex min-w-0 flex-nowrap items-center">
+        <div className="ft-artifact-title flex min-w-0 items-center">
           <a
-            className="min-w-0 truncate text-base font-medium leading-5 tracking-[-0.012em] text-ink no-underline after:absolute after:inset-0 after:rounded-[14px] focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-peri-d"
+            className="line-clamp-2 min-w-0 text-base font-medium leading-5 tracking-[-0.012em] text-ink no-underline after:absolute after:inset-0 after:rounded-[14px] focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-peri-d"
             href={`/artifacts/${encodeURIComponent(artifact.id)}`}
             title={label}
           >

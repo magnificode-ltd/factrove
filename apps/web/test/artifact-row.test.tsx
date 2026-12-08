@@ -112,7 +112,7 @@ describe("artifact row menu", () => {
 
     const privateLink = rows[0]?.querySelector("a");
     expect(privateLink?.getAttribute("title")).toBe(longName);
-    expect(privateLink?.className).toContain("truncate");
+    expect(privateLink?.className).toContain("line-clamp-2");
     expect(rows[0]?.querySelector("code")?.textContent).toBe(privateId.slice(0, 8));
     expect(rows[1]?.querySelector("code")?.textContent).toBe(sharedId.slice(0, 8));
 
@@ -145,8 +145,8 @@ describe("artifact row menu", () => {
     for (const row of rows) {
       const title = row.querySelector(".ft-artifact-title");
       const meta = row.querySelector(".ft-artifact-meta");
-      expect(title?.classList.contains("flex-nowrap")).toBe(true);
-      expect(title?.querySelector("a")?.classList.contains("truncate")).toBe(true);
+      expect(title?.classList.contains("flex-nowrap")).toBe(false);
+      expect(title?.querySelector("a")?.classList.contains("line-clamp-2")).toBe(true);
       expect(title?.querySelector("[data-testid='artifact-format']")).toBeNull();
       expect(meta?.className).toContain("text-[13px]");
       const type = meta?.querySelector("[data-testid='artifact-type']");
@@ -182,6 +182,23 @@ describe("artifact row menu", () => {
     expect(css).not.toContain("grid-template-columns: 9ch 1.75rem 10rem");
     expect(css).toContain("translate3d(var(--ft-page-x), var(--ft-page-y), 0) rotate(-8deg)");
     expect(css).toContain("220ms cubic-bezier(0.22, 1, 0.36, 1)");
+    const rowRule = css.slice(css.indexOf(".ft-artifact-row {"), css.indexOf(".ft-file {"));
+    expect(rowRule).toContain("grid-template-columns: 3.125rem minmax(0, 1fr) auto");
+    expect(rowRule).toContain("column-gap: 0.875rem");
+    expect(rowRule).toContain("padding: 0.875rem");
+    const fileRule = css.slice(css.indexOf(".ft-file {"), css.indexOf(".ft-artifact-title {"));
+    expect(fileRule).toContain("position: relative");
+    expect(fileRule).toContain("align-self: stretch");
+    const tileRule = css.slice(css.indexOf(".ft-file-tile,\n.ft-file-page {"), css.indexOf(".ft-file-tile svg"));
+    expect(tileRule).toContain("left: 0");
+    expect(tileRule).toContain("margin-top: auto");
+    expect(tileRule).toContain("margin-bottom: auto");
+    expect(tileRule).toContain("place-items: center");
+    expect(tileRule).not.toContain("::before");
+    expect(tileRule).not.toContain("padding-left");
+    expect(tileRule).not.toContain("align-items: flex-start");
+    expect(css).not.toContain(".ft-file-tile::before");
+    expect(css).not.toContain("bottom: -0.72rem");
     const reduceStart = css.lastIndexOf("@media (prefers-reduced-motion: reduce)");
     const reduceEnd = css.indexOf("@media", reduceStart + 10);
     const reduce = css.slice(reduceStart, reduceEnd);
