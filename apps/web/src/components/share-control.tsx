@@ -2,6 +2,7 @@
 
 import { useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { KeyRound, Link2, LockKeyhole, LockKeyholeOpen } from "lucide-react";
+import { Popover } from "radix-ui";
 import { toast } from "sonner";
 import { FactroveApiError } from "@factrove/api-client";
 import { sharePasswordSchema, type ShareState } from "@factrove/contracts";
@@ -42,19 +43,6 @@ export function ShareControl({
   const panelId = `public-link-${artifactId}`;
   const link = share.shareUrl ?? viewerUrl ?? "";
   const buttonClass = compact || dense ? "h-8" : "h-10";
-
-  useEffect(() => {
-    if (compact || !expanded) {
-      return;
-    }
-    const onPointerDown = (event: PointerEvent) => {
-      if (event.target instanceof Node && !rootRef.current?.contains(event.target)) {
-        setExpanded(false);
-      }
-    };
-    document.addEventListener("pointerdown", onPointerDown);
-    return () => document.removeEventListener("pointerdown", onPointerDown);
-  }, [compact, expanded]);
 
   useEffect(() => {
     if (!returnFocus.current) {
@@ -109,103 +97,170 @@ export function ShareControl({
     }
   }
 
+  const panel = share.shareUrl ? (
+    <SharePanelDetails
+      artifactId={artifactId}
+      shareUrl={share.shareUrl}
+      share={share}
+      pending={pending}
+      setPending={setPending}
+      onRevoke={() => void onRevoke()}
+      onChange={(next) => {
+        setShare(next);
+        setError(null);
+      }}
+      onError={(caught) => setError(shareError(caught, artifactId))}
+    />
+  ) : null;
+  const popoverOpen = !compact && expanded && Boolean(share.shareUrl);
+
   return (
-    <div
-      ref={rootRef}
-      className={cn(
-        "pointer-events-auto relative z-10 flex flex-wrap items-center gap-2",
-        compact ? "flex-col items-stretch" : "",
-        compact && expanded ? "w-full" : "w-auto"
-      )}
-      onKeyDown={(event) => {
-        if (event.key === "Escape" && expanded && !compact && !event.defaultPrevented) {
-          event.preventDefault();
-          returnFocus.current = true;
-          setExpanded(false);
+    <Popover.Root
+      open={popoverOpen}
+      onOpenChange={(next) => {
+        if (next || compact) {
+          return;
         }
+        setExpanded(false);
       }}
     >
-      <div className={cn("flex items-center", dense ? "flex-nowrap gap-1.5" : "flex-wrap gap-2")}>
-        <Button
-          ref={toggleRef}
-          type="button"
-          variant={primary || share.shared ? "default" : "outline"}
-          className={cn(buttonClass, primary || share.shared ? "" : "bg-white")}
-          aria-expanded={expanded}
-          aria-controls={panelId}
-          disabled={pending !== null}
-          onClick={() => void onShare()}
-        >
-          {share.passwordProtected ? <LockKeyhole aria-hidden="true" /> : <Link2 aria-hidden="true" />}
-          {shareToggleLabel(pending, share.shared)}
-          {share.passwordProtected ? <span className="sr-only">, password protected</span> : null}
-        </Button>
-        {showCopyLink && link ? (
-          <CopyButton
-            label="Copy link"
-            copiedLabel="Copied"
-            message="Link copied"
-            value={link}
-            className={dense ? "h-8 border-border bg-white px-2.5 max-sm:size-8 max-sm:px-0" : undefined}
-            labelClassName={dense ? "max-sm:sr-only" : undefined}
-          />
-        ) : null}
-      </div>
-      {expanded && share.shareUrl ? (
+      <Popover.Anchor asChild>
         <div
-          className={
-            compact
-              ? "basis-full"
-              : "absolute top-full right-0 z-40 mt-2 max-h-[calc(100dvh-6rem)] w-[min(28rem,calc(100vw-2rem))] overflow-y-auto rounded-[14px] shadow-[0_24px_48px_-24px_color-mix(in_srgb,var(--peri-d)_60%,transparent)]"
-          }
+          ref={rootRef}
+          className={cn(
+            "pointer-events-auto relative z-10 flex flex-wrap items-center gap-2",
+            compact ? "flex-col items-stretch" : "",
+            compact && expanded ? "w-full" : "w-auto"
+          )}
+          onKeyDown={(event) => {
+            if (event.key === "Escape" && expanded && !compact && !event.defaultPrevented) {
+              event.preventDefault();
+              returnFocus.current = true;
+              setExpanded(false);
+            }
+          }}
         >
-          <div
+          <div className={cn("flex items-center", dense ? "flex-nowrap gap-1.5" : "flex-wrap gap-2")}>
+            <Button
+              ref={toggleRef}
+              type="button"
+              variant={primary || share.shared ? "default" : "outline"}
+              className={cn(buttonClass, primary || share.shared ? "" : "bg-white")}
+              aria-expanded={expanded}
+              aria-controls={panelId}
+              disabled={pending !== null}
+              onClick={() => void onShare()}
+            >
+              {share.passwordProtected ? <LockKeyhole aria-hidden="true" /> : <Link2 aria-hidden="true" />}
+              {shareToggleLabel(pending, share.shared)}
+              {share.passwordProtected ? <span className="sr-only">, password protected</span> : null}
+            </Button>
+            {showCopyLink && link ? (
+              <CopyButton
+                label="Copy link"
+                copiedLabel="Copied"
+                message="Link copied"
+                value={link}
+                className={dense ? "h-8 border-border bg-white px-2.5 max-sm:size-8 max-sm:px-0" : undefined}
+                labelClassName={dense ? "max-sm:sr-only" : undefined}
+              />
+            ) : null}
+          </div>
+          {compact && expanded && panel ? (
+            <div className="basis-full">
+              <div id={panelId} role="region" aria-label="Public link" className="rounded-[14px] border border-line bg-lilac p-4">
+                {panel}
+              </div>
+            </div>
+          ) : null}
+          {error ? (
+            <p role="alert" className="basis-full text-sm text-destructive">
+              {error}
+            </p>
+          ) : null}
+        </div>
+      </Popover.Anchor>
+      {compact ? null : (
+        <Popover.Portal>
+          <Popover.Content
             id={panelId}
             role="region"
             aria-label="Public link"
-            className="rounded-[14px] border border-line bg-lilac p-4"
+            side="bottom"
+            align="end"
+            sideOffset={8}
+            collisionPadding={16}
+            className="z-50 max-h-[var(--radix-popover-content-available-height)] w-[min(28rem,calc(100vw-2rem))] overflow-y-auto rounded-[14px] border border-line bg-lilac p-4 shadow-[0_24px_48px_-24px_color-mix(in_srgb,var(--peri-d)_60%,transparent)] outline-none"
+            onEscapeKeyDown={(event) => {
+              if (isSharePasswordField(event.target)) {
+                event.preventDefault();
+                return;
+              }
+              returnFocus.current = true;
+            }}
+            onPointerDownOutside={(event) => {
+              if (event.target instanceof Node && rootRef.current?.contains(event.target)) {
+                event.preventDefault();
+              }
+            }}
           >
-            <p className="text-sm font-medium">
-              {share.passwordProtected
-                ? "Anyone with this link and its password can open the artifact without an account."
-                : "Anyone with this link can open the artifact without an account."}
-            </p>
-            <code className="mt-3 block font-mono text-sm break-all" data-testid="share-url">
-              {share.shareUrl}
-            </code>
-            <div className="mt-4 flex flex-wrap items-center gap-2">
-              <CopyButton label="Copy link" copiedLabel="Copied" message="Link copied" value={share.shareUrl} />
-              <Button
-                type="button"
-                variant="destructive"
-                className="h-10"
-                disabled={pending !== null}
-                onClick={() => void onRevoke()}
-              >
-                {pending === "revoke" ? "Stopping…" : "Stop sharing"}
-              </Button>
-            </div>
-            <SharePassword
-              artifactId={artifactId}
-              share={share}
-              pending={pending}
-              setPending={setPending}
-              onChange={(next) => {
-                setShare(next);
-                setError(null);
-              }}
-              onError={(caught) => setError(shareError(caught, artifactId))}
-            />
-          </div>
-        </div>
-      ) : null}
-      {error ? (
-        <p role="alert" className="basis-full text-sm text-destructive">
-          {error}
-        </p>
-      ) : null}
-    </div>
+            {panel}
+          </Popover.Content>
+        </Popover.Portal>
+      )}
+    </Popover.Root>
   );
+}
+
+function SharePanelDetails({
+  artifactId,
+  shareUrl,
+  share,
+  pending,
+  setPending,
+  onRevoke,
+  onChange,
+  onError
+}: {
+  artifactId: string;
+  shareUrl: string;
+  share: ShareState;
+  pending: Pending;
+  setPending: (pending: Pending) => void;
+  onRevoke: () => void;
+  onChange: (share: ShareState) => void;
+  onError: (error: unknown) => void;
+}) {
+  return (
+    <>
+      <p className="text-sm font-medium">
+        {share.passwordProtected
+          ? "Anyone with this link and its password can open the artifact without an account."
+          : "Anyone with this link can open the artifact without an account."}
+      </p>
+      <code className="mt-3 block font-mono text-sm break-all" data-testid="share-url">
+        {shareUrl}
+      </code>
+      <div className="mt-4 flex flex-wrap items-center gap-2">
+        <CopyButton label="Copy link" copiedLabel="Copied" message="Link copied" value={shareUrl} />
+        <Button type="button" variant="destructive" className="h-10" disabled={pending !== null} onClick={onRevoke}>
+          {pending === "revoke" ? "Stopping…" : "Stop sharing"}
+        </Button>
+      </div>
+      <SharePassword
+        artifactId={artifactId}
+        share={share}
+        pending={pending}
+        setPending={setPending}
+        onChange={onChange}
+        onError={onError}
+      />
+    </>
+  );
+}
+
+function isSharePasswordField(target: EventTarget | null): boolean {
+  return target instanceof HTMLInputElement && target.name === "share-password";
 }
 
 function SharePassword({

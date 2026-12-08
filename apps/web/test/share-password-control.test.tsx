@@ -89,8 +89,8 @@ async function openPanel(container: HTMLElement) {
   });
 }
 
-function button(container: HTMLElement, name: string): HTMLButtonElement {
-  const found = [...container.querySelectorAll("button")].find((candidate) => candidate.textContent?.trim() === name);
+function button(name: string): HTMLButtonElement {
+  const found = [...document.querySelectorAll("button")].find((candidate) => candidate.textContent?.trim() === name);
   if (!found) throw new Error(`button ${name} missing`);
   return found;
 }
@@ -116,11 +116,15 @@ describe("share password controls", () => {
     ownerApi({ passwordProtected: true });
     const container = await renderControl(true);
     expect(container.querySelector('[data-testid="share-password"]')).toBeNull();
+    expect(document.querySelector('[data-testid="share-password"]')).toBeNull();
     expect(container.querySelector('[aria-expanded="true"]')).toBeNull();
     expect(container.textContent).not.toContain(shareUrl);
     await openPanel(container);
-    expect(container.querySelector('[data-testid="share-password"]')).not.toBeNull();
-    expect(container.textContent).toContain(shareUrl);
+    const section = document.querySelector('[data-testid="share-password"]');
+    expect(section).not.toBeNull();
+    expect(container.contains(section)).toBe(false);
+    expect(section?.closest('[role="region"]')?.className).toContain("z-50");
+    expect(document.body.textContent).toContain(shareUrl);
   });
 
   it("validates, then sets a password with the owner session", async () => {
@@ -128,41 +132,41 @@ describe("share password controls", () => {
     const writes = () => calls.filter((call) => call.method !== "GET");
     const container = await renderControl(false);
     await openPanel(container);
-    const section = container.querySelector('[data-testid="share-password"]');
+    const section = document.querySelector('[data-testid="share-password"]');
     expect(section?.getAttribute("data-protected")).toBe("false");
     expect(section?.textContent).toContain("No password");
 
     await act(async () => {
-      button(container, "Add password").click();
+      button("Add password").click();
     });
-    const input = container.querySelector<HTMLInputElement>('input[name="share-password"]');
+    const input = document.querySelector<HTMLInputElement>('input[name="share-password"]');
     if (!input) throw new Error("password field missing");
     expect(input.type).toBe("password");
     expect(document.activeElement).toBe(input);
 
     await type(input, "short");
     await submit(input);
-    expect(container.querySelector('[role="alert"]')?.textContent).toBe("Use at least 10 characters.");
+    expect(document.querySelector('[role="alert"]')?.textContent).toBe("Use at least 10 characters.");
     expect(input.getAttribute("aria-invalid")).toBe("true");
     expect(writes()).toHaveLength(0);
 
     await type(input, "password123");
     await submit(input);
-    expect(container.querySelector('[role="alert"]')?.textContent).toBe("Choose a less common password.");
+    expect(document.querySelector('[role="alert"]')?.textContent).toBe("Choose a less common password.");
     expect(writes()).toHaveLength(0);
 
     await type(input, "          ");
     await submit(input);
-    expect(container.querySelector('[role="alert"]')?.textContent).toBe("Choose a password with letters or numbers.");
+    expect(document.querySelector('[role="alert"]')?.textContent).toBe("Choose a password with letters or numbers.");
     expect(writes()).toHaveLength(0);
 
     await type(input, "ababababab");
     await submit(input);
-    expect(container.querySelector('[role="alert"]')?.textContent).toBe("Use at least 4 different characters.");
+    expect(document.querySelector('[role="alert"]')?.textContent).toBe("Use at least 4 different characters.");
     expect(writes()).toHaveLength(0);
 
     await act(async () => {
-      container.querySelector<HTMLButtonElement>('button[aria-label="Show password"]')?.click();
+      document.querySelector<HTMLButtonElement>('button[aria-label="Show password"]')?.click();
     });
     expect(input.type).toBe("text");
 
@@ -183,10 +187,10 @@ describe("share password controls", () => {
     expect(toast.success).toHaveBeenCalledWith("Password set", expect.anything());
     expect(section?.getAttribute("data-protected")).toBe("true");
     expect(section?.textContent).toContain("Password protected");
-    expect(container.querySelector('input[name="share-password"]')).toBeNull();
-    expect(container.textContent).not.toContain("open sesame 42");
-    expect(container.textContent).toContain("Anyone with this link and its password");
-    expect(container.textContent).not.toContain("Too many wrong guesses");
+    expect(document.querySelector('input[name="share-password"]')).toBeNull();
+    expect(document.body.textContent).not.toContain("open sesame 42");
+    expect(document.body.textContent).toContain("Anyone with this link and its password");
+    expect(document.body.textContent).not.toContain("Too many wrong guesses");
   });
 
   it("shows the lockout recovery state when the share cap is hit", async () => {
@@ -196,20 +200,20 @@ describe("share password controls", () => {
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
-    expect(container.textContent).toContain("Too many wrong guesses: revoke and share again for a fresh link");
-    expect(container.querySelector('[role="alert"]')?.textContent).toContain("Too many wrong guesses");
+    expect(document.body.textContent).toContain("Too many wrong guesses: revoke and share again for a fresh link");
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("Too many wrong guesses");
   });
 
   it("gives protected copy the full row and keeps actions underneath", async () => {
     ownerApi({ passwordProtected: true });
     const container = await renderControl(true);
     await openPanel(container);
-    const layout = container.querySelector('[data-testid="share-password-layout"]');
-    const actions = container.querySelector('[data-testid="share-password-actions"]');
+    const layout = document.querySelector('[data-testid="share-password-layout"]');
+    const actions = document.querySelector('[data-testid="share-password-actions"]');
     expect(layout?.className).toContain("grid-cols-[auto_minmax(0,1fr)]");
     expect(layout?.className).not.toContain("flex-wrap");
     expect(actions?.className).toContain("col-start-2");
-    expect(container.querySelector('[data-testid="share-password-copy"]')?.textContent).toContain(
+    expect(document.querySelector('[data-testid="share-password-copy"]')?.textContent).toContain(
       "Visitors unlock it once per tab. Access lasts 15 minutes."
     );
   });
@@ -218,13 +222,13 @@ describe("share password controls", () => {
     ownerApi();
     const container = await renderControl(false);
     await openPanel(container);
-    const layout = container.querySelector('[data-testid="share-password-layout"]');
-    const actions = container.querySelector('[data-testid="share-password-actions"]');
+    const layout = document.querySelector('[data-testid="share-password-layout"]');
+    const actions = document.querySelector('[data-testid="share-password-actions"]');
     expect(layout?.className).toContain("flex-wrap");
     expect(layout?.className).toContain("items-center");
     expect(layout?.className).not.toContain("grid-cols-");
     expect(actions?.className).not.toContain("col-start-2");
-    expect(container.querySelector('[data-testid="share-password-copy"]')?.textContent).toContain("No password");
+    expect(document.querySelector('[data-testid="share-password-copy"]')?.textContent).toContain("No password");
   });
 
   it("changes and removes an existing password", async () => {
@@ -232,16 +236,16 @@ describe("share password controls", () => {
     const container = await renderControl(true);
     await openPanel(container);
     await act(async () => {
-      button(container, "Change password").click();
+      button("Change password").click();
     });
-    const input = container.querySelector<HTMLInputElement>('input[name="share-password"]');
+    const input = document.querySelector<HTMLInputElement>('input[name="share-password"]');
     if (!input) throw new Error("password field missing");
     await type(input, "a brand new one");
     await submit(input);
     expect(toast.success).toHaveBeenCalledWith("Password changed", expect.anything());
 
     await act(async () => {
-      button(container, "Remove password").click();
+      button("Remove password").click();
     });
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
@@ -251,6 +255,6 @@ describe("share password controls", () => {
       method: "DELETE"
     });
     expect(toast.success).toHaveBeenCalledWith("Password removed");
-    expect(container.querySelector('[data-testid="share-password"]')?.getAttribute("data-protected")).toBe("false");
+    expect(document.querySelector('[data-testid="share-password"]')?.getAttribute("data-protected")).toBe("false");
   });
 });
