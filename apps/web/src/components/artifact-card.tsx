@@ -1,7 +1,7 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import { MoreHorizontal } from "lucide-react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { CodeXml, File, MoreHorizontal, Pilcrow, type LucideIcon } from "lucide-react";
 import { DropdownMenu } from "radix-ui";
 import type { AccessType, ArtifactDto, ArtifactType, ContextEnvelope } from "@factrove/contracts";
 import { ArtifactActions, type ArtifactActionHandle } from "@/components/artifact-actions";
@@ -16,6 +16,54 @@ import { cn } from "@/lib/utils";
 
 const menuItemClass =
   "flex h-8 min-w-0 cursor-pointer items-center rounded-md px-2.5 text-sm text-ink outline-none data-highlighted:bg-lilac";
+
+type FileKind = "html" | "markdown" | "file";
+
+const fileIcons: Record<FileKind, LucideIcon> = {
+  html: CodeXml,
+  markdown: Pilcrow,
+  file: File
+};
+
+function artifactFileKind(artifact: { storedFormat?: string | null; mimeType?: string | null }): FileKind {
+  if (artifact.storedFormat === "html" || artifact.storedFormat === "markdown") {
+    return artifact.storedFormat;
+  }
+  if (artifact.storedFormat) return "file";
+  if (artifact.mimeType === "text/html") return "html";
+  if (artifact.mimeType === "text/markdown" || artifact.mimeType === "text/x-markdown") return "markdown";
+  return "file";
+}
+
+function ArtifactFileMark({ artifact }: { artifact: { storedFormat?: string | null; mimeType?: string | null } }) {
+  const kind = artifactFileKind(artifact);
+  const Icon = fileIcons[kind];
+  return (
+    <div className="ft-file" aria-hidden="true">
+      <span className="ft-file-page">
+        <span className="ft-file-line" />
+        <span className="ft-file-line" />
+        <span className="ft-file-line" />
+      </span>
+      <span className="ft-file-tile" data-testid="artifact-file" data-file={kind}>
+        <Icon strokeWidth={1.75} />
+      </span>
+    </div>
+  );
+}
+
+function MetaPart({ lead = true, children }: { lead?: boolean; children: ReactNode }) {
+  return (
+    <span className="ft-meta-part">
+      {lead ? (
+        <span className="ft-meta-sep" aria-hidden="true">
+          ·
+        </span>
+      ) : null}
+      {children}
+    </span>
+  );
+}
 
 export function ArtifactCard({
   artifact,
@@ -40,17 +88,65 @@ export function ArtifactCard({
   const showOrgShare = canShare && accessType === "private" && audience !== null;
 
   return (
-    <li className="ft-card relative">
-      <div className="ft-artifact-row px-4 py-3.5 sm:px-5">
-        <div className="ft-artifact-title flex min-w-0 flex-nowrap items-center gap-2">
+    <li className="ft-card ft-artifact-card relative">
+      <div className="ft-artifact-row">
+        <ArtifactFileMark artifact={artifact} />
+        <div className="ft-artifact-title flex min-w-0 flex-nowrap items-center">
           <a
-            className="min-w-0 truncate text-base font-semibold text-ink no-underline after:absolute after:inset-0 after:rounded-[14px] focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-peri-d"
+            className="min-w-0 truncate text-base font-medium leading-5 tracking-[-0.012em] text-ink no-underline after:absolute after:inset-0 after:rounded-[14px] focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-peri-d"
             href={`/artifacts/${encodeURIComponent(artifact.id)}`}
             title={label}
           >
             {label}
           </a>
-          <FormatBadge artifact={artifact} />
+        </div>
+        <div className="ft-artifact-meta text-[13px] leading-5 text-muted-foreground">
+          <MetaPart lead={false}>
+            <span data-testid="artifact-type" data-type={artifactType} className="whitespace-nowrap">
+              {artifactTypeLabel(artifactType)}
+            </span>
+          </MetaPart>
+          <MetaPart>
+            <FormatBadge artifact={artifact} />
+          </MetaPart>
+          <MetaPart>
+            <Badge
+              id={`artifact-access-${artifact.id}`}
+              tabIndex={-1}
+              data-testid="artifact-access"
+              data-access={accessType}
+              aria-live="polite"
+              variant={accessType === "private" ? "secondary" : "default"}
+              className="ft-access h-6 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-peri-d"
+            >
+              {accessLabel(accessType)}
+            </Badge>
+          </MetaPart>
+          <MetaPart>
+            <time className="ft-meta-time whitespace-nowrap" dateTime={artifact.uploadedAt} title={uploaded}>
+              <span className="sr-only">{uploaded}</span>
+              <span aria-hidden="true">{formatRelativeTime(artifact.uploadedAt, now)}</span>
+            </time>
+          </MetaPart>
+          <MetaPart>
+            <span className="ft-meta-size whitespace-nowrap">{formatBytes(artifact.sizeBytes)}</span>
+          </MetaPart>
+          <MetaPart>
+            <span className="inline-flex min-w-0 items-center gap-0.5 whitespace-nowrap">
+              <code className="ft-meta-id truncate font-mono text-[13px]" title={artifact.id} aria-label={artifact.id}>
+                {artifact.id.slice(0, 8)}
+              </code>
+              <span className="ft-meta-copy pointer-events-auto relative z-10">
+                <CopyButton
+                  iconOnly
+                  label="Copy ID"
+                  copiedLabel="Copied"
+                  message="Artifact ID copied"
+                  value={artifact.id}
+                />
+              </span>
+            </span>
+          </MetaPart>
         </div>
         <div className="ft-artifact-actions pointer-events-auto relative z-10">
           {canShare ? (
@@ -74,41 +170,6 @@ export function ArtifactCard({
             onShared={(next) => setAccessType(next.accessType)}
             onAudienceChange={setAudience}
           />
-        </div>
-        <div className="ft-artifact-meta text-[13px] leading-5 text-muted-foreground">
-          <code className="ft-meta-id truncate font-mono text-[13px] text-ink" title={artifact.id} aria-label={artifact.id}>
-            {artifact.id.slice(0, 8)}
-          </code>
-          <span className="ft-meta-copy pointer-events-auto relative z-10">
-            <CopyButton
-              iconOnly
-              label="Copy ID"
-              copiedLabel="Copied"
-              message="Artifact ID copied"
-              value={artifact.id}
-            />
-          </span>
-          <span className="ft-meta-badge inline-flex min-w-56 flex-nowrap items-center gap-1.5 whitespace-nowrap">
-            <span data-testid="artifact-type" data-type={artifactType} className="shrink-0 whitespace-nowrap text-[13px] leading-5 text-ink">
-              {artifactTypeLabel(artifactType)}
-            </span>
-            <Badge
-              id={`artifact-access-${artifact.id}`}
-              tabIndex={-1}
-              data-testid="artifact-access"
-              data-access={accessType}
-              aria-live="polite"
-              variant={accessType === "private" ? "secondary" : "default"}
-              className="h-6 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-peri-d"
-            >
-              {accessLabel(accessType)}
-            </Badge>
-          </span>
-          <time className="ft-meta-time truncate" dateTime={artifact.uploadedAt} title={uploaded}>
-            <span className="sr-only">{uploaded}</span>
-            <span aria-hidden="true">{formatRelativeTime(artifact.uploadedAt, now)}</span>
-          </time>
-          <span className="ft-meta-size whitespace-nowrap">{formatBytes(artifact.sizeBytes)}</span>
         </div>
       </div>
     </li>
