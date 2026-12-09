@@ -56,6 +56,8 @@ RUN apt-get update \
 WORKDIR /app
 COPY --from=build --chown=node:node /src/apps/web/.next/standalone ./
 COPY --from=build --chown=node:node /src/apps/web/.next/static ./apps/web/.next/static
+# Standalone tracing omits public/. The Open Graph image is served from here.
+COPY --from=build --chown=node:node /src/apps/web/public ./apps/web/public
 # The AGPL text and the MIT notice for the UI components have to be in the image, not only the source tree.
 COPY --from=build --chown=node:node /src/LICENSE ./apps/web/LICENSE
 COPY --from=build --chown=node:node /src/apps/web/src/components/ui/LICENSE ./apps/web/src/components/ui/LICENSE

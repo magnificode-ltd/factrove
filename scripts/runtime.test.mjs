@@ -155,9 +155,11 @@ describe("local runtime", () => {
         S3_REGION: "us-west-2",
         S3_ENDPOINT: "http://127.0.0.1:3900",
         NEXT_PUBLIC_API_URL: "",
+        WEB_ORIGIN: "  ",
       },
       {
         NEXT_PUBLIC_API_URL: "http://localhost:3001",
+        WEB_ORIGIN: "https://library.example.com",
         FACTROVE_API_URL: "http://localhost:3001",
         DATABASE_URL: "postgresql://from-file",
         SOURCE_CODE_URL: "https://git.example.com/from-file",
@@ -175,6 +177,7 @@ describe("local runtime", () => {
     assert.equal(env.S3_ENDPOINT, undefined);
     assert.equal(env.FACTROVE_API_URL, undefined);
     assert.equal(env.PATH, "/usr/bin");
+    assert.equal(env.WEB_ORIGIN, "https://library.example.com");
     assert.equal(workspaceBuildArgs.includes("@factrove/web"), false);
     assert.equal(webDevArgs.includes("--hostname"), true);
     assert.equal(webDevArgs.includes("127.0.0.1"), true);
@@ -183,12 +186,18 @@ describe("local runtime", () => {
 
   it("keeps an explicit web origin and reports missing API settings", async () => {
     const env = webLaunchEnv(
-      { NEXT_PUBLIC_API_URL: "http://127.0.0.1:3001", SOURCE_CODE_URL: "https://git.example.com/fork", POSTHOG_KEY: "phc_parentkey" },
-      { NEXT_PUBLIC_API_URL: "http://localhost:3001" },
+      {
+        NEXT_PUBLIC_API_URL: "http://127.0.0.1:3001",
+        SOURCE_CODE_URL: "https://git.example.com/fork",
+        POSTHOG_KEY: "phc_parentkey",
+        WEB_ORIGIN: "https://app.example.com",
+      },
+      { NEXT_PUBLIC_API_URL: "http://localhost:3001", WEB_ORIGIN: "http://localhost:3000" },
     );
     assert.equal(env.NEXT_PUBLIC_API_URL, "http://127.0.0.1:3001");
     assert.equal(env.SOURCE_CODE_URL, "https://git.example.com/fork");
     assert.equal(env.POSTHOG_KEY, "phc_parentkey");
+    assert.equal(env.WEB_ORIGIN, "https://app.example.com");
     assert.equal(legacyRootEnvWarning(join(repoRoot, ".env-does-not-exist")), "");
     const legacyDir = await mkdtemp(join(tmpdir(), "factrove-legacy-env-"));
     const legacyFile = join(legacyDir, ".env");
@@ -451,6 +460,7 @@ describe("local runtime", () => {
     assert.match(source, /target: api/);
     assert.match(source, /target: web/);
     assert.match(source, /command: \["migrate"\]/);
+    assert.equal(source.match(/WEB_ORIGIN: \$\{WEB_ORIGIN:-http:\/\/localhost:3000\}/g)?.length, 2);
     assert.match(
       published,
       /image: ghcr\.io\/magnificode-ltd\/factrove-api:\$\{FACTROVE_IMAGE_TAG:-latest\}/,
@@ -484,6 +494,7 @@ describe("local runtime", () => {
     assert.equal(/\/src\/NOTICE\b/.test(dockerfile), false);
     assert.match(dockerfile, /\/src\/apps\/web\/src\/components\/ui\/LICENSE/);
     assert.match(dockerfile, /\/src\/THIRD_PARTY_NOTICES\.md/);
+    assert.match(dockerfile, /\/src\/apps\/web\/public /);
     const ignore = readFileSync(join(repoRoot, ".dockerignore"), "utf8");
     assert.equal(dockerignoreExcludes(ignore, "docs/self-host/deploy.mdx"), true);
     assert.equal(dockerignoreExcludes(ignore, "prd/README.md"), true);

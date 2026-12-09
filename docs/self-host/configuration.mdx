@@ -44,7 +44,7 @@ API_PUBLIC_ORIGIN=http://localhost:3001
 BROWSER_API_URL=http://localhost:3001
 ```
 
-`WEB_ORIGIN` is the browser origin of the web app. `PUBLIC_BASE_URL` is the origin of viewer URLs and public share links. `API_PUBLIC_ORIGIN` and `BROWSER_API_URL` are the origin the browser uses for the API. Point the CLI at that API origin.
+`WEB_ORIGIN` is the browser origin of the web app. The web app also uses it for absolute Open Graph and Twitter image URLs. The image is `/og.png` on that origin. `PUBLIC_BASE_URL` is the origin of viewer URLs and public share links. `API_PUBLIC_ORIGIN` and `BROWSER_API_URL` are the origin the browser uses for the API. Point the CLI at that API origin.
 
 On the Compose stack, `PUBLIC_BASE_URL` defaults to `http://localhost:3000` when the variable is empty. It does not follow `WEB_ORIGIN`. With `WEB_ORIGIN` on another port and `PUBLIC_BASE_URL` empty, viewer and share links still use port 3000. Set `PUBLIC_BASE_URL` whenever the web origin is not `http://localhost:3000`.
 

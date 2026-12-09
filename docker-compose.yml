@@ -133,6 +133,7 @@ services:
     environment:
       PORT: "3000"
       HOSTNAME: 0.0.0.0
+      WEB_ORIGIN: ${WEB_ORIGIN:-http://localhost:3000}
       BROWSER_API_URL: ${BROWSER_API_URL:-http://localhost:3001}
       INTERNAL_API_URL: http://api:3001
       SOURCE_CODE_URL: ${SOURCE_CODE_URL:-https://github.com/magnificode-ltd/factrove}

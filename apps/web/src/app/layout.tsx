@@ -1,18 +1,23 @@
 import type { ReactNode } from "react";
 import { Inter, JetBrains_Mono } from "next/font/google";
+import { connection } from "next/server";
 import { Analytics } from "@/components/analytics";
 import { DocsUrlProvider } from "@/components/docs-link";
 import { SourceCodeUrlProvider } from "@/components/source-code-link";
 import { Toaster } from "@/components/ui/sonner";
 import { cn } from "@/lib/utils";
 import { docsBaseUrl, publicConfigScript, sourceCodeUrl } from "@/public-config";
+import { siteMetadata } from "@/site-metadata";
 import "./globals.css";
 
 const sans = Inter({ subsets: ["latin"], variable: "--font-inter" });
 
 const mono = JetBrains_Mono({ subsets: ["latin"], variable: "--font-jetbrains" });
 
-export const metadata = { title: "Factrove", description: "Local HTML artifact library" };
+export async function generateMetadata() {
+  await connection();
+  return siteMetadata();
+}
 
 export const dynamic = "force-dynamic";
 

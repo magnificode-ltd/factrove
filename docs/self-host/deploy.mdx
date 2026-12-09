@@ -122,7 +122,7 @@ Compose reads `.env.docker` only when you pass `--env-file .env.docker`. A varia
 | `S3_SECRET_ACCESS_KEY` | yes with bundled Garage | Garage secret key, passed to the API as `AWS_SECRET_ACCESS_KEY` |
 | `S3_BUCKET` | no | Bucket name. Default `factrove`. Garage creates it on startup |
 | `S3_REGION` | no | Region string. Default `us-east-1`, which matches `s3_region` in `infra/garage.toml` |
-| `WEB_ORIGIN` | no | Browser origin of the web app. Default `http://localhost:3000` |
+| `WEB_ORIGIN` | no | Browser origin of the web app. Default `http://localhost:3000`. The web process reads it when a page is rendered and uses it for absolute Open Graph and Twitter image URLs (`/og.png`) |
 | `API_PUBLIC_ORIGIN` | no | Origin the API writes into absolute API URLs, and the Better Auth base URL. Default `http://localhost:3001` |
 | `PUBLIC_BASE_URL` | set it whenever the web origin is not `http://localhost:3000` | Origin for viewer URLs and public share links. An empty value becomes `http://localhost:3000`. It does not follow `WEB_ORIGIN` |
 | `BROWSER_API_URL` | no | Origin the browser uses to call the API. Default `http://localhost:3001`. Read when a page is rendered |
@@ -306,7 +306,7 @@ BROWSER_API_URL=https://api.example.com
 AUTH_COOKIE_DOMAIN=example.com
 ```
 
-`BROWSER_API_URL` and `API_PUBLIC_ORIGIN` are the origin the browser uses for the API. `WEB_ORIGIN` and `PUBLIC_BASE_URL` are the origin the browser uses for the library, the viewer, and share links. `INTERNAL_API_URL` stays `http://api:3001` so the Next.js server reaches the API on the Compose network.
+`BROWSER_API_URL` and `API_PUBLIC_ORIGIN` are the origin the browser uses for the API. `WEB_ORIGIN` and `PUBLIC_BASE_URL` are the origin the browser uses for the library, the viewer, and share links. Link-preview images use `WEB_ORIGIN` plus `/og.png`. `INTERNAL_API_URL` stays `http://api:3001` so the Next.js server reaches the API on the Compose network.
 
 Use the narrowest parent that still covers all three hosts as `AUTH_COOKIE_DOMAIN`. For `library.factrove.example.com` and `api.factrove.example.com`, that parent is `factrove.example.com`. The browser sends the session cookie to every subdomain of the value. On an `https` API origin the cookie is named `__Secure-better-auth.session_token`. On `http` it is `better-auth.session_token`.
 
@@ -581,7 +581,7 @@ Edit `apps/api/.env`. The API loads that file on startup and keeps variables tha
 | --- | --- |
 | `DATABASE_URL` | PostgreSQL URL. The example is `postgresql://factrove:factrove@127.0.0.1:5432/factrove` |
 | `HOST` / `PORT` | API bind. Default `127.0.0.1` and `3001`. Use `0.0.0.0` when a proxy on another machine must connect |
-| `WEB_ORIGIN`, `API_PUBLIC_ORIGIN`, `PUBLIC_BASE_URL` | Same origin shape as the Compose stack. An empty `PUBLIC_BASE_URL` uses `WEB_ORIGIN`. The Compose file substitutes `http://localhost:3000` instead |
+| `WEB_ORIGIN`, `API_PUBLIC_ORIGIN`, `PUBLIC_BASE_URL` | Same origin shape as the Compose stack. An empty `PUBLIC_BASE_URL` uses `WEB_ORIGIN`. The Compose file substitutes `http://localhost:3000` instead. The web process reads `WEB_ORIGIN` when rendering a page and uses it for absolute Open Graph and Twitter image URLs |
 | `NEXT_PUBLIC_API_URL` | Origin baked into the web client at `pnpm build`. Default `http://localhost:3001` |
 | `BROWSER_API_URL` | Optional runtime override of the browser API origin. The web process reads it when rendering a page |
 | `SOURCE_CODE_URL` | Optional URL for the Source code link. Default `https://github.com/magnificode-ltd/factrove`. The web process reads it when rendering a page |
@@ -608,7 +608,7 @@ Edit `apps/api/.env`. The API loads that file on startup and keeps variables tha
 
 `BASE_URL` is read by `pnpm db:seed` and by auth schema generation. The API process uses `API_PUBLIC_ORIGIN` instead.
 
-`pnpm dev` does not copy `BROWSER_API_URL`, `INTERNAL_API_URL`, `SOURCE_CODE_URL`, `DOCS_BASE_URL`, `POSTHOG_KEY`, `POSTHOG_HOST`, or `TURNSTILE_SITE_KEY` out of `apps/api/.env`. For a production web process, export them in the environment. Set `NEXT_PUBLIC_API_URL` before the build when you are not using `BROWSER_API_URL`. `SOURCE_CODE_URL`, `DOCS_BASE_URL`, `POSTHOG_KEY`, `POSTHOG_HOST`, and `TURNSTILE_SITE_KEY` are read when a page renders, including under `next start`. `TURNSTILE_SECRET_KEY` stays on the API process. The API loads it from `apps/api/.env`.
+`pnpm dev` copies `WEB_ORIGIN` from `apps/api/.env` when the process value is blank, so link-preview image URLs use the same public app origin as the API. It does not copy `BROWSER_API_URL`, `INTERNAL_API_URL`, `SOURCE_CODE_URL`, `DOCS_BASE_URL`, `POSTHOG_KEY`, `POSTHOG_HOST`, or `TURNSTILE_SITE_KEY` out of `apps/api/.env`. For a production web process, export them in the environment. Set `NEXT_PUBLIC_API_URL` before the build when you are not using `BROWSER_API_URL`. `SOURCE_CODE_URL`, `DOCS_BASE_URL`, `POSTHOG_KEY`, `POSTHOG_HOST`, and `TURNSTILE_SITE_KEY` are read when a page renders, including under `next start`. `TURNSTILE_SECRET_KEY` stays on the API process. The API loads it from `apps/api/.env`.
 
 `POSTHOG_KEY` turns on web analytics. Leave it unset and the browser does not load `posthog-js`. Set it when a server you run should send analytics. With a key, state stays in memory, cookies stay unset, and there is no banner. The app records the page and route changes only. It does not request feature flags and it does not call the decide endpoint. Query strings, hashes, artifact ids, and share tokens are removed from captured URLs. Page titles, artifact content, names, passwords, Factrove API keys, and email addresses are not sent. Each event still carries the public PostHog project key. Do Not Track skips the library. PostHog drops the events unless the project has cookieless mode turned on. Details are in [Configuration](/self-host/configuration#analytics).
 

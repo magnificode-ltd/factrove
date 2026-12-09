@@ -78,6 +78,13 @@ export function webLaunchEnv(parent, apiEnv) {
       env.NEXT_PUBLIC_API_URL = fromFile;
     }
   }
+  // Link-preview image URLs use the same public app origin as the API.
+  if (!env.WEB_ORIGIN?.trim()) {
+    const fromFile = apiEnv.WEB_ORIGIN?.trim();
+    if (fromFile) {
+      env.WEB_ORIGIN = fromFile;
+    }
+  }
   return env;
 }
 
