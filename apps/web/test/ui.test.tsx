@@ -147,12 +147,18 @@ describe("not found", () => {
 });
 
 describe("viewer toolbar", () => {
-  it("offers copy link and copy id without putting the content URL in the page", () => {
-    const html = renderToStaticMarkup(<ViewerScreen state={{ status: "ready", artifact }} />);
+  it("offers copy link and copy id without putting the content URL or an access grant in the page", () => {
+    const granted = {
+      ...artifact,
+      contentUrl: `${artifact.contentUrl}?access=v2.grant-secret.sig`
+    };
+    const html = renderToStaticMarkup(<ViewerScreen state={{ status: "ready", artifact: granted }} />);
     expect(html).toContain("Copy link");
     expect(html).toContain("Copy ID");
     expect(html).not.toContain("Open raw");
-    expect(html).not.toContain(artifact.contentUrl);
+    expect(html).not.toContain("View raw");
+    expect(html).not.toContain(granted.contentUrl);
+    expect(html).not.toContain("grant-secret");
     expect(html).toContain(formatUploadedAt(artifact.uploadedAt));
   });
 });
@@ -187,6 +193,7 @@ describe("share controls", () => {
     expect(missing).not.toContain("Back to library");
     expect(missing).not.toContain("ccccccccccccccccccccccccccccccccccccccccccc");
     expect(missing).not.toContain("<iframe");
+    expect(missing).not.toContain('data-testid="artifact-format"');
 
     const ready = renderToStaticMarkup(
       <PublicShareScreen
@@ -206,6 +213,37 @@ describe("share controls", () => {
       />
     );
     expect(ready).not.toContain("Back to library");
+    expect(ready).toContain('data-testid="artifact-format"');
+    expect(ready).toContain('data-format="html"');
+    expect(ready).toContain(">HTML</span>");
+    expect(ready).not.toContain("View raw");
+    expect(ready).not.toContain("Download");
+    expect(ready).not.toContain("Open raw");
+
+    const markdownShare = renderToStaticMarkup(
+      <PublicShareScreen
+        state={{
+          status: "ready",
+          artifact: {
+            id: artifact.id,
+            filename: `${artifact.id}.md`,
+            name: "Launch notes",
+            mimeType: "text/markdown",
+            storedFormat: "markdown",
+            sizeBytes: artifact.sizeBytes,
+            uploadedAt: artifact.uploadedAt,
+            contentUrl: `http://localhost:3001/api/v1/public/artifacts/${artifact.id}/token/content?format=html`,
+            passwordProtected: false
+          }
+        }}
+      />
+    );
+    expect(markdownShare).toContain('data-format="markdown"');
+    expect(markdownShare).toContain(">Markdown</span>");
+    expect(markdownShare).toContain(">Launch notes</h1>");
+    expect(markdownShare).not.toContain("View raw");
+    expect(markdownShare).not.toContain("Download");
+    expect(markdownShare).not.toContain("format=html");
   });
 });
 

@@ -1,6 +1,7 @@
 import { LockKeyhole } from "lucide-react";
 import { ArtifactFrame, artifactAllowsScripts, CONTENT_LOAD_FAILURE } from "@/components/artifact-frame";
 import { ViewerBar } from "@/components/chrome";
+import { FormatBadge } from "@/components/format-badge";
 import { artifactLabel, isEmbeddableContentUrl } from "@/format";
 import type { PublicShareModel } from "@/share/load-public-artifact";
 import { LockedShare, type UnlockFeedback } from "@/share/locked-share";
@@ -18,7 +19,12 @@ export function PublicShareScreen({
 }) {
   return (
     <div className="flex h-dvh flex-col overflow-hidden bg-background">
-      <ViewerBar title={shareTitle(state)} showLibraryLink={false} meta={<ShareMeta state={state} />} />
+      <ViewerBar
+        title={shareTitle(state)}
+        showLibraryLink={false}
+        badge={state.status === "ready" ? <FormatBadge artifact={state.artifact} /> : null}
+        meta={<ShareMeta state={state} />}
+      />
       <main className="min-h-0 flex-1 bg-white">
         {state.status === "ready" ? (
           <ReadyShare artifact={state.artifact} unlocked={unlocked} />
