@@ -14,15 +14,7 @@ Until the user has an organization, product routes return `403 ORGANIZATION_SETU
 
 The current organization for a session is the active organization when the user is a member of it. Otherwise it is the user's only membership. Several memberships and no active organization that matches a membership resolve to none. The API does not pick the oldest row. That caller receives `409 ORGANIZATION_SELECTION_REQUIRED` with message `Choose an organization to continue.` An API key does not use the single-membership fallback. It acts in the organization that owns the key. See [api-keys.md](api-keys.md).
 
-These plugin routes return 403 with `This organization action is not available.` and do not change the stored session:
-
-- create, update, and delete organization
-- invite, cancel, accept, and reject
-- remove member, update role, and leave
-- `set-active`, for every body
-- `GET /organization/get-organization` and `GET /organization/get-full-organization`
-
-The get routes are rejected because a non-member id clears the active organization inside the plugin, and GET is outside the origin check. `allowUserToCreateOrganization` is false. `disableOrganizationDeletion` is true. `organizationLimit` is not set, so the schema can hold another membership later. `check-slug` and list stay mounted. The UI does not call `check-slug`.
+Every `/api/auth/organization/*` route returns 403 with `This organization action is not available.` and does not change the stored session. That includes create, update, delete, invite, cancel, accept, reject, remove member, update role, leave, `set-active`, list, check-slug, member reads, and invitation reads. The web app and the CLI do not call those paths. `allowUserToCreateOrganization` is false. `disableOrganizationDeletion` is true. `organizationLimit` is not set, so the schema can hold another membership later.
 
 `artifact.organization_id` is required and uses `ON DELETE RESTRICT`. New uploads write the caller's current organization, including private artifacts. The organization list still shows `org_shared` rows only. Creator-only actions stay creator-only. An organization role does not grant rename, delete, replace, or share management.
 
@@ -40,7 +32,7 @@ Owners manage invitations for the current organization. The organization id is t
 
 Management and accept reject an `Authorization` header or `x-api-key` even when a session cookie is also present. Cookie writes use the existing origin check. Send and resend are limited to 10 per minute per owner, 10 per minute per organization, and 3 per hour per organization and email. Those maps are process-local. `lastSentAt` also enforces 60 seconds per organization and email in PostgreSQL, including across processes. Create and resend take `FOR UPDATE` on that organization row after the acting user and the membership share, and hold it through the cooldown check and the invitation write, so two owners cannot both send to one address inside that minute. Resend expires stale pending rows before it looks for another pending invitation for the address. Preview is 30 per minute per client address. Accept is 10 per minute per client address and session. A limited response is `429 RATE_LIMITED` with `Retry-After`. The address comes from the socket, or from `X-Forwarded-For` when that peer is in `TRUSTED_PROXIES`.
 
-The email is queued after the invitation commits. The API says `queued` and never `delivered`. A full queue is `503 EMAIL_UNAVAILABLE` with `Retry-After`, and the invitation stays. Provider errors are redacted and are not returned to the client. The link is `WEB_ORIGIN/invites/accept?token=...`. `EMAIL_TRANSPORT=log` writes the message. Outside production, `EMAIL_LOG_LINKS=full` keeps the query string. Otherwise, and in production, the log replaces the query with `[redacted]`. The token is not written to error logs. The sign-up message is still the one verification email. Plugin invite, cancel, accept, reject, and set-active stay rejected.
+The email is queued after the invitation commits. The API says `queued` and never `delivered`. A full queue is `503 EMAIL_UNAVAILABLE` with `Retry-After`, and the invitation stays. Provider errors are redacted and are not returned to the client. The link is `WEB_ORIGIN/invites/accept?token=...`. `EMAIL_TRANSPORT=log` writes the message. Outside production, `EMAIL_LOG_LINKS=full` keeps the query string. Otherwise, and in production, the log replaces the query with `[redacted]`. The token is not written to error logs. The sign-up message is still the one verification email. Every organization plugin HTTP path stays rejected.
 
 `member` has at most one row for a user in one organization. `member.userId` stays non-unique, so the schema can still hold memberships in more than one organization. Migration `20261123140000_invitation_tokens_and_api_key_creator` stops when a user already has two rows in one organization and names those member ids and roles. It does not pick a role. It cancels pending invitations that have no token hash. Organizations and artifacts stay where they are.
 
