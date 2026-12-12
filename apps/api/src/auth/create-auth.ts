@@ -19,6 +19,7 @@ import {
 } from "../mail/password-reset-link.js";
 import { logWithoutThrowing } from "../mail/safe-log.js";
 import { factroveApiKey } from "./api-key-plugin.js";
+import { logAuthEvent } from "./auth-log.js";
 import { scopeOrganizationApiKeyRequest } from "./api-key-scope.js";
 import { CLIENT_IP_HEADER, normalizeClientIp } from "./client-ip.js";
 import { enforceSignupTurnstile } from "./turnstile.js";
@@ -83,6 +84,9 @@ export function createAuth(input: CreateAuthInput): FactroveAuth {
     baseURL: input.baseURL,
     secret: input.secret,
     trustedOrigins: input.trustedOrigins,
+    logger: {
+      log: logAuthEvent,
+    },
     database: input.database ?? prismaAdapter(input.prisma, {
       provider: "postgresql",
     }),

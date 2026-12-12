@@ -25,6 +25,46 @@ export function apiKeyRequestRoute(request: object, fallback: string): string {
   return routes.get(request) ?? fallback;
 }
 
+const ROUTE_PATTERN = /^\/[A-Za-z0-9/_:.-]+$/;
+
+type RoutedRequest = {
+  method?: string;
+  baseUrl?: string;
+  route?: { path?: unknown };
+};
+
+// The matched Express route, such as PUT /api/v1/artifacts/:id/content.
+// A path that is not a route pattern is omitted.
+export function matchedHttpRoute(request: RoutedRequest): string {
+  const method = (request.method ?? "GET").toUpperCase();
+  const pattern = httpRoutePattern(request.baseUrl, request.route?.path);
+  if (!pattern) {
+    return `${method} unmatched`;
+  }
+  return `${method} ${pattern}`;
+}
+
+function httpRoutePattern(baseUrl: string | undefined, routePath: unknown): string | null {
+  if (typeof routePath !== "string" || routePath.length === 0 || routePath.length > 200) {
+    return null;
+  }
+  const base = typeof baseUrl === "string" ? baseUrl : "";
+  const prefix = base.length > 1 && base.endsWith("/") ? base.slice(0, -1) : base;
+  let combined = routePath;
+  if (prefix.length > 1 && prefix.startsWith("/") && !routePath.startsWith(prefix)) {
+    const suffix = routePath.startsWith("/") ? routePath : `/${routePath}`;
+    combined = suffix === "/" ? prefix : `${prefix}${suffix}`;
+  }
+  if (!combined.startsWith("/")) {
+    combined = `/${combined}`;
+  }
+  combined = combined.replace(/\/{2,}/g, "/");
+  if (combined.length > 1 && combined.endsWith("/")) {
+    combined = combined.slice(0, -1);
+  }
+  return ROUTE_PATTERN.test(combined) ? combined : null;
+}
+
 // The stored prefix is 12 characters. A longer value is not logged.
 export function storedKeyStart(start: string | null | undefined): string {
   if (!start || start.length > 16 || /\s/.test(start)) {

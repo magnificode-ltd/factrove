@@ -4,7 +4,7 @@ import { toNodeHandler } from "better-auth/node";
 import { AuthService } from "./auth/auth.service.js";
 import { assignClientIp } from "./auth/client-ip.js";
 import { rejectCookieAuthenticatedWrite } from "./auth/cookie-origin.js";
-import { apiKeyRequestLogLine, apiKeyRequestRoute, readApiKeyAccess } from "./auth/api-key-request-log.js";
+import { apiKeyRequestLogLine, apiKeyRequestRoute, matchedHttpRoute, readApiKeyAccess } from "./auth/api-key-request-log.js";
 import { ApiExceptionFilter } from "./controllers/api-exception.filter.js";
 import { isMcpPath, mountMcp } from "./mcp/mcp-http.js";
 import { API_CONFIG, type ApiConfig } from "./services/api-config.js";
@@ -44,10 +44,9 @@ export function configureHttpApp(app: INestApplication): void {
       if (!access) {
         return;
       }
-      const method = (request.method ?? "GET").toUpperCase();
       apiKeyRequestLogger.log(apiKeyRequestLogLine({
         ...access,
-        route: apiKeyRequestRoute(request, `${method} ${requestPath(request)}`),
+        route: apiKeyRequestRoute(request, matchedHttpRoute(request)),
         statusCode: response.statusCode,
         durationMs: Math.max(0, Math.round(performance.now() - started)),
       }));
