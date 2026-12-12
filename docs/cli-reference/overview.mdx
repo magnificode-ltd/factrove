@@ -48,7 +48,7 @@ Create a key in the web app at `/account/api-keys`, or with the [session recipe]
   </Tab>
 </Tabs>
 
-Each command stores that origin on the selected profile. Running both against the `default` profile keeps only the origin from the command you ran last. Pass the origin of the server you run when it is not localhost. From the repository root, the same step is `pnpm factrove configure`. `ftrv configure` is the same command as `factrove configure` after `npm i -g factrove`.
+Each command stores that origin on the selected profile. Running both against the `default` profile keeps only the origin from the command you ran last. Pass the origin of the server you run when it is not localhost. From the repository root, the same step is `pnpm factrove configure`. `ftrv configure` is the same command as `factrove configure` after `npm i -g factrove`. On a terminal, `--api-key` prompts when you omit it. When stdin is not a terminal, `factrove configure` does not prompt. Pass `--api-key` for a headless shell, a script, or an agent.
 
 See [configure](/cli-reference/configure). The key is not printed.
 
