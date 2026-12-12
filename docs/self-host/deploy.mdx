@@ -24,7 +24,7 @@ Factrove is licensed under the GNU Affero General Public License v3.0 or later. 
 
 For the Compose stack:
 
-- Docker Engine and the Compose plugin. The command is `docker compose` (Compose v2). The files use health checks, `service_completed_successfully`, and required `${VAR:?}` substitution.
+- Docker Engine and Docker Compose 2.24 or newer. The command is `docker compose`. `docker-compose.published.yml` uses `build: !reset null`. The files also use health checks, `service_completed_successfully`, and required `${VAR:?}` substitution.
 - A clone of this repository, for the Compose files and `infra/garage.toml`. Starting the published images does not build them.
 - Enough disk for the PostgreSQL and Garage volumes. A from-source build needs more.
 
@@ -381,7 +381,7 @@ npm i -g factrove
 factrove configure --api-url http://localhost:3001
 ```
 
-`npx factrove configure --api-url http://localhost:3001` skips the global install. The built-in origin is `https://api.factrove.app`, which is Factrove Cloud, so this install needs `--api-url` or a saved profile URL. `--endpoint-url` is the same option. `--api-key` prompts when you omit it, so the key stays out of shell history. Create the key in the web app at `/account/api-keys` after you sign up and name the organization. The key belongs to that organization. The secret is shown once. The same session call is in [API overview](/api-reference/overview#create-an-api-key-from-a-session). An upgrade that deletes existing keys is in [Upgrade](#upgrade).
+`npx factrove configure --api-url http://localhost:3001` skips the global install. The built-in origin is `https://api.factrove.app`, which is Factrove Cloud, so this install needs `--api-url` or a saved profile URL. `--endpoint-url` is the same option. On a terminal, `--api-key` prompts when you omit it, so the key stays out of shell history. When stdin is not a terminal, `factrove configure` does not prompt. Pass `--api-key` for a headless shell, a script, or an agent. Create the key in the web app at `/account/api-keys` after you sign up and name the organization. The key belongs to that organization. The secret is shown once. The same session call is in [API overview](/api-reference/overview#create-an-api-key-from-a-session). An upgrade that deletes existing keys is in [Upgrade](#upgrade).
 
 From a checkout, the same command is `pnpm factrove`. Node.js 24.16.0 and pnpm 11.25.0 match the pins in this repository.
 
