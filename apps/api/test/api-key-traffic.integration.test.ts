@@ -288,6 +288,29 @@ describe("API key request limits", () => {
     expect(parsed.route).toBe("PUT /api/v1/artifacts/:id/content");
   });
 
+  it("logs a fixed category when the protocol version header is rejected", async () => {
+    const key = await createSessionApiKey(baseUrl, owner.cookie, "protocol-version");
+    const planted = "sk_test_secretvalue.ada@example.com";
+    const lines = await captureLogs(async () => {
+      const response = await fetch(`${baseUrl}/mcp`, {
+        method: "POST",
+        headers: {
+          ...mcpHeaders,
+          authorization: `Bearer ${key.apiKey}`,
+          "mcp-protocol-version": planted,
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      });
+      expect(response.status).toBe(400);
+    });
+    const logged = lines.join("\n");
+    expect(logged).toContain("mcp_unsupported_protocol_version");
+    expect(logged).not.toContain(planted);
+    expect(logged).not.toContain("sk_test_secretvalue");
+    expect(logged).not.toContain("ada@example.com");
+    expect(logged).not.toContain(key.apiKey);
+  });
+
   it("logs an unknown JSON-RPC method as other", async () => {
     const key = await createSessionApiKey(baseUrl, owner.cookie, "unknown-method");
     const planted = "planted-method-value-not-a-tool";

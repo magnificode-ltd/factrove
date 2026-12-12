@@ -7,8 +7,10 @@ import {
 import { describe, expect, it } from "vitest";
 import { API_KEY_EXPIRES_IN_MESSAGE, apiKeyExpiresIn } from "../src/auth/api-key-scope.js";
 import { ApiKeyTokenBucket } from "../src/auth/api-key-rate-limit.js";
+import { safeAuthLogText } from "../src/auth/auth-log.js";
 import { apiKeyRequestLogLine, matchedHttpRoute, scrubLoggedError, storedKeyStart } from "../src/auth/api-key-request-log.js";
 import { mcpBatchTooLargeMessage, mcpMessageCount, mcpRequestRoute } from "../src/mcp/mcp-http.js";
+import { mcpTransportErrorCode } from "../src/mcp/mcp-transport-log.js";
 
 describe("API key expiry choices", () => {
   it("uses 90 days when expiresIn is omitted and accepts the listed choices", () => {
@@ -109,5 +111,36 @@ describe("API key request log", () => {
     expect(mcpMessageCount({ method: "tools/list" })).toBe(1);
     expect(scrubLoggedError(new Error("Bearer ftrv_hidden failed"))).toBe("Request failed.");
     expect(scrubLoggedError(new Error("The upstream timed out."))).toBe("The upstream timed out.");
+  });
+
+  it("logs a fixed category for a transport error", () => {
+    const planted = "sk_test_secretvalue.ada@example.com";
+    const protocol = mcpTransportErrorCode(new Error(
+      `Bad Request: Unsupported protocol version: ${planted} (supported versions: 2025-11-25)`,
+    ));
+    const host = mcpTransportErrorCode(new Error(`Invalid Host header: ${planted}`));
+    const origin = mcpTransportErrorCode(new Error(`Invalid Origin header: https://example.invalid/${planted}`));
+    expect(protocol).toBe("mcp_unsupported_protocol_version");
+    expect(host).toBe("mcp_invalid_host");
+    expect(origin).toBe("mcp_invalid_origin");
+    expect(mcpTransportErrorCode(new Error(`request failed ${planted}`))).toBe("mcp_transport_error");
+    expect(mcpTransportErrorCode(planted)).toBe("mcp_transport_error");
+    for (const code of [protocol, host, origin]) {
+      expect(code).not.toContain(planted);
+      expect(code).not.toContain("ada@example.com");
+    }
+  });
+});
+
+describe("auth rejection log", () => {
+  it("logs a fixed reason for a rejected URL", () => {
+    const planted = "https://example.invalid/reset?token=sk_test_secretvalue&user=ada@example.com";
+    expect(safeAuthLogText(`Invalid origin: ${planted}`)).toBe("Rejected origin");
+    expect(safeAuthLogText(`Invalid callbackURL: ${planted}`)).toBe("Rejected callback URL");
+    expect(safeAuthLogText(`Invalid redirectURL: ${planted}`)).toBe("Rejected redirect URL");
+    expect(safeAuthLogText(`If it's a valid URL, please add ${planted} to trustedOrigins`)).toBe("Rejected URL");
+    expect(safeAuthLogText("User not found")).toBe("User not found");
+    expect(safeAuthLogText(`Invalid callbackURL: ${planted}`)).not.toContain("sk_test_secretvalue");
+    expect(safeAuthLogText(`Invalid callbackURL: ${planted}`)).not.toContain("ada@example.com");
   });
 });

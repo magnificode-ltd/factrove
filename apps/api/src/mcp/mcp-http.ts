@@ -13,6 +13,7 @@ import { requestPath } from "../sharing/public-api-path.js";
 import { FACTROVE_TOOL_NAMES } from "./mcp-annotations.js";
 import { mcpOriginError } from "./mcp-origin.js";
 import { createFactroveMcpServer } from "./mcp-server.js";
+import { mcpTransportErrorCode } from "./mcp-transport-log.js";
 
 // The content rides inside a JSON-RPC message. A 10 MiB upload of quotes or
 // backslashes is about twice that once encoded, plus the envelope.
@@ -153,13 +154,13 @@ async function handleMcp(request: IncomingMessage, response: ServerResponse, ser
   });
   try {
     await server.connect(transport);
-    // The message can carry the API key. Log a scrubbed error, not the body.
+    // The error text can include a header value or the body. Log a code.
     transport.onerror = (error) => {
-      mcpLogger.error(scrubLoggedError(error));
+      mcpLogger.error(mcpTransportErrorCode(error));
     };
     await transport.handleRequest(request, response, parsed);
   } catch (error) {
-    mcpLogger.error(scrubLoggedError(error));
+    mcpLogger.error(mcpTransportErrorCode(error));
     if (!response.headersSent) {
       writeJsonRpcError(response, 500, -32603, "Internal server error");
     }
