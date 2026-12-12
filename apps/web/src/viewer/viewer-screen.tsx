@@ -173,6 +173,10 @@ function ViewerTools({
         artifactId={artifact.id}
         name={name}
         artifactType={artifactType}
+        contentUrl={artifact.contentUrl}
+        filename={artifact.filename}
+        mimeType={artifact.mimeType}
+        storedFormat={artifact.storedFormat}
         owner={state.owner === true}
         organization={organization}
         showOrgShare={showOrgShare}

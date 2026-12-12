@@ -40,6 +40,15 @@ describe("stored markdown rendering", () => {
     expect(html).toContain("checked");
     expect(html).toContain("<del>gone</del>");
     expect(html).toContain("hljs");
+    expect(html).toContain("contains-task-list");
+    expect(html).toContain("task-list-item");
+    const style = html.slice(html.indexOf("<style>"), html.indexOf("</style>"));
+    expect(style).toContain("max-width:52rem");
+    expect(style).toContain("li.task-list-item");
+    expect(style).toContain(".footnotes");
+    expect(style).not.toMatch(/url\s*\(/);
+    expect(style).not.toContain("@import");
+    expect(html).not.toMatch(/<script/i);
   });
 
   it("keeps footnote links on the ids sanitize emits", async () => {
@@ -49,6 +58,8 @@ describe("stored markdown rendering", () => {
     expect(html).toContain('href="#user-content-fnref-1"');
     expect(html).toContain('id="user-content-fnref-1"');
     expect(html).not.toContain("user-content-user-content-");
+    expect(html).toContain('class="footnotes"');
+    expect(html).toContain("sr-only");
   });
 
   it("rejects rendered HTML over the output cap", async () => {

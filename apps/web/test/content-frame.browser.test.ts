@@ -7,6 +7,7 @@ import { ARTIFACT_LINK_GUARD_SCRIPT } from "../../api/src/rendering/link-policy"
 import { HTML_FRAME_SANDBOX, MARKDOWN_FRAME_SANDBOX } from "../src/components/artifact-frame";
 
 const HTML_DOCUMENT = "<!doctype html><html><body><p>Hello from Factrove</p></body></html>";
+const HTML_SOURCE_DOCUMENT = "<!doctype html><html><body><script>window.__rawRan = true</script><p id=\"rendered\">Hello from Factrove</p></body></html>";
 const NOT_FOUND = { error: { code: "ARTIFACT_NOT_FOUND", message: "Artifact was not found." } };
 const UNAVAILABLE = { error: { code: "STORAGE_UNAVAILABLE", message: "Object storage is unavailable." } };
 
@@ -59,6 +60,66 @@ describe("artifact content frame", () => {
       expect(await page.frameLocator("iframe").locator("p").innerText()).toBe("Hello from Factrove");
     } finally {
       await page.close();
+    }
+  }, 30_000);
+
+  it("views HTML source as plain text, downloads the stored file, and opens markdown source without presentation", async () => {
+    content.reset();
+    const page = await openViewer(browser, pageOrigin, content.url("ok"));
+    try {
+      await page.locator("iframe").waitFor({ timeout: 15_000 });
+      await page.getByTestId("viewer-more-actions").click();
+      const rawPopup = page.context().waitForEvent("page");
+      await page.getByRole("menuitem", { name: "View raw" }).click();
+      const raw = await rawPopup;
+      await raw.waitForURL(/^blob:/, { timeout: 15_000 });
+      expect(await raw.evaluate(() => document.contentType)).toBe("text/plain");
+      expect(await raw.locator("#rendered").count()).toBe(0);
+      expect(await raw.locator("script").count()).toBe(0);
+      expect(await raw.evaluate(() => (window as unknown as { __rawRan?: boolean }).__rawRan)).not.toBe(true);
+      expect(await raw.locator("body").innerText()).toContain("<script>window.__rawRan = true</script>");
+      expect(await raw.evaluate(() => window.opener)).toBeNull();
+      await raw.close();
+
+      const downloadPromise = page.waitForEvent("download");
+      await page.getByTestId("viewer-more-actions").click();
+      await page.getByRole("menuitem", { name: "Download" }).click();
+      const download = await downloadPromise;
+      expect(download.suggestedFilename()).toBe("123e4567-e89b-42d3-a456-426614174000.html");
+      expect(await page.locator("body").innerText()).not.toContain("access=");
+    } finally {
+      await page.close();
+    }
+
+    const markdown = await openViewer(browser, pageOrigin, content.url("ok"), { storedFormat: "markdown" });
+    try {
+      await markdown.locator("iframe").waitFor({ timeout: 15_000 });
+      await markdown.getByTestId("viewer-more-actions").click();
+      const sourcePopup = markdown.context().waitForEvent("page");
+      await markdown.getByRole("menuitem", { name: "View raw" }).click();
+      const source = await sourcePopup;
+      await source.waitForURL(/format=markdown/, { timeout: 15_000 });
+      expect(source.url()).toContain("format=markdown");
+      expect(source.url()).not.toContain("presentation");
+      expect(await source.evaluate(() => window.opener)).toBeNull();
+      await source.close();
+    } finally {
+      await markdown.close();
+    }
+  }, 30_000);
+
+  it("shows the format badge on a ready share and does not offer view raw or download", async () => {
+    content.reset();
+    const share = await openViewer(browser, pageOrigin, content.url("ok"), { storedFormat: "markdown", surface: "share" });
+    try {
+      await share.locator("iframe").waitFor({ timeout: 15_000 });
+      expect(await share.getByTestId("artifact-format").innerText()).toBe("Markdown");
+      expect(await share.getByTestId("artifact-format").getAttribute("data-format")).toBe("markdown");
+      expect(await share.getByRole("menuitem", { name: "View raw" }).count()).toBe(0);
+      expect(await share.getByRole("menuitem", { name: "Download" }).count()).toBe(0);
+      expect(await share.getByTestId("viewer-more-actions").count()).toBe(0);
+    } finally {
+      await share.close();
     }
   }, 30_000);
 
@@ -292,6 +353,12 @@ function startContentServer(pageOrigin: string): Promise<ContentServer> {
       sendJson(response, 503, UNAVAILABLE);
       return;
     }
+    if (url.searchParams.get("format") === "markdown") {
+      response.statusCode = 200;
+      response.setHeader("Content-Type", "text/markdown; charset=utf-8");
+      response.end("# stored source\n");
+      return;
+    }
     response.statusCode = 200;
     response.setHeader("Content-Type", "text/html; charset=utf-8");
     if (outcome === "links-html") {
@@ -300,6 +367,10 @@ function startContentServer(pageOrigin: string): Promise<ContentServer> {
     }
     if (outcome === "links-markdown") {
       response.end(markdownLinkDocument());
+      return;
+    }
+    if (!url.searchParams.has("presentation")) {
+      response.end(HTML_SOURCE_DOCUMENT);
       return;
     }
     response.end(HTML_DOCUMENT);

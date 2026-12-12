@@ -70,9 +70,9 @@ export function ViewerBar({
             <Wordmark />
           )}
         </div>
-        <div className="col-start-2 row-start-1 flex min-w-0 items-center gap-2 self-center">
+        <div className="col-start-2 row-start-1 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 self-center">
           {title ? (
-            <h1 className="min-w-0 truncate text-base leading-5 font-semibold tracking-tight text-ink" title={title}>
+            <h1 className="max-w-full min-w-0 truncate text-base leading-5 font-semibold tracking-tight text-ink" title={title}>
               {title}
             </h1>
           ) : null}
