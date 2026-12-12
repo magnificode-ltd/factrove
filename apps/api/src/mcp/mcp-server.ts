@@ -1,7 +1,9 @@
 import type { ArtifactDto, ContentFormat, ShareState } from "@factrove/contracts";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import { Logger } from "@nestjs/common";
 import type { ActorService, HeaderSource } from "../auth/actor.service.js";
+import { scrubLoggedError } from "../auth/api-key-request-log.js";
 import type { OpenedArtifactContent } from "../services/artifacts.service.js";
 import type { ArtifactsService } from "../services/artifacts.service.js";
 import type { ApiConfig } from "../services/api-config.js";
@@ -26,6 +28,7 @@ import {
 } from "./mcp-schemas.js";
 
 const CONFIRM = "Confirm with the user before calling this tool.";
+const mcpToolLogger = new Logger("Mcp");
 
 export type FactroveMcpDeps = {
   artifacts: ArtifactsService;
@@ -127,6 +130,7 @@ export function createFactroveMcpServer(deps: FactroveMcpDeps): McpServer {
         structuredContent: value,
       };
     } catch (error) {
+      logMcpToolError(error);
       return toolFailure(error);
     }
   });
@@ -223,8 +227,13 @@ async function run(work: () => Promise<Record<string, unknown>>): Promise<CallTo
       structuredContent: value,
     };
   } catch (error) {
+    logMcpToolError(error);
     return toolFailure(error);
   }
+}
+
+function logMcpToolError(error: unknown): void {
+  mcpToolLogger.error(scrubLoggedError(error));
 }
 
 function summarize(artifact: ArtifactDto): Record<string, unknown> {

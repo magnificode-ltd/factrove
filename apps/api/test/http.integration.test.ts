@@ -68,6 +68,7 @@ const config: ApiConfig = {
   shareTokenKey: null,
   turnstileSecret: null,
   mcpEnabled: false,
+  apiKeyRateLimitPerMinute: 100_000,
   emailTransport: "log",
   emailFromAddress: "library@example.com",
   emailFromName: "Factrove",
@@ -252,6 +253,7 @@ describe("API configuration", () => {
     expect(defaults.shareTokenKey).toBeNull();
     expect(defaults.turnstileSecret).toBeNull();
     expect(defaults.mcpEnabled).toBe(false);
+    expect(defaults.apiKeyRateLimitPerMinute).toBe(600);
     expect(readApiConfig({
       BETTER_AUTH_SECRET: TEST_AUTH_SECRET,
       FACTROVE_MCP_ENABLED: "true",
@@ -264,6 +266,14 @@ describe("API configuration", () => {
       BETTER_AUTH_SECRET: TEST_AUTH_SECRET,
       FACTROVE_MCP_ENABLED: "false",
     }).mcpEnabled).toBe(false);
+    expect(readApiConfig({
+      BETTER_AUTH_SECRET: TEST_AUTH_SECRET,
+      API_KEY_RATE_LIMIT_PER_MINUTE: "1200",
+    }).apiKeyRateLimitPerMinute).toBe(1200);
+    expect(() => readApiConfig({
+      BETTER_AUTH_SECRET: TEST_AUTH_SECRET,
+      API_KEY_RATE_LIMIT_PER_MINUTE: "0",
+    })).toThrow(/API_KEY_RATE_LIMIT_PER_MINUTE/);
     expect(readApiConfig({
       BETTER_AUTH_SECRET: TEST_AUTH_SECRET,
       TURNSTILE_SECRET_KEY: "  ",

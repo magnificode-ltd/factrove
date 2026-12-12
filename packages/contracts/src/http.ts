@@ -1,6 +1,10 @@
 import { z } from "zod";
 import { ARTIFACT_NAME_MESSAGE, artifactNameValueSchema } from "./artifact-name.js";
 import {
+  API_KEY_DEFAULT_EXPIRES_IN_SECONDS,
+  API_KEY_EXPIRES_IN_30_DAYS,
+  API_KEY_EXPIRES_IN_365_DAYS,
+  API_KEY_EXPIRES_IN_90_DAYS,
   API_KEY_NAME_MAX_LENGTH,
   API_KEY_NAME_MIN_LENGTH,
   AUTH_PASSWORD_MAX_LENGTH,
@@ -43,7 +47,15 @@ import {
 } from "./index.js";
 
 export const createApiKeyRequestSchema = z.object({
-  name: z.string().min(API_KEY_NAME_MIN_LENGTH).max(API_KEY_NAME_MAX_LENGTH)
+  name: z.string().min(API_KEY_NAME_MIN_LENGTH).max(API_KEY_NAME_MAX_LENGTH),
+  expiresIn: z.union([
+    z.literal(API_KEY_EXPIRES_IN_30_DAYS),
+    z.literal(API_KEY_EXPIRES_IN_90_DAYS),
+    z.literal(API_KEY_EXPIRES_IN_365_DAYS),
+    z.null()
+  ]).optional().describe(
+    `Lifetime in seconds. Omit it for ${API_KEY_DEFAULT_EXPIRES_IN_SECONDS} (90 days). 2592000 is 30 days, 7776000 is 90 days, and 31536000 is 365 days. null does not expire. Any other value is rejected.`
+  )
 });
 
 export const deleteApiKeyRequestSchema = z.object({
@@ -55,7 +67,8 @@ export const createApiKeyResponseSchema = z
     id: z.string(),
     name: z.string().optional(),
     key: z.string(),
-    start: z.string().nullable().optional()
+    start: z.string().nullable().optional(),
+    expiresAt: z.string().nullable().optional()
   })
   .passthrough();
 
@@ -66,7 +79,8 @@ export const listApiKeysResponseSchema = z
         .object({
           id: z.string(),
           name: z.string().optional(),
-          start: z.string().nullable().optional()
+          start: z.string().nullable().optional(),
+          expiresAt: z.string().nullable().optional()
         })
         .passthrough()
     ),
@@ -410,12 +424,12 @@ export const httpOperations: HttpOperation[] = [
     tags: ["Auth"],
     summary: "Create an API key",
     description:
-      "Requires a browser session that already belongs to an organization. The new key belongs to that session's active organization. Any member of the organization can create one. An organization id or creating user in the body is ignored. Do not send `Authorization`. A request that also sends it is 401 with message `API key management requires a browser session.` A session with no organization is 403 `ORGANIZATION_SETUP_REQUIRED`. Several memberships and no active organization is 409 `ORGANIZATION_SELECTION_REQUIRED`. Cookie writes need `Origin` or `Referer` to be `WEB_ORIGIN` or `PUBLIC_BASE_URL`. A missing or different origin is 403 `FORBIDDEN` before Better Auth runs. The secret is returned once in `key`. The plugin stores only a hash. Keys use the `ftrv_` prefix and do not expire. The plugin's own per-key rate limit is off.",
+      "Requires a browser session that already belongs to an organization. The new key belongs to that session's active organization. Any member of the organization can create one. An organization id or creating user in the body is ignored. Do not send `Authorization`. A request that also sends it is 401 with message `API key management requires a browser session.` A session with no organization is 403 `ORGANIZATION_SETUP_REQUIRED`. Several memberships and no active organization is 409 `ORGANIZATION_SELECTION_REQUIRED`. Cookie writes need `Origin` or `Referer` to be `WEB_ORIGIN` or `PUBLIC_BASE_URL`. A missing or different origin is 403 `FORBIDDEN` before Better Auth runs. The secret is returned once in `key`. The plugin stores only a hash. Keys use the `ftrv_` prefix. `expiresIn` is optional and is a lifetime in seconds: omit it for 90 days, or send 2592000, 7776000, 31536000, or null. null does not expire. Any other value is rejected. A key that already exists keeps its stored expiry. The plugin's own per-key rate limit is off. Factrove limits requests that authenticate with a key.",
     security: "session",
     requestBody: {
       contentType: "application/json",
       required: true,
-      description: `A name is required, ${API_KEY_NAME_MIN_LENGTH} to ${API_KEY_NAME_MAX_LENGTH} characters.`,
+      description: `A name is required, ${API_KEY_NAME_MIN_LENGTH} to ${API_KEY_NAME_MAX_LENGTH} characters. expiresIn is optional: omit it for ${API_KEY_DEFAULT_EXPIRES_IN_SECONDS} seconds (90 days), or send ${API_KEY_EXPIRES_IN_30_DAYS}, ${API_KEY_EXPIRES_IN_90_DAYS}, ${API_KEY_EXPIRES_IN_365_DAYS}, or null.`,
       schema: createApiKeyRequestSchema,
       schemaName: "CreateApiKeyRequest"
     },
@@ -427,7 +441,7 @@ export const httpOperations: HttpOperation[] = [
       },
       "400": {
         description:
-          "Empty or missing name is Better Auth `NAME_REQUIRED` (`API Key name is required.`). A name longer than 32 characters is `INVALID_NAME_LENGTH`."
+          "Empty or missing name is Better Auth `NAME_REQUIRED` (`API Key name is required.`). A name longer than 32 characters is `INVALID_NAME_LENGTH`. expiresIn other than 2592000, 7776000, 31536000, or null is rejected."
       },
       "401": { description: "No browser session, or Authorization was also sent." },
       "403": {
@@ -444,7 +458,7 @@ export const httpOperations: HttpOperation[] = [
     tags: ["Auth"],
     summary: "List API keys for the session",
     description:
-      "Requires a browser session that already belongs to an organization. Returns the active organization's keys. Any member can list them. An organization id in the query is ignored. A session with no organization is 403 `ORGANIZATION_SETUP_REQUIRED`. Returns names and starting characters, not the secret. Better Auth JSON `{ apiKeys, total }`.",
+      "Requires a browser session that already belongs to an organization. Returns the active organization's keys. Any member can list them. An organization id in the query is ignored. A session with no organization is 403 `ORGANIZATION_SETUP_REQUIRED`. Returns names, starting characters, and expiresAt, not the secret. expiresAt is null when the key does not expire. Better Auth JSON `{ apiKeys, total }`.",
     security: "session",
     responses: {
       "200": {

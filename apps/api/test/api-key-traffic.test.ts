@@ -1,0 +1,76 @@
+import {
+  API_KEY_DEFAULT_EXPIRES_IN_SECONDS,
+  API_KEY_EXPIRES_IN_30_DAYS,
+  API_KEY_EXPIRES_IN_365_DAYS,
+  API_KEY_EXPIRES_IN_90_DAYS,
+} from "@factrove/contracts";
+import { describe, expect, it } from "vitest";
+import { API_KEY_EXPIRES_IN_MESSAGE, apiKeyExpiresIn } from "../src/auth/api-key-scope.js";
+import { ApiKeyTokenBucket } from "../src/auth/api-key-rate-limit.js";
+import { apiKeyRequestLogLine, scrubLoggedError, storedKeyStart } from "../src/auth/api-key-request-log.js";
+import { mcpRequestRoute } from "../src/mcp/mcp-http.js";
+
+describe("API key expiry choices", () => {
+  it("uses 90 days when expiresIn is omitted and accepts the listed choices", () => {
+    expect(apiKeyExpiresIn({ name: "cli" })).toBe(API_KEY_DEFAULT_EXPIRES_IN_SECONDS);
+    expect(apiKeyExpiresIn({})).toBe(API_KEY_EXPIRES_IN_90_DAYS);
+    expect(apiKeyExpiresIn({ expiresIn: null })).toBeNull();
+    expect(apiKeyExpiresIn({ expiresIn: API_KEY_EXPIRES_IN_30_DAYS })).toBe(API_KEY_EXPIRES_IN_30_DAYS);
+    expect(apiKeyExpiresIn({ expiresIn: API_KEY_EXPIRES_IN_365_DAYS })).toBe(API_KEY_EXPIRES_IN_365_DAYS);
+  });
+
+  it("rejects a lifetime that is not one of the choices", () => {
+    expect(() => apiKeyExpiresIn({ expiresIn: 60 * 60 * 24 })).toThrow(API_KEY_EXPIRES_IN_MESSAGE);
+    expect(() => apiKeyExpiresIn({ expiresIn: "7776000" })).toThrow(API_KEY_EXPIRES_IN_MESSAGE);
+    expect(() => apiKeyExpiresIn({ expiresIn: 0 })).toThrow(API_KEY_EXPIRES_IN_MESSAGE);
+  });
+});
+
+describe("API key token bucket", () => {
+  it("allows the configured burst and then reports how long to wait", () => {
+    let now = 1_000;
+    const bucket = new ApiKeyTokenBucket(2, () => now);
+    expect(bucket.take("key-a")).toEqual({ allowed: true });
+    expect(bucket.take("key-a")).toEqual({ allowed: true });
+    const denied = bucket.take("key-a");
+    expect(denied.allowed).toBe(false);
+    if (!denied.allowed) {
+      expect(denied.retryAfterSeconds).toBeGreaterThanOrEqual(1);
+    }
+    expect(bucket.take("key-b")).toEqual({ allowed: true });
+    now += 30_000;
+    expect(bucket.take("key-a")).toEqual({ allowed: true });
+  });
+});
+
+describe("API key request log", () => {
+  it("records the key id and prefix and leaves the secret out", () => {
+    const secret = "ftrv_full_secret_value_not_for_logs";
+    const line = apiKeyRequestLogLine({
+      keyId: "key-1",
+      keyStart: storedKeyStart(secret.slice(0, 12)),
+      organizationId: "org-1",
+      route: `POST /mcp?token=${secret}`,
+      statusCode: 200,
+      durationMs: 12,
+    });
+    expect(line).toContain("key-1");
+    expect(line).toContain(secret.slice(0, 12));
+    expect(line).not.toContain(secret);
+    expect(line).not.toContain("authorization");
+    const parsed = JSON.parse(line) as { route: string; keyStart: string };
+    expect(parsed.route).toBe("POST /mcp?token=[redacted]");
+    expect(parsed.keyStart).toBe(secret.slice(0, 12));
+    expect(storedKeyStart(secret)).toBe("");
+  });
+
+  it("names an MCP tool and scrubs an error that contains a key", () => {
+    expect(mcpRequestRoute({
+      method: "tools/call",
+      params: { name: "factrove_list", arguments: { secret: "ftrv_hidden" } },
+    })).toBe("factrove_list");
+    expect(mcpRequestRoute({ method: "tools/list" })).toBe("tools/list");
+    expect(scrubLoggedError(new Error("Bearer ftrv_hidden failed"))).toBe("Request failed.");
+    expect(scrubLoggedError(new Error("The upstream timed out."))).toBe("The upstream timed out.");
+  });
+});

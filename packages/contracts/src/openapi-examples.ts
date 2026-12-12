@@ -212,11 +212,12 @@ function successExample(operationId: string, schemaName: string | undefined): un
       name: "cli",
       start: "ftrv_example1",
       key: "ftrv_example_key_shown_once",
+      expiresAt: "2026-06-12T00:00:00.000Z",
     };
   }
   if (schemaName === "ListApiKeysResponse") {
     return {
-      apiKeys: [{ id: "key_example", name: "cli", start: "ftrv_example1" }],
+      apiKeys: [{ id: "key_example", name: "cli", start: "ftrv_example1", expiresAt: "2026-06-12T00:00:00.000Z" }],
       total: 1,
     };
   }
@@ -374,7 +375,7 @@ function createKeySamples(): CodeSample[] {
         `curl -sS -b "$jar" -X POST "$api/api/auth/api-key/create" \\`,
         `  -H "Content-Type: application/json" \\`,
         `  -H "Origin: $origin" \\`,
-        `  -d '{"name":"cli"}'`,
+        `  -d '{"name":"cli","expiresIn":7776000}'`,
       ].join("\n"),
     },
     {
@@ -385,7 +386,7 @@ function createKeySamples(): CodeSample[] {
         `  method: "POST",`,
         `  credentials: "include",`,
         `  headers: { "Content-Type": "application/json" },`,
-        `  body: JSON.stringify({ name: "cli" }),`,
+        `  body: JSON.stringify({ name: "cli", expiresIn: 7776000 }),`,
         `});`,
       ].join("\n"),
     },

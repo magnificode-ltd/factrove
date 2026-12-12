@@ -1,8 +1,9 @@
 import type { IncomingHttpHeaders, IncomingMessage, ServerResponse } from "node:http";
-import type { INestApplication } from "@nestjs/common";
+import { Logger, type INestApplication } from "@nestjs/common";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { json } from "express";
-import { ActorService } from "../auth/actor.service.js";
+import { ActorService, type HeaderSource } from "../auth/actor.service.js";
+import { rememberApiKeyRoute, scrubLoggedError } from "../auth/api-key-request-log.js";
 import { MAX_UPLOAD_BYTES } from "../rendering/html-policy.js";
 import { API_CONFIG, type ApiConfig } from "../services/api-config.js";
 import { ApiErrorException } from "../services/api-error.js";
@@ -15,6 +16,8 @@ import { createFactroveMcpServer } from "./mcp-server.js";
 // The content rides inside a JSON-RPC message. A 10 MiB upload of quotes or
 // backslashes is about twice that once encoded, plus the envelope.
 export const MCP_JSON_BODY_MAX_BYTES = MAX_UPLOAD_BYTES * 2 + 64 * 1024;
+
+const mcpLogger = new Logger("Mcp");
 
 type McpServices = {
   config: ApiConfig;
@@ -37,7 +40,8 @@ export function mountMcp(app: INestApplication): void {
       next();
       return;
     }
-    void handleMcp(request, response, services).catch(() => {
+    void handleMcp(request, response, services).catch((error: unknown) => {
+      mcpLogger.error(scrubLoggedError(error));
       if (!response.headersSent) {
         writeApiError(response, 500, "INTERNAL_ERROR", "An unexpected error occurred.");
       }
@@ -81,12 +85,14 @@ async function handleMcp(request: IncomingMessage, response: ServerResponse, ser
     request.resume();
     return;
   }
+  const source: HeaderSource = { headers, logRequest: request };
   try {
-    await services.actors.requireCurrentOrganization({ headers });
+    await services.actors.requireCurrentOrganization(source);
   } catch (error) {
     if (error instanceof ApiErrorException) {
-      writeApiError(response, error.status, error.code, error.message);
+      writeApiError(response, error.status, error.code, error.message, error.retryAfterSeconds);
     } else {
+      mcpLogger.error(scrubLoggedError(error));
       writeApiError(response, 500, "INTERNAL_ERROR", "An unexpected error occurred.");
     }
     request.resume();
@@ -115,11 +121,12 @@ async function handleMcp(request: IncomingMessage, response: ServerResponse, ser
     writeApiError(response, 400, "INVALID_REQUEST", "The request is invalid.");
     return;
   }
+  rememberApiKeyRoute(request, mcpRequestRoute(parsed));
   const server = createFactroveMcpServer({
     artifacts: services.artifacts,
     actors: services.actors,
     config: services.config,
-    request: { headers },
+    request: source,
   });
   const transport = new StreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
@@ -131,14 +138,40 @@ async function handleMcp(request: IncomingMessage, response: ServerResponse, ser
   });
   try {
     await server.connect(transport);
-    // Protocol errors are written to the response. Do not log the request: it carries the API key.
-    transport.onerror = () => undefined;
+    // The message can carry the API key. Log a scrubbed error, not the body.
+    transport.onerror = (error) => {
+      mcpLogger.error(scrubLoggedError(error));
+    };
     await transport.handleRequest(request, response, parsed);
-  } catch {
+  } catch (error) {
+    mcpLogger.error(scrubLoggedError(error));
     if (!response.headersSent) {
       writeJsonRpcError(response, 500, -32603, "Internal server error");
     }
   }
+}
+
+export function mcpRequestRoute(body: unknown): string {
+  if (!isRecord(body)) {
+    return "POST /mcp";
+  }
+  const method = typeof body.method === "string" ? body.method : "";
+  if (method === "tools/call") {
+    const params = isRecord(body.params) ? body.params : undefined;
+    const name = params && typeof params.name === "string" ? params.name : "";
+    if (/^factrove_[a-z0-9_]{1,64}$/.test(name)) {
+      return name;
+    }
+    return "tools/call";
+  }
+  if (/^[a-z0-9./_-]{1,64}$/i.test(method)) {
+    return method;
+  }
+  return "POST /mcp";
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function apiKeyHeaders(headers: IncomingHttpHeaders): IncomingHttpHeaders {
@@ -210,7 +243,13 @@ function clientStatus(error: unknown): number | undefined {
   return typeof status === "number" ? status : undefined;
 }
 
-function writeApiError(response: ServerResponse, status: number, code: string, message: string): void {
+function writeApiError(
+  response: ServerResponse,
+  status: number,
+  code: string,
+  message: string,
+  retryAfterSeconds?: number,
+): void {
   if (response.headersSent) {
     return;
   }
@@ -218,6 +257,9 @@ function writeApiError(response: ServerResponse, status: number, code: string, m
   response.setHeader("Content-Type", "application/json; charset=utf-8");
   response.setHeader("X-Content-Type-Options", "nosniff");
   response.setHeader("Cache-Control", "no-store");
+  if (retryAfterSeconds !== undefined) {
+    response.setHeader("Retry-After", String(retryAfterSeconds));
+  }
   response.end(JSON.stringify({ error: { code, message } }));
 }
 
