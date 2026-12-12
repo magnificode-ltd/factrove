@@ -32,6 +32,8 @@ The signed-in viewer menu offers View raw and Download for HTML and Markdown. Vi
 
 Rendered Markdown is a centered reading column (`max-width: 52rem`) with a heading scale, inline code, code blocks, horizontal rules, task lists, and footnotes. The stylesheet is inline. It loads no scripts, fonts, or images. The sanitizer, link policy, raw-HTML-as-text behavior, and render budgets are unchanged.
 
+A signed-in artifact request that returns `404` shows one centered notice and does not show the API message. The heading is `Artifact not found`. The body is `This artifact may have been deleted, or it may belong to an organization you're not signed in to.` A Back to library button links to `/`. The notice lists possibilities. It does not say that an artifact is private or that it belongs to another organization. A signed-out read stays the sign-in gate, with `Sign in to continue.` and the return path, including when the artifact request is `404`. Any other failure stays an alert.
+
 ## Decisions
 
 The artifact row is inserted only after the object is stored. A failed create leaves no row. `created_at`, `updated_at`, and `uploaded_at` are set together on insert. `uploaded_at` is the time of the current content. A failed upload has no row, so lists and viewers return stored artifacts only.

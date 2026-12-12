@@ -46,7 +46,7 @@ https://app.factrove.app/share/{id}/{token}
 
 The token is 32 bytes of base64url. The API stores AES-256-GCM ciphertext bound to the artifact id, plus a SHA-256 hash. The encryption key comes from `SHARE_TOKEN_KEY` when that is set, otherwise from `BETTER_AUTH_SECRET`. Rotating that input revokes existing public links. Sharing again mints a new token.
 
-An invalid id, an invalid token, an unshared artifact, and a revoked token all return the same `404 ARTIFACT_NOT_FOUND` body. Those responses do not say whether the artifact exists.
+An invalid id, an invalid token, an unshared artifact, and a revoked token all return the same `404 ARTIFACT_NOT_FOUND` body. Those responses do not say whether the artifact exists. The share page shows the same case as `This link isn't available`, and says the link may be wrong, or the owner may have stopped sharing or deleted the artifact. A `/share` URL whose id or token has the wrong shape shows that notice too, and it is still HTTP 404. The notice does not link to the library.
 
 ## Password-protected links
 
@@ -71,7 +71,7 @@ factrove share "$artifact_id" --remove-password
 
 ## Opening a protected link
 
-The public page loads `GET /api/v1/public/artifacts/{id}/{token}` without cookies. If the link has a password and the visitor has no grant, the API returns `401 PASSWORD_REQUIRED` and the page shows a password form. A dead link is still 404, so the form does not confirm that an old URL once existed.
+The public page loads `GET /api/v1/public/artifacts/{id}/{token}` without cookies. If the link has a password and the visitor has no grant, the API returns `401 PASSWORD_REQUIRED` and the page shows a password form. A dead link is still 404 and shows the same `This link isn't available` notice, so the form does not confirm that an old URL once existed.
 
 `POST /api/v1/public/artifacts/{id}/{token}/unlock` with `{ "password": "..." }`:
 
