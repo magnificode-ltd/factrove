@@ -95,15 +95,27 @@ describe("artifact page", () => {
 
   it("renders a useful missing state when the artifact request fails", async () => {
     api.getArtifact.mockRejectedValue(
-      new FactroveApiError("Artifact not found", { status: 404, code: "ARTIFACT_NOT_FOUND" })
+      new FactroveApiError("Artifact was not found.", { status: 404, code: "ARTIFACT_NOT_FOUND" })
     );
     const missing = renderToStaticMarkup(await ArtifactPage({ params: Promise.resolve({ id: "missing" }) }));
     expect(missing).toContain("Artifact not found");
+    expect(missing).toContain(
+      "This artifact may have been deleted, or it may belong to an organization you&#x27;re not signed in to."
+    );
+    expect(missing).toContain('role="status"');
+    expect(missing).toContain(">Back to library</a>");
+    expect(missing).toContain('href="/"');
+    expect(missing).not.toContain("Artifact was not found.");
+    expect(missing).not.toContain("private");
+    expect(missing).not.toContain("another organization");
     expect(missing).not.toContain("<iframe");
+    expect(missing.match(/<h1\b/g)).toHaveLength(1);
 
     api.getArtifact.mockRejectedValue(new FactroveApiError("connect ECONNREFUSED", { status: null, code: "NETWORK_ERROR" }));
     const unavailable = renderToStaticMarkup(await ArtifactPage({ params: Promise.resolve({ id: artifact.id }) }));
     expect(unavailable).toContain("The Factrove API is unavailable");
+    expect(unavailable).toContain('role="alert"');
+    expect(unavailable).not.toContain("This artifact may have been deleted");
     expect(unavailable).not.toContain("<iframe");
   });
 

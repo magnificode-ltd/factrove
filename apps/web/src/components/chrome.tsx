@@ -44,7 +44,7 @@ export function ViewerBar({
   reserveLibraryLink = false,
   showAppLinks = true
 }: {
-  title: string;
+  title?: string;
   badge?: ReactNode;
   meta?: ReactNode;
   tools?: ReactNode;
@@ -71,9 +71,11 @@ export function ViewerBar({
           )}
         </div>
         <div className="col-start-2 row-start-1 flex min-w-0 items-center gap-2 self-center">
-          <h1 className="min-w-0 truncate text-base leading-5 font-semibold tracking-tight text-ink" title={title}>
-            {title}
-          </h1>
+          {title ? (
+            <h1 className="min-w-0 truncate text-base leading-5 font-semibold tracking-tight text-ink" title={title}>
+              {title}
+            </h1>
+          ) : null}
           {badge}
         </div>
         <div className="col-start-3 row-start-1 flex items-center justify-end gap-1.5 self-center">

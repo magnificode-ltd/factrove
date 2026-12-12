@@ -302,6 +302,10 @@ describe("viewer", () => {
     const html = renderToStaticMarkup(<ViewerScreen state={state} />);
     expect(state).toMatchObject({ status: "missing", message: "Artifact not found" });
     expect(html).toContain("Artifact not found");
+    expect(html).toContain(
+      "This artifact may have been deleted, or it may belong to an organization you&#x27;re not signed in to."
+    );
+    expect(html).toContain(">Back to library</a>");
     expect(html).toContain('href="/"');
     expect(html).not.toContain("<iframe");
   });

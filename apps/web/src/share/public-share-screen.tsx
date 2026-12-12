@@ -1,6 +1,7 @@
 import { LockKeyhole } from "lucide-react";
 import { ArtifactFrame, artifactAllowsScripts, CONTENT_LOAD_FAILURE } from "@/components/artifact-frame";
 import { ViewerBar } from "@/components/chrome";
+import { NotFoundNotice, publicShareNotFound } from "@/components/not-found-notice";
 import { artifactLabel, isEmbeddableContentUrl } from "@/format";
 import type { PublicShareModel } from "@/share/load-public-artifact";
 import { LockedShare, type UnlockFeedback } from "@/share/locked-share";
@@ -24,6 +25,12 @@ export function PublicShareScreen({
           <ReadyShare artifact={state.artifact} unlocked={unlocked} />
         ) : state.status === "locked" ? (
           <LockedShare expired={state.expired} opening={opening} onUnlock={onUnlock ?? noUnlock} />
+        ) : state.status === "missing" ? (
+          <NotFoundNotice
+            heading={publicShareNotFound.heading}
+            body={publicShareNotFound.body}
+            statusLine={publicShareNotFound.statusLine}
+          />
         ) : (
           <ShareNotice state={state} />
         )}
@@ -32,11 +39,17 @@ export function PublicShareScreen({
   );
 }
 
-function shareTitle(state: PublicShareModel): string {
+function shareTitle(state: PublicShareModel): string | undefined {
   if (state.status === "ready") {
     return artifactLabel(state.artifact);
   }
-  return state.status === "locked" ? "Locked artifact" : "Artifact not found";
+  if (state.status === "locked") {
+    return "Locked artifact";
+  }
+  if (state.status === "unavailable") {
+    return "Artifact not found";
+  }
+  return undefined;
 }
 
 function ShareMeta({ state }: { state: PublicShareModel }) {
@@ -78,10 +91,10 @@ function ReadyShare({
   );
 }
 
-function ShareNotice({ state }: { state: Extract<PublicShareModel, { status: "missing" | "unavailable" }> }) {
+function ShareNotice({ state }: { state: Extract<PublicShareModel, { status: "unavailable" }> }) {
   return (
     <div className="flex h-full items-center px-6 sm:px-10">
-      <p role={state.status === "missing" ? "status" : "alert"} className={state.status === "missing" ? "text-lg" : "text-lg text-destructive"}>
+      <p role="alert" className="text-lg text-destructive">
         {state.message}
       </p>
     </div>
