@@ -14,12 +14,14 @@ That is one use. The same library also holds reports, previews, and other files 
 
 ```sh
 factrove upload ./handoff.md --type tech_spec
+factrove list --type tech_spec
 ```
 
-`.md` is stored as Markdown. `--type tech_spec` marks a plan the next agent should read. The next agent needs an API key for the same user. `factrove list --type tech_spec` prints that user's artifacts in the key's organization, most recently created first. Set `artifact_id` to the id at the start of the first line. `get` prints the stored Markdown.
+`.md` is stored as Markdown. `--type tech_spec` marks a plan the next agent should read. The next agent needs an API key for the same user. `factrove list --type tech_spec` prints that user's artifacts in the key's organization, most recently created first.
+
+Set artifact_id to the id at the start of the first line of the list output.
 
 ```sh
-factrove list --type tech_spec
 factrove get "$artifact_id"
 ```
 
@@ -30,7 +32,7 @@ factrove_list {"type":"tech_spec"}
 factrove_get {"id":"<artifact-id>"}
 ```
 
-If you self-host, enable MCP by setting `FACTROVE_MCP_ENABLED=true` on your API server and restarting it. See the [MCP server guide](https://docs.factrove.app/guides/mcp).
+If you self-host, enable MCP by setting FACTROVE_MCP_ENABLED=true on your API server and restarting it.
 
 ## Quickstart
 
