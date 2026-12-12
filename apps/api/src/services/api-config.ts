@@ -33,6 +33,8 @@ export type ApiConfig = {
   turnstileSecret: string | null;
   // Streamable HTTP MCP at /mcp. Off unless FACTROVE_MCP_ENABLED is true.
   mcpEnabled: boolean;
+  // Requests authenticated with one API key, per minute, in this process.
+  apiKeyRateLimitPerMinute: number;
 };
 
 export type EmailTransport = "log" | "smtp" | "brevo";
@@ -56,6 +58,8 @@ export const EMAIL_TRANSPORTS = ["log", "smtp", "brevo"] as const;
 const DEFAULT_WEB_ORIGIN = "http://localhost:3000";
 const DEFAULT_API_ORIGIN = "http://localhost:3001";
 const MIN_AUTH_SECRET_LENGTH = 32;
+export const API_KEY_RATE_LIMIT_PER_MINUTE_DEFAULT = 600;
+export const API_KEY_RATE_LIMIT_PER_MINUTE_MAX = 100_000;
 
 export function readApiConfig(env: NodeJS.ProcessEnv = process.env): ApiConfig {
   const webOrigin = readOrigin(env.WEB_ORIGIN, DEFAULT_WEB_ORIGIN, "WEB_ORIGIN");
@@ -73,12 +77,28 @@ export function readApiConfig(env: NodeJS.ProcessEnv = process.env): ApiConfig {
     shareTokenKey: readShareTokenKey(env.SHARE_TOKEN_KEY),
     turnstileSecret: readTurnstileSecret(env.TURNSTILE_SECRET_KEY),
     mcpEnabled: readMcpEnabled(env.FACTROVE_MCP_ENABLED),
+    apiKeyRateLimitPerMinute: readApiKeyRateLimitPerMinute(env.API_KEY_RATE_LIMIT_PER_MINUTE),
     ...readEmailConfig(env),
   };
 }
 
 export function readMcpEnabled(value: string | undefined): boolean {
   return (value ?? "").trim().toLowerCase() === "true";
+}
+
+export function readApiKeyRateLimitPerMinute(value: string | undefined): number {
+  const raw = value?.trim() ?? "";
+  if (raw.length === 0) {
+    return API_KEY_RATE_LIMIT_PER_MINUTE_DEFAULT;
+  }
+  if (!/^[0-9]+$/.test(raw)) {
+    throw new Error(`API_KEY_RATE_LIMIT_PER_MINUTE must be an integer from 1 to ${API_KEY_RATE_LIMIT_PER_MINUTE_MAX}`);
+  }
+  const limit = Number(raw);
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > API_KEY_RATE_LIMIT_PER_MINUTE_MAX) {
+    throw new Error(`API_KEY_RATE_LIMIT_PER_MINUTE must be an integer from 1 to ${API_KEY_RATE_LIMIT_PER_MINUTE_MAX}`);
+  }
+  return limit;
 }
 
 function readPublicBaseUrl(value: string | undefined, webOrigin: string): string {

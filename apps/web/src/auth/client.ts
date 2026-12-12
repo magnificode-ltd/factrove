@@ -34,10 +34,10 @@ export type FactroveAuthClient = {
   }>;
   apiKey: {
     list: () => Promise<{
-      data: { apiKeys: Array<{ id: string; name: string | null; start: string | null }> } | null;
+      data: { apiKeys: Array<{ id: string; name: string | null; start: string | null; expiresAt?: string | null }> } | null;
       error: AuthError;
     }>;
-    create: (input: { name: string }) => Promise<{
+    create: (input: { name: string; expiresIn?: number | null }) => Promise<{
       data: { key: string } | null;
       error: AuthError;
     }>;

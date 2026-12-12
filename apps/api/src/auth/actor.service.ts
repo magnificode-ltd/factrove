@@ -5,6 +5,8 @@ import { fromNodeHeaders } from "better-auth/node";
 import { PrismaService } from "../database/index.js";
 import { ApiErrorException } from "../services/api-error.js";
 import { createdByMemberIdFrom, createdByUserIdFrom } from "./api-key-scope.js";
+import { ApiKeyRateLimiter } from "./api-key-rate-limit.js";
+import { rememberApiKeyAccess, storedKeyStart } from "./api-key-request-log.js";
 import { AuthService } from "./auth.service.js";
 import {
   ORGANIZATION_SELECTION_REQUIRED_MESSAGE,
@@ -18,6 +20,8 @@ export type Actor = ContextEnvelope & {
   // Set for a session cookie. API keys have no session row to lock.
   sessionId: string | null;
   organizationStatus: ResolvedOrganization["status"];
+  // Set for an API key. The start is the stored prefix, not the secret.
+  apiKey: { id: string; start: string } | null;
 };
 
 export type ActorWithOrganization = Actor & {
@@ -27,13 +31,18 @@ export type ActorWithOrganization = Actor & {
 
 export type HeaderSource = {
   headers: IncomingHttpHeaders;
+  // Set when headers are a copy, so the request log is attached to the HTTP request.
+  logRequest?: object;
 };
 
 @Injectable()
 export class ActorService {
+  private readonly resolved = new WeakMap<object, Actor | null>();
+
   constructor(
     @Inject(AuthService) private readonly auth: AuthService,
     @Inject(PrismaService) private readonly prisma: PrismaService,
+    @Inject(ApiKeyRateLimiter) private readonly apiKeyRates: ApiKeyRateLimiter,
   ) {}
 
   async requireActor(request: HeaderSource): Promise<Actor> {
@@ -62,6 +71,23 @@ export class ActorService {
   }
 
   async resolve(request: HeaderSource): Promise<Actor | null> {
+    if (this.resolved.has(request)) {
+      return this.resolved.get(request) ?? null;
+    }
+    const actor = await this.lookup(request);
+    if (actor?.via === "api-key" && actor.apiKey) {
+      rememberApiKeyAccess(request.logRequest ?? request, {
+        keyId: actor.apiKey.id,
+        keyStart: actor.apiKey.start,
+        organizationId: actor.organization?.id ?? "",
+      });
+      this.apiKeyRates.charge(request, actor.apiKey.id, 1);
+    }
+    this.resolved.set(request, actor);
+    return actor;
+  }
+
+  private async lookup(request: HeaderSource): Promise<Actor | null> {
     const presented = presentedCredential(request.headers);
     if (presented.present) {
       if (!presented.key) {
@@ -70,6 +96,17 @@ export class ActorService {
       return this.fromApiKey(presented.key);
     }
     return this.fromSession(request);
+  }
+
+  chargeApiKeyRemainder(request: HeaderSource, count: number): void {
+    if (count < 1) {
+      return;
+    }
+    const actor = this.resolved.get(request);
+    if (!actor?.apiKey) {
+      return;
+    }
+    this.apiKeyRates.chargeAdditional(actor.apiKey.id, count);
   }
 
   hasCredentialHeader(request: HeaderSource): boolean {
@@ -94,6 +131,7 @@ export class ActorService {
       organizationStatus: resolved.status,
       via: "session",
       sessionId: readSessionId(session.session),
+      apiKey: null,
     };
   }
 
@@ -131,6 +169,7 @@ export class ActorService {
       organizationStatus: "ready",
       via: "api-key",
       sessionId: null,
+      apiKey: { id: result.key.id, start: storedKeyStart(keyStartFrom(result.key)) },
     };
   }
 
@@ -184,6 +223,13 @@ export class ActorService {
       return memberId;
     });
   }
+}
+
+function keyStartFrom(key: object): string | null {
+  if (!("start" in key)) {
+    return null;
+  }
+  return typeof key.start === "string" ? key.start : null;
 }
 
 function presentedCredential(headers: IncomingHttpHeaders): { present: boolean; key: string | null } {

@@ -154,7 +154,7 @@ The current organization for a browser session is the session's active organizat
 
 ## Identity
 
-Product routes accept a session cookie or `Authorization: Bearer <api-key>`. They do not accept `x-api-key` as a credential. Create keys in the web app, or with the [session recipe](/api-reference/overview#create-an-api-key-from-a-session). The key belongs to the active organization. Any member of that organization can create, see, and revoke its keys. The secret is shown once. The plugin stores a hash, and it records the creating user for audit. An upgrade that gives keys to the organization deletes every key created before that change. Create them again at `/account/api-keys`.
+Product routes accept a session cookie or `Authorization: Bearer <api-key>`. They do not accept `x-api-key` as a credential. Create keys in the web app, or with the [session recipe](/api-reference/overview#create-an-api-key-from-a-session). The key belongs to the active organization. Any member of that organization can create, see, and revoke its keys. The secret is shown once. The plugin stores a hash, and it records the creating user. A new key expires in 90 days unless you choose 30 days, 365 days, or no expiry. A key that already exists keeps its expiry. Requests that send a key are limited per key, 600 per minute on each API process unless `API_KEY_RATE_LIMIT_PER_MINUTE` says otherwise. A browser session is not counted. An upgrade that gives keys to the organization deletes every key created before that change. Create them again at `/account/api-keys`.
 
 The CLI sends the bearer key. That key means the organization it was created for. Managing keys requires a browser session and rejects `Authorization`.
 

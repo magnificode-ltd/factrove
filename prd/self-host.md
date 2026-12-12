@@ -30,7 +30,7 @@ Self-host Compose is `docker-compose.yml`: PostgreSQL, Garage, a one-shot `migra
 
 `TURNSTILE_SITE_KEY` and `TURNSTILE_SECRET_KEY` are optional. The site key is read by the web process when it renders `/signup`. `pnpm dev` does not copy it from the application env file. The secret is read by the API. Unset, signup does not call Cloudflare. See [auth.md](auth.md).
 
-`FACTROVE_MCP_ENABLED=true` serves Streamable HTTP MCP at `/mcp`. Any other value, including unset, leaves that path as `404`. See [mcp.md](mcp.md).
+`FACTROVE_MCP_ENABLED=true` serves Streamable HTTP MCP at `/mcp`. Any other value, including unset, leaves that path as `404`. See [mcp.md](mcp.md). `API_KEY_RATE_LIMIT_PER_MINUTE` is the number of requests one API key can make per minute on each API process. Unset uses 600. An integer from 1 to 100000. `/api/v1` and `/mcp` share it. A browser session is not counted. A request past the limit is `429 RATE_LIMITED` with `Retry-After`. See [api-keys.md](api-keys.md).
 
 The API binds `HOST` `127.0.0.1` by default. Auth cookie, share-token, email, and proxy settings are in [auth.md](auth.md) and [sharing.md](sharing.md). `BETTER_AUTH_SECRET` is required before the API serves. The committed example is a local placeholder.
 

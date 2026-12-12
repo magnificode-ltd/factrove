@@ -90,7 +90,7 @@ Signup stays open. Email and password sign-up is enabled, and `requireEmailVerif
 
 Creating the account sends one verification email, which also welcomes the person. Sign-in is not blocked. Forgot password is at `/forgot-password` and uses that same mail setup. With `EMAIL_TRANSPORT` unset or `log`, the API writes that message to its log and does not send it. On this Compose stack, put `smtp` or `brevo` in `.env.docker` and recreate the API. A from-source API reads `apps/api/.env` instead. [Invite email](/self-host/deploy#invite-email) has both setups.
 
-Create a key at `http://localhost:3000/account/api-keys`. The key belongs to the organization you just named. Any member of that organization can see and revoke it. The secret is shown once. An upgrade that applies the organization-owned key migration is covered in [Upgrade](/self-host/deploy#upgrade).
+Create a key at `http://localhost:3000/account/api-keys`. The key belongs to the organization you just named. Any member of that organization can see and revoke it. A new key expires in 90 days unless you choose 30 days, 365 days, or no expiry. The secret is shown once. Requests that send the key are limited to 600 per minute on each API process unless `API_KEY_RATE_LIMIT_PER_MINUTE` is set. Past that limit the response is `429` with `Retry-After`. An upgrade that applies the organization-owned key migration is covered in [Upgrade](/self-host/deploy#upgrade).
 
 ## Point a CLI profile at this server
 
