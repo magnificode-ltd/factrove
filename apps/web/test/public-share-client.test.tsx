@@ -57,8 +57,13 @@ describe("public share page", () => {
     expect(calls[0]?.credentials).toBe("omit");
     expect(calls[0]?.cookie).toBeNull();
     expect(calls[0]?.url).toBe(`http://localhost:3001/api/v1/public/artifacts/${id}/${token}`);
-    expect(container.textContent).toContain("This artifact does not exist.");
+    expect(container.textContent).toContain("This link isn't available");
+    expect(container.textContent).toContain(
+      "The link may be wrong, or the owner may have stopped sharing or deleted the artifact."
+    );
+    expect(container.textContent).not.toContain("This artifact does not exist.");
     expect(container.textContent).not.toContain("Back to library");
+    expect(container.querySelector('[data-testid="not-found-notice"] a')).toBeNull();
   });
 
   it("strips cookies from a caller-supplied fetch", async () => {
@@ -198,6 +203,7 @@ describe("password-protected public share page", () => {
     expect(container.querySelector("iframe")).toBeNull();
     expect(container.textContent).not.toContain("secret-plan.html");
     expect(container.textContent).not.toContain("Secret plan");
+    expect(container.textContent).not.toContain("This link isn't available");
     expect(container.textContent).not.toContain("This artifact does not exist.");
     expect(frameRequests).toHaveLength(0);
 
@@ -206,7 +212,13 @@ describe("password-protected public share page", () => {
     const missing = await render(async () =>
       json({ error: { code: "ARTIFACT_NOT_FOUND", message: "Artifact was not found." } }, 404)
     );
-    expect(missing.container.textContent).toContain("This artifact does not exist.");
+    expect(missing.container.textContent).toContain("This link isn't available");
+    expect(missing.container.textContent).toContain(
+      "The link may be wrong, or the owner may have stopped sharing or deleted the artifact."
+    );
+    expect(missing.container.textContent).not.toContain("This artifact does not exist.");
+    expect(missing.container.textContent).not.toContain("Back to library");
+    expect(missing.container.querySelector('[data-testid="not-found-notice"] a')).toBeNull();
     expect(missing.container.querySelector('input[name="password"]')).toBeNull();
   });
 
