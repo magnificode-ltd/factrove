@@ -34,6 +34,6 @@ The command writes `~/.factrove/credentials` and `~/.factrove/config` mode 0600 
 
 The key belongs to the organization it was created for. A configured key is that organization. There is no organization flag. Keys created before organization ownership stopped working and must be created again.
 
-Create the key in the web app at `/account/api-keys`, or follow [Create an API key from a session](/api-reference/overview#create-an-api-key-from-a-session). Key management uses the session cookie and an allowed `Origin`. It rejects `Authorization`. The active organization owns the new key. An organization id in the request is ignored.
+Create the key in the web app at `/account/api-keys`, or follow [Create an API key from a session](/api-reference/overview#create-an-api-key-from-a-session). Key management uses the session cookie and an allowed `Origin`. It rejects `Authorization`. The active organization owns the new key. An organization id in the request is ignored. A new key expires in 90 days unless `expiresIn` is `2592000` (30 days), `7776000` (90 days), `31536000` (365 days), or `null`. A key that already exists keeps its expiry. Requests that send the key are limited per key. The default is 600 per minute on each API process, set with `API_KEY_RATE_LIMIT_PER_MINUTE`. Past that limit the API returns `429` with `Retry-After`. A browser session is not counted.
 
 Precedence for later commands is in [CLI](/guides/cli). When a command cannot reach the API, see [Troubleshooting](/guides/troubleshooting).

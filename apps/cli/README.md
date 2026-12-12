@@ -35,7 +35,7 @@ factrove configure --api-url http://localhost:3001
 factrove upload ./plan.html
 ```
 
-Create the key in the web app at `/account/api-keys`. The secret is shown once. On a terminal, omit `--api-key` so the command prompts and the key stays out of shell history. When stdin is not a terminal, `factrove configure` does not prompt. Pass `--api-key` for a headless shell, a script, or an agent. The success line prints the API origin only. A URL with a username, a password, or a credential query parameter is rejected and is not saved.
+Create the key in the web app at `/account/api-keys`. A new key expires in 90 days unless you choose 30 days, 365 days, or no expiry. The secret is shown once. A request past the per-key limit is `429` with `Retry-After`. The default is 600 requests per minute. On a terminal, omit `--api-key` so the command prompts and the key stays out of shell history. When stdin is not a terminal, `factrove configure` does not prompt. Pass `--api-key` for a headless shell, a script, or an agent. The success line prints the API origin only. A URL with a username, a password, or a credential query parameter is rejected and is not saved.
 
 Commands and config precedence are in the [CLI guide](https://docs.factrove.app/guides/cli). From a checkout of this repository, `pnpm factrove` runs the CLI in that checkout. See [CONTRIBUTING.md](https://github.com/magnificode-ltd/factrove/blob/main/CONTRIBUTING.md).
 

@@ -133,6 +133,7 @@ Compose reads `.env.docker` only when you pass `--env-file .env.docker`. A varia
 | `TURNSTILE_SITE_KEY` | no | Public Turnstile site key for the signup form. Unset, empty, or invalid shows no widget. Read when `/signup` is rendered |
 | `TURNSTILE_SECRET_KEY` | no | Turnstile secret. Unset or empty skips the signup check. When set, a missing or rejected token is `400` `CAPTCHA_FAILED`, and a Siteverify failure is `503` `CAPTCHA_UNAVAILABLE` |
 | `FACTROVE_MCP_ENABLED` | no | Set to `true` to serve MCP at `/mcp`. Unset or any other value leaves that path as `404`. See the [MCP server guide](/guides/mcp) |
+| `API_KEY_RATE_LIMIT_PER_MINUTE` | no | Requests one API key can make per minute on each API process. Unset uses 600. An integer from 1 to 100000. `/api/v1` and `/mcp` share it. A browser session is not counted. Past the limit the response is `429` with `Retry-After` |
 | `WEB_PORT` | no | Host port published on `127.0.0.1` for the web app. Default `3000` |
 | `API_PORT` | no | Host port published on `127.0.0.1` for the API. Default `3001` |
 | `FACTROVE_IMAGE_TAG` | no | Tag for the published API and web images when you pass `-f docker-compose.published.yml`. Default `latest`. A full SHA, a 7-character SHA, `sha-` plus either SHA, or `latest`. `docker-compose.yml` alone ignores it |
@@ -381,7 +382,7 @@ npm i -g factrove
 factrove configure --api-url http://localhost:3001
 ```
 
-`npx factrove configure --api-url http://localhost:3001` skips the global install. The built-in origin is `https://api.factrove.app`, which is Factrove Cloud, so this install needs `--api-url` or a saved profile URL. `--endpoint-url` is the same option. On a terminal, `--api-key` prompts when you omit it, so the key stays out of shell history. When stdin is not a terminal, `factrove configure` does not prompt. Pass `--api-key` for a headless shell, a script, or an agent. Create the key in the web app at `/account/api-keys` after you sign up and name the organization. The key belongs to that organization. The secret is shown once. The same session call is in [API overview](/api-reference/overview#create-an-api-key-from-a-session). An upgrade that deletes existing keys is in [Upgrade](#upgrade).
+`npx factrove configure --api-url http://localhost:3001` skips the global install. The built-in origin is `https://api.factrove.app`, which is Factrove Cloud, so this install needs `--api-url` or a saved profile URL. `--endpoint-url` is the same option. On a terminal, `--api-key` prompts when you omit it, so the key stays out of shell history. When stdin is not a terminal, `factrove configure` does not prompt. Pass `--api-key` for a headless shell, a script, or an agent. Create the key in the web app at `/account/api-keys` after you sign up and name the organization. The key belongs to that organization. A new key expires in 90 days unless you choose 30 days, 365 days, or no expiry. The secret is shown once. Requests that send the key are limited per key. Unset, that is 600 per minute on each API process (`API_KEY_RATE_LIMIT_PER_MINUTE`). Past the limit the response is `429` with `Retry-After`. The same session call is in [API overview](/api-reference/overview#create-an-api-key-from-a-session). An upgrade that deletes existing keys is in [Upgrade](#upgrade).
 
 From a checkout, the same command is `pnpm factrove`. Node.js 24.16.0 and pnpm 11.25.0 match the pins in this repository.
 
@@ -591,6 +592,7 @@ Edit `apps/api/.env`. The API loads that file on startup and keeps variables tha
 | `TURNSTILE_SITE_KEY` | Optional public Turnstile site key. The web process reads it when rendering `/signup`. Unset, empty, or invalid shows no widget and sends no token. `pnpm dev` does not copy it from `apps/api/.env` |
 | `TURNSTILE_SECRET_KEY` | Optional Turnstile secret. The API reads it. Unset or empty skips the check. When set, signup requires a valid token. The API does not log the secret |
 | `FACTROVE_MCP_ENABLED` | Optional. `true` serves MCP at `/mcp`. Unset or any other value leaves that path as `404`. See the [MCP server guide](/guides/mcp) |
+| `API_KEY_RATE_LIMIT_PER_MINUTE` | Optional. Requests one API key can make per minute on each API process. Unset uses 600. An integer from 1 to 100000. `/api/v1` and `/mcp` share it. A browser session is not counted. Past the limit the response is `429` with `Retry-After` |
 | `INTERNAL_API_URL` | Optional origin the Next.js server uses to reach the API. Unset, it follows the browser origin |
 | `BETTER_AUTH_SECRET` | Required, at least 32 characters. The example value is a local placeholder |
 | `SHARE_TOKEN_KEY`, `AUTH_COOKIE_DOMAIN`, `TRUSTED_PROXIES` | Same as the Compose table. Leave the cookie domain unset on localhost |

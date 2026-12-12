@@ -54,10 +54,12 @@ curl -sS -b "$jar" -X POST "$api/api/v1/onboarding/organization" \
 curl -sS -b "$jar" -X POST "$api/api/auth/api-key/create" \
   -H "Content-Type: application/json" \
   -H "Origin: $origin" \
-  -d '{"name":"cli"}'
+  -d '{"name":"cli","expiresIn":7776000}'
 ```
 
-The key belongs to Local Lab. A body field other than `name` does not choose a different organization or a different creating user.
+The key belongs to Local Lab. A body field other than `name` and `expiresIn` does not choose a different organization or a different creating user. `expiresIn` is optional and is a lifetime in seconds. Omit it for 90 days. `2592000` is 30 days, `7776000` is 90 days, and `31536000` is 365 days. `null` does not expire. Any other value is rejected. A key that already exists keeps its stored expiry. The list includes `expiresAt`, which is null when the key does not expire.
+
+Requests that authenticate with a key share one limit. The default is 600 requests per minute on each API process. `API_KEY_RATE_LIMIT_PER_MINUTE` sets that number, from 1 to 100000. `/api/v1` and `/mcp` share it. A request past the limit is `429` with code `RATE_LIMITED` and a `Retry-After` header. A browser session is not counted. Each of those requests writes one log line with the key id, the stored prefix, the organization id, the route or MCP tool name, the status code, and the duration. The line does not include the Authorization header or the body.
 
 When `TURNSTILE_SECRET_KEY` is set, add `turnstileToken` from the signup widget to that first body. A missing or rejected token is `400` with code `CAPTCHA_FAILED`. A Siteverify failure is `503` with code `CAPTCHA_UNAVAILABLE` and `Retry-After: 1`. Leave the secret unset and the field is ignored. The curl above is the unset case. Sign-in does not send a token.
 
@@ -85,6 +87,7 @@ Better Auth `/api/auth` routes use Better Auth's own JSON.
 `Retry-After` is set only when the thrown API error includes `retryAfterSeconds`:
 
 - every password-throttle `429 RATE_LIMITED`
+- every API-key `429 RATE_LIMITED`
 - `503 UNLOCK_UNAVAILABLE` when password verification is busy
 
 Public-view `429 RATE_LIMITED`, Markdown `503 CONVERSION_UNAVAILABLE`, and Markdown `503 RENDER_UNAVAILABLE` do not set `Retry-After`.

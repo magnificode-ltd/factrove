@@ -80,6 +80,8 @@ apps/api/
 │   ├── auth/
 │   │   ├── create-auth.ts            # Email/password sessions and the API key plugin
 │   │   ├── api-key-plugin.ts         # @better-auth/api-key options
+│   │   ├── api-key-rate-limit.ts     # Per-key request limit
+│   │   ├── api-key-request-log.ts    # One log line per API-key request
 │   │   └── actor.service.ts          # Session or API-key caller
 │   ├── mail/
 │   │   ├── email-sender.ts           # EmailSender and the log transport
