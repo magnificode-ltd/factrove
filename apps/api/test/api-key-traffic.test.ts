@@ -8,7 +8,7 @@ import { describe, expect, it } from "vitest";
 import { API_KEY_EXPIRES_IN_MESSAGE, apiKeyExpiresIn } from "../src/auth/api-key-scope.js";
 import { ApiKeyTokenBucket } from "../src/auth/api-key-rate-limit.js";
 import { apiKeyRequestLogLine, scrubLoggedError, storedKeyStart } from "../src/auth/api-key-request-log.js";
-import { mcpMessageCount, mcpRequestRoute } from "../src/mcp/mcp-http.js";
+import { mcpBatchTooLargeMessage, mcpMessageCount, mcpRequestRoute } from "../src/mcp/mcp-http.js";
 
 describe("API key expiry choices", () => {
   it("uses 90 days when expiresIn is omitted and accepts the listed choices", () => {
@@ -82,6 +82,11 @@ describe("API key request log", () => {
       { method: "tools/call", params: { name: "factrove_list" } },
       { method: "tools/call", params: { name: "factrove_get_current_auth_context" } },
     ])).toBe("factrove_list,factrove_get_current_auth_context");
+    const planted = "planted-method-value-not-a-tool";
+    expect(mcpRequestRoute({ method: planted })).toBe("other");
+    expect(mcpRequestRoute({ method: "tools/call", params: { name: planted } })).toBe("other");
+    expect(mcpRequestRoute({ method: planted })).not.toContain(planted);
+    expect(mcpBatchTooLargeMessage(600)).toBe("A JSON-RPC batch cannot contain more than 600 messages.");
     expect(mcpMessageCount([{}, {}, {}])).toBe(3);
     expect(mcpMessageCount({ method: "tools/list" })).toBe(1);
     expect(scrubLoggedError(new Error("Bearer ftrv_hidden failed"))).toBe("Request failed.");

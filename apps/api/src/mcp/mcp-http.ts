@@ -10,6 +10,7 @@ import { ApiErrorException } from "../services/api-error.js";
 import { ArtifactsService } from "../services/artifacts.service.js";
 import { browserOrigins } from "../sharing/public-origin.js";
 import { requestPath } from "../sharing/public-api-path.js";
+import { FACTROVE_TOOL_NAMES } from "./mcp-annotations.js";
 import { mcpOriginError } from "./mcp-origin.js";
 import { createFactroveMcpServer } from "./mcp-server.js";
 
@@ -68,24 +69,13 @@ async function handleMcp(request: IncomingMessage, response: ServerResponse, ser
     request.resume();
     return;
   }
-  const lengthError = contentLengthError(request.headers);
-  if (lengthError === "invalid") {
-    writeApiError(response, 400, "INVALID_REQUEST", "The request is invalid.");
-    request.resume();
-    return;
-  }
-  if (lengthError === "too-large") {
-    writeApiError(response, 413, "FILE_TOO_LARGE", "The request is too large.");
-    request.resume();
-    return;
-  }
   const headers = apiKeyHeaders(request.headers);
   if (!hasBearerAuthorization(headers)) {
     writeApiError(response, 401, "UNAUTHENTICATED", "Sign in to continue.");
     request.resume();
     return;
   }
-  const source: HeaderSource = { headers, logRequest: request, deferApiKeyRateLimit: true };
+  const source: HeaderSource = { headers, logRequest: request };
   try {
     await services.actors.requireCurrentOrganization(source);
   } catch (error) {
@@ -95,6 +85,17 @@ async function handleMcp(request: IncomingMessage, response: ServerResponse, ser
       mcpLogger.error(scrubLoggedError(error));
       writeApiError(response, 500, "INTERNAL_ERROR", "An unexpected error occurred.");
     }
+    request.resume();
+    return;
+  }
+  const lengthError = contentLengthError(request.headers);
+  if (lengthError === "invalid") {
+    writeApiError(response, 400, "INVALID_REQUEST", "The request is invalid.");
+    request.resume();
+    return;
+  }
+  if (lengthError === "too-large") {
+    writeApiError(response, 413, "FILE_TOO_LARGE", "The request is too large.");
     request.resume();
     return;
   }
@@ -122,8 +123,13 @@ async function handleMcp(request: IncomingMessage, response: ServerResponse, ser
     return;
   }
   rememberApiKeyRoute(request, mcpRequestRoute(parsed));
+  const count = mcpMessageCount(parsed);
+  if (count > services.config.apiKeyRateLimitPerMinute) {
+    writeApiError(response, 400, "INVALID_REQUEST", mcpBatchTooLargeMessage(services.config.apiKeyRateLimitPerMinute));
+    return;
+  }
   try {
-    services.actors.chargeDeferredApiKey(source, Math.max(mcpMessageCount(parsed), 1));
+    services.actors.chargeApiKeyRemainder(source, count - 1);
   } catch (error) {
     if (error instanceof ApiErrorException) {
       writeApiError(response, error.status, error.code, error.message, error.retryAfterSeconds);
@@ -162,6 +168,33 @@ async function handleMcp(request: IncomingMessage, response: ServerResponse, ser
 
 const MCP_LOGGED_MESSAGES = 32;
 
+const KNOWN_MCP_METHODS = new Set([
+  "initialize",
+  "ping",
+  "notifications/initialized",
+  "notifications/cancelled",
+  "notifications/progress",
+  "notifications/message",
+  "notifications/roots/list_changed",
+  "tools/list",
+  "tools/call",
+  "resources/list",
+  "resources/templates/list",
+  "resources/read",
+  "resources/subscribe",
+  "resources/unsubscribe",
+  "prompts/list",
+  "prompts/get",
+  "logging/setLevel",
+  "completion/complete",
+]);
+
+const KNOWN_TOOL_NAMES = new Set<string>(FACTROVE_TOOL_NAMES);
+
+export function mcpBatchTooLargeMessage(limit: number): string {
+  return `A JSON-RPC batch cannot contain more than ${limit} messages.`;
+}
+
 export function mcpMessageCount(body: unknown): number {
   return Array.isArray(body) ? body.length : 1;
 }
@@ -182,21 +215,15 @@ export function mcpRequestRoute(body: unknown): string {
 
 function mcpSingleRoute(body: unknown): string {
   if (!isRecord(body)) {
-    return "POST /mcp";
+    return "other";
   }
   const method = typeof body.method === "string" ? body.method : "";
   if (method === "tools/call") {
     const params = isRecord(body.params) ? body.params : undefined;
     const name = params && typeof params.name === "string" ? params.name : "";
-    if (/^factrove_[a-z0-9_]{1,64}$/.test(name)) {
-      return name;
-    }
-    return "tools/call";
+    return KNOWN_TOOL_NAMES.has(name) ? name : "other";
   }
-  if (/^[a-z0-9./_-]{1,64}$/i.test(method)) {
-    return method;
-  }
-  return "POST /mcp";
+  return KNOWN_MCP_METHODS.has(method) ? method : "other";
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

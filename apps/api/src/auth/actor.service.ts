@@ -33,8 +33,6 @@ export type HeaderSource = {
   headers: IncomingHttpHeaders;
   // Set when headers are a copy, so the request log is attached to the HTTP request.
   logRequest?: object;
-  // /mcp counts JSON-RPC messages after the body is read, then charges once.
-  deferApiKeyRateLimit?: boolean;
 };
 
 @Injectable()
@@ -83,9 +81,7 @@ export class ActorService {
         keyStart: actor.apiKey.start,
         organizationId: actor.organization?.id ?? "",
       });
-      if (!request.deferApiKeyRateLimit) {
-        this.apiKeyRates.charge(request, actor.apiKey.id, 1);
-      }
+      this.apiKeyRates.charge(request, actor.apiKey.id, 1);
     }
     this.resolved.set(request, actor);
     return actor;
@@ -102,12 +98,15 @@ export class ActorService {
     return this.fromSession(request);
   }
 
-  chargeDeferredApiKey(request: HeaderSource, count: number): void {
+  chargeApiKeyRemainder(request: HeaderSource, count: number): void {
+    if (count < 1) {
+      return;
+    }
     const actor = this.resolved.get(request);
     if (!actor?.apiKey) {
       return;
     }
-    this.apiKeyRates.charge(request, actor.apiKey.id, count);
+    this.apiKeyRates.chargeAdditional(actor.apiKey.id, count);
   }
 
   hasCredentialHeader(request: HeaderSource): boolean {

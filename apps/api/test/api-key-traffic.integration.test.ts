@@ -1,5 +1,6 @@
 import "reflect-metadata";
 import { execFile } from "node:child_process";
+import { Agent, request as httpRequest } from "node:http";
 import { Logger, type INestApplication } from "@nestjs/common";
 import { Test } from "@nestjs/testing";
 import { fileURLToPath } from "node:url";
@@ -8,6 +9,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { API_KEY_EXPIRES_IN_30_DAYS } from "@factrove/contracts";
 import { AppModule } from "../src/app.module.js";
 import { configureHttpApp } from "../src/configure-http-app.js";
+import { MCP_JSON_BODY_MAX_BYTES, mcpBatchTooLargeMessage } from "../src/mcp/mcp-http.js";
 import { PrismaService } from "../src/database/prisma.service.js";
 import { API_CONFIG, type ApiConfig } from "../src/services/api-config.js";
 import { BLOB_STORE, BlobNotFoundError, type BlobStore } from "../src/storage/blob-store.js";
@@ -151,24 +153,42 @@ describe("API key request limits", () => {
     expect(other.status).toBe(200);
   });
 
-  it("throttles a JSON-RPC batch larger than the remaining allowance", async () => {
-    const key = await createSessionApiKey(baseUrl, owner.cookie, "batch");
-    const batch = Array.from({ length: LIMIT + 1 }, (_, index) => ({
-      jsonrpc: "2.0",
-      id: index + 1,
-      method: "tools/call",
-      params: {
-        name: index % 2 === 0 ? "factrove_list" : "factrove_get_current_auth_context",
-        arguments: {},
-      },
-    }));
+  it("refuses a JSON-RPC batch larger than the per-minute limit", async () => {
+    const key = await createSessionApiKey(baseUrl, owner.cookie, "oversize-batch");
+    const batch = [
+      { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "factrove_list", arguments: {} } },
+      { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "factrove_get_current_auth_context", arguments: {} } },
+      { jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "factrove_list", arguments: {} } },
+    ];
+    const response = await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: { ...mcpHeaders, authorization: `Bearer ${key.apiKey}` },
+      body: JSON.stringify(batch),
+    });
+    const text = await response.text();
+    expect(response.status).toBe(400);
+    expect(response.headers.get("retry-after")).toBeNull();
+    expect(JSON.parse(text)).toEqual({
+      error: { code: "INVALID_REQUEST", message: mcpBatchTooLargeMessage(LIMIT) },
+    });
+    expect(text).not.toContain(key.apiKey);
+
+    const single = await callTool(baseUrl, key.apiKey, "factrove_get_current_auth_context");
+    expect(single.status).toBe(200);
+  });
+
+  it("throttles a JSON-RPC batch that fits the limit but not the remaining allowance", async () => {
+    const key = await createSessionApiKey(baseUrl, owner.cookie, "remainder-batch");
+    const first = await callTool(baseUrl, key.apiKey, "factrove_list");
+    expect(first.status).toBe(200);
+    const batch = [
+      { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "factrove_list", arguments: {} } },
+      { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "factrove_get_current_auth_context", arguments: {} } },
+    ];
     const lines = await captureLogs(async () => {
       const response = await fetch(`${baseUrl}/mcp`, {
         method: "POST",
-        headers: {
-          ...mcpHeaders,
-          authorization: `Bearer ${key.apiKey}`,
-        },
+        headers: { ...mcpHeaders, authorization: `Bearer ${key.apiKey}` },
         body: JSON.stringify(batch),
       });
       const text = await response.text();
@@ -182,14 +202,81 @@ describe("API key request limits", () => {
     const logged = lines.join("\n");
     expect(logged).not.toContain(key.apiKey);
     const line = lines.find((entry) => entry.includes("api_key_request") && entry.includes(key.keyId));
-    expect(line).toBeDefined();
     const parsed = JSON.parse(line ?? "") as { route: string; statusCode: number };
     expect(parsed.statusCode).toBe(429);
-    expect(parsed.route).toBe("factrove_list,factrove_get_current_auth_context,factrove_list");
+    expect(parsed.route).toBe("factrove_list,factrove_get_current_auth_context");
 
-    const single = await callTool(baseUrl, key.apiKey, "factrove_get_current_auth_context");
-    expect(single.status).toBe(200);
-    expect(single.text).not.toContain(key.apiKey);
+    const rest = await fetch(`${baseUrl}/api/v1/context`, {
+      headers: { authorization: `Bearer ${key.apiKey}` },
+    });
+    expect(rest.status).toBe(429);
+  });
+
+  it("counts rejected MCP requests and then limits REST for the same key", async () => {
+    const cases: Array<{ name: string; send: (apiKey: string) => Promise<number> }> = [
+      {
+        name: "method",
+        send: (apiKey) => mcpStatus(baseUrl, apiKey, { method: "GET" }),
+      },
+      {
+        name: "type",
+        send: (apiKey) => mcpStatus(baseUrl, apiKey, {
+          method: "POST",
+          headers: { "content-type": "text/plain" },
+          body: "{}",
+        }),
+      },
+      {
+        name: "json",
+        send: (apiKey) => mcpStatus(baseUrl, apiKey, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: "{",
+        }),
+      },
+      {
+        name: "length",
+        send: (apiKey) => declaredLengthStatus(baseUrl, apiKey, MCP_JSON_BODY_MAX_BYTES + 1),
+      },
+    ];
+    const expected = [405, 415, 400, 413];
+    for (const [index, entry] of cases.entries()) {
+      const key = await createSessionApiKey(baseUrl, owner.cookie, `reject-${entry.name}`);
+      for (let attempt = 0; attempt < LIMIT + 1; attempt += 1) {
+        let status = 0;
+        try {
+          status = await entry.send(key.apiKey);
+        } catch (error) {
+          throw new Error(`${entry.name} attempt ${attempt} failed: ${error instanceof Error ? error.message : "request failed"}`, { cause: error });
+        }
+        expect(status, `${entry.name} ${attempt}`).toBe(attempt < LIMIT ? expected[index] : 429);
+      }
+      const rest = await fetch(`${baseUrl}/api/v1/context`, {
+        headers: { authorization: `Bearer ${key.apiKey}` },
+      });
+      expect(rest.status).toBe(429);
+      expect(await rest.text()).not.toContain(key.apiKey);
+    }
+  });
+
+  it("logs an unknown JSON-RPC method as other", async () => {
+    const key = await createSessionApiKey(baseUrl, owner.cookie, "unknown-method");
+    const planted = "planted-method-value-not-a-tool";
+    const lines = await captureLogs(async () => {
+      const response = await fetch(`${baseUrl}/mcp`, {
+        method: "POST",
+        headers: { ...mcpHeaders, authorization: `Bearer ${key.apiKey}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: planted }),
+      });
+      expect(response.status).toBe(200);
+      expect(await response.text()).not.toContain(key.apiKey);
+    });
+    const logged = lines.join("\n");
+    expect(logged).not.toContain(planted);
+    expect(logged).not.toContain(key.apiKey);
+    const line = lines.find((entry) => entry.includes("api_key_request") && entry.includes(key.keyId));
+    const parsed = JSON.parse(line ?? "") as { route: string };
+    expect(parsed.route).toBe("other");
   });
 
   it("rejects an expired key and keeps a key with no stored expiry", async () => {
@@ -248,6 +335,54 @@ describe("API key request limits", () => {
     expect(JSON.stringify(body)).not.toContain(omitted.body.key ?? "");
   });
 });
+
+async function mcpStatus(
+  baseUrl: string,
+  apiKey: string,
+  input: { method: string; headers?: Record<string, string>; body?: string },
+): Promise<number> {
+  const response = await fetch(`${baseUrl}/mcp`, {
+    method: input.method,
+    headers: {
+      authorization: `Bearer ${apiKey}`,
+      accept: "application/json, text/event-stream",
+      ...input.headers,
+    },
+    body: input.body,
+  });
+  await response.arrayBuffer();
+  return response.status;
+}
+
+function declaredLengthStatus(baseUrl: string, apiKey: string, length: number): Promise<number> {
+  const url = new URL("/mcp", baseUrl);
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const request = httpRequest({
+      hostname: url.hostname,
+      port: url.port,
+      path: url.pathname,
+      method: "POST",
+      agent: new Agent({ keepAlive: false }),
+      headers: {
+        ...mcpHeaders,
+        connection: "close",
+        authorization: `Bearer ${apiKey}`,
+        "content-length": String(length),
+      },
+    }, (response) => {
+      settled = true;
+      response.resume();
+      resolve(response.statusCode ?? 0);
+    });
+    request.on("error", (error) => {
+      if (!settled) {
+        reject(error);
+      }
+    });
+    request.end("{}");
+  });
+}
 
 async function callTool(baseUrl: string, apiKey: string, name: string): Promise<Response & { text: string }> {
   const response = await fetch(`${baseUrl}/mcp`, {

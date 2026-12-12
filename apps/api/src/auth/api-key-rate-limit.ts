@@ -68,17 +68,25 @@ export class ApiKeyRateLimiter {
   }
 
   // One charge per request object. A later lookup in the same request does not
-  // take more tokens. count is the number of JSON-RPC messages on /mcp, or 1
-  // for a product route. The bucket is left unchanged when it cannot cover count.
+  // take another token. The bucket is left unchanged when it cannot cover count.
   charge(request: object, keyId: string, count = 1): void {
     if (this.charged.has(request)) {
+      return;
+    }
+    this.chargeAdditional(keyId, count);
+    this.charged.add(request);
+  }
+
+  // Extra JSON-RPC messages after the request was already charged once.
+  // A refusal spends none of this count.
+  chargeAdditional(keyId: string, count: number): void {
+    if (count < 1) {
       return;
     }
     const decision = this.bucket.take(keyId, count);
     if (!decision.allowed) {
       throw new ApiErrorException(429, "RATE_LIMITED", API_KEY_RATE_LIMIT_MESSAGE, decision.retryAfterSeconds);
     }
-    this.charged.add(request);
   }
 }
 
