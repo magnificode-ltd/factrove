@@ -7,7 +7,7 @@ import {
 import { describe, expect, it } from "vitest";
 import { API_KEY_EXPIRES_IN_MESSAGE, apiKeyExpiresIn } from "../src/auth/api-key-scope.js";
 import { ApiKeyTokenBucket } from "../src/auth/api-key-rate-limit.js";
-import { apiKeyRequestLogLine, scrubLoggedError, storedKeyStart } from "../src/auth/api-key-request-log.js";
+import { apiKeyRequestLogLine, matchedHttpRoute, scrubLoggedError, storedKeyStart } from "../src/auth/api-key-request-log.js";
 import { mcpBatchTooLargeMessage, mcpMessageCount, mcpRequestRoute } from "../src/mcp/mcp-http.js";
 
 describe("API key expiry choices", () => {
@@ -87,6 +87,24 @@ describe("API key request log", () => {
     expect(mcpRequestRoute({ method: "tools/call", params: { name: planted } })).toBe("other");
     expect(mcpRequestRoute({ method: planted })).not.toContain(planted);
     expect(mcpBatchTooLargeMessage(600)).toBe("A JSON-RPC batch cannot contain more than 600 messages.");
+    expect(matchedHttpRoute({
+      method: "PUT",
+      baseUrl: "/api/v1/artifacts",
+      route: { path: "/:id/content" },
+    })).toBe("PUT /api/v1/artifacts/:id/content");
+    expect(matchedHttpRoute({
+      method: "PUT",
+      route: { path: "/api/v1/artifacts/:id/content" },
+    })).toBe("PUT /api/v1/artifacts/:id/content");
+    const rawId = "ada@example.com";
+    expect(matchedHttpRoute({
+      method: "PUT",
+      route: { path: `/api/v1/artifacts/${rawId}/content` },
+    })).toBe("PUT unmatched");
+    expect(matchedHttpRoute({
+      method: "PUT",
+      route: { path: `/api/v1/artifacts/${rawId}/content` },
+    })).not.toContain(rawId);
     expect(mcpMessageCount([{}, {}, {}])).toBe(3);
     expect(mcpMessageCount({ method: "tools/list" })).toBe(1);
     expect(scrubLoggedError(new Error("Bearer ftrv_hidden failed"))).toBe("Request failed.");
