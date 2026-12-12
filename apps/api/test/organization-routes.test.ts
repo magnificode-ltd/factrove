@@ -1,15 +1,16 @@
 import type { PrismaClient } from "@prisma/client";
 import { memoryAdapter } from "better-auth/adapters/memory";
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { createAuth } from "../src/auth/create-auth.js";
 import {
   ORGANIZATION_ACTION_UNAVAILABLE,
   rejectClosedOrganizationAction,
 } from "../src/auth/organization-plugin.js";
 import { TEST_AUTH_SECRET } from "./auth-session.js";
+import { isClosedMountedRoute, listMountedAuthRoutes, mountedRouteRequest } from "./mounted-auth-routes.js";
 
 describe("closed organization routes", () => {
-  it("rejects management writes and clearing the active organization", () => {
+  it("allows no organization plugin path and rejects unused api key routes", () => {
     expect(() => rejectClosedOrganizationAction("/organization/create")).toThrow(ORGANIZATION_ACTION_UNAVAILABLE);
     expect(() => rejectClosedOrganizationAction("organization/update-member-role")).toThrow(ORGANIZATION_ACTION_UNAVAILABLE);
     expect(() => rejectClosedOrganizationAction("/organization/set-active")).toThrow(ORGANIZATION_ACTION_UNAVAILABLE);
@@ -17,9 +18,25 @@ describe("closed organization routes", () => {
       ORGANIZATION_ACTION_UNAVAILABLE,
     );
     expect(() => rejectClosedOrganizationAction("/organization/get-full-organization")).toThrow(ORGANIZATION_ACTION_UNAVAILABLE);
-    expect(() => rejectClosedOrganizationAction("/organization/check-slug")).not.toThrow();
-    expect(() => rejectClosedOrganizationAction("/organization/list")).not.toThrow();
+    expect(() => rejectClosedOrganizationAction("/organization/check-slug")).toThrow(ORGANIZATION_ACTION_UNAVAILABLE);
+    expect(() => rejectClosedOrganizationAction("/organization/list")).toThrow(ORGANIZATION_ACTION_UNAVAILABLE);
+    expect(() => rejectClosedOrganizationAction("/organization/list-invitations")).toThrow(ORGANIZATION_ACTION_UNAVAILABLE);
+    expect(() => rejectClosedOrganizationAction("/organization/get-invitation")).toThrow(ORGANIZATION_ACTION_UNAVAILABLE);
+    expect(() => rejectClosedOrganizationAction("/organization/list-user-invitations")).toThrow(ORGANIZATION_ACTION_UNAVAILABLE);
+    expect(() => rejectClosedOrganizationAction("/organization/list-members")).toThrow(ORGANIZATION_ACTION_UNAVAILABLE);
+    expect(() => rejectClosedOrganizationAction("/organization/get-active-member")).toThrow(ORGANIZATION_ACTION_UNAVAILABLE);
+    expect(() => rejectClosedOrganizationAction("/organization/get-active-member-role")).toThrow(ORGANIZATION_ACTION_UNAVAILABLE);
+    expect(() => rejectClosedOrganizationAction("/organization/has-permission")).toThrow(ORGANIZATION_ACTION_UNAVAILABLE);
+    expect(() => rejectClosedOrganizationAction("/api/auth/organization/list")).toThrow(ORGANIZATION_ACTION_UNAVAILABLE);
+    expect(() => rejectClosedOrganizationAction("/api-key/get")).toThrow(ORGANIZATION_ACTION_UNAVAILABLE);
+    expect(() => rejectClosedOrganizationAction("/api-key/update")).toThrow(ORGANIZATION_ACTION_UNAVAILABLE);
+    expect(() => rejectClosedOrganizationAction("/api/auth/api-key/get?id=key-1")).toThrow(ORGANIZATION_ACTION_UNAVAILABLE);
     expect(() => rejectClosedOrganizationAction("/sign-up/email")).not.toThrow();
+    expect(() => rejectClosedOrganizationAction("/api-key/create")).not.toThrow();
+    expect(() => rejectClosedOrganizationAction("/api-key/list")).not.toThrow();
+    expect(() => rejectClosedOrganizationAction("/api-key/delete")).not.toThrow();
+    expect(() => rejectClosedOrganizationAction("/get-session")).not.toThrow();
+    expect(() => rejectClosedOrganizationAction(undefined)).not.toThrow();
   });
 
   it("signs up without an organization and rejects the mounted management routes", async () => {
@@ -52,8 +69,8 @@ describe("closed organization routes", () => {
     const listed = await auth.handler(new Request("http://localhost:3001/api/auth/organization/list", {
       headers: { cookie, origin: "http://localhost:3000" },
     }));
-    expect(listed.status).toBe(200);
-    expect(await listed.json()).toEqual([]);
+    expect(listed.status).toBe(403);
+    expect(await listed.text()).toContain(ORGANIZATION_ACTION_UNAVAILABLE);
 
     const closed: Array<{ path: string; body: unknown }> = [
       { path: "/organization/create", body: { name: "Ada Org", slug: "ada-org" } },
@@ -79,11 +96,13 @@ describe("closed organization routes", () => {
     }
 
     const slug = await auth.handler(jsonRequest("/organization/check-slug", cookie, { slug: "ada-org" }));
-    expect(slug.status).not.toBe(403);
-    const stillEmpty = await auth.handler(new Request("http://localhost:3001/api/auth/organization/list", {
+    const slugText = await slug.text();
+    expect(slug.status, slugText).toBe(403);
+    expect(slugText).toContain(ORGANIZATION_ACTION_UNAVAILABLE);
+    const stillClosed = await auth.handler(new Request("http://localhost:3001/api/auth/organization/list", {
       headers: { cookie, origin: "http://localhost:3000" },
     }));
-    expect(await stillEmpty.json()).toEqual([]);
+    expect(stillClosed.status).toBe(403);
   });
 
   it("leaves the stored active organization unchanged when set-active and organization reads are rejected", async () => {
@@ -162,6 +181,88 @@ describe("closed organization routes", () => {
   });
 });
 
+const memberRouteDb: Record<string, Array<Record<string, unknown>>> = {
+  user: [],
+  session: [],
+  account: [],
+  verification: [],
+  apikey: [],
+  organization: [],
+  member: [],
+  invitation: [],
+};
+const memberRouteAuth = createRouteAuth(memberRouteDb);
+const mountedAuthRoutes = listMountedAuthRoutes(memberRouteAuth);
+const closedAuthRoutes = mountedAuthRoutes.filter((route) => isClosedMountedRoute(route));
+
+describe("member session on mounted auth routes", () => {
+  let cookie = "";
+
+  beforeAll(async () => {
+    const created = await memberRouteAuth.handler(signUpRequest("member-routes@example.invalid"));
+    expect(created.status).toBe(200);
+    cookie = cookieHeader(created);
+    const session = memberRouteDb.session[0];
+    if (!session || typeof session.userId !== "string") {
+      throw new Error("sign-up did not store a session");
+    }
+    const now = new Date();
+    memberRouteDb.organization.push({
+      id: "member-org",
+      name: "Member Org",
+      slug: "member-org",
+      createdAt: now,
+    });
+    memberRouteDb.member.push({
+      id: "member-row",
+      organizationId: "member-org",
+      userId: session.userId,
+      role: "member",
+      createdAt: now,
+    });
+    session.activeOrganizationId = "member-org";
+  });
+
+  it("gives a member session 403 on each organization route", async () => {
+    const organizationRoutes = mountedAuthRoutes.filter((route) => route.path.includes("/organization/"));
+    expect(organizationRoutes.length).toBeGreaterThan(0);
+    expect(memberRouteDb.member[0]?.role).toBe("member");
+    for (const route of organizationRoutes) {
+      const response = await memberRouteAuth.handler(mountedRouteRequest(route, cookie));
+      const text = await response.text();
+      expect(response.status, `${route.method} ${route.path} ${text}`).toBe(403);
+      expect(text).toContain(ORGANIZATION_ACTION_UNAVAILABLE);
+      expect(memberRouteDb.session[0]?.activeOrganizationId).toBe("member-org");
+    }
+  });
+
+  it("walks mounted routes that must stay closed", () => {
+    expect(closedAuthRoutes.map((route) => `${route.method} ${route.path}`)).toEqual(expect.arrayContaining([
+      "GET /organization/list",
+      "GET /organization/list-invitations",
+      "GET /organization/get-invitation",
+      "GET /organization/list-user-invitations",
+      "GET /organization/list-members",
+      "GET /organization/get-active-member",
+      "GET /organization/get-active-member-role",
+      "POST /organization/has-permission",
+      "POST /organization/check-slug",
+      "GET /api-key/get",
+      "POST /api-key/update",
+    ]));
+    expect(mountedAuthRoutes.some((route) => route.path === "/get-session")).toBe(true);
+    expect(closedAuthRoutes.some((route) => route.path === "/api-key/create" || route.path === "/api-key/list" || route.path === "/api-key/delete")).toBe(false);
+  });
+
+  it.each(closedAuthRoutes)("$method $path is not reachable", async (route) => {
+    const response = await memberRouteAuth.handler(mountedRouteRequest(route, cookie));
+    const text = await response.text();
+    expect(response.status, text).toBe(403);
+    expect(text).toContain(ORGANIZATION_ACTION_UNAVAILABLE);
+    expect(text).not.toContain("tokenHash");
+  });
+});
+
 function storedActiveOrganizationId(db: Record<string, Array<Record<string, unknown>>>, userId: unknown): unknown {
   return db.session.find((row) => row.userId === userId)?.activeOrganizationId;
 }
@@ -201,4 +302,19 @@ function cookieHeader(response: Response): string {
     throw new Error("sign-up did not set a session cookie");
   }
   return first;
+}
+
+function createRouteAuth(db: Record<string, Array<Record<string, unknown>>>) {
+  return createAuth({
+    prisma: {} as PrismaClient,
+    database: memoryAdapter(db),
+    baseURL: "http://localhost:3001",
+    secret: TEST_AUTH_SECRET,
+    trustedOrigins: ["http://localhost:3000"],
+    cookieDomain: null,
+    webOrigin: "http://localhost:3000",
+    onUserCreated: async () => {},
+    sendPasswordResetEmail: async () => {},
+    sendVerificationEmail: async () => {},
+  });
 }
