@@ -32,7 +32,7 @@ The MCP endpoint is off until the API process has \`FACTROVE_MCP_ENABLED=true\`.
 
 Call \`https://<your-instance>/mcp\` with \`Authorization: Bearer\` and an organization API key (\`ftrv_...\`). Session cookies are not accepted. The key acts as the member who created it, in that key's organization.
 
-Each API key can make \`API_KEY_RATE_LIMIT_PER_MINUTE\` requests per minute on one API process. Unset, that is 600. \`/mcp\` and \`/api/v1\` share the limit. A request past it is 429 with \`Retry-After\`. A browser session is not counted. A new key expires in 90 days unless you choose 30 days, 365 days, or no expiry. A key that already exists keeps its expiry.
+Each API key can make \`API_KEY_RATE_LIMIT_PER_MINUTE\` calls per minute on one API process. Unset, that is 600. \`/mcp\` and \`/api/v1\` share the limit. A JSON-RPC array counts one per message. A request past the limit is 429 with \`Retry-After\`. A browser session is not counted. A new key expires in 90 days unless you choose 30 days, 365 days, or no expiry. A key that already exists keeps its expiry.
 
 A request with no Origin header is accepted. That is how Claude Code, Cursor, and other non-browser clients connect. A browser Origin is accepted only when it is this instance's web origin or public base URL. Any other Origin, including \`null\`, is rejected.
 

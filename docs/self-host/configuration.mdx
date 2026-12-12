@@ -118,7 +118,7 @@ Cloudflare publishes test keys that work on any host. Site key `1x00000000000000
 
 ## API key requests
 
-Requests that authenticate with an API key share one limit on each API process. `/api/v1` and `/mcp` use the same bucket. A browser session is not counted. A request past the limit is `429` with code `RATE_LIMITED` and a `Retry-After` header. The count is in memory and is not shared across processes. Each of those requests writes one log line with the key id, the stored prefix, the organization id, the route or MCP tool name, the status code, and the duration. The line does not include the Authorization header or the body.
+Requests that authenticate with an API key share one limit on each API process. `/api/v1` and `/mcp` use the same bucket. `/api/v1` counts one per HTTP request. A JSON-RPC array on `/mcp` counts one per message, and the whole request is `429` with code `RATE_LIMITED` and a `Retry-After` header when the bucket cannot cover every message. A browser session is not counted. The count is in memory and is not shared across processes. Each of those requests writes one log line with the key id, the stored prefix, the organization id, the route or each MCP message's tool or method name, the status code, and the duration. The line does not include the Authorization header or the body.
 
 A new key expires in 90 days unless the create request sets `expiresIn` to 30 days, 90 days, 365 days, or `null`. A key that already exists keeps its expiry. An expired key is `401`.
 

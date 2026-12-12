@@ -151,6 +151,47 @@ describe("API key request limits", () => {
     expect(other.status).toBe(200);
   });
 
+  it("throttles a JSON-RPC batch larger than the remaining allowance", async () => {
+    const key = await createSessionApiKey(baseUrl, owner.cookie, "batch");
+    const batch = Array.from({ length: LIMIT + 1 }, (_, index) => ({
+      jsonrpc: "2.0",
+      id: index + 1,
+      method: "tools/call",
+      params: {
+        name: index % 2 === 0 ? "factrove_list" : "factrove_get_current_auth_context",
+        arguments: {},
+      },
+    }));
+    const lines = await captureLogs(async () => {
+      const response = await fetch(`${baseUrl}/mcp`, {
+        method: "POST",
+        headers: {
+          ...mcpHeaders,
+          authorization: `Bearer ${key.apiKey}`,
+        },
+        body: JSON.stringify(batch),
+      });
+      const text = await response.text();
+      expect(response.status).toBe(429);
+      expect(response.headers.get("retry-after")).toMatch(/^[1-9][0-9]*$/);
+      expect(JSON.parse(text)).toEqual({
+        error: { code: "RATE_LIMITED", message: "Too many requests for this API key." },
+      });
+      expect(text).not.toContain(key.apiKey);
+    });
+    const logged = lines.join("\n");
+    expect(logged).not.toContain(key.apiKey);
+    const line = lines.find((entry) => entry.includes("api_key_request") && entry.includes(key.keyId));
+    expect(line).toBeDefined();
+    const parsed = JSON.parse(line ?? "") as { route: string; statusCode: number };
+    expect(parsed.statusCode).toBe(429);
+    expect(parsed.route).toBe("factrove_list,factrove_get_current_auth_context,factrove_list");
+
+    const single = await callTool(baseUrl, key.apiKey, "factrove_get_current_auth_context");
+    expect(single.status).toBe(200);
+    expect(single.text).not.toContain(key.apiKey);
+  });
+
   it("rejects an expired key and keeps a key with no stored expiry", async () => {
     const existing = await createUserWithApiKey(prisma, {
       email: "limits-existing@example.com",

@@ -85,7 +85,7 @@ async function handleMcp(request: IncomingMessage, response: ServerResponse, ser
     request.resume();
     return;
   }
-  const source: HeaderSource = { headers, logRequest: request };
+  const source: HeaderSource = { headers, logRequest: request, deferApiKeyRateLimit: true };
   try {
     await services.actors.requireCurrentOrganization(source);
   } catch (error) {
@@ -122,6 +122,15 @@ async function handleMcp(request: IncomingMessage, response: ServerResponse, ser
     return;
   }
   rememberApiKeyRoute(request, mcpRequestRoute(parsed));
+  try {
+    services.actors.chargeDeferredApiKey(source, Math.max(mcpMessageCount(parsed), 1));
+  } catch (error) {
+    if (error instanceof ApiErrorException) {
+      writeApiError(response, error.status, error.code, error.message, error.retryAfterSeconds);
+      return;
+    }
+    throw error;
+  }
   const server = createFactroveMcpServer({
     artifacts: services.artifacts,
     actors: services.actors,
@@ -151,7 +160,27 @@ async function handleMcp(request: IncomingMessage, response: ServerResponse, ser
   }
 }
 
+const MCP_LOGGED_MESSAGES = 32;
+
+export function mcpMessageCount(body: unknown): number {
+  return Array.isArray(body) ? body.length : 1;
+}
+
 export function mcpRequestRoute(body: unknown): string {
+  if (Array.isArray(body)) {
+    if (body.length === 0) {
+      return "POST /mcp";
+    }
+    const shown = body.slice(0, MCP_LOGGED_MESSAGES).map((message) => mcpSingleRoute(message));
+    if (body.length > shown.length) {
+      return `${shown.join(",")},+${body.length - shown.length}`;
+    }
+    return shown.join(",");
+  }
+  return mcpSingleRoute(body);
+}
+
+function mcpSingleRoute(body: unknown): string {
   if (!isRecord(body)) {
     return "POST /mcp";
   }

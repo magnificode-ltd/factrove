@@ -24,7 +24,8 @@ export class ApiKeyTokenBucket {
     private readonly maxKeys = MAX_KEYS,
   ) {}
 
-  take(keyId: string): { allowed: true } | { allowed: false; retryAfterSeconds: number } {
+  take(keyId: string, count = 1): { allowed: true } | { allowed: false; retryAfterSeconds: number } {
+    const needed = messageCount(count);
     const at = this.now();
     const refillPerMs = this.perMinute / WINDOW_MS;
     let bucket = this.buckets.get(keyId);
@@ -37,11 +38,12 @@ export class ApiKeyTokenBucket {
       bucket.tokens = Math.min(this.perMinute, bucket.tokens + elapsed * refillPerMs);
       bucket.updatedAt = at;
     }
-    if (bucket.tokens + 1e-9 < 1) {
-      const waitMs = (1 - bucket.tokens) / refillPerMs;
-      return { allowed: false, retryAfterSeconds: Math.max(1, Math.ceil(waitMs / 1000)) };
+    if (bucket.tokens + 1e-9 < needed) {
+      const waitMs = refillPerMs > 0 ? (needed - bucket.tokens) / refillPerMs : WINDOW_MS;
+      const seconds = Math.ceil(waitMs / 1000);
+      return { allowed: false, retryAfterSeconds: Number.isFinite(seconds) ? Math.max(1, seconds) : 60 };
     }
-    bucket.tokens -= 1;
+    bucket.tokens -= needed;
     return { allowed: true };
   }
 
@@ -66,15 +68,23 @@ export class ApiKeyRateLimiter {
   }
 
   // One charge per request object. A later lookup in the same request does not
-  // take another token.
-  charge(request: object, keyId: string): void {
+  // take more tokens. count is the number of JSON-RPC messages on /mcp, or 1
+  // for a product route. The bucket is left unchanged when it cannot cover count.
+  charge(request: object, keyId: string, count = 1): void {
     if (this.charged.has(request)) {
       return;
     }
-    const decision = this.bucket.take(keyId);
+    const decision = this.bucket.take(keyId, count);
     if (!decision.allowed) {
       throw new ApiErrorException(429, "RATE_LIMITED", API_KEY_RATE_LIMIT_MESSAGE, decision.retryAfterSeconds);
     }
     this.charged.add(request);
   }
+}
+
+function messageCount(count: number): number {
+  if (!Number.isFinite(count) || count < 1) {
+    return 1;
+  }
+  return Math.min(Math.floor(count), 1_000_000);
 }

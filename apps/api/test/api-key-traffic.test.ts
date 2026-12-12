@@ -8,7 +8,7 @@ import { describe, expect, it } from "vitest";
 import { API_KEY_EXPIRES_IN_MESSAGE, apiKeyExpiresIn } from "../src/auth/api-key-scope.js";
 import { ApiKeyTokenBucket } from "../src/auth/api-key-rate-limit.js";
 import { apiKeyRequestLogLine, scrubLoggedError, storedKeyStart } from "../src/auth/api-key-request-log.js";
-import { mcpRequestRoute } from "../src/mcp/mcp-http.js";
+import { mcpMessageCount, mcpRequestRoute } from "../src/mcp/mcp-http.js";
 
 describe("API key expiry choices", () => {
   it("uses 90 days when expiresIn is omitted and accepts the listed choices", () => {
@@ -41,6 +41,14 @@ describe("API key token bucket", () => {
     now += 30_000;
     expect(bucket.take("key-a")).toEqual({ allowed: true });
   });
+
+  it("refuses a batch larger than the remaining tokens without spending them", () => {
+    const bucket = new ApiKeyTokenBucket(2, () => 0);
+    const denied = bucket.take("key-a", 3);
+    expect(denied.allowed).toBe(false);
+    expect(bucket.take("key-a", 2)).toEqual({ allowed: true });
+    expect(bucket.take("key-a", 1).allowed).toBe(false);
+  });
 });
 
 describe("API key request log", () => {
@@ -70,6 +78,12 @@ describe("API key request log", () => {
       params: { name: "factrove_list", arguments: { secret: "ftrv_hidden" } },
     })).toBe("factrove_list");
     expect(mcpRequestRoute({ method: "tools/list" })).toBe("tools/list");
+    expect(mcpRequestRoute([
+      { method: "tools/call", params: { name: "factrove_list" } },
+      { method: "tools/call", params: { name: "factrove_get_current_auth_context" } },
+    ])).toBe("factrove_list,factrove_get_current_auth_context");
+    expect(mcpMessageCount([{}, {}, {}])).toBe(3);
+    expect(mcpMessageCount({ method: "tools/list" })).toBe(1);
     expect(scrubLoggedError(new Error("Bearer ftrv_hidden failed"))).toBe("Request failed.");
     expect(scrubLoggedError(new Error("The upstream timed out."))).toBe("The upstream timed out.");
   });
