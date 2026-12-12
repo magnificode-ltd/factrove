@@ -12,12 +12,20 @@ Coding agents produce HTML reports, plans, and previews. The people who need the
 
 ### Self-host with Docker
 
-From a clone of this repository, copy the example env file, replace the placeholders, and start the published images. Secrets, HTTPS, upgrades, and backups are in the [self-hosting guide](https://docs.factrove.app/self-host/deploy). The [self-host quickstart](https://docs.factrove.app/self-host/quickstart) creates the first user and an API key.
+From a clone of this repository, the commands below copy the example env file, replace the five placeholder secrets, and start the published images. Secrets, HTTPS, upgrades, and backups are in the [self-hosting guide](https://docs.factrove.app/self-host/deploy). The [self-host quickstart](https://docs.factrove.app/self-host/quickstart) creates the first user and an API key.
 
 ```sh
 git clone https://github.com/magnificode-ltd/factrove.git
 cd factrove
 cp .env.docker.example .env.docker
+# Replace the five placeholder secrets before the first start.
+# Each value is the 64 hex characters from `openssl rand -hex 32`.
+# The example GARAGE_RPC_SECRET is not a valid secret, and Garage will not start.
+for key in POSTGRES_PASSWORD BETTER_AUTH_SECRET GARAGE_RPC_SECRET S3_ACCESS_KEY_ID S3_SECRET_ACCESS_KEY; do
+  secret=$(openssl rand -hex 32)
+  sed -i.bak "s|^${key}=.*|${key}=${secret}|" .env.docker
+done
+rm -f .env.docker.bak
 docker compose --env-file .env.docker -f docker-compose.yml -f docker-compose.published.yml up
 ```
 
