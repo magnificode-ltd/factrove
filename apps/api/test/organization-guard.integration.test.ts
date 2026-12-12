@@ -31,6 +31,7 @@ const config: ApiConfig = {
   shareTokenKey: null,
   turnstileSecret: null,
   mcpEnabled: false,
+  apiKeyRateLimitPerMinute: 100_000,
   emailTransport: "log",
   emailFromAddress: "support@example.com",
   emailFromName: "Factrove",

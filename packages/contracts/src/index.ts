@@ -79,6 +79,16 @@ export const AUTH_PASSWORD_MAX_LENGTH = 128;
 // @better-auth/api-key defaults. factroveApiKey passes these through.
 export const API_KEY_NAME_MIN_LENGTH = 1;
 export const API_KEY_NAME_MAX_LENGTH = 32;
+// Seconds. Create omits expiresIn for 90 days. null means the key does not expire.
+export const API_KEY_EXPIRES_IN_30_DAYS = 30 * 24 * 60 * 60;
+export const API_KEY_EXPIRES_IN_90_DAYS = 90 * 24 * 60 * 60;
+export const API_KEY_EXPIRES_IN_365_DAYS = 365 * 24 * 60 * 60;
+export const API_KEY_EXPIRES_IN_CHOICES = [
+  API_KEY_EXPIRES_IN_30_DAYS,
+  API_KEY_EXPIRES_IN_90_DAYS,
+  API_KEY_EXPIRES_IN_365_DAYS
+] as const;
+export const API_KEY_DEFAULT_EXPIRES_IN_SECONDS = API_KEY_EXPIRES_IN_90_DAYS;
 
 export const SHARE_PASSWORD_MIN_LENGTH = 10;
 export const SHARE_PASSWORD_MAX_LENGTH = 128;

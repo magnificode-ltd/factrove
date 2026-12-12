@@ -788,6 +788,7 @@ export class ArtifactsService {
       organizationStatus: "setup-required",
       via: "session",
       sessionId: issuer.sessionId,
+      apiKey: null,
     }, record);
   }
 

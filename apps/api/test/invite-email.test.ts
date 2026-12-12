@@ -1222,6 +1222,7 @@ function apiConfig(overrides: Partial<ApiConfig>): ApiConfig {
     shareTokenKey: null,
     turnstileSecret: null,
     mcpEnabled: false,
+    apiKeyRateLimitPerMinute: 100_000,
     emailTransport: "log",
     emailFromAddress: "library@example.com",
     emailFromName: "Factrove",
