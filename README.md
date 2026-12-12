@@ -30,7 +30,7 @@ factrove_list {"type":"tech_spec"}
 factrove_get {"id":"<artifact-id>"}
 ```
 
-The MCP endpoint is off until `FACTROVE_MCP_ENABLED=true`. See the [MCP server guide](https://docs.factrove.app/guides/mcp).
+If you self-host, enable MCP by setting `FACTROVE_MCP_ENABLED=true` on your API server and restarting it. See the [MCP server guide](https://docs.factrove.app/guides/mcp).
 
 ## Quickstart
 
