@@ -1,8 +1,36 @@
 # Factrove
 
+HTML and Markdown artifacts, stored and rendered.
+
 Share HTML artifacts with humans. Reuse artifact context for future agents.
 
-Coding agents produce HTML reports, plans, and previews. The people who need them often do not use the same agent, and a later agent has no copy of that work. Factrove stores the HTML, gives you a link a person can open, and lets an agent fetch the artifact again when it needs the context.
+Upload one `.html`, `.htm`, `.md`, or `.markdown` file. A person opens the link. An agent can fetch the file again. The library, the signed-in viewer, and a ready public share label each artifact HTML or Markdown. The viewer opens HTML, or rendered Markdown.
+
+## Hand off context between agents
+
+Switching from Claude Code to Codex mid-task? Have the agent push its plan and progress notes to Factrove as Markdown with one CLI command. The next agent pulls the latest one via the CLI or MCP and picks up where the last one stopped.
+
+That is one use. The same library also holds reports, previews, and other files for people.
+
+```sh
+factrove upload ./handoff.md --type tech_spec
+```
+
+`.md` is stored as Markdown. `--type tech_spec` marks a plan the next agent should read. The next agent needs an API key for the same user. `factrove list --type tech_spec` prints that user's artifacts in the key's organization, most recently created first. Set `artifact_id` to the id at the start of the first line. `get` prints the stored Markdown.
+
+```sh
+factrove list --type tech_spec
+factrove get "$artifact_id"
+```
+
+The same pull is two MCP tools. `factrove_list` takes `type`. `factrove_get` takes `id` and returns the stored Markdown when `format` is omitted. The default window is 65,536 bytes.
+
+```text
+factrove_list {"type":"tech_spec"}
+factrove_get {"id":"<artifact-id>"}
+```
+
+The MCP endpoint is off until `FACTROVE_MCP_ENABLED=true`. See the [MCP server guide](https://docs.factrove.app/guides/mcp).
 
 ## Quickstart
 
@@ -39,6 +67,7 @@ Node.js must be at least 24.7.0 and below 25.
 npm i -g factrove
 factrove configure
 factrove upload ./file.html
+factrove upload ./notes.md
 ```
 
 `ftrv` runs the same program. `factrove --version` and `factrove -v` print the CLI version. With no profile and no API URL, the CLI calls `https://api.factrove.app`. `factrove configure`, `--api-url`, and `FACTROVE_API_URL` point it at a server you run.
@@ -46,7 +75,7 @@ factrove upload ./file.html
 ## How it works
 
 - An upload stores one HTML or Markdown file and returns an artifact id. The type is `general` unless the upload sets `tech_spec`. `tech_spec` is for specs, design docs, and plans a coding agent should read. `general` is usually not that context.
-- The web app lists artifacts and opens HTML, or rendered Markdown, in a viewer.
+- The web app lists artifacts and opens HTML, or rendered Markdown, in a viewer. The library, the viewer header, and a ready public share show an HTML or Markdown badge.
 - `factrove share` prints a public link. Anyone with the link can open it without an account.
 - A later agent can `factrove get` the artifact, including as Markdown, and reuse that context.
 - Private artifacts stay with their owner. Organization-shared artifacts are visible to members of that organization.

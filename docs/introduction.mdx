@@ -1,15 +1,43 @@
 ---
 title: Introduction
-description: Factrove is a library for HTML artifacts. Self-host the server, or use Factrove Cloud, then use the same CLI and API.
+description: Factrove stores HTML and Markdown artifacts. Self-host the server, or use Factrove Cloud, then use the same CLI and API.
 keywords:
   - factrove
   - self-host
   - factrove cloud
 ---
 
-Factrove stores HTML artifacts. People and agents upload files, the web app lists them, and a viewer opens the stored HTML. You can run that server yourself, or use Factrove Cloud, the hosted service. The web app, the HTTP API, and the CLI are the same product on both. The setup steps differ.
+HTML and Markdown artifacts, stored and rendered.
+
+Factrove stores HTML and Markdown files. People and agents upload `.html`, `.htm`, `.md`, or `.markdown`, the web app lists them, and a viewer opens the HTML or rendered Markdown. The library, the signed-in viewer, and a ready public share label each artifact HTML or Markdown. You can run that server yourself, or use Factrove Cloud, the hosted service. The web app, the HTTP API, and the CLI are the same product on both. The setup steps differ.
 
 The software is licensed under the GNU Affero General Public License v3.0 or later.
+
+## Hand off context between agents
+
+Switching from Claude Code to Codex mid-task? Have the agent push its plan and progress notes to Factrove as Markdown with one CLI command. The next agent pulls the latest one via the CLI or MCP and picks up where the last one stopped.
+
+That is one use. The same library also holds reports, previews, and other files for people.
+
+```bash
+factrove upload ./handoff.md --type tech_spec
+```
+
+`.md` is stored as Markdown. `--type tech_spec` marks a plan the next agent should read. The next agent needs an API key for the same user. `factrove list --type tech_spec` prints that user's artifacts in the key's organization, most recently created first. Set `artifact_id` to the id at the start of the first line. `get` prints the stored Markdown.
+
+```bash
+factrove list --type tech_spec
+factrove get "$artifact_id"
+```
+
+The same pull is two MCP tools. `factrove_list` takes `type`. `factrove_get` takes `id` and returns the stored Markdown when `format` is omitted. The default window is 65,536 bytes.
+
+```text
+factrove_list {"type":"tech_spec"}
+factrove_get {"id":"<artifact-id>"}
+```
+
+The MCP endpoint is off until `FACTROVE_MCP_ENABLED=true`. See the [MCP server guide](/guides/mcp).
 
 ## Choose a setup
 
@@ -73,5 +101,5 @@ https://app.factrove.app/share/{id}/{token}
 
 - [Self-host quickstart](/self-host/quickstart)
 - [Factrove Cloud quickstart](/cloud/quickstart)
-- [Concepts](/concepts) explains artifacts, HTML delivery, access, and shares
+- [Concepts](/concepts) explains artifacts, HTML and Markdown delivery, access, and shares
 - [CLI reference](/cli-reference/overview) and [API reference](/api-reference/overview) apply to both setups
