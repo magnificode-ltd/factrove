@@ -188,11 +188,27 @@ export async function finishArtifactDeletion(
     alsoAuditId?: string;
   },
 ): Promise<boolean> {
+  // Lock the artifact before reading its audit links. A removal that commits a
+  // link while this waits is visible to the next statement. Reading first, then
+  // deleting, lets that link be cascaded away before its audit is updated.
+  const locked = await db.$queryRaw<Array<{ id: string }>>`
+    SELECT id::text AS id
+    FROM artifact
+    WHERE id = ${input.id}::uuid
+    FOR UPDATE
+  `;
+  if (locked.length !== 1) {
+    return false;
+  }
   const linked = await db.$queryRaw<Array<{ auditId: string }>>`
     SELECT audit_id::text AS "auditId"
     FROM artifact_deletion_audit
     WHERE artifact_id = ${input.id}::uuid
   `;
+  const auditIds = new Set(linked.map((row) => row.auditId));
+  if (input.alsoAuditId) {
+    auditIds.add(input.alsoAuditId);
+  }
   const deleted = await db.$queryRaw<Array<{ id: string }>>`
     DELETE FROM artifact
     WHERE id = ${input.id}::uuid
@@ -204,10 +220,6 @@ export async function finishArtifactDeletion(
   `;
   if (deleted.length !== 1) {
     return false;
-  }
-  const auditIds = new Set(linked.map((row) => row.auditId));
-  if (input.alsoAuditId) {
-    auditIds.add(input.alsoAuditId);
   }
   for (const auditId of auditIds) {
     await noteArtifactDeleted(db, auditId, input.id);

@@ -297,6 +297,13 @@ export class ArtifactsService {
       throw artifactNotFound();
     }
     const outcome = await this.completeDeletion(id, audit?.auditId, actor);
+    if (outcome === "deleted") {
+      return;
+    }
+    const still = await this.artifacts.findById(id);
+    if (!still) {
+      return;
+    }
     if (outcome === "missing") {
       throw artifactNotFound();
     }
@@ -307,9 +314,7 @@ export class ArtifactsService {
         "Another replace finished first. Delete again to remove the current artifact.",
       );
     }
-    if (outcome === "failed") {
-      throw new ApiErrorException(503, "STORAGE_UNAVAILABLE", "Object storage is unavailable.");
-    }
+    throw new ApiErrorException(503, "STORAGE_UNAVAILABLE", "Object storage is unavailable.");
   }
 
   // Resumes a claimed deletion, or claims the row when the caller is the creator
@@ -326,14 +331,14 @@ export class ArtifactsService {
       if (auditId) {
         await this.artifacts.noteDeleted(auditId, id);
       }
-      return actor === null ? "deleted" : "missing";
+      return "deleted";
     }
     const caller = actor === null ? null : { userId: actor.user.id, organizationId: actor.organization.id };
     for (let attempt = 0; attempt < DELETE_REPLACE_ATTEMPTS; attempt += 1) {
       let claim = await this.artifacts.readDeletionClaim(record.id);
       if (!claim) {
         if (!caller) {
-          return "missing";
+          return this.deletedIfGone(id, auditId, "missing");
         }
         const token = randomUUID();
         const claimed = await this.artifacts.claimDeletion({
@@ -358,7 +363,7 @@ export class ArtifactsService {
             record = current;
             continue;
           }
-          return "missing";
+          return this.deletedIfGone(id, auditId, "missing");
         }
       }
       if (!claim) {
@@ -369,7 +374,7 @@ export class ArtifactsService {
           }
           return "deleted";
         }
-        return "missing";
+        return this.deletedIfGone(id, auditId, "missing");
       }
       if (caller && !(await this.artifacts.callerMayFinishDeletion(record.id, claim.token, caller))) {
         const current = await this.artifacts.findById(record.id);
@@ -379,14 +384,14 @@ export class ArtifactsService {
           }
           return "deleted";
         }
-        return "missing";
+        return this.deletedIfGone(id, auditId, "missing");
       }
       const objectKey = storedObjectKey(record.id, claim.objectKey);
       try {
         await this.blobs.delete(objectKey);
       } catch (error) {
         if (!(error instanceof BlobNotFoundError)) {
-          return "failed";
+          return this.deletedIfGone(id, auditId, "failed");
         }
       }
       const removed = await this.artifacts.finishDeletion({
@@ -412,11 +417,27 @@ export class ArtifactsService {
         continue;
       }
       if (caller && !(await this.artifacts.callerMayFinishDeletion(current.id, claim.token, caller))) {
-        return "missing";
+        return this.deletedIfGone(id, auditId, "missing");
       }
       record = current;
     }
-    return "conflict";
+    return this.deletedIfGone(id, auditId, "conflict");
+  }
+
+  // A finisher that finds the row already gone succeeded. Another delete removed it.
+  private async deletedIfGone(
+    id: string,
+    auditId: string | undefined,
+    otherwise: "failed" | "missing" | "conflict",
+  ): Promise<"deleted" | "failed" | "missing" | "conflict"> {
+    const current = await this.artifacts.findById(id);
+    if (!current) {
+      if (auditId) {
+        await this.artifacts.noteDeleted(auditId, id);
+      }
+      return "deleted";
+    }
+    return otherwise;
   }
 
   async list(
@@ -428,7 +449,7 @@ export class ArtifactsService {
     const actor = await this.actors.requireCurrentOrganization(request);
     if (state === "deletion_pending") {
       await this.requireDeletionListOwner(actor);
-      const records = await this.artifacts.listPendingDeletions(actor.organization.id);
+      const records = await this.artifacts.listPendingDeletions(actor.organization.id, type);
       return records.map((record) => this.toDto(record, null));
     }
     const records = await this.artifacts.list({

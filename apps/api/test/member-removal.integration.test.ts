@@ -1226,6 +1226,149 @@ describe("member removal", () => {
     }
   });
 
+  it("filters pending deletions by type and keeps them inside the caller's organization", async () => {
+    const ada = await owner("pending-filter");
+    const bea = await addMember(ada, "Bea Member");
+    const spec = await upload(ada.cookie, "spec.html", "<p>spec</p>");
+    const note = await upload(ada.cookie, "note.html", "<p>note</p>");
+    await prisma.artifact.update({ where: { id: spec }, data: { type: "tech_spec" } });
+    await prisma.$executeRaw`
+      UPDATE artifact
+      SET deletion_claim = 'pending',
+          deletion_claimed_at = CURRENT_TIMESTAMP
+      WHERE id = ${spec}::uuid OR id = ${note}::uuid
+    `;
+    const other = await owner("pending-other");
+    const foreign = await upload(other.cookie, "foreign.html", "<p>foreign</p>");
+    await prisma.$executeRaw`
+      UPDATE artifact
+      SET deletion_claim = 'foreign',
+          deletion_claimed_at = CURRENT_TIMESTAMP
+      WHERE id = ${foreign}::uuid
+    `;
+
+    const all = await getJson("/artifacts?state=deletion_pending", ada.cookie);
+    expect(all.response.status).toBe(200);
+    expect(all.body.items?.map((item) => item.id).sort()).toEqual([note, spec].sort());
+    const specs = await getJson("/artifacts?state=deletion_pending&type=tech_spec", ada.cookie);
+    expect(specs.response.status).toBe(200);
+    expect(specs.body.items?.map((item) => item.id)).toEqual([spec]);
+    const notes = await getJson("/artifacts?state=deletion_pending&type=general", ada.cookie);
+    expect(notes.response.status).toBe(200);
+    expect(notes.body.items?.map((item) => item.id)).toEqual([note]);
+
+    const ownerKey = await createSessionApiKey(baseUrl, ada.cookie, "ada-pending");
+    const ownerList = await fetch(`${baseUrl}/api/v1/artifacts?state=deletion_pending&type=tech_spec`, {
+      headers: { authorization: `Bearer ${ownerKey.apiKey}` },
+    });
+    expect(ownerList.status).toBe(200);
+    const ownerBody = await ownerList.json() as { items?: Array<{ id: string }> };
+    expect(ownerBody.items?.map((item) => item.id)).toEqual([spec]);
+
+    const memberKey = await createSessionApiKey(baseUrl, bea.cookie, "bea-pending");
+    const memberList = await fetch(`${baseUrl}/api/v1/artifacts?state=deletion_pending`, {
+      headers: { authorization: `Bearer ${memberKey.apiKey}` },
+    });
+    expect(memberList.status).toBe(403);
+
+    const otherList = await getJson("/artifacts?state=deletion_pending", other.cookie);
+    expect(otherList.response.status).toBe(200);
+    expect(otherList.body.items?.map((item) => item.id)).toEqual([foreign]);
+  });
+
+  it("records an audit link committed while a finisher waits for the artifact", async () => {
+    const ada = await owner("link-wait");
+    const bea = await addMember(ada, "Bea Member");
+    const id = await upload(bea.cookie, "wait.html", "<p>wait</p>");
+    const firstAudit = randomUUID();
+    await prisma.$executeRaw`
+      INSERT INTO member_removal_audit (
+        id, organization_id, actor_user_id, actor_member_id, removed_user_id, removed_member_id,
+        action, artifact_ids, deleted_artifact_ids, artifact_count
+      )
+      VALUES (
+        ${firstAudit}::uuid, ${ada.organizationId}, ${ada.userId}, ${ada.memberId}, ${bea.userId}, ${bea.memberId},
+        'delete', ARRAY[${id}]::text[], ARRAY[]::text[], 1
+      )
+    `;
+    await prisma.$executeRaw`
+      UPDATE artifact
+      SET deletion_claim = 'waiting',
+          deletion_claimed_at = CURRENT_TIMESTAMP,
+          access_type = 'private',
+          share_token = NULL,
+          share_token_hash = NULL,
+          share_password_hash = NULL
+      WHERE id = ${id}::uuid
+    `;
+    await prisma.$executeRaw`
+      INSERT INTO artifact_deletion_audit (artifact_id, audit_id)
+      VALUES (${id}::uuid, ${firstAudit}::uuid)
+    `;
+    const held = await holdArtifact(id);
+    const removing = remove(ada.cookie, bea.memberId, {
+      artifacts: "transfer",
+      recipientMemberId: ada.memberId,
+      privateArtifacts: "keep_private",
+    });
+    await waitForArtifactRowLock(1);
+    const finishing = deleteArtifact(ada.cookie, id);
+    await waitForArtifactRowLock(2);
+    await held.release();
+    const [removed, finished] = await Promise.all([removing, finishing]);
+    expect(removed.status).toBe(200);
+    expect(finished.status).toBe(204);
+    const first = await prisma.$queryRaw<Array<{ deleted_artifact_ids: string[] }>>`
+      SELECT deleted_artifact_ids
+      FROM member_removal_audit
+      WHERE id = ${firstAudit}::uuid
+    `;
+    const second = await latestAudit(ada.organizationId);
+    expect(first[0]?.deleted_artifact_ids).toContain(id);
+    expect(second.deleted_artifact_ids).toContain(id);
+    expect(second.action).toBe("transfer");
+    expect(await prisma.artifact.findUnique({ where: { id } })).toBeNull();
+  });
+
+  it("returns success when storage fails after another delete removed the row", async () => {
+    const ada = await owner("gone-storage");
+    const id = await upload(ada.cookie, "gone.html", "<p>gone</p>");
+    const key = (await prisma.artifact.findUniqueOrThrow({ where: { id } })).objectKey;
+    await prisma.$executeRaw`
+      UPDATE artifact
+      SET deletion_claim = 'gone',
+          deletion_claimed_at = CURRENT_TIMESTAMP
+      WHERE id = ${id}::uuid
+    `;
+    let release!: () => void;
+    const releasePromise = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let entered!: () => void;
+    const enteredPromise = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    deleteGate.key = key;
+    deleteGate.release = releasePromise;
+    deleteGate.entered = entered;
+    failKeys.add(key);
+    try {
+      const pending = deleteArtifact(ada.cookie, id);
+      await enteredPromise;
+      await prisma.$executeRaw`DELETE FROM artifact WHERE id = ${id}::uuid`;
+      release();
+      const finished = await pending;
+      expect(finished.status).toBe(204);
+      expect(await prisma.artifact.findUnique({ where: { id } })).toBeNull();
+    } finally {
+      release();
+      deleteGate.key = null;
+      deleteGate.entered = null;
+      deleteGate.release = null;
+      failKeys.delete(key);
+    }
+  });
+
   function nextEmail(label: string): string {
     sequence += 1;
     return `${label}${sequence}@example.com`;
@@ -1518,6 +1661,33 @@ describe("member removal", () => {
 
   function waitForArtifactLock(): Promise<void> {
     return waitForLockQuery("UPDATE artifact");
+  }
+
+  async function waitForArtifactRowLock(minimum: number): Promise<void> {
+    const started = Date.now();
+    while (Date.now() - started < 3_000) {
+      const rows = await prisma.$queryRaw<Array<{ count: number }>>`
+        SELECT COUNT(*)::int AS count
+        FROM pg_stat_activity
+        WHERE datname = current_database()
+          AND wait_event_type = 'Lock'
+          AND pid <> pg_backend_pid()
+          AND query ILIKE '%FOR UPDATE%'
+          AND query ILIKE '%artifact%'
+      `;
+      if (Number(rows[0]?.count ?? 0) >= minimum) {
+        return;
+      }
+      await delay(20);
+    }
+    const waiting = await prisma.$queryRaw<Array<{ query: string }>>`
+      SELECT query
+      FROM pg_stat_activity
+      WHERE datname = current_database()
+        AND wait_event_type = 'Lock'
+        AND pid <> pg_backend_pid()
+    `;
+    throw new Error(`Timed out waiting for ${minimum} artifact locks. Waiting: ${waiting.map((row) => row.query).join(" || ")}`);
   }
 
   async function waitForOrganizationLockWaiters(minimum: number): Promise<void> {

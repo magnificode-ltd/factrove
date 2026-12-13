@@ -551,11 +551,12 @@ export class ArtifactsRepository {
     return this.prisma.$transaction((tx) => finishArtifactDeletion(tx, input));
   }
 
-  listPendingDeletions(organizationId: string): Promise<ArtifactRecord[]> {
+  listPendingDeletions(organizationId: string, type?: ArtifactType): Promise<ArtifactRecord[]> {
     return this.prisma.artifact.findMany({
       where: {
         organizationId,
         deletionClaim: { not: null },
+        ...(type === undefined ? {} : { type }),
       },
       orderBy: [{ createdAt: "desc" }, { id: "desc" }],
     }).then((rows) => rows.map(toArtifactRecord));
