@@ -41,7 +41,7 @@ Commands are `upload`, `list`, `get`, `share`, `rename`, `update`, `delete`, and
 
 ## Tooling
 
-Node and pnpm pins live in `.nvmrc`, `.node-version`, and `package.json`. `pnpm-workspace.yaml` sets `engineStrict` so those `engines` ranges apply to the running Node. Common checks are `pnpm build`, `pnpm typecheck`, `pnpm lint`, and `pnpm test`. PostgreSQL schema and data changes use committed Prisma SQL migrations.
+Node and pnpm pins live in `.nvmrc`, `.node-version`, and `package.json`. `pnpm-workspace.yaml` sets `engineStrict` so those `engines` ranges apply to the running Node. Common checks are `pnpm build`, `pnpm typecheck`, `pnpm lint`, and `pnpm test`. Pull requests and pushes to `main` run `pnpm lint`, `pnpm typecheck`, and `pnpm test`, after `pnpm infra:up` for the tests. See [Checks](CONTRIBUTING.md#checks). PostgreSQL schema and data changes use committed Prisma SQL migrations.
 
 ## UI
 
