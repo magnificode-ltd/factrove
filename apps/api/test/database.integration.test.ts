@@ -110,6 +110,7 @@ describe("PostgreSQL artifact persistence", () => {
   });
 
   beforeEach(async () => {
+    await prisma.memberRemovalAudit.deleteMany();
     await prisma.artifact.deleteMany();
     await prisma.apikey.deleteMany();
     await prisma.member.deleteMany();

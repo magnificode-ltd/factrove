@@ -12,6 +12,8 @@ const listOrganizationMembers = vi.fn();
 const createOrganizationInvitation = vi.fn();
 const resendOrganizationInvitation = vi.fn();
 const revokeOrganizationInvitation = vi.fn();
+const previewMemberRemoval = vi.fn();
+const removeOrganizationMember = vi.fn();
 
 vi.mock("@/api/client", () => ({
   createWebClient: () => ({
@@ -19,6 +21,8 @@ vi.mock("@/api/client", () => ({
     createOrganizationInvitation,
     resendOrganizationInvitation,
     revokeOrganizationInvitation,
+    previewMemberRemoval,
+    removeOrganizationMember,
   }),
 }));
 
@@ -36,6 +40,8 @@ afterEach(() => {
   createOrganizationInvitation.mockReset();
   resendOrganizationInvitation.mockReset();
   revokeOrganizationInvitation.mockReset();
+  previewMemberRemoval.mockReset();
+  removeOrganizationMember.mockReset();
 });
 
 const ownerPage = {
@@ -107,6 +113,81 @@ describe("Members page", () => {
     expect(container.querySelector("form")).toBeNull();
     expect(container.textContent).not.toContain("Pending invitations");
     expect(container.textContent).not.toContain("Send invitation");
+    expect(container.textContent).not.toContain("Remove");
+  });
+
+  it("removes a member after the owner chooses what happens to their artifacts", async () => {
+    listOrganizationMembers.mockResolvedValue(ownerPage);
+    previewMemberRemoval.mockResolvedValue({
+      member: { id: "member-bea", name: "Bea Member" },
+      artifacts: { total: 12, private: 4, orgShared: 8, withPublicLink: 2 },
+    });
+    removeOrganizationMember.mockResolvedValue({
+      removed: true,
+      artifacts: { action: "delete", count: 12, failedToDelete: 2, supportEmail: "library@example.com" },
+    });
+    const container = await render(<MembersPage />);
+    await flush();
+    const remove = [...container.querySelectorAll("button")].find((button) => button.textContent === "Remove");
+    await act(async () => {
+      remove?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await flush();
+    expect(previewMemberRemoval).toHaveBeenCalledWith("member-bea");
+    expect(container.textContent).toContain("Bea Member has 12 artifacts");
+    expect(container.textContent).toContain("Transfer artifacts");
+    expect(container.textContent).toContain("Delete artifacts");
+    expect(container.textContent).toContain("2 have a public link");
+
+    const radios = [...container.querySelectorAll<HTMLInputElement>('input[name="artifact-action"]')];
+    expect(radios).toHaveLength(2);
+    await act(async () => {
+      radios[1]?.click();
+    });
+    const confirm = [...container.querySelectorAll("button")].find((button) => button.textContent === "Remove and delete 12 artifacts");
+    expect(confirm).toBeTruthy();
+    await act(async () => {
+      confirm?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await flush();
+    expect(removeOrganizationMember).toHaveBeenCalledWith("member-bea", { artifacts: "delete" });
+    expect(container.textContent).toContain("2 artifacts couldn't be deleted. Contact support at library@example.com.");
+  });
+
+  it("names a transfer in the confirm button and asks what to do with private artifacts", async () => {
+    listOrganizationMembers.mockResolvedValue(ownerPage);
+    previewMemberRemoval.mockResolvedValue({
+      member: { id: "member-bea", name: "Bea Member" },
+      artifacts: { total: 12, private: 4, orgShared: 8, withPublicLink: 2 },
+    });
+    removeOrganizationMember.mockResolvedValue({
+      removed: true,
+      artifacts: { action: "transfer", count: 12, recipientMemberId: "member-ada" },
+    });
+    const container = await render(<MembersPage />);
+    await flush();
+    const remove = [...container.querySelectorAll("button")].find((button) => button.textContent === "Remove");
+    await act(async () => {
+      remove?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await flush();
+    const radios = [...container.querySelectorAll<HTMLInputElement>('input[name="artifact-action"]')];
+    await act(async () => {
+      radios[0]?.click();
+    });
+    expect(container.textContent).toContain("Keep private for the recipient");
+    expect(container.textContent).toContain("Share all with the organization");
+    expect(container.textContent).toContain("Ada Owner (you)");
+    const confirm = [...container.querySelectorAll("button")].find((button) => button.textContent === "Remove and transfer 12 artifacts");
+    await act(async () => {
+      confirm?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await flush();
+    expect(removeOrganizationMember).toHaveBeenCalledWith("member-bea", {
+      artifacts: "transfer",
+      recipientMemberId: "member-ada",
+      privateArtifacts: "keep_private",
+    });
   });
 
   it("sends a signed-in user with no organization to onboarding", async () => {

@@ -1,0 +1,812 @@
+import "reflect-metadata";
+import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { Logger, type INestApplication } from "@nestjs/common";
+import { Test } from "@nestjs/testing";
+import { PrismaClient } from "@prisma/client";
+import { Client } from "pg";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { AppModule } from "../src/app.module.js";
+import { createInvitationToken, hashInvitationToken } from "../src/auth/invitation-token.js";
+import { configureHttpApp } from "../src/configure-http-app.js";
+import { PrismaService } from "../src/database/prisma.service.js";
+import { seedLocalIdentities } from "../src/database/seed/seed-local-identities.js";
+import { EMAIL_SENDER, type EmailSender, type OutboundEmail } from "../src/mail/email-sender.js";
+import { API_CONFIG, type ApiConfig } from "../src/services/api-config.js";
+import { BLOB_STORE, BlobNotFoundError, BlobStoreUnavailableError, type BlobStore } from "../src/storage/index.js";
+import { createSessionApiKey, TEST_AUTH_SECRET } from "./auth-session.js";
+import { createIsolatedDatabase, dropIsolatedDatabase, type IsolatedDatabase } from "./isolated-database.js";
+
+const execFileAsync = promisify(execFile);
+const apiRoot = fileURLToPath(new URL("..", import.meta.url));
+
+const config: ApiConfig = {
+  host: "127.0.0.1",
+  port: 3001,
+  webOrigin: "http://localhost:3000",
+  apiPublicOrigin: "http://localhost:3001",
+  publicBaseUrl: "http://localhost:3000",
+  authSecret: TEST_AUTH_SECRET,
+  authCookieDomain: null,
+  trustedProxies: ["127.0.0.1"],
+  shareTokenKey: "member-removal-share-token-key-32",
+  turnstileSecret: null,
+  mcpEnabled: false,
+  apiKeyRateLimitPerMinute: 100_000,
+  emailTransport: "log",
+  emailFromAddress: "library@example.com",
+  emailFromName: "Factrove",
+  emailLogoUrl: null,
+  brevoApiKey: null,
+  smtp: null,
+  emailLogFullLinks: false,
+};
+
+const sent: OutboundEmail[] = [];
+let failSend = false;
+const sender: EmailSender = {
+  async send(message) {
+    if (failSend) {
+      throw new Error("mailbox rejected the message for someone@example.com");
+    }
+    sent.push(message);
+  },
+};
+
+const objects = new Map<string, Uint8Array>();
+const failKeys = new Set<string>();
+const deletedKeys: string[] = [];
+const storageWatch: { ownerUserId: string | null; removedUserId: string | null; organizationId: string | null } = {
+  ownerUserId: null,
+  removedUserId: null,
+  organizationId: null,
+};
+let earlyStorage: string | null = null;
+
+describe("member removal", () => {
+  const previousDatabaseUrl = process.env.DATABASE_URL;
+  let isolated: IsolatedDatabase | undefined;
+  let prisma: PrismaClient;
+  let app: INestApplication;
+  let baseUrl = "";
+  let sequence = 0;
+
+  beforeAll(async () => {
+    isolated = await createIsolatedDatabase();
+    process.env.DATABASE_URL = isolated.databaseUrl;
+    await execFileAsync("pnpm", ["exec", "prisma", "migrate", "deploy"], {
+      cwd: apiRoot,
+      env: { ...process.env, DATABASE_URL: isolated.databaseUrl },
+    });
+    prisma = new PrismaClient({ datasources: { db: { url: isolated.databaseUrl } } });
+    await prisma.$connect();
+    app = await createApp();
+    await seedLocalIdentities(app.get(PrismaService));
+    await app.listen(0, "127.0.0.1");
+    const address = app.getHttpServer().address();
+    if (address === null || typeof address === "string") {
+      throw new Error("The test server did not bind a port.");
+    }
+    baseUrl = `http://127.0.0.1:${address.port}`;
+  });
+
+  afterAll(async () => {
+    await app?.close();
+    await prisma?.$disconnect();
+    if (isolated) {
+      await dropIsolatedDatabase(isolated);
+    }
+    if (previousDatabaseUrl === undefined) {
+      delete process.env.DATABASE_URL;
+    } else {
+      process.env.DATABASE_URL = previousDatabaseUrl;
+    }
+  });
+
+  it("refuses the people who cannot remove a member", async () => {
+    const ada = await owner("authz");
+    const bea = await addMember(ada, "Bea Member");
+    const other = await owner("elsewhere");
+    const preview = await getJson(`/organization/members/${bea.memberId}/removal-preview`, ada.cookie);
+    expect(preview.response.status).toBe(200);
+    expect(preview.body.member).toEqual({ id: bea.memberId, name: "Bea Member" });
+    expect(preview.body.artifacts).toEqual({ total: 0, private: 0, orgShared: 0, withPublicLink: 0 });
+    expect(await auditCount(ada.organizationId)).toBe(0);
+
+    const crossPreview = await getJson(`/organization/members/${bea.memberId}/removal-preview`, other.cookie);
+    expect(crossPreview.response.status).toBe(404);
+    expect(crossPreview.body.error?.code).toBe("MEMBER_NOT_FOUND");
+    const cross = await remove(other.cookie, bea.memberId, { artifacts: "delete" });
+    expect(cross.status).toBe(404);
+    expect((await cross.json()).error.code).toBe("MEMBER_NOT_FOUND");
+
+    const memberPreview = await getJson(`/organization/members/${ada.memberId}/removal-preview`, bea.cookie);
+    expect(memberPreview.response.status).toBe(403);
+    expect(memberPreview.body.error?.code).toBe("FORBIDDEN");
+    const byMember = await remove(bea.cookie, ada.memberId, { artifacts: "delete" });
+    expect(byMember.status).toBe(403);
+    expect((await byMember.json()).error.code).toBe("FORBIDDEN");
+
+    const key = await createSessionApiKey(baseUrl, ada.cookie, "removal");
+    const byKey = await fetch(`${baseUrl}/api/v1/organization/members/${bea.memberId}`, {
+      method: "DELETE",
+      headers: {
+        authorization: `Bearer ${key.apiKey}`,
+        "content-type": "application/json",
+        origin: "http://localhost:3000",
+      },
+      body: JSON.stringify({ artifacts: "delete" }),
+    });
+    expect(byKey.status).toBe(401);
+    expect((await byKey.json()).error.code).toBe("UNAUTHENTICATED");
+    const header = await fetch(`${baseUrl}/api/v1/organization/members/${bea.memberId}/removal-preview`, {
+      headers: { "x-api-key": key.apiKey, cookie: ada.cookie },
+    });
+    expect(header.status).toBe(401);
+
+    const origin = await fetch(`${baseUrl}/api/v1/organization/members/${bea.memberId}`, {
+      method: "DELETE",
+      headers: {
+        cookie: ada.cookie,
+        "content-type": "application/json",
+        origin: "https://evil.example",
+      },
+      body: JSON.stringify({ artifacts: "delete" }),
+    });
+    expect(origin.status).toBe(403);
+    expect((await origin.json()).error.code).toBe("FORBIDDEN");
+
+    const self = await remove(ada.cookie, ada.memberId, { artifacts: "delete" });
+    expect(self.status).toBe(403);
+    const coOwner = await addMember(ada, "Co Owner");
+    await prisma.member.update({ where: { id: coOwner.memberId }, data: { role: "owner" } });
+    const ownerTarget = await remove(ada.cookie, coOwner.memberId, { artifacts: "delete" });
+    expect(ownerTarget.status).toBe(403);
+    expect((await ownerTarget.json()).error.code).toBe("FORBIDDEN");
+
+    const missingChoice = await remove(ada.cookie, bea.memberId, {});
+    expect(missingChoice.status).toBe(400);
+    expect((await missingChoice.json()).error.code).toBe("INVALID_REQUEST");
+    const selfRecipient = await remove(ada.cookie, bea.memberId, {
+      artifacts: "transfer",
+      recipientMemberId: bea.memberId,
+      privateArtifacts: "keep_private",
+    });
+    expect(selfRecipient.status).toBe(400);
+    const foreignRecipient = await remove(ada.cookie, bea.memberId, {
+      artifacts: "transfer",
+      recipientMemberId: other.memberId,
+      privateArtifacts: "keep_private",
+    });
+    expect(foreignRecipient.status).toBe(400);
+    expect((await foreignRecipient.json()).error.code).toBe("INVALID_REQUEST");
+    expect(await prisma.member.findUnique({ where: { id: bea.memberId } })).not.toBeNull();
+  });
+
+  it("transfers artifacts and keeps public links working for the new holder", async () => {
+    sent.length = 0;
+    const ada = await owner("transfer");
+    const bea = await addMember(ada, "Bea Member");
+    const cara = await addMember(ada, "Cara Member");
+    const privateId = await upload(bea.cookie, "private.html", "<p>private</p>");
+    const sharedId = await upload(bea.cookie, "shared.html", "<p>shared</p>");
+    const linkedId = await upload(bea.cookie, "linked.html", "<p>linked</p>");
+    const shared = await sendJson("PATCH", `/artifacts/${sharedId}`, bea.cookie, {
+      accessType: "org_shared",
+      organizationId: ada.organizationId,
+    });
+    expect(shared.status).toBe(200);
+    const link = await sendJson("POST", `/artifacts/${linkedId}/share`, bea.cookie, { password: "link-password-1" });
+    expect(link.status).toBe(200);
+    const shareUrl = String(link.body.share?.shareUrl ?? "");
+    const token = shareUrl.split("/").pop() ?? "";
+    const before = await prisma.artifact.findUniqueOrThrow({ where: { id: linkedId } });
+    const deletesBefore = deletedKeys.length;
+
+    const removed = await remove(ada.cookie, bea.memberId, {
+      artifacts: "transfer",
+      recipientMemberId: cara.memberId,
+      privateArtifacts: "keep_private",
+    });
+    expect(removed.status).toBe(200);
+    expect(await removed.json()).toEqual({
+      removed: true,
+      artifacts: { action: "transfer", count: 3, recipientMemberId: cara.memberId },
+    });
+    expect(deletedKeys.length).toBe(deletesBefore);
+
+    const rows = await prisma.artifact.findMany({ where: { id: { in: [privateId, sharedId, linkedId] } } });
+    expect(rows.map((row) => row.creatorUserId)).toEqual([cara.userId, cara.userId, cara.userId]);
+    expect(rows.find((row) => row.id === privateId)?.accessType).toBe("private");
+    expect(rows.find((row) => row.id === sharedId)?.accessType).toBe("org_shared");
+    const linked = rows.find((row) => row.id === linkedId);
+    expect(linked?.shareTokenHash).toBe(before.shareTokenHash);
+    expect(linked?.sharePasswordHash).toBe(before.sharePasswordHash);
+
+    const unlock = await sendJson("POST", `/public/artifacts/${linkedId}/${token}/unlock`, undefined, { password: "link-password-1" });
+    expect(unlock.status).toBe(200);
+    const grant = String(unlock.body.grant?.token ?? "");
+    const opened = await fetch(`${baseUrl}/api/v1/public/artifacts/${linkedId}/${token}`, {
+      headers: { "x-factrove-share-grant": grant },
+    });
+    expect(opened.status).toBe(200);
+
+    const revoked = await sendJson("DELETE", `/artifacts/${linkedId}/share`, cara.cookie, undefined);
+    expect(revoked.status).toBe(200);
+    expect(revoked.body.share?.shared).toBe(false);
+    const gone = await fetch(`${baseUrl}/api/v1/public/artifacts/${linkedId}/${token}`);
+    expect(gone.status).toBe(404);
+    const former = await sendJson("DELETE", `/artifacts/${privateId}/share`, bea.cookie, undefined);
+    expect(former.status).toBe(403);
+
+    const toBea = sent.filter((message) => message.to === bea.email && message.purpose === "Member removal");
+    const toCara = sent.filter((message) => message.to === cara.email && message.purpose === "Artifact transfer");
+    expect(toBea).toHaveLength(1);
+    expect(toCara).toHaveLength(1);
+    expect(toCara[0]?.text).toContain("Ada Owner removed Bea Member from transfer");
+    expect(toCara[0]?.text).toContain("transferred 3 artifacts to you.");
+    expect(toBea[0]?.text).toContain("You were removed from");
+    expect(toBea[0]?.text).toContain("transferred to Cara Member.");
+    const audit = await latestAudit(ada.organizationId);
+    expect(audit.action).toBe("transfer");
+    expect(audit.private_artifacts).toBe("keep_private");
+    expect(audit.recipient_member_id).toBe(cara.memberId);
+    expect(audit.artifact_ids.sort()).toEqual([privateId, sharedId, linkedId].sort());
+    expect(await prisma.member.findUnique({ where: { id: bea.memberId } })).toBeNull();
+  });
+
+  it("can share the transferred private artifacts with the organization", async () => {
+    const ada = await owner("shareall");
+    const bea = await addMember(ada, "Bea Member");
+    const privateId = await upload(bea.cookie, "note.html", "<p>note</p>");
+    const sharedId = await upload(bea.cookie, "spec.html", "<p>spec</p>");
+    expect((await sendJson("PATCH", `/artifacts/${sharedId}`, bea.cookie, {
+      accessType: "org_shared",
+      organizationId: ada.organizationId,
+    })).status).toBe(200);
+    const removed = await remove(ada.cookie, bea.memberId, {
+      artifacts: "transfer",
+      recipientMemberId: ada.memberId,
+      privateArtifacts: "share_with_org",
+    });
+    expect(removed.status).toBe(200);
+    const rows = await prisma.artifact.findMany({ where: { id: { in: [privateId, sharedId] } } });
+    expect(rows.every((row) => row.creatorUserId === ada.userId && row.accessType === "org_shared")).toBe(true);
+    const audit = await latestAudit(ada.organizationId);
+    expect(audit.private_artifacts).toBe("share_with_org");
+    expect(audit.recipient_member_id).toBe(ada.memberId);
+  });
+
+  it("deletes stored objects after the removal commits", async () => {
+    sent.length = 0;
+    const ada = await owner("delete");
+    const bea = await addMember(ada, "Bea Member");
+    const first = await upload(bea.cookie, "one.html", "<p>one</p>");
+    const second = await upload(bea.cookie, "two.html", "<p>two</p>");
+    const link = await sendJson("POST", `/artifacts/${first}/share`, bea.cookie, undefined);
+    expect(link.status).toBe(200);
+    const token = String(link.body.share?.shareUrl ?? "").split("/").pop() ?? "";
+    const firstKey = (await prisma.artifact.findUniqueOrThrow({ where: { id: first } })).objectKey;
+    const secondKey = (await prisma.artifact.findUniqueOrThrow({ where: { id: second } })).objectKey;
+    earlyStorage = null;
+    storageWatch.ownerUserId = ada.userId;
+    storageWatch.removedUserId = bea.userId;
+    storageWatch.organizationId = ada.organizationId;
+    const removed = await remove(ada.cookie, bea.memberId, { artifacts: "delete" });
+    storageWatch.ownerUserId = null;
+    expect(removed.status).toBe(200);
+    expect(await removed.json()).toEqual({
+      removed: true,
+      artifacts: { action: "delete", count: 2, failedToDelete: 0, supportEmail: "library@example.com" },
+    });
+    expect(await prisma.artifact.findMany({ where: { id: { in: [first, second] } } })).toEqual([]);
+    expect(earlyStorage).toBeNull();
+    expect(objects.has(firstKey)).toBe(false);
+    expect(objects.has(secondKey)).toBe(false);
+    const missing = await fetch(`${baseUrl}/api/v1/public/artifacts/${first}/${token}`);
+    expect(missing.status).toBe(404);
+    const audit = await latestAudit(ada.organizationId);
+    expect(audit.action).toBe("delete");
+    expect(audit.artifact_ids.sort()).toEqual([first, second].sort());
+    expect(audit.deleted_artifact_ids.sort()).toEqual([first, second].sort());
+    const notice = sent.filter((message) => message.to === bea.email && message.purpose === "Member removal");
+    expect(notice).toHaveLength(1);
+    expect(notice[0]?.text).toContain("Your 2 artifacts were deleted.");
+    expect(sent.filter((message) => message.purpose === "Artifact transfer")).toHaveLength(0);
+    const roster = await getJson("/organization/members", ada.cookie);
+    expect(roster.body.members?.map((member) => member.id)).toEqual([ada.memberId]);
+  });
+
+  it("keeps an artifact whose stored object cannot be deleted", async () => {
+    const errors: string[] = [];
+    const log = Logger.prototype.error;
+    Logger.prototype.error = function (message: unknown) {
+      errors.push(String(message));
+      return this;
+    };
+    try {
+      const ada = await owner("storage");
+      const bea = await addMember(ada, "Bea Member");
+      const kept = await upload(bea.cookie, "kept.html", "<p>kept</p>");
+      const gone = await upload(bea.cookie, "gone.html", "<p>gone</p>");
+      const keptKey = (await prisma.artifact.findUniqueOrThrow({ where: { id: kept } })).objectKey;
+      failKeys.add(keptKey);
+      const removed = await remove(ada.cookie, bea.memberId, { artifacts: "delete" });
+      failKeys.delete(keptKey);
+      expect(removed.status).toBe(200);
+      expect(await removed.json()).toEqual({
+        removed: true,
+        artifacts: { action: "delete", count: 2, failedToDelete: 1, supportEmail: "library@example.com" },
+      });
+      const row = await prisma.artifact.findUnique({ where: { id: kept } });
+      expect(row?.creatorUserId).toBe(ada.userId);
+      expect(row?.accessType).toBe("private");
+      expect(objects.has(keptKey)).toBe(true);
+      expect(await prisma.artifact.findUnique({ where: { id: gone } })).toBeNull();
+      const audit = await latestAudit(ada.organizationId);
+      expect(audit.artifact_ids.sort()).toEqual([kept, gone].sort());
+      expect(audit.deleted_artifact_ids).toEqual([gone]);
+      const line = errors.find((entry) => entry.includes(ada.organizationId) && entry.includes(kept));
+      expect(line).toBe(`Artifact delete failed for organization ${ada.organizationId} artifact ${kept}.`);
+      expect(line).not.toContain("example.com");
+      expect(line).not.toContain(keptKey);
+    } finally {
+      Logger.prototype.error = log;
+      failKeys.clear();
+    }
+  });
+
+  it("leaves the removal committed when email sending fails, and skips artifact wording when there are none", async () => {
+    const errors: string[] = [];
+    const log = Logger.prototype.error;
+    Logger.prototype.error = function (message: unknown) {
+      errors.push(String(message));
+      return this;
+    };
+    sent.length = 0;
+    failSend = true;
+    try {
+      const ada = await owner("mail");
+      const bea = await addMember(ada, "Bea Member");
+      const removed = await remove(ada.cookie, bea.memberId, { artifacts: "delete" });
+      expect(removed.status).toBe(200);
+      expect(await prisma.member.findUnique({ where: { id: bea.memberId } })).toBeNull();
+      expect(sent.filter((message) => message.purpose === "Member removal" || message.purpose === "Artifact transfer")).toHaveLength(0);
+      const removalLogs = errors.filter((entry) => entry.startsWith("Removal email failed"));
+      expect(removalLogs).toEqual([`Removal email failed for organization ${ada.organizationId} member ${bea.memberId}.`]);
+      expect(removalLogs.join("\n")).not.toContain(bea.email);
+    } finally {
+      failSend = false;
+      Logger.prototype.error = log;
+    }
+
+    sent.length = 0;
+    const ada = await owner("empty");
+    const bea = await addMember(ada, "Bea Member");
+    const removed = await remove(ada.cookie, bea.memberId, {
+      artifacts: "transfer",
+      recipientMemberId: ada.memberId,
+      privateArtifacts: "keep_private",
+    });
+    expect(removed.status).toBe(200);
+    const notice = sent.find((message) => message.to === bea.email && message.purpose === "Member removal");
+    expect(notice?.text).toContain("You were removed from");
+    expect(notice?.text.toLowerCase()).not.toContain("artifact");
+    const recipientMail = sent.filter((message) => message.to === ada.email && message.purpose === "Artifact transfer");
+    expect(recipientMail).toHaveLength(1);
+    expect(recipientMail[0]?.text).toContain("transferred 0 artifacts to you.");
+  });
+
+  it("rolls back the removal when the artifact move or the audit write fails", async () => {
+    const ada = await owner("rollback");
+    const bea = await addMember(ada, "Bea Member");
+    const artifactId = await upload(bea.cookie, "stay.html", "<p>stay</p>");
+    await prisma.$executeRaw`
+      CREATE OR REPLACE FUNCTION factrove_fail_reassign() RETURNS trigger
+      LANGUAGE plpgsql AS $$
+      BEGIN
+        IF NEW.creator_user_id IS DISTINCT FROM OLD.creator_user_id THEN
+          RAISE EXCEPTION 'reassign failed';
+        END IF;
+        RETURN NEW;
+      END;
+      $$
+    `;
+    await prisma.$executeRaw`
+      CREATE TRIGGER factrove_fail_reassign
+      BEFORE UPDATE ON artifact
+      FOR EACH ROW EXECUTE FUNCTION factrove_fail_reassign()
+    `;
+    try {
+      const moved = await remove(ada.cookie, bea.memberId, { artifacts: "delete" });
+      expect(moved.status).toBe(500);
+      expect(await prisma.member.findUnique({ where: { id: bea.memberId } })).not.toBeNull();
+      expect((await prisma.artifact.findUniqueOrThrow({ where: { id: artifactId } })).creatorUserId).toBe(bea.userId);
+      expect(await auditCount(ada.organizationId)).toBe(0);
+    } finally {
+      await prisma.$executeRaw`DROP TRIGGER IF EXISTS factrove_fail_reassign ON artifact`;
+    }
+
+    await prisma.$executeRaw`
+      CREATE OR REPLACE FUNCTION factrove_fail_removal_audit() RETURNS trigger
+      LANGUAGE plpgsql AS $$
+      BEGIN
+        RAISE EXCEPTION 'audit write failed';
+      END;
+      $$
+    `;
+    await prisma.$executeRaw`
+      CREATE TRIGGER factrove_fail_removal_audit
+      BEFORE INSERT ON member_removal_audit
+      FOR EACH ROW EXECUTE FUNCTION factrove_fail_removal_audit()
+    `;
+    try {
+      const audited = await remove(ada.cookie, bea.memberId, {
+        artifacts: "transfer",
+        recipientMemberId: ada.memberId,
+        privateArtifacts: "keep_private",
+      });
+      expect(audited.status).toBe(500);
+      expect(await prisma.member.findUnique({ where: { id: bea.memberId } })).not.toBeNull();
+      expect((await prisma.artifact.findUniqueOrThrow({ where: { id: artifactId } })).creatorUserId).toBe(bea.userId);
+      expect(await auditCount(ada.organizationId)).toBe(0);
+    } finally {
+      await prisma.$executeRaw`DROP TRIGGER IF EXISTS factrove_fail_removal_audit ON member_removal_audit`;
+    }
+  });
+
+  it("waits for an in-flight organization lock and still accepts a new member", async () => {
+    const ada = await owner("accept");
+    const bea = await addMember(ada, "Bea Member");
+    const guest = await register({ email: nextEmail("guest"), password: "password-123", name: "Gus Guest" });
+    await verify(guest.userId);
+    const created = await sendJson("POST", "/organization/invitations", ada.cookie, { email: guest.email });
+    expect(created.status).toBe(201);
+    const token = createInvitationToken();
+    await prisma.$executeRaw`
+      UPDATE invitation
+      SET "tokenHash" = ${hashInvitationToken(token)}
+      WHERE id = ${created.body.invitation?.id}
+    `;
+    const held = await holdOrganization(ada.organizationId);
+    const removal = remove(ada.cookie, bea.memberId, { artifacts: "delete" });
+    const accepted = sendJson("POST", "/invitations/accept", guest.cookie, { token });
+    await waitForOrganizationLockWaiters(1);
+    await held.release();
+    const [removed, joined] = await Promise.all([removal, accepted]);
+    expect(removed.status).toBe(200);
+    expect(joined.status).toBe(200);
+    expect(await prisma.member.findUnique({ where: { id: bea.memberId } })).toBeNull();
+    expect(await prisma.member.findFirst({ where: { userId: guest.userId, organizationId: ada.organizationId } })).not.toBeNull();
+  });
+
+  it("refuses a recipient who was removed, and lets one of two owners remove a member", async () => {
+    const ada = await owner("race");
+    const second = await addMember(ada, "Second Owner");
+    await prisma.member.update({ where: { id: second.memberId }, data: { role: "owner" } });
+    const recipient = await addMember(ada, "Recipient");
+    const member = await addMember(ada, "Leaving");
+    const gone = await remove(ada.cookie, recipient.memberId, { artifacts: "delete" });
+    expect(gone.status).toBe(200);
+    const stale = await remove(second.cookie, member.memberId, {
+      artifacts: "transfer",
+      recipientMemberId: recipient.memberId,
+      privateArtifacts: "keep_private",
+    });
+    expect(stale.status).toBe(409);
+    expect((await stale.json()).error.code).toBe("MEMBER_CHANGED");
+    expect(await prisma.member.findUnique({ where: { id: member.memberId } })).not.toBeNull();
+
+    const [first, other] = await Promise.all([
+      remove(ada.cookie, member.memberId, { artifacts: "delete" }),
+      remove(second.cookie, member.memberId, { artifacts: "delete" }),
+    ]);
+    const statuses = [first.status, other.status].sort();
+    expect(statuses).toEqual([200, 409]);
+    const loser = first.status === 409 ? first : other;
+    expect((await loser.json()).error.code).toBe("MEMBER_CHANGED");
+    expect(await prisma.member.findUnique({ where: { id: member.memberId } })).toBeNull();
+    expect(await auditCount(ada.organizationId)).toBe(2);
+  });
+
+  it("stops the removed member's API key", async () => {
+    const ada = await owner("keys");
+    const bea = await addMember(ada, "Bea Member");
+    const key = await createSessionApiKey(baseUrl, bea.cookie, "bea");
+    const before = await fetch(`${baseUrl}/api/v1/artifacts`, { headers: { authorization: `Bearer ${key.apiKey}` } });
+    expect(before.status).toBe(200);
+    const removed = await remove(ada.cookie, bea.memberId, { artifacts: "delete" });
+    expect(removed.status).toBe(200);
+    const after = await fetch(`${baseUrl}/api/v1/artifacts`, { headers: { authorization: `Bearer ${key.apiKey}` } });
+    expect(after.status).toBe(401);
+    expect((await after.json()).error.code).toBe("UNAUTHENTICATED");
+  });
+
+  function nextEmail(label: string): string {
+    sequence += 1;
+    return `${label}${sequence}@example.com`;
+  }
+
+  async function owner(label: string): Promise<Person> {
+    const user = await register({ email: nextEmail(label), password: "password-123", name: "Ada Owner" });
+    const organization = await createOrg(user.cookie, `${label} lab`);
+    await verify(user.userId);
+    const memberId = await membershipId(user.userId, organization.id);
+    return { ...user, organizationId: organization.id, memberId };
+  }
+
+  async function addMember(org: Person, name: string): Promise<Person> {
+    const user = await register({ email: nextEmail("member"), password: "password-123", name });
+    await verify(user.userId);
+    const memberId = randomUUID();
+    await prisma.member.create({
+      data: {
+        id: memberId,
+        organizationId: org.organizationId,
+        userId: user.userId,
+        role: "member",
+        createdAt: new Date(),
+      },
+    });
+    await prisma.$executeRaw`
+      UPDATE session
+      SET "activeOrganizationId" = ${org.organizationId}
+      WHERE "userId" = ${user.userId}
+    `;
+    return { ...user, organizationId: org.organizationId, memberId };
+  }
+
+  async function membershipId(userId: string, organizationId: string): Promise<string> {
+    const row = await prisma.member.findFirstOrThrow({ where: { userId, organizationId } });
+    return row.id;
+  }
+
+  async function register(input: { email: string; password: string; name: string }): Promise<SignedUp> {
+    const response = await fetch(`${baseUrl}/api/auth/sign-up/email`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "http://localhost:3000",
+        "x-forwarded-for": uniqueIp(),
+      },
+      body: JSON.stringify(input),
+    });
+    const text = await response.text();
+    if (!response.ok) {
+      throw new Error(`sign-up failed ${response.status}: ${text}`);
+    }
+    const parsed = JSON.parse(text) as { user?: { id?: string } };
+    const userId = parsed.user?.id;
+    if (!userId) {
+      throw new Error(`sign-up did not return a user: ${text}`);
+    }
+    const pairs = response.headers.getSetCookie?.() ?? [];
+    const cookie = pairs.map((value) => value.split(";", 1)[0]?.trim()).filter((value): value is string => Boolean(value)).join("; ");
+    if (cookie.length === 0) {
+      throw new Error("sign-up did not set a session cookie");
+    }
+    return { userId, email: input.email, name: input.name, cookie };
+  }
+
+  async function createOrg(cookie: string, name: string): Promise<{ id: string }> {
+    const response = await sendJson("POST", "/onboarding/organization", cookie, { name });
+    if (response.status !== 201 && response.status !== 200) {
+      throw new Error(`organization failed ${response.status}: ${JSON.stringify(response.body)}`);
+    }
+    return { id: String(response.body.organization?.id) };
+  }
+
+  function uniqueIp(): string {
+    sequence += 1;
+    return `198.51.${100 + Math.floor(sequence / 200)}.${(sequence % 200) + 1}`;
+  }
+
+  async function verify(userId: string): Promise<void> {
+    await prisma.user.update({ where: { id: userId }, data: { emailVerified: true } });
+  }
+
+  async function upload(cookie: string, filename: string, html: string): Promise<string> {
+    const form = new FormData();
+    form.append("file", new Blob([html], { type: "text/html" }), filename);
+    const response = await fetch(`${baseUrl}/api/v1/artifacts`, {
+      method: "POST",
+      headers: { cookie, origin: "http://localhost:3000" },
+      body: form,
+    });
+    const text = await response.text();
+    if (!response.ok) {
+      throw new Error(`upload failed ${response.status}: ${text}`);
+    }
+    const parsed = JSON.parse(text) as { artifact?: { id?: string } };
+    const id = parsed.artifact?.id;
+    if (!id) {
+      throw new Error(`upload did not return an id: ${text}`);
+    }
+    return id;
+  }
+
+  function remove(cookie: string, memberId: string, body: unknown): Promise<Response> {
+    return fetch(`${baseUrl}/api/v1/organization/members/${memberId}`, {
+      method: "DELETE",
+      headers: {
+        cookie,
+        origin: "http://localhost:3000",
+        "content-type": "application/json",
+        "x-forwarded-for": uniqueIp(),
+      },
+      body: JSON.stringify(body),
+    });
+  }
+
+  async function getJson(path: string, cookie: string): Promise<{ response: Response; body: Payload }> {
+    const response = await fetch(`${baseUrl}/api/v1${path}`, { headers: { cookie, origin: "http://localhost:3000" } });
+    return { response, body: await response.json() };
+  }
+
+  async function sendJson(
+    method: string,
+    path: string,
+    cookie: string | undefined,
+    body: unknown,
+  ): Promise<{ status: number; body: Payload }> {
+    const response = await fetch(`${baseUrl}/api/v1${path}`, {
+      method,
+      headers: {
+        ...(cookie ? { cookie } : {}),
+        origin: "http://localhost:3000",
+        "x-forwarded-for": uniqueIp(),
+        ...(body === undefined ? {} : { "content-type": "application/json" }),
+      },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+    });
+    const text = await response.text();
+    return { status: response.status, body: text.length === 0 ? {} : JSON.parse(text) as Payload };
+  }
+
+  async function auditCount(organizationId: string): Promise<number> {
+    const rows = await prisma.$queryRaw<Array<{ count: number }>>`
+      SELECT COUNT(*)::int AS count
+      FROM member_removal_audit
+      WHERE organization_id = ${organizationId}
+    `;
+    return Number(rows[0]?.count ?? 0);
+  }
+
+  async function latestAudit(organizationId: string): Promise<AuditRow> {
+    const rows = await prisma.$queryRaw<AuditRow[]>`
+      SELECT action, private_artifacts, recipient_member_id, artifact_ids, deleted_artifact_ids
+      FROM member_removal_audit
+      WHERE organization_id = ${organizationId}
+      ORDER BY created_at DESC
+      LIMIT 1
+    `;
+    const row = rows[0];
+    if (!row) {
+      throw new Error("Expected a removal audit row.");
+    }
+    return row;
+  }
+
+  async function holdOrganization(organizationId: string): Promise<{ release: () => Promise<void> }> {
+    const databaseUrl = process.env.DATABASE_URL;
+    if (!databaseUrl) {
+      throw new Error("DATABASE_URL is not set.");
+    }
+    const client = new Client({ connectionString: databaseUrl });
+    await client.connect();
+    await client.query("BEGIN");
+    await client.query(`SELECT id FROM organization WHERE id = $1 FOR UPDATE`, [organizationId]);
+    return {
+      release: async () => {
+        await client.query("ROLLBACK");
+        await client.end();
+      },
+    };
+  }
+
+  async function waitForOrganizationLockWaiters(minimum: number): Promise<void> {
+    const started = Date.now();
+    while (Date.now() - started < 3_000) {
+      const rows = await prisma.$queryRaw<Array<{ count: number }>>`
+        SELECT COUNT(*)::int AS count
+        FROM pg_stat_activity
+        WHERE datname = current_database()
+          AND wait_event_type = 'Lock'
+          AND query ILIKE '%FOR UPDATE%'
+          AND query ILIKE '%organization%'
+      `;
+      if (Number(rows[0]?.count ?? 0) >= minimum) {
+        return;
+      }
+      await delay(20);
+    }
+    throw new Error("Timed out waiting for an organization lock.");
+  }
+});
+
+type SignedUp = { userId: string; email: string; name: string; cookie: string };
+type Person = SignedUp & { organizationId: string; memberId: string };
+type Payload = {
+  member?: { id: string; name: string };
+  artifacts?: { total: number; private: number; orgShared: number; withPublicLink: number };
+  members?: Array<{ id: string }>;
+  invitation?: { id: string };
+  organization?: { id: string };
+  share?: { shareUrl?: string | null; shared?: boolean };
+  grant?: { token?: string };
+  error?: { code: string };
+};
+type AuditRow = {
+  action: string;
+  private_artifacts: string | null;
+  recipient_member_id: string | null;
+  artifact_ids: string[];
+  deleted_artifact_ids: string[];
+};
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function createApp(): Promise<INestApplication> {
+  const store: BlobStore = {
+    async put(input) {
+      objects.set(input.objectKey, input.body);
+    },
+    async get(objectKey) {
+      const body = objects.get(objectKey);
+      if (!body) {
+        throw new BlobNotFoundError(objectKey);
+      }
+      return { body: (async function* stream() { yield body; })() };
+    },
+    async delete(objectKey) {
+      deletedKeys.push(objectKey);
+      if (storageWatch.ownerUserId && storageWatch.removedUserId && storageWatch.organizationId) {
+        const databaseUrl = process.env.DATABASE_URL;
+        if (!databaseUrl) {
+          throw new Error("DATABASE_URL is not set.");
+        }
+        const client = new Client({ connectionString: databaseUrl });
+        await client.connect();
+        try {
+          const artifact = await client.query<{ creator_user_id: string; access_type: string }>(
+            `SELECT creator_user_id, access_type FROM artifact WHERE object_key = $1`,
+            [objectKey],
+          );
+          const row = artifact.rows[0];
+          if (!row || row.creator_user_id !== storageWatch.ownerUserId || row.access_type !== "private") {
+            earlyStorage = `Storage delete ran before the removal committed for ${objectKey}.`;
+          }
+          const member = await client.query(
+            `SELECT id FROM member WHERE "userId" = $1 AND "organizationId" = $2`,
+            [storageWatch.removedUserId, storageWatch.organizationId],
+          );
+          if (member.rows.length !== 0) {
+            earlyStorage = "Storage delete ran before the membership was removed.";
+          }
+        } finally {
+          await client.end();
+        }
+      }
+      if (failKeys.has(objectKey)) {
+        throw new BlobStoreUnavailableError("Object storage is unavailable");
+      }
+      objects.delete(objectKey);
+    },
+  };
+  const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
+    .overrideProvider(API_CONFIG)
+    .useValue(config)
+    .overrideProvider(BLOB_STORE)
+    .useValue(store)
+    .overrideProvider(EMAIL_SENDER)
+    .useValue(sender)
+    .compile();
+  const application = moduleRef.createNestApplication({ logger: false, bodyParser: false });
+  configureHttpApp(application);
+  await application.init();
+  return application;
+}

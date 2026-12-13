@@ -8,6 +8,8 @@ import {
   invitationEnvelopeSchema,
   invitationListSchema,
   invitationPreviewSchema,
+  memberRemovalPreviewSchema,
+  memberRemovalResultSchema,
   organizationMemberListSchema,
   publicArtifactEnvelopeSchema,
   publicUnlockEnvelopeSchema,
@@ -24,7 +26,10 @@ import {
   type InvitationEnvelope,
   type InvitationList,
   type InvitationPreview,
+  type MemberRemovalPreview,
+  type MemberRemovalResult,
   type OrganizationMemberList,
+  type RemoveMemberRequest,
   type PublicArtifactEnvelope,
   type PublicUnlockEnvelope,
   type ShareEnvelope
@@ -83,6 +88,10 @@ export interface FactroveClient {
   createOrganization(name: string): Promise<CreateOrganizationResponse>;
   /** Lists members. Owners also receive pending invitations. Session only. */
   listOrganizationMembers(input?: { limit?: number; cursor?: string }): Promise<OrganizationMemberList>;
+  /** Reads artifact counts before an owner removes a member. Session only. Writes nothing. */
+  previewMemberRemoval(memberId: string): Promise<MemberRemovalPreview>;
+  /** Removes a member. The body must choose transfer or delete. Session owner only. */
+  removeOrganizationMember(memberId: string, body: RemoveMemberRequest): Promise<MemberRemovalResult>;
   /** Lists invitations for the caller's current organization. Session owner only. */
   listOrganizationInvitations(input?: { limit?: number; cursor?: string }): Promise<InvitationList>;
   /** Invites an email address. The response says queued, not delivered. */
@@ -288,6 +297,22 @@ export function createFactroveClient(options: FactroveClientOptions): FactroveCl
       const query = params.size > 0 ? `?${params.toString()}` : "";
       return request(`/organization/members${query}`, { method: "GET" }, organizationMemberListSchema);
     },
+    previewMemberRemoval: (memberId) =>
+      request(
+        `/organization/members/${encodeURIComponent(memberId)}/removal-preview`,
+        { method: "GET" },
+        memberRemovalPreviewSchema
+      ),
+    removeOrganizationMember: (memberId, body) =>
+      request(
+        `/organization/members/${encodeURIComponent(memberId)}`,
+        {
+          method: "DELETE",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body)
+        },
+        memberRemovalResultSchema
+      ),
     listOrganizationInvitations: (input?: { limit?: number; cursor?: string }) => {
       const params = new URLSearchParams();
       if (input?.limit !== undefined) params.set("limit", String(input.limit));

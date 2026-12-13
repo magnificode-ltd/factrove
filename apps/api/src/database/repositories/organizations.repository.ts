@@ -1,4 +1,5 @@
 import { Injectable } from "@nestjs/common";
+import { Prisma } from "@prisma/client";
 import type { InvitationDb } from "../../auth/invitation-token.js";
 
 export type LockedUser = {
@@ -42,6 +43,40 @@ export type MemberRecord = {
   email: string;
   role: string;
   createdAt: Date;
+};
+
+export type LockedMember = {
+  id: string;
+  userId: string;
+  role: string;
+  name: string;
+  email: string;
+};
+
+export type MemberArtifactRow = {
+  id: string;
+  accessType: "private" | "org_shared";
+};
+
+export type MemberArtifactCounts = {
+  total: number;
+  private: number;
+  orgShared: number;
+  withPublicLink: number;
+};
+
+export type MemberRemovalAuditInput = {
+  id: string;
+  organizationId: string;
+  actorUserId: string;
+  actorMemberId: string;
+  removedUserId: string;
+  removedMemberId: string;
+  action: "transfer" | "delete";
+  recipientUserId: string | null;
+  recipientMemberId: string | null;
+  privateArtifacts: "keep_private" | "share_with_org" | null;
+  artifactIds: readonly string[];
 };
 
 @Injectable()
@@ -451,6 +486,181 @@ export class OrganizationsRepository {
     `;
     return rows[0]?.name ?? null;
   }
+
+  // Locks the membership row only. The joined user row stays unlocked so this
+  // cannot cycle with a transaction that locks that user before the organization.
+  async lockMember(db: InvitationDb, id: string, organizationId: string): Promise<LockedMember | null> {
+    const rows = await db.$queryRaw<LockedMember[]>`
+      SELECT m.id, m."userId", m.role, u.name, u.email
+      FROM member AS m
+      JOIN "user" AS u ON u.id = m."userId"
+      WHERE m.id = ${id}
+        AND m."organizationId" = ${organizationId}
+      FOR UPDATE OF m
+    `;
+    return rows[0] ?? null;
+  }
+
+  async readMember(db: InvitationDb, id: string, organizationId: string): Promise<LockedMember | null> {
+    const rows = await db.$queryRaw<LockedMember[]>`
+      SELECT m.id, m."userId", m.role, u.name, u.email
+      FROM member AS m
+      JOIN "user" AS u ON u.id = m."userId"
+      WHERE m.id = ${id}
+        AND m."organizationId" = ${organizationId}
+      FOR SHARE OF m
+    `;
+    return rows[0] ?? null;
+  }
+
+  async memberWasRemoved(db: InvitationDb, organizationId: string, memberId: string): Promise<boolean> {
+    const rows = await db.$queryRaw<Array<{ found: boolean }>>`
+      SELECT TRUE AS found
+      FROM member_removal_audit
+      WHERE organization_id = ${organizationId}
+        AND removed_member_id = ${memberId}
+      LIMIT 1
+    `;
+    return rows.length > 0;
+  }
+
+  async countMemberArtifacts(db: InvitationDb, userId: string, organizationId: string): Promise<MemberArtifactCounts> {
+    const rows = await db.$queryRaw<MemberArtifactCounts[]>`
+      SELECT
+        COUNT(*)::int AS total,
+        COUNT(*) FILTER (WHERE access_type = 'private')::int AS private,
+        COUNT(*) FILTER (WHERE access_type = 'org_shared')::int AS "orgShared",
+        COUNT(*) FILTER (WHERE share_token_hash IS NOT NULL)::int AS "withPublicLink"
+      FROM artifact
+      WHERE creator_user_id = ${userId}
+        AND organization_id = ${organizationId}
+    `;
+    return rows[0] ?? { total: 0, private: 0, orgShared: 0, withPublicLink: 0 };
+  }
+
+  // Id order keeps two removers from locking the same artifacts in opposite orders.
+  async lockMemberArtifacts(db: InvitationDb, userId: string, organizationId: string): Promise<MemberArtifactRow[]> {
+    return db.$queryRaw<MemberArtifactRow[]>`
+      SELECT id::text AS id, access_type AS "accessType"
+      FROM artifact
+      WHERE creator_user_id = ${userId}
+        AND organization_id = ${organizationId}
+      ORDER BY id
+      FOR UPDATE
+    `;
+  }
+
+  async reassignMemberArtifacts(
+    db: InvitationDb,
+    input: {
+      ids: readonly string[];
+      fromUserId: string;
+      organizationId: string;
+      toUserId: string;
+      privateArtifacts: "keep_private" | "share_with_org" | "make_private";
+    },
+  ): Promise<number> {
+    if (input.ids.length === 0) {
+      return 0;
+    }
+    const ids = Prisma.join(input.ids.map((id) => Prisma.sql`${id}::uuid`));
+    if (input.privateArtifacts === "share_with_org") {
+      return db.$executeRaw`
+        UPDATE artifact
+        SET creator_user_id = ${input.toUserId},
+            access_type = CASE
+              WHEN access_type = 'private' THEN 'org_shared'::"access_type"
+              ELSE access_type
+            END,
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id IN (${ids})
+          AND creator_user_id = ${input.fromUserId}
+          AND organization_id = ${input.organizationId}
+      `;
+    }
+    if (input.privateArtifacts === "make_private") {
+      return db.$executeRaw`
+        UPDATE artifact
+        SET creator_user_id = ${input.toUserId},
+            access_type = 'private',
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id IN (${ids})
+          AND creator_user_id = ${input.fromUserId}
+          AND organization_id = ${input.organizationId}
+      `;
+    }
+    return db.$executeRaw`
+      UPDATE artifact
+      SET creator_user_id = ${input.toUserId},
+          updated_at = CURRENT_TIMESTAMP
+      WHERE id IN (${ids})
+        AND creator_user_id = ${input.fromUserId}
+        AND organization_id = ${input.organizationId}
+    `;
+  }
+
+  async deleteMembership(db: InvitationDb, id: string, organizationId: string): Promise<number> {
+    return db.$executeRaw`
+      DELETE FROM member
+      WHERE id = ${id}
+        AND "organizationId" = ${organizationId}
+        AND role <> 'owner'
+    `;
+  }
+
+  async insertMemberRemovalAudit(db: InvitationDb, input: MemberRemovalAuditInput): Promise<void> {
+    const artifactIds = textArray(input.artifactIds);
+    await db.$executeRaw`
+      INSERT INTO member_removal_audit (
+        id,
+        organization_id,
+        actor_user_id,
+        actor_member_id,
+        removed_user_id,
+        removed_member_id,
+        action,
+        recipient_user_id,
+        recipient_member_id,
+        private_artifacts,
+        artifact_ids,
+        deleted_artifact_ids,
+        artifact_count,
+        created_at
+      )
+      VALUES (
+        ${input.id}::uuid,
+        ${input.organizationId},
+        ${input.actorUserId},
+        ${input.actorMemberId},
+        ${input.removedUserId},
+        ${input.removedMemberId},
+        ${input.action},
+        ${input.recipientUserId},
+        ${input.recipientMemberId},
+        ${input.privateArtifacts},
+        ${artifactIds},
+        ARRAY[]::text[],
+        ${input.artifactIds.length},
+        CURRENT_TIMESTAMP
+      )
+    `;
+  }
+
+  async recordDeletedArtifacts(db: InvitationDb, id: string, artifactIds: readonly string[]): Promise<void> {
+    const deleted = textArray(artifactIds);
+    await db.$executeRaw`
+      UPDATE member_removal_audit
+      SET deleted_artifact_ids = ${deleted}
+      WHERE id = ${id}::uuid
+    `;
+  }
+}
+
+function textArray(values: readonly string[]): Prisma.Sql {
+  if (values.length === 0) {
+    return Prisma.sql`ARRAY[]::text[]`;
+  }
+  return Prisma.sql`ARRAY[${Prisma.join([...values])}]::text[]`;
 }
 
 function requiredRow(rows: InvitationRecord[]): InvitationRecord {

@@ -54,6 +54,16 @@ export {
   type OrganizationMemberList
 } from "./members.js";
 
+export {
+  REMOVE_MEMBER_REQUEST_MESSAGE,
+  memberRemovalPreviewSchema,
+  memberRemovalResultSchema,
+  removeMemberRequestSchema,
+  type MemberRemovalPreview,
+  type MemberRemovalResult,
+  type RemoveMemberRequest
+} from "./member-removal.js";
+
 export { invitationReturnPath, safeNextPath } from "./return-path.js";
 
 export const accessTypeSchema = z.enum(["private", "org_shared"]);

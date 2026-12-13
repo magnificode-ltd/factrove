@@ -55,7 +55,7 @@ export const apiErrorCatalog = [
     status: 403,
     code: "FORBIDDEN",
     description:
-      "A cookie-authenticated write used an Origin or Referer that is not WEB_ORIGIN or PUBLIC_BASE_URL, or the caller is not an owner of the current organization for an invitation management route."
+      "A cookie-authenticated write used an Origin or Referer that is not WEB_ORIGIN or PUBLIC_BASE_URL, the caller is not an owner of the current organization for an invitation or member-removal route, the caller tried to remove themselves, or the target member is an owner."
   },
   {
     status: 404,
@@ -168,6 +168,18 @@ export const apiErrorCatalog = [
     code: "EMAIL_UNAVAILABLE",
     description:
       "The invitation was stored, and the email could not be queued. Resend to try again. Retry-After is set. The provider error is not included."
+  },
+  {
+    status: 404,
+    code: "MEMBER_NOT_FOUND",
+    description:
+      "No member with that id belongs to the caller's organization. An id from another organization uses the same response. The response does not say whether the id exists elsewhere."
+  },
+  {
+    status: 409,
+    code: "MEMBER_CHANGED",
+    description:
+      "The member or the chosen recipient changed before the removal could commit. A second removal of the same member, or a recipient who was already removed from this organization, uses this code. Refresh and try again."
   }
 ] as const;
 

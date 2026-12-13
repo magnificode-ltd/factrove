@@ -12,6 +12,6 @@ import { InviteMailer } from "./invite-mailer.js";
     },
     InviteMailer,
   ],
-  exports: [InviteMailer],
+  exports: [InviteMailer, EMAIL_SENDER],
 })
 export class MailModule {}

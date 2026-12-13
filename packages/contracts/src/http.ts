@@ -43,7 +43,11 @@ import {
   invitationListSchema,
   invitationPreviewSchema,
   invitationTokenRequestSchema,
-  organizationMemberListSchema
+  organizationMemberListSchema,
+  REMOVE_MEMBER_REQUEST_MESSAGE,
+  memberRemovalPreviewSchema,
+  memberRemovalResultSchema,
+  removeMemberRequestSchema
 } from "./index.js";
 
 export const createApiKeyRequestSchema = z.object({
@@ -191,6 +195,12 @@ const invitationIdParam: PathParameter = {
   schema: z.string().min(1).max(200)
 };
 
+const memberIdParam: PathParameter = {
+  name: "id",
+  description: "Membership id in the caller's current organization.",
+  schema: z.string().min(1).max(200)
+};
+
 const retryAfterHeader: ResponseHeaderSpec = {
   name: "Retry-After",
   description: "Seconds to wait before retrying. Set when retryAfterSeconds is present on the thrown API error."
@@ -272,7 +282,10 @@ export const namedSchemas: Record<string, z.ZodType> = {
   InvitationList: invitationListSchema,
   OrganizationMemberList: organizationMemberListSchema,
   InvitationTokenRequest: invitationTokenRequestSchema,
-  InvitationPreview: invitationPreviewSchema
+  InvitationPreview: invitationPreviewSchema,
+  MemberRemovalPreview: memberRemovalPreviewSchema,
+  RemoveMemberRequest: removeMemberRequestSchema,
+  MemberRemovalResult: memberRemovalResultSchema
 };
 
 export const httpOperations: HttpOperation[] = [
@@ -1128,6 +1141,70 @@ export const httpOperations: HttpOperation[] = [
       },
       "409": {
         description: "Several memberships and no active organization. Code `ORGANIZATION_SELECTION_REQUIRED`.",
+        schemaName: "ApiError"
+      }
+    }
+  },
+  {
+    operationId: "previewMemberRemoval",
+    method: "get",
+    path: "/api/v1/organization/members/{id}/removal-preview",
+    tags: ["Organization"],
+    summary: "Preview removing a member",
+    description:
+      "Session cookie only. An API key is rejected. Only an owner of the current organization can call it. The organization is the caller's membership, never a client-supplied id. The response is the member's name and artifact counts: total, private, shared with the organization, and how many have a public link. It does not write. An unknown id and an id from another organization are `404 MEMBER_NOT_FOUND`. Removing yourself, or a member whose role is owner, is `403 FORBIDDEN`. A session with no organization is `403 ORGANIZATION_SETUP_REQUIRED`.",
+    security: "session",
+    pathParameters: [memberIdParam],
+    responses: {
+      "200": {
+        description: "The member can be removed. Counts are the artifacts that member created in this organization.",
+        schema: memberRemovalPreviewSchema,
+        schemaName: "MemberRemovalPreview"
+      },
+      "401": { description: "No session, or the caller sent an API key. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
+      "403": {
+        description: "The caller is not an owner, the target is an owner, the caller is the target, or the caller has no organization. Codes `FORBIDDEN` and `ORGANIZATION_SETUP_REQUIRED`.",
+        schemaName: "ApiError"
+      },
+      "404": { description: "No member with that id in this organization. Code `MEMBER_NOT_FOUND`.", schemaName: "ApiError" },
+      "409": {
+        description: "Several memberships and no active organization. Code `ORGANIZATION_SELECTION_REQUIRED`.",
+        schemaName: "ApiError"
+      }
+    }
+  },
+  {
+    operationId: "removeOrganizationMember",
+    method: "delete",
+    path: "/api/v1/organization/members/{id}",
+    tags: ["Organization"],
+    summary: "Remove a member",
+    description:
+      "Session cookie only. An API key is rejected. Only an owner of the current organization can call it. The organization and the caller's role are read from the caller's membership inside the transaction, never from the request. `artifacts` is required. `transfer` moves that member's artifacts in this organization to `recipientMemberId`, who must be a current member of the same organization and not the member being removed. The recipient may be the acting owner. `privateArtifacts` is `keep_private` or `share_with_org`. Private artifacts stay private for the recipient, or all of them become shared with the organization. Artifacts that are already shared stay shared. Public links and passwords stay in place, and the new holder can revoke them. `delete` makes the artifacts private for the acting owner in the same transaction, then deletes each stored object and its row after commit. A storage failure leaves that artifact with the acting owner. The response then includes `failedToDelete` and `supportEmail`, which is `EMAIL_FROM_ADDRESS`. No address is hardcoded. The membership delete, the artifact change, and an audit row commit together. Email is sent after that commit. A send failure does not undo the removal. An unknown member is `404 MEMBER_NOT_FOUND`. A member or recipient who was already removed from this organization is `409 MEMBER_CHANGED`. A recipient in another organization, the member being removed, or a missing `artifacts` choice is `400 INVALID_REQUEST`. Removing yourself or an owner is `403 FORBIDDEN`. Cookie writes require an allowed Origin.",
+    security: "session",
+    pathParameters: [memberIdParam],
+    requestBody: {
+      contentType: "application/json",
+      required: true,
+      description: REMOVE_MEMBER_REQUEST_MESSAGE,
+      schema: removeMemberRequestSchema,
+      schemaName: "RemoveMemberRequest"
+    },
+    responses: {
+      "200": {
+        description: "The member was removed. `artifacts.action` is `transfer` or `delete`. A delete also reports `failedToDelete` and `supportEmail`.",
+        schema: memberRemovalResultSchema,
+        schemaName: "MemberRemovalResult"
+      },
+      "400": { description: `Wrong JSON shape, or the recipient is not a current member of this organization. Code \`INVALID_REQUEST\`. ${REMOVE_MEMBER_REQUEST_MESSAGE}`, schemaName: "ApiError" },
+      "401": { description: "No session, or the caller sent an API key. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
+      "403": {
+        description: "The caller is not an owner, the target is an owner, the caller is the target, the caller has no organization, or the cookie origin is not allowed. Codes `FORBIDDEN` and `ORGANIZATION_SETUP_REQUIRED`.",
+        schemaName: "ApiError"
+      },
+      "404": { description: "No member with that id in this organization. Code `MEMBER_NOT_FOUND`.", schemaName: "ApiError" },
+      "409": {
+        description: "The member or recipient was removed before this request committed, or several memberships have no active organization. Codes `MEMBER_CHANGED` and `ORGANIZATION_SELECTION_REQUIRED`.",
         schemaName: "ApiError"
       }
     }
