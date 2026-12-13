@@ -30,6 +30,12 @@ RUN pnpm --filter @factrove/api deploy --prod --legacy /prod/api \
   && cd /prod/api && node node_modules/prisma/build/index.js generate \
   && node --input-type=module -e 'import { rmSync, readdirSync } from "node:fs"; const prefixes = ["next@", "@next+", "happy-dom@", "sharp@", "@img+sharp", "lightningcss", "@esbuild+", "esbuild@", "typescript@", "caniuse-lite@", "@babel+", "react@", "react-dom@", "vite@", "vitest@", "rollup@", "postcss@", "tailwindcss@", "@tailwindcss+", "tsx@", "playwright@"]; const root = "node_modules/.pnpm"; for (const name of readdirSync(root)) { if (prefixes.some((prefix) => name.startsWith(prefix))) rmSync(root + "/" + name, { recursive: true, force: true }); }'
 
+# ee/ ships in the image and runs only when FACTROVE_EE=true. The repo layout is kept so
+# ee/api/package.json still points at ../LICENSE: /ee-out/api and /ee-out/LICENSE.
+RUN mkdir -p /ee-out/api \
+  && cp -R ee/api/. /ee-out/api/ \
+  && cp ee/LICENSE /ee-out/LICENSE
+
 FROM ${NODE_IMAGE} AS api
 RUN apt-get update \
   && apt-get install -y --no-install-recommends tini openssl ca-certificates \
@@ -37,6 +43,8 @@ RUN apt-get update \
 WORKDIR /app
 COPY --from=build --chown=node:node /prod/api ./
 COPY --from=build --chown=node:node /src/LICENSE ./LICENSE
+# Cloud-only code under ee/LICENSE. The entry is /app/ee/api/dist/main.js and the licence is /app/ee/LICENSE.
+COPY --from=build --chown=node:node /ee-out ./ee
 COPY --chown=node:node docker/api-entrypoint.sh /usr/local/bin/factrove-api
 RUN chmod 755 /usr/local/bin/factrove-api
 USER node

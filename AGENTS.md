@@ -9,6 +9,7 @@ Factrove is a TypeScript pnpm monorepo for a self-hostable artifact library.
 - `apps/cli`: standalone NestJS CLI that calls the API.
 - `packages/contracts`: shared runtime schemas and TypeScript API types.
 - `packages/api-client`: framework-neutral HTTP client consumed by web and CLI.
+- `ee/`: Cloud-only code. Not a workspace package. Separate license in `ee/LICENSE`. Off unless `FACTROVE_EE` is set.
 
 The backend owns database and storage access. Its database module is global within NestJS. Shared packages are linked through pnpm workspaces and expose compiled exports.
 
@@ -32,7 +33,7 @@ The billing plan for Factrove Cloud is not in this repository. It is a private `
 factrove get a513ce61-ec36-4442-a249-e4fff547c72c --format markdown
 ```
 
-That command needs a CLI profile whose API key belongs to the maintainers' Factrove Cloud organization. Code in this repository keeps to generic extension points and does not name a payment provider, prices, or trial lengths.
+That command needs a CLI profile whose API key belongs to the maintainers' Factrove Cloud organization. Core (`apps/`, `packages/`) keeps to generic extension points and imports nothing from `ee/`. Cloud-only code lives in `ee/` under `ee/LICENSE`, ships in the same images, and runs only when `FACTROVE_EE` is set. Prices live in the payment provider, not in code.
 
 ## CLI
 
@@ -52,7 +53,7 @@ The current HTML object key and its content revision are stored on the artifact 
 
 When adding an environment variable, add that key to the committed example for the process that reads it. Application settings for the API and the web app belong in `apps/api/.env.example`. CLI settings belong in `apps/cli/.env.example`. Do not commit real secrets.
 
-The project is licensed under AGPL-3.0-or-later. New packages must set `"license": "AGPL-3.0-or-later"` in package.json.
+The project is licensed under AGPL-3.0-or-later. New packages must set `"license": "AGPL-3.0-or-later"` in package.json. Packages under `ee/` do not use AGPL. They follow `ee/LICENSE`.
 
 Every new CLI feature, and every change to CLI commands, flags, or output, ships in the same PR as the matching docs. Update the CLI guide pages under `docs/` (Mintlify reads that folder), regenerate the CLI reference with `pnpm docs:cli`, and update the CLI examples in those docs when they are affected. The [README.md](README.md) quickstart is `npm i -g factrove`, `factrove configure`, and `factrove upload ./file.html`; update it when those commands change. When the API changes, regenerate the OpenAPI reference with `pnpm docs:openapi`. A PR that adds a CLI feature without those docs is incomplete. See [DOCUMENTATION.md](DOCUMENTATION.md).
 

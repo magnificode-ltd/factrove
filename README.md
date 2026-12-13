@@ -95,4 +95,4 @@ Factrove is not accepting outside pull requests yet. Issues, bug reports, and id
 
 ## License
 
-Copyright (C) 2026 Magnificode LTD. Factrove is released under the [GNU Affero General Public License v3.0](LICENSE) or any later version (`AGPL-3.0-or-later`). Third-party notices are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+Copyright (C) 2026 Magnificode LTD. Factrove is released under the [GNU Affero General Public License v3.0](LICENSE) or any later version (`AGPL-3.0-or-later`). The exception is the `ee/` directory, which holds Factrove Cloud code under the commercial license in [ee/LICENSE](ee/LICENSE). It ships in the published images and stays off unless `FACTROVE_EE` is set. Self-hosted installs do not need it. Third-party notices are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
