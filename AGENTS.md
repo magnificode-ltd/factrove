@@ -24,6 +24,16 @@ Documentation follows these roles: README.md is the user landing page. CONTRIBUT
 - [RELEASING.md](RELEASING.md) is the maintainer process for publishing the CLI. It is not part of the docs site.
 - [prd/README.md](prd/README.md) indexes the feature documents.
 
+## Factrove Cloud billing
+
+The billing plan for Factrove Cloud is not in this repository. It is a private `tech_spec` artifact on Factrove Cloud named "Factrove billing architecture", id `a513ce61-ec36-4442-a249-e4fff547c72c`. Read it before working on plans, limits, trials, entitlements, or Cloud-only code:
+
+```sh
+factrove get a513ce61-ec36-4442-a249-e4fff547c72c --format markdown
+```
+
+That command needs a CLI profile whose API key belongs to the maintainers' Factrove Cloud organization. Code in this repository keeps to generic extension points and does not name a payment provider, prices, or trial lengths.
+
 ## CLI
 
 Commands are `upload`, `list`, `get`, `share`, `rename`, `update`, `delete`, and `configure`. Flags, config precedence, and the deliberate differences from `aws s3` are described in [prd/cli.md](prd/cli.md) and [docs/guides/cli.mdx](docs/guides/cli.mdx). Checkout commands are in [CONTRIBUTING.md](CONTRIBUTING.md).
