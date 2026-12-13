@@ -319,6 +319,14 @@ export class ArtifactsRepository {
     return row;
   }
 
+  async listByOrganizationId(organizationId: string): Promise<ArtifactRecord[]> {
+    const rows = await this.prisma.artifact.findMany({
+      where: { organizationId },
+      orderBy: [{ id: "asc" }],
+    });
+    return rows.map(toArtifactRecord);
+  }
+
   async list(input: ListArtifactsInput): Promise<ArtifactRecord[]> {
     if (input.view === "org") {
       if (input.organizationId === null) {

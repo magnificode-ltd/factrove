@@ -54,6 +54,36 @@ export {
   type OrganizationMemberList
 } from "./members.js";
 
+export {
+  ENTITLEMENT_ACTIONS,
+  ENTITLEMENT_BANNER_TEXT_MAX_LENGTH,
+  ENTITLEMENT_FEATURES,
+  ENTITLEMENT_LIMITS,
+  ENTITLEMENT_PATH_MAX_LENGTH,
+  ENTITLEMENT_SHARE_NOTICE_MAX_LENGTH,
+  entitlementActionSchema,
+  entitlementBannerSchema,
+  entitlementBillingSchema,
+  entitlementFeatureSchema,
+  entitlementFeaturesSchema,
+  entitlementLimitSchema,
+  entitlementLimitsSchema,
+  entitlementStatusSchema,
+  entitlementSuspensionSchema,
+  entitlementsSchema,
+  isSameOriginPath,
+  type EntitlementAction,
+  type EntitlementBanner,
+  type EntitlementBilling,
+  type EntitlementFeature,
+  type EntitlementFeatures,
+  type EntitlementLimit,
+  type EntitlementLimits,
+  type EntitlementStatus,
+  type EntitlementSuspension,
+  type EntitlementsResponse
+} from "./entitlements.js";
+
 export { invitationReturnPath, safeNextPath } from "./return-path.js";
 
 export const accessTypeSchema = z.enum(["private", "org_shared"]);

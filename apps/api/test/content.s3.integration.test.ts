@@ -79,7 +79,7 @@ describe.skipIf(!enabled)("S3 content round trip", () => {
       brevoApiKey: null,
       smtp: null,
     };
-    const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
+    const moduleRef = await Test.createTestingModule({ imports: [AppModule.register()] })
       .overrideProvider(API_CONFIG)
       .useValue(config)
       .compile();

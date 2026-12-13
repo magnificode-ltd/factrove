@@ -1,7 +1,7 @@
 import "reflect-metadata";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import { loadEnvFile } from "node:process";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -65,6 +65,13 @@ describe("Better Auth schema generation", () => {
     expect(after).toContain("model Member");
     expect(after).toContain("model Invitation");
     expect(after).toContain("model Artifact");
+    expect(after).toContain("model Subscription");
+    expect(after).toContain("model BillingEvent");
+    expect(after).toContain("model BillingNotice");
+    expect(after).toContain("model BillingGrantRun");
+    expect(after).toMatch(/subscription\s+Subscription\?/);
+    expect(after).toMatch(/billingEvents\s+BillingEvent\[\]/);
+    expect(after).toMatch(/billingNotices\s+BillingNotice\[\]/);
     expect(after).not.toMatch(/userId\s+String\s+@unique/);
     expect(after).not.toMatch(/@@unique\(\[userId\]\)/);
   });
@@ -139,6 +146,7 @@ describe("PostgreSQL artifact persistence", () => {
       "20261123140000_invitation_tokens_and_api_key_creator",
       "20261129150000_add_artifact_type",
       "20261205120000_check_artifact_mime_type",
+      "20261213150000_add_billing_tables",
     ]);
   });
 
@@ -164,10 +172,14 @@ describe("PostgreSQL artifact persistence", () => {
       "account",
       "apikey",
       "artifact",
+      "billing_event",
+      "billing_grant_run",
+      "billing_notice",
       "invitation",
       "member",
       "organization",
       "session",
+      "subscription",
       "user",
       "verification",
     ]);
@@ -665,5 +677,109 @@ describe("PostgreSQL artifact persistence", () => {
         localOrganizationFixture.id,
       ),
     ).rejects.toThrow(/invalid input value for enum/);
+  });
+
+  it("leaves the access tables empty on a fresh database", async () => {
+    expect(await prisma.subscription.count()).toBe(0);
+    expect(await prisma.billingEvent.count()).toBe(0);
+    expect(await prisma.billingNotice.count()).toBe(0);
+    expect(await prisma.billingGrantRun.count()).toBe(0);
+  });
+});
+
+describe("billing tables on an existing database", () => {
+  const databaseName = "factrove_test_billing_existing";
+
+  it("adds empty access tables and keeps existing rows", async () => {
+    loadEnvFile(fileURLToPath(new URL("../.env", import.meta.url)));
+    const baseUrl = process.env.DATABASE_URL;
+    if (!baseUrl) {
+      throw new Error("DATABASE_URL is required. Point apps/api/.env at the local PostgreSQL server.");
+    }
+
+    const admin = new Client({ connectionString: withDatabase(baseUrl, "postgres") });
+    await admin.connect();
+    try {
+      await admin.query(`DROP DATABASE IF EXISTS ${databaseName} WITH (FORCE)`);
+      await admin.query(`CREATE DATABASE ${databaseName}`);
+    } finally {
+      await admin.end();
+    }
+
+    const client = new Client({ connectionString: withDatabase(baseUrl, databaseName) });
+    await client.connect();
+    try {
+      const migrationsRoot = fileURLToPath(new URL("../prisma/migrations", import.meta.url));
+      const names = (await readdir(migrationsRoot, { withFileTypes: true }))
+        .filter((entry) => entry.isDirectory())
+        .map((entry) => entry.name)
+        .sort();
+      const billingMigration = "20261213150000_add_billing_tables";
+      expect(names).toContain(billingMigration);
+      for (const name of names) {
+        if (name === billingMigration) {
+          continue;
+        }
+        const sql = await readFile(fileURLToPath(new URL(`../prisma/migrations/${name}/migration.sql`, import.meta.url)), "utf8");
+        await client.query(sql);
+      }
+
+      await client.query(
+        `INSERT INTO "user" ("id", "name", "email", "emailVerified", "createdAt", "updatedAt")
+         VALUES ('billing-existing-user', 'Existing', 'billing-existing@example.com', true, NOW(), NOW())`,
+      );
+      await client.query(
+        `INSERT INTO "organization" ("id", "name", "slug", "createdAt")
+         VALUES ('billing-existing-org', 'Existing', 'billing-existing', NOW())`,
+      );
+      await client.query(
+        `INSERT INTO "artifact" (
+           "id", "creator_user_id", "organization_id", "access_type", "type", "mime_type",
+           "size_bytes", "object_key", "content_revision", "created_at", "updated_at"
+         )
+         VALUES (
+           '00000000-0000-4000-8000-000000000099', 'billing-existing-user', 'billing-existing-org',
+           'private', 'tech_spec', 'text/markdown', 12, '00000000-0000-4000-8000-000000000099/content.md',
+           2, NOW(), NOW()
+         )`,
+      );
+
+      const billingSql = await readFile(
+        fileURLToPath(new URL(`../prisma/migrations/${billingMigration}/migration.sql`, import.meta.url)),
+        "utf8",
+      );
+      await client.query(billingSql);
+
+      const artifact = await client.query<{ object_key: string; mime_type: string; type: string }>(
+        `SELECT "object_key", "mime_type", "type"::text AS type FROM "artifact" WHERE "id" = '00000000-0000-4000-8000-000000000099'`,
+      );
+      expect(artifact.rows).toEqual([
+        {
+          object_key: "00000000-0000-4000-8000-000000000099/content.md",
+          mime_type: "text/markdown",
+          type: "tech_spec",
+        },
+      ]);
+      for (const table of ["subscription", "billing_event", "billing_notice", "billing_grant_run"]) {
+        const count = await client.query<{ count: string }>(`SELECT COUNT(*)::text AS count FROM "${table}"`);
+        expect(count.rows[0]?.count).toBe("0");
+      }
+      const statuses = await client.query<{ enumlabel: string }>(
+        `SELECT e.enumlabel FROM pg_enum e
+         JOIN pg_type t ON t.oid = e.enumtypid
+         WHERE t.typname = 'subscription_status'
+         ORDER BY e.enumsortorder`,
+      );
+      expect(statuses.rows.map((row) => row.enumlabel)).toEqual(["active", "past_due", "paused", "canceled"]);
+    } finally {
+      await client.end();
+      const cleanup = new Client({ connectionString: withDatabase(baseUrl, "postgres") });
+      await cleanup.connect();
+      try {
+        await cleanup.query(`DROP DATABASE IF EXISTS ${databaseName} WITH (FORCE)`);
+      } finally {
+        await cleanup.end();
+      }
+    }
   });
 });

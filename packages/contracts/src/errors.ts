@@ -58,6 +58,18 @@ export const apiErrorCatalog = [
       "A cookie-authenticated write used an Origin or Referer that is not WEB_ORIGIN or PUBLIC_BASE_URL, or the caller is not an owner of the current organization for an invitation management route."
   },
   {
+    status: 403,
+    code: "ACCESS_SUSPENDED",
+    description:
+      "Access to this organization is suspended. The message is Access to this organization is suspended."
+  },
+  {
+    status: 403,
+    code: "LIMIT_REACHED",
+    description:
+      "The organization reached a limit. The message names that limit. The members limit is named members."
+  },
+  {
     status: 404,
     code: "ARTIFACT_NOT_FOUND",
     description:

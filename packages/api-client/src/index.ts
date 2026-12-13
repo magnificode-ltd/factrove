@@ -5,6 +5,7 @@ import {
   contentMediaTypes,
   contextEnvelopeSchema,
   createOrganizationResponseSchema,
+  entitlementsSchema,
   invitationEnvelopeSchema,
   invitationListSchema,
   invitationPreviewSchema,
@@ -21,6 +22,7 @@ import {
   type ContentMediaType,
   type ContextEnvelope,
   type CreateOrganizationResponse,
+  type EntitlementsResponse,
   type InvitationEnvelope,
   type InvitationList,
   type InvitationPreview,
@@ -79,6 +81,8 @@ export interface ArtifactContent {
 
 export interface FactroveClient {
   getContext(): Promise<ContextEnvelope>;
+  /** Access for the caller's current organization. billing.enabled is false unless the server enables it. */
+  getEntitlements(): Promise<EntitlementsResponse>;
   /** Creates the signed-in user's first organization. Session cookie only. */
   createOrganization(name: string): Promise<CreateOrganizationResponse>;
   /** Lists members. Owners also receive pending invitations. Session only. */
@@ -271,6 +275,7 @@ export function createFactroveClient(options: FactroveClientOptions): FactroveCl
 
   return {
     getContext: () => request("/context", { method: "GET" }, contextEnvelopeSchema),
+    getEntitlements: () => request("/entitlements", { method: "GET" }, entitlementsSchema),
     createOrganization: (name) =>
       request(
         "/onboarding/organization",

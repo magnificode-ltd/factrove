@@ -76,16 +76,19 @@ model Verification {
 }
 
 model Organization {
-  id          String       @id
-  name        String
-  slug        String
-  logo        String?
-  createdAt   DateTime
-  metadata    String?
-  members     Member[]
-  invitations Invitation[]
-  artifacts   Artifact[]
-  apiKeys     Apikey[]
+  id             String          @id
+  name           String
+  slug           String
+  logo           String?
+  createdAt      DateTime
+  metadata       String?
+  members        Member[]
+  invitations    Invitation[]
+  artifacts      Artifact[]
+  apiKeys        Apikey[]
+  subscription   Subscription?
+  billingEvents  BillingEvent[]
+  billingNotices BillingNotice[]
 
   @@unique([slug])
   @@map("organization")
@@ -210,4 +213,78 @@ model Apikey {
   @@index([referenceId])
   @@index([key])
   @@map("apikey")
+}
+
+// Access records for an organization. apps/api does not read or write these tables.
+
+enum BillingInterval {
+  month
+  year
+
+  @@map("billing_interval")
+}
+
+enum SubscriptionStatus {
+  active
+  past_due
+  paused
+  canceled
+
+  @@map("subscription_status")
+}
+
+model Subscription {
+  id                     String             @id
+  organizationId         String             @unique @map("organization_id")
+  organization           Organization       @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  provider               String
+  providerCustomerId     String?            @map("provider_customer_id")
+  providerSubscriptionId String?            @map("provider_subscription_id")
+  status                 SubscriptionStatus
+  planKey                String             @map("plan_key")
+  interval               BillingInterval
+  seats                  Int
+  extraSeats             Int                @default(0) @map("extra_seats")
+  providerUpdatedAt      DateTime?          @map("provider_updated_at") @db.Timestamptz(3)
+  deletesAt              DateTime?          @map("deletes_at") @db.Timestamptz(3)
+  createdAt              DateTime           @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt              DateTime           @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@index([deletesAt])
+  @@index([providerSubscriptionId])
+  @@map("subscription")
+}
+
+model BillingEvent {
+  id                String        @id
+  organizationId    String?       @map("organization_id")
+  organization      Organization? @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  type              String
+  payload           Json
+  providerUpdatedAt DateTime?     @map("provider_updated_at") @db.Timestamptz(3)
+  createdAt         DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  @@index([organizationId])
+  @@index([createdAt])
+  @@map("billing_event")
+}
+
+model BillingNotice {
+  id             String       @id
+  organizationId String       @map("organization_id")
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  kind           String
+  sentAt         DateTime     @default(now()) @map("sent_at") @db.Timestamptz(3)
+
+  @@unique([organizationId, kind])
+  @@map("billing_notice")
+}
+
+// A marker row. apps/api does not read this table.
+
+model BillingGrantRun {
+  id    String   @id
+  ranAt DateTime @map("ran_at") @db.Timestamptz(3)
+
+  @@map("billing_grant_run")
 }

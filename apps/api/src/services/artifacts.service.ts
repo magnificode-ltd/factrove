@@ -79,15 +79,11 @@ import {
 } from "../sharing/share-link.js";
 import { hashSharePassword, sharePasswordFingerprint, verifySharePassword } from "../sharing/share-password.js";
 import { decryptShareToken, deriveShareTokenKey, encryptShareToken } from "../sharing/share-token-cipher.js";
+import { deleteStoredArtifact, type DeleteStoredArtifactDeps } from "./delete-stored-artifact.js";
 import { decideContentPublish } from "./replace-content.js";
 import { BLOB_STORE, BlobNotFoundError, BlobStoreUnavailableError, type BlobStore } from "../storage/index.js";
 import { API_CONFIG, type ApiConfig } from "./api-config.js";
 import { ApiErrorException } from "./api-error.js";
-
-// A replace can commit between the object delete and the conditional row delete.
-// Each attempt reads the row that won and removes that object. Eight is enough for
-// a burst of replaces without spinning if they never stop.
-const DELETE_REPLACE_ATTEMPTS = 8;
 
 const IDENTITY_FIELDS = [
   "creatorUserId",
@@ -267,42 +263,32 @@ export class ArtifactsService {
   // The object may already be gone when that error is reported. Retry DELETE.
   async deleteArtifact(request: HeaderSource, id: string): Promise<void> {
     const actor = await this.actors.requireCurrentOrganization(request);
-    let record = await this.artifacts.findById(id);
+    const record = await this.artifacts.findById(id);
     if (!record || !this.ownsInKeyOrganization(actor, record)) {
       throw artifactNotFound();
     }
-    for (let attempt = 0; attempt < DELETE_REPLACE_ATTEMPTS; attempt += 1) {
-      try {
-        await this.blobs.delete(storedObjectKey(record.id, record.objectKey));
-      } catch (error) {
-        if (!(error instanceof BlobNotFoundError)) {
-          throw error;
-        }
-      }
-      const removed = await this.artifacts.deleteIfUnchanged({
-        id: record.id,
-        creatorUserId: record.creatorUserId,
-        contentRevision: record.contentRevision,
-        objectKey: record.objectKey,
-        ...(actor.via === "api-key" ? { organizationId: actor.organization.id } : {}),
-      });
-      if (removed) {
-        return;
-      }
-      const current = await this.artifacts.findById(record.id);
-      if (!current) {
-        return;
-      }
-      if (!this.ownsInKeyOrganization(actor, current)) {
-        throw artifactNotFound();
-      }
-      record = current;
+    const outcome = await deleteStoredArtifact(this.storedArtifactDeps(), record, {
+      ...(actor.via === "api-key" ? { organizationId: actor.organization.id } : {}),
+      allow: (current) => this.ownsInKeyOrganization(actor, current),
+    });
+    if (outcome === "rejected") {
+      throw artifactNotFound();
     }
-    throw new ApiErrorException(
-      409,
-      "CONTENT_CONFLICT",
-      "Another replace finished first. Delete again to remove the current artifact.",
-    );
+    if (outcome === "conflict") {
+      throw new ApiErrorException(
+        409,
+        "CONTENT_CONFLICT",
+        "Another replace finished first. Delete again to remove the current artifact.",
+      );
+    }
+  }
+
+  private storedArtifactDeps(): DeleteStoredArtifactDeps {
+    return {
+      deleteObject: (objectKey) => this.blobs.delete(objectKey),
+      deleteIfUnchanged: (input) => this.artifacts.deleteIfUnchanged(input),
+      findById: (artifactId) => this.artifacts.findById(artifactId),
+    };
   }
 
   async list(request: HeaderSource, view: ArtifactView, type?: ArtifactType): Promise<ArtifactDto[]> {

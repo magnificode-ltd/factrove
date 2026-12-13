@@ -932,7 +932,7 @@ async function createApp(appConfig: ApiConfig): Promise<INestApplication> {
       objects.delete(objectKey);
     },
   };
-  const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
+  const moduleRef = await Test.createTestingModule({ imports: [AppModule.register()] })
     .overrideProvider(API_CONFIG)
     .useValue(appConfig)
     .overrideProvider(BLOB_STORE)
