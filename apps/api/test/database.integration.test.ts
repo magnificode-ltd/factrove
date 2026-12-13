@@ -141,6 +141,7 @@ describe("PostgreSQL artifact persistence", () => {
       "20261129150000_add_artifact_type",
       "20261205120000_check_artifact_mime_type",
       "20261213150000_member_removal_audit",
+      "20261213170000_artifact_deletion_claim",
     ]);
   });
 

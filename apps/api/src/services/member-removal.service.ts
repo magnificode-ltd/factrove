@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { Inject, Injectable, Logger } from "@nestjs/common";
 import {
   REMOVE_MEMBER_REQUEST_MESSAGE,
@@ -38,8 +38,8 @@ type OwnerActor = {
 };
 
 type RemovalChoice =
-  | { action: "transfer"; recipientMemberId: string; privateArtifacts: "keep_private" | "share_with_org" }
-  | { action: "delete" };
+  | { action: "transfer"; recipientMemberId: string; privateArtifacts: "keep_private" | "share_with_org"; version: string }
+  | { action: "delete"; version: string };
 
 type CommittedRemoval = {
   auditId: string;
@@ -80,9 +80,11 @@ export class MemberRemovalService {
       }
       this.rejectTarget(actor, target);
       const counts = normalizeCounts(await this.organizations.countMemberArtifacts(tx, target.userId, actor.organization.id));
+      const artifactIds = await this.organizations.listMemberArtifactIds(tx, target.userId, actor.organization.id);
       return {
         member: { id: target.id, name: target.name },
         artifacts: counts,
+        version: artifactSetVersion(artifactIds),
       };
     });
   }
@@ -134,20 +136,41 @@ export class MemberRemovalService {
     memberId: string,
     choice: RemovalChoice,
   ): Promise<CommittedRemoval> {
-    // Lock order matches an invitation send: acting user, that membership,
-    // then the organization. The target membership, the recipient, and the
-    // removed member's artifact rows follow. Holding the organization row
-    // blocks a new artifact in this organization, because that insert needs
-    // a key share on the organization.
-    const actorMemberId = await this.lockActor(tx, actor);
+    // Lock order, shared with an invitation send and an artifact upload:
+    // 1. User rows in ascending id order. That is the acting user, the member
+    //    being removed, and, for a transfer, the recipient. Reassignment drops
+    //    the removed user's creator reference, so that user is locked here,
+    //    before the organization. An upload locks the same creator first.
+    // 2. The organization FOR UPDATE.
+    // 3. The acting membership, then the target membership, then the recipient.
+    // 4. The removed member's artifact rows in id order.
+    // An invitation send locks the acting user, then the organization, then
+    // that membership. Taking these users before the organization keeps a
+    // transfer from waiting on an owner who is already waiting on the
+    // organization, and keeps an upload from waiting on a removal that already
+    // holds the organization.
+    const peekedTarget = await this.organizations.peekMember(tx, memberId, actor.organization.id);
+    const peekedRecipient = choice.action === "transfer"
+      ? await this.organizations.peekMember(tx, choice.recipientMemberId, actor.organization.id)
+      : null;
+    const userIds = [actor.user.id];
+    if (peekedTarget) {
+      userIds.push(peekedTarget.userId);
+    }
+    if (peekedRecipient) {
+      userIds.push(peekedRecipient.userId);
+    }
+    for (const userId of [...new Set(userIds)].sort()) {
+      const user = await this.organizations.lockUser(tx, userId);
+      if (userId === actor.user.id && (!user || !(await this.organizations.sessionIsCurrent(tx, actor.sessionId, actor.user.id)))) {
+        throw new ApiErrorException(401, "UNAUTHENTICATED", "Sign in to continue.");
+      }
+    }
     const organization = await this.organizations.lockOrganization(tx, actor.organization.id);
     if (!organization) {
       throw new ApiErrorException(403, "FORBIDDEN", OWNER_MESSAGE);
     }
-    const role = await this.organizations.membershipRole(tx, actor.user.id, actor.organization.id);
-    if (role !== "owner") {
-      throw new ApiErrorException(403, "FORBIDDEN", OWNER_MESSAGE);
-    }
+    const actorMemberId = await this.actingMembership(tx, actor);
     const target = await this.organizations.lockMember(tx, memberId, actor.organization.id);
     if (!target) {
       await this.missingMember(tx, actor.organization.id, memberId);
@@ -159,6 +182,9 @@ export class MemberRemovalService {
       : null;
     const artifacts = await this.organizations.lockMemberArtifacts(tx, target.userId, actor.organization.id);
     const artifactIds = artifacts.map((row) => row.id);
+    if (artifactSetVersion(artifactIds) !== choice.version) {
+      throw new ApiErrorException(409, "MEMBER_CHANGED", CHANGED_MESSAGE);
+    }
     const reassigned = await this.organizations.reassignMemberArtifacts(tx, {
       ids: artifactIds,
       fromUserId: target.userId,
@@ -173,6 +199,7 @@ export class MemberRemovalService {
     if (Number(removed) !== 1) {
       throw new ApiErrorException(409, "MEMBER_CHANGED", CHANGED_MESSAGE);
     }
+    await this.organizations.invalidateMemberApiKeys(tx, actor.organization.id, target.userId, target.id);
     const auditId = randomUUID();
     const identity = await this.organizations.organizationIdentity(tx, actor.organization.id);
     const actorName = (await this.organizations.userName(tx, actor.user.id)) ?? actor.user.name;
@@ -203,29 +230,21 @@ export class MemberRemovalService {
   }
 
   private async deleteAfterCommit(request: HeaderSource, committed: CommittedRemoval): Promise<number> {
-    const deleted: string[] = [];
+    let failed = 0;
     for (const artifactId of committed.artifactIds) {
       try {
-        await this.artifacts.deleteArtifact(request, artifactId);
-        deleted.push(artifactId);
+        await this.artifacts.deleteArtifact(request, artifactId, { auditId: committed.auditId });
       } catch (error) {
         if (isArtifactGone(error)) {
-          deleted.push(artifactId);
           continue;
         }
+        failed += 1;
         this.logger.error(
           `Artifact delete failed for organization ${committed.organizationId} artifact ${artifactId}.`,
         );
       }
     }
-    try {
-      await this.organizations.recordDeletedArtifacts(this.prisma, committed.auditId, deleted);
-    } catch {
-      this.logger.error(
-        `Removal audit update failed for organization ${committed.organizationId} audit ${committed.auditId}.`,
-      );
-    }
-    return committed.artifactIds.length - deleted.length;
+    return failed;
   }
 
   private async sendAfterCommit(committed: CommittedRemoval): Promise<void> {
@@ -274,6 +293,14 @@ export class MemberRemovalService {
     } catch {
       this.logger.error(`Removal email failed for organization ${organizationId} member ${memberId}.`);
     }
+  }
+
+  private async actingMembership(tx: Prisma.TransactionClient, actor: OwnerActor): Promise<string> {
+    const membership = await this.organizations.membershipShare(tx, actor.user.id, actor.organization.id);
+    if (!membership || membership.role !== "owner") {
+      throw new ApiErrorException(403, "FORBIDDEN", OWNER_MESSAGE);
+    }
+    return membership.id;
   }
 
   private async lockActor(tx: Prisma.TransactionClient, actor: OwnerActor): Promise<string> {
@@ -361,9 +388,14 @@ function readChoice(body: unknown): RemovalChoice {
       action: "transfer",
       recipientMemberId: parsed.data.recipientMemberId,
       privateArtifacts: parsed.data.privateArtifacts,
+      version: parsed.data.version,
     };
   }
-  return { action: "delete" };
+  return { action: "delete", version: parsed.data.version };
+}
+
+export function artifactSetVersion(artifactIds: readonly string[]): string {
+  return createHash("sha256").update([...artifactIds].sort().join("\n")).digest("hex");
 }
 
 function normalizeCounts(counts: MemberArtifactCounts): MemberArtifactCounts {

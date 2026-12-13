@@ -121,6 +121,7 @@ describe("Members page", () => {
     previewMemberRemoval.mockResolvedValue({
       member: { id: "member-bea", name: "Bea Member" },
       artifacts: { total: 12, private: 4, orgShared: 8, withPublicLink: 2 },
+      version: "a".repeat(64),
     });
     removeOrganizationMember.mockResolvedValue({
       removed: true,
@@ -150,7 +151,7 @@ describe("Members page", () => {
       confirm?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     });
     await flush();
-    expect(removeOrganizationMember).toHaveBeenCalledWith("member-bea", { artifacts: "delete" });
+    expect(removeOrganizationMember).toHaveBeenCalledWith("member-bea", { artifacts: "delete", version: "a".repeat(64) });
     expect(container.textContent).toContain("2 artifacts couldn't be deleted. Contact support at library@example.com.");
   });
 
@@ -159,6 +160,7 @@ describe("Members page", () => {
     previewMemberRemoval.mockResolvedValue({
       member: { id: "member-bea", name: "Bea Member" },
       artifacts: { total: 12, private: 4, orgShared: 8, withPublicLink: 2 },
+      version: "b".repeat(64),
     });
     removeOrganizationMember.mockResolvedValue({
       removed: true,
@@ -187,7 +189,46 @@ describe("Members page", () => {
       artifacts: "transfer",
       recipientMemberId: "member-ada",
       privateArtifacts: "keep_private",
+      version: "b".repeat(64),
     });
+  });
+
+  it("refreshes the count when the artifact set changed", async () => {
+    listOrganizationMembers.mockResolvedValue(ownerPage);
+    previewMemberRemoval
+      .mockResolvedValueOnce({
+        member: { id: "member-bea", name: "Bea Member" },
+        artifacts: { total: 1, private: 1, orgShared: 0, withPublicLink: 0 },
+        version: "a".repeat(64),
+      })
+      .mockResolvedValueOnce({
+        member: { id: "member-bea", name: "Bea Member" },
+        artifacts: { total: 2, private: 2, orgShared: 0, withPublicLink: 0 },
+        version: "c".repeat(64),
+      });
+    removeOrganizationMember.mockRejectedValue(new FactroveApiError("That member changed. Refresh and try again.", {
+      status: 409,
+      code: "MEMBER_CHANGED",
+    }));
+    const container = await render(<MembersPage />);
+    await flush();
+    const remove = [...container.querySelectorAll("button")].find((button) => button.textContent === "Remove");
+    await act(async () => {
+      remove?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await flush();
+    const radios = [...container.querySelectorAll<HTMLInputElement>('input[name="artifact-action"]')];
+    await act(async () => {
+      radios[1]?.click();
+    });
+    const confirm = [...container.querySelectorAll("button")].find((button) => button.textContent === "Remove and delete 1 artifact");
+    await act(async () => {
+      confirm?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await flush();
+    expect(container.textContent).toContain("Those artifacts changed. Review the new count before removing this member.");
+    expect(container.textContent).toContain("Bea Member has 2 artifacts");
+    expect(previewMemberRemoval).toHaveBeenCalledTimes(2);
   });
 
   it("sends a signed-in user with no organization to onboarding", async () => {

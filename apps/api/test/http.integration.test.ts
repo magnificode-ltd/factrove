@@ -1957,23 +1957,23 @@ describe("HTTP API", () => {
     expect(await prisma.artifact.findUnique({ where: { id: orphaned.id } })).toBeNull();
   });
 
-  it("keeps a replacement object when delete and replace overlap", async () => {
+  it("does not replace an artifact a delete has already claimed", async () => {
     const artifact = await upload(baseUrl, "race.html", new TextEncoder().encode("<p>before</p>"), { name: "Before" });
     const previous = await prisma.artifact.findUniqueOrThrow({ where: { id: artifact.id } });
     store.armDeleteHold();
     const pending = ownerFetch(`${baseUrl}/api/v1/artifacts/${artifact.id}`, { method: "DELETE" });
     await store.deleteEntered;
     const replaced = await putContent(baseUrl, artifact.id, "after.html", new TextEncoder().encode("<p>after</p>"));
-    expect(replaced.status).toBe(200);
+    expect(replaced.status).toBe(409);
     const during = await prisma.artifact.findUniqueOrThrow({ where: { id: artifact.id } });
-    expect(during.objectKey).not.toBe(previous.objectKey);
-    expect(during.contentRevision).toBe(previous.contentRevision + 1);
-    expect(store.objects.has(during.objectKey)).toBe(true);
+    expect(during.objectKey).toBe(previous.objectKey);
+    expect(during.contentRevision).toBe(previous.contentRevision);
+    expect(store.objects.has(previous.objectKey)).toBe(true);
     store.releaseDelete();
     const deleted = await pending;
     expect(deleted.status).toBe(204);
     expect(await prisma.artifact.findUnique({ where: { id: artifact.id } })).toBeNull();
-    expect(store.objects.has(during.objectKey)).toBe(false);
+    expect(store.objects.has(previous.objectKey)).toBe(false);
     expect([...store.objects.keys()].some((key) => key.startsWith(artifact.id))).toBe(false);
   });
 

@@ -247,9 +247,10 @@ export class OrganizationsRepository {
     return rows[0] ?? null;
   }
 
-  // Shared by every owner of this organization. Callers take it after the acting
-  // user and membership share, and before any invitation row, matching the
-  // migration lock order: user, member, organization, invitation.
+  // Shared by every owner of this organization. An invitation send and a member
+  // removal lock the acting user first, then this row, then memberships. A
+  // transfer also locks the recipient user before this row. Artifact rows come
+  // after the memberships. Membership before this row can deadlock that transfer.
   async lockOrganization(db: InvitationDb, organizationId: string): Promise<boolean> {
     const rows = await db.$queryRaw<Array<{ id: string }>>`
       SELECT id
@@ -489,6 +490,59 @@ export class OrganizationsRepository {
 
   // Locks the membership row only. The joined user row stays unlocked so this
   // cannot cycle with a transaction that locks that user before the organization.
+  async peekMember(db: InvitationDb, id: string, organizationId: string): Promise<LockedMember | null> {
+    const rows = await db.$queryRaw<LockedMember[]>`
+      SELECT m.id, m."userId", m.role, u.name, u.email
+      FROM member AS m
+      JOIN "user" AS u ON u.id = m."userId"
+      WHERE m.id = ${id}
+        AND m."organizationId" = ${organizationId}
+    `;
+    return rows[0] ?? null;
+  }
+
+  async listMemberArtifactIds(db: InvitationDb, userId: string, organizationId: string): Promise<string[]> {
+    const rows = await db.$queryRaw<Array<{ id: string }>>`
+      SELECT id::text AS id
+      FROM artifact
+      WHERE creator_user_id = ${userId}
+        AND organization_id = ${organizationId}
+      ORDER BY id
+    `;
+    return rows.map((row) => row.id);
+  }
+
+  async invalidateMemberApiKeys(
+    db: InvitationDb,
+    organizationId: string,
+    userId: string,
+    memberId: string,
+  ): Promise<void> {
+    const rows = await db.$queryRaw<Array<{ id: string; metadata: string | null }>>`
+      SELECT id, metadata
+      FROM apikey
+      WHERE "referenceId" = ${organizationId}
+      FOR UPDATE
+    `;
+    for (const row of rows) {
+      const metadata = parseKeyMetadata(row.metadata);
+      const createdByUserId = metadata?.createdByUserId;
+      const createdByMemberId = metadata?.createdByMemberId;
+      if (createdByUserId !== userId && createdByMemberId !== memberId) {
+        continue;
+      }
+      const invalidated = `invalidated:${row.id}`;
+      await db.$executeRaw`
+        UPDATE apikey
+        SET "key" = ${invalidated},
+            enabled = false,
+            "updatedAt" = CURRENT_TIMESTAMP
+        WHERE id = ${row.id}
+          AND "key" NOT LIKE 'invalidated:%'
+      `;
+    }
+  }
+
   async lockMember(db: InvitationDb, id: string, organizationId: string): Promise<LockedMember | null> {
     const rows = await db.$queryRaw<LockedMember[]>`
       SELECT m.id, m."userId", m.role, u.name, u.email
@@ -576,6 +630,7 @@ export class OrganizationsRepository {
         WHERE id IN (${ids})
           AND creator_user_id = ${input.fromUserId}
           AND organization_id = ${input.organizationId}
+          AND deletion_claim IS NULL
       `;
     }
     if (input.privateArtifacts === "make_private") {
@@ -583,10 +638,14 @@ export class OrganizationsRepository {
         UPDATE artifact
         SET creator_user_id = ${input.toUserId},
             access_type = 'private',
+            share_token = NULL,
+            share_token_hash = NULL,
+            share_password_hash = NULL,
             updated_at = CURRENT_TIMESTAMP
         WHERE id IN (${ids})
           AND creator_user_id = ${input.fromUserId}
           AND organization_id = ${input.organizationId}
+          AND deletion_claim IS NULL
       `;
     }
     return db.$executeRaw`
@@ -596,6 +655,7 @@ export class OrganizationsRepository {
       WHERE id IN (${ids})
         AND creator_user_id = ${input.fromUserId}
         AND organization_id = ${input.organizationId}
+        AND deletion_claim IS NULL
     `;
   }
 
@@ -653,6 +713,25 @@ export class OrganizationsRepository {
       SET deleted_artifact_ids = ${deleted}
       WHERE id = ${id}::uuid
     `;
+  }
+}
+
+function parseKeyMetadata(metadata: string | null): { createdByUserId?: string; createdByMemberId?: string } | null {
+  if (!metadata) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(metadata) as unknown;
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return null;
+    }
+    const record = parsed as { createdByUserId?: unknown; createdByMemberId?: unknown };
+    return {
+      ...(typeof record.createdByUserId === "string" ? { createdByUserId: record.createdByUserId } : {}),
+      ...(typeof record.createdByMemberId === "string" ? { createdByMemberId: record.createdByMemberId } : {}),
+    };
+  } catch {
+    return null;
   }
 }
 

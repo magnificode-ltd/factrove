@@ -30,6 +30,9 @@ export type CreateArtifactInput = {
   name?: string | null;
   objectKey?: string;
   uploadedAt?: Date | null;
+  // Product uploads set this. The insert then locks the user, the organization,
+  // and the membership, and refuses the row when that membership is gone.
+  requireMembership?: boolean;
 };
 
 export type UpdateArtifactInput = {

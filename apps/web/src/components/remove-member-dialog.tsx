@@ -91,11 +91,12 @@ export function RemoveMemberDialog({
       const result = await createWebClient().removeOrganizationMember(
         member.id,
         choice === "delete"
-          ? { artifacts: "delete" }
+          ? { artifacts: "delete", version: preview.version }
           : {
               artifacts: "transfer",
               recipientMemberId: selectedRecipient,
               privateArtifacts: preview.artifacts.private === 0 ? "keep_private" : privateArtifacts,
+              version: preview.version,
             },
       );
       onRemoved(result);
@@ -105,6 +106,17 @@ export function RemoveMemberDialog({
       }
       onClose();
     } catch (caught) {
+      if (caught instanceof FactroveApiError && caught.status === 409) {
+        try {
+          const next = await createWebClient().previewMemberRemoval(member.id);
+          setPreview(next);
+          setChoice(null);
+        } catch {
+          // The message below still tells the owner to review the count.
+        }
+        setSubmitError("Those artifacts changed. Review the new count before removing this member.");
+        return;
+      }
       setSubmitError(caught instanceof FactroveApiError ? caught.message : "This member could not be removed.");
     } finally {
       setPending(false);

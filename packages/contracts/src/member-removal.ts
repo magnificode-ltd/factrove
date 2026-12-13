@@ -1,7 +1,9 @@
 import { z } from "zod";
 
 export const REMOVE_MEMBER_REQUEST_MESSAGE =
-  'Send { "artifacts": "transfer", "recipientMemberId", "privateArtifacts" } or { "artifacts": "delete" }. privateArtifacts is keep_private or share_with_org.';
+  'Send { "artifacts": "transfer", "recipientMemberId", "privateArtifacts", "version" } or { "artifacts": "delete", "version" }. privateArtifacts is keep_private or share_with_org. version is the preview fingerprint.';
+
+export const memberRemovalVersionSchema = z.string().regex(/^[a-f0-9]{64}$/);
 
 export const memberRemovalArtifactCountsSchema = z
   .object({
@@ -21,6 +23,7 @@ export const memberRemovalPreviewSchema = z
       })
       .strict(),
     artifacts: memberRemovalArtifactCountsSchema,
+    version: memberRemovalVersionSchema,
   })
   .strict();
 
@@ -29,12 +32,14 @@ export const removeMemberTransferRequestSchema = z
     artifacts: z.literal("transfer"),
     recipientMemberId: z.string().trim().min(1).max(200),
     privateArtifacts: z.enum(["keep_private", "share_with_org"]),
+    version: memberRemovalVersionSchema,
   })
   .strict();
 
 export const removeMemberDeleteRequestSchema = z
   .object({
     artifacts: z.literal("delete"),
+    version: memberRemovalVersionSchema,
   })
   .strict();
 

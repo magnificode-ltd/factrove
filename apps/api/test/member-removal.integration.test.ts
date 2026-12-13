@@ -56,8 +56,14 @@ const sender: EmailSender = {
 };
 
 const objects = new Map<string, Uint8Array>();
+const openHolds: Array<{ release: () => Promise<void> }> = [];
 const failKeys = new Set<string>();
 const deletedKeys: string[] = [];
+const deleteGate: { key: string | null; entered: (() => void) | null; release: Promise<void> | null } = {
+  key: null,
+  entered: null,
+  release: null,
+};
 const storageWatch: { ownerUserId: string | null; removedUserId: string | null; organizationId: string | null } = {
   ownerUserId: null,
   removedUserId: null,
@@ -93,6 +99,7 @@ describe("member removal", () => {
   });
 
   afterAll(async () => {
+    await Promise.all(openHolds.map((held) => held.release()));
     await app?.close();
     await prisma?.$disconnect();
     if (isolated) {
@@ -332,6 +339,9 @@ describe("member removal", () => {
       const kept = await upload(bea.cookie, "kept.html", "<p>kept</p>");
       const gone = await upload(bea.cookie, "gone.html", "<p>gone</p>");
       const keptKey = (await prisma.artifact.findUniqueOrThrow({ where: { id: kept } })).objectKey;
+      const link = await sendJson("POST", `/artifacts/${kept}/share`, bea.cookie, undefined);
+      expect(link.status).toBe(200);
+      const token = String(link.body.share?.shareUrl ?? "").split("/").pop() ?? "";
       failKeys.add(keptKey);
       const removed = await remove(ada.cookie, bea.memberId, { artifacts: "delete" });
       failKeys.delete(keptKey);
@@ -343,7 +353,11 @@ describe("member removal", () => {
       const row = await prisma.artifact.findUnique({ where: { id: kept } });
       expect(row?.creatorUserId).toBe(ada.userId);
       expect(row?.accessType).toBe("private");
+      expect(row?.shareToken).toBeNull();
+      expect(row?.shareTokenHash).toBeNull();
+      expect(row?.sharePasswordHash).toBeNull();
       expect(objects.has(keptKey)).toBe(true);
+      expect((await fetch(`${baseUrl}/api/v1/public/artifacts/${kept}/${token}`)).status).toBe(404);
       expect(await prisma.artifact.findUnique({ where: { id: gone } })).toBeNull();
       const audit = await latestAudit(ada.organizationId);
       expect(audit.artifact_ids.sort()).toEqual([kept, gone].sort());
@@ -511,6 +525,222 @@ describe("member removal", () => {
     expect(await auditCount(ada.organizationId)).toBe(2);
   });
 
+  it("refuses an upload that lands after the membership is gone", async () => {
+    const ada = await owner("upload-race");
+    const bea = await addMember(ada, "Bea Member");
+    const putsBefore = objects.size;
+    const held = await holdUser(bea.userId);
+    const uploading = upload(bea.cookie, "late.html", "<p>late</p>").catch((error: unknown) => error);
+    const started = Date.now();
+    while (objects.size === putsBefore && Date.now() - started < 3_000) {
+      await delay(20);
+    }
+    expect(objects.size).toBeGreaterThan(putsBefore);
+    await waitForUserLock();
+    await held.client.query(`DELETE FROM member WHERE id = $1`, [bea.memberId]);
+    await held.commit();
+    const result = await uploading;
+    expect(result).toBeInstanceOf(Error);
+    expect(String(result)).toContain("403");
+    expect(await prisma.artifact.count({ where: { creatorUserId: bea.userId, organizationId: ada.organizationId } })).toBe(0);
+    expect(objects.size).toBe(putsBefore);
+  });
+
+  it("does not let an in-flight edit change an artifact after the creator moves", async () => {
+    const ada = await owner("inflight");
+    const bea = await addMember(ada, "Bea Member");
+    const id = await upload(bea.cookie, "note.html", "<p>note</p>");
+    const before = await prisma.artifact.findUniqueOrThrow({ where: { id } });
+    const held = await holdArtifact(id);
+    const renaming = sendJson("PATCH", `/artifacts/${id}/name`, bea.cookie, { name: "Changed" });
+    await waitForArtifactLock();
+    await held.client.query(`UPDATE artifact SET creator_user_id = $2 WHERE id = $1::uuid`, [id, ada.userId]);
+    await held.commit();
+    const renamed = await renaming;
+    expect(renamed.status).toBe(404);
+    const row = await prisma.artifact.findUniqueOrThrow({ where: { id } });
+    expect(row.name).toBe(before.name);
+    expect(row.creatorUserId).toBe(ada.userId);
+    expect(objects.has(before.objectKey)).toBe(true);
+  });
+
+  it("does not delete the stored object when the creator changed before the claim", async () => {
+    const ada = await owner("claim");
+    const bea = await addMember(ada, "Bea Member");
+    const id = await upload(bea.cookie, "keep.html", "<p>keep</p>");
+    const key = (await prisma.artifact.findUniqueOrThrow({ where: { id } })).objectKey;
+    const deletesBefore = deletedKeys.length;
+    const held = await holdArtifact(id);
+    const deleting = deleteArtifact(bea.cookie, id);
+    await waitForArtifactLock();
+    await held.client.query(`UPDATE artifact SET creator_user_id = $2 WHERE id = $1::uuid`, [id, ada.userId]);
+    await held.commit();
+    const removed = await deleting;
+    expect(removed.status).toBe(404);
+    expect(deletedKeys.length).toBe(deletesBefore);
+    expect(objects.has(key)).toBe(true);
+    expect((await prisma.artifact.findUnique({ where: { id } }))?.creatorUserId).toBe(ada.userId);
+  });
+
+  it("does not publish a replacement or a public link after the creator moves", async () => {
+    const ada = await owner("writes");
+    const bea = await addMember(ada, "Bea Member");
+    const sharedId = await upload(bea.cookie, "link.html", "<p>link</p>");
+    const sharingHeld = await holdArtifact(sharedId);
+    const sharing = sendJson("POST", `/artifacts/${sharedId}/share`, bea.cookie, undefined);
+    await waitForArtifactLock();
+    await sharingHeld.client.query(`UPDATE artifact SET creator_user_id = $2 WHERE id = $1::uuid`, [sharedId, ada.userId]);
+    await sharingHeld.commit();
+    const shared = await sharing;
+    expect(shared.status).toBe(404);
+    expect((await prisma.artifact.findUniqueOrThrow({ where: { id: sharedId } })).shareToken).toBeNull();
+
+    const id = await upload(bea.cookie, "note.html", "<p>note</p>");
+    const before = await prisma.artifact.findUniqueOrThrow({ where: { id } });
+    const held = await holdArtifact(id);
+    const replacing = replaceContent(bea.cookie, id, "<p>next</p>");
+    await waitForArtifactLock();
+    await held.client.query(`UPDATE artifact SET creator_user_id = $2 WHERE id = $1::uuid`, [id, ada.userId]);
+    await held.commit();
+    const replaced = await replacing;
+    expect(replaced.status).not.toBe(200);
+    const afterReplace = await prisma.artifact.findUniqueOrThrow({ where: { id } });
+    expect(afterReplace.objectKey).toBe(before.objectKey);
+    expect(afterReplace.contentRevision).toBe(before.contentRevision);
+    expect(new TextDecoder().decode(objects.get(before.objectKey))).toBe("<p>note</p>");
+  });
+
+  it("makes a transfer conflict when a delete has already claimed the artifact", async () => {
+    const ada = await owner("claim-first");
+    const bea = await addMember(ada, "Bea Member");
+    const id = await upload(bea.cookie, "claimed.html", "<p>claimed</p>");
+    const key = (await prisma.artifact.findUniqueOrThrow({ where: { id } })).objectKey;
+    let entered!: () => void;
+    const enteredPromise = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    let release!: () => void;
+    const releasePromise = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    deleteGate.key = key;
+    deleteGate.entered = entered;
+    deleteGate.release = releasePromise;
+    const deleting = deleteArtifact(bea.cookie, id);
+    await enteredPromise;
+    const transfer = await remove(ada.cookie, bea.memberId, {
+      artifacts: "transfer",
+      recipientMemberId: ada.memberId,
+      privateArtifacts: "keep_private",
+    });
+    expect(transfer.status).toBe(409);
+    expect((await transfer.json()).error.code).toBe("MEMBER_CHANGED");
+    expect(await prisma.member.findUnique({ where: { id: bea.memberId } })).not.toBeNull();
+    release();
+    const removed = await deleting;
+    deleteGate.key = null;
+    deleteGate.entered = null;
+    deleteGate.release = null;
+    expect(removed.status).toBe(204);
+    expect(objects.has(key)).toBe(false);
+    expect(await prisma.artifact.findUnique({ where: { id } })).toBeNull();
+  });
+
+  it("records a deletion before the next stored object is removed", async () => {
+    const ada = await owner("audit-step");
+    const bea = await addMember(ada, "Bea Member");
+    const first = await upload(bea.cookie, "a.html", "<p>a</p>");
+    const second = await upload(bea.cookie, "b.html", "<p>b</p>");
+    const ordered = [first, second].sort();
+    const earlier = ordered[0] ?? first;
+    const later = ordered[1] ?? second;
+    const laterKey = (await prisma.artifact.findUniqueOrThrow({ where: { id: later } })).objectKey;
+    let entered!: () => void;
+    const enteredPromise = new Promise<void>((resolve) => {
+      entered = resolve;
+    });
+    let release!: () => void;
+    const releasePromise = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    deleteGate.key = laterKey;
+    deleteGate.entered = entered;
+    deleteGate.release = releasePromise;
+    const pending = remove(ada.cookie, bea.memberId, { artifacts: "delete" });
+    await enteredPromise;
+    const mid = await latestAudit(ada.organizationId);
+    expect(mid.deleted_artifact_ids).toContain(earlier);
+    expect(mid.deleted_artifact_ids).not.toContain(later);
+    release();
+    const removed = await pending;
+    deleteGate.key = null;
+    deleteGate.entered = null;
+    deleteGate.release = null;
+    expect(removed.status).toBe(200);
+    const done = await latestAudit(ada.organizationId);
+    expect(done.deleted_artifact_ids.sort()).toEqual([earlier, later].sort());
+  });
+
+  it("rejects a removal when the artifact set changed after the preview", async () => {
+    const ada = await owner("version");
+    const bea = await addMember(ada, "Bea Member");
+    const preview = await getJson(`/organization/members/${bea.memberId}/removal-preview`, ada.cookie);
+    expect(preview.response.status).toBe(200);
+    await upload(bea.cookie, "extra.html", "<p>extra</p>");
+    const stale = await remove(ada.cookie, bea.memberId, { artifacts: "delete", version: preview.body.version });
+    expect(stale.status).toBe(409);
+    expect((await stale.json()).error.code).toBe("MEMBER_CHANGED");
+    expect(await prisma.member.findUnique({ where: { id: bea.memberId } })).not.toBeNull();
+    const again = await remove(ada.cookie, bea.memberId, { artifacts: "delete" });
+    expect(again.status).toBe(200);
+  });
+
+  it("does not deadlock a transfer to an owner who is sending an invitation", async () => {
+    const ada = await owner("deadlock");
+    const other = await addMember(ada, "Other Owner");
+    await prisma.member.update({ where: { id: other.memberId }, data: { role: "owner" } });
+    const member = await addMember(ada, "Leaving");
+    const held = await holdUser(other.userId);
+    const pending = remove(ada.cookie, member.memberId, {
+      artifacts: "transfer",
+      recipientMemberId: other.memberId,
+      privateArtifacts: "keep_private",
+    });
+    await waitForUserLock();
+    await held.client.query(`SET LOCAL lock_timeout = '2s'`);
+    await held.client.query(`SELECT id FROM organization WHERE id = $1 FOR UPDATE`, [ada.organizationId]);
+    await held.release();
+    const removed = await pending;
+    expect(removed.status).toBe(200);
+  });
+
+  it("does not revive an unbound API key when the member is invited again", async () => {
+    const ada = await owner("rekey");
+    const bea = await addMember(ada, "Bea Member");
+    const key = await createSessionApiKey(baseUrl, bea.cookie, "bea-old");
+    await prisma.$executeRaw`
+      UPDATE apikey
+      SET metadata = ${JSON.stringify({ createdByUserId: bea.userId })}
+      WHERE id = ${key.keyId}
+    `;
+    const removed = await remove(ada.cookie, bea.memberId, { artifacts: "delete" });
+    expect(removed.status).toBe(200);
+    const stored = await prisma.apikey.findUniqueOrThrow({ where: { id: key.keyId } });
+    expect(stored.enabled).toBe(false);
+    expect(stored.key.startsWith("invalidated:")).toBe(true);
+    await prisma.member.create({
+      data: {
+        id: randomUUID(),
+        organizationId: ada.organizationId,
+        userId: bea.userId,
+        role: "member",
+        createdAt: new Date(),
+      },
+    });
+    const after = await fetch(`${baseUrl}/api/v1/artifacts`, { headers: { authorization: `Bearer ${key.apiKey}` } });
+    expect(after.status).toBe(401);
+  });
+
   it("stops the removed member's API key", async () => {
     const ada = await owner("keys");
     const bea = await addMember(ada, "Bea Member");
@@ -607,6 +837,23 @@ describe("member removal", () => {
     await prisma.user.update({ where: { id: userId }, data: { emailVerified: true } });
   }
 
+  function deleteArtifact(cookie: string, id: string): Promise<Response> {
+    return fetch(`${baseUrl}/api/v1/artifacts/${id}`, {
+      method: "DELETE",
+      headers: { cookie, origin: "http://localhost:3000", "x-forwarded-for": uniqueIp() },
+    });
+  }
+
+  function replaceContent(cookie: string, id: string, html: string): Promise<Response> {
+    const form = new FormData();
+    form.append("file", new Blob([html], { type: "text/html" }), "note.html");
+    return fetch(`${baseUrl}/api/v1/artifacts/${id}/content`, {
+      method: "PUT",
+      headers: { cookie, origin: "http://localhost:3000" },
+      body: form,
+    });
+  }
+
   async function upload(cookie: string, filename: string, html: string): Promise<string> {
     const form = new FormData();
     form.append("file", new Blob([html], { type: "text/html" }), filename);
@@ -627,7 +874,15 @@ describe("member removal", () => {
     return id;
   }
 
-  function remove(cookie: string, memberId: string, body: unknown): Promise<Response> {
+  async function remove(cookie: string, memberId: string, body: Record<string, unknown>): Promise<Response> {
+    let payload: Record<string, unknown> = body;
+    if (typeof body.artifacts === "string" && typeof body.version !== "string") {
+      const preview = await getJson(`/organization/members/${memberId}/removal-preview`, cookie);
+      const version = preview.response.status === 200 && typeof preview.body.version === "string"
+        ? preview.body.version
+        : "0".repeat(64);
+      payload = { ...body, version };
+    }
     return fetch(`${baseUrl}/api/v1/organization/members/${memberId}`, {
       method: "DELETE",
       headers: {
@@ -636,7 +891,7 @@ describe("member removal", () => {
         "content-type": "application/json",
         "x-forwarded-for": uniqueIp(),
       },
-      body: JSON.stringify(body),
+      body: JSON.stringify(payload),
     });
   }
 
@@ -689,7 +944,19 @@ describe("member removal", () => {
     return row;
   }
 
-  async function holdOrganization(organizationId: string): Promise<{ release: () => Promise<void> }> {
+  async function holdOrganization(organizationId: string): Promise<HeldConnection> {
+    return hold(`SELECT id FROM organization WHERE id = $1 FOR UPDATE`, [organizationId]);
+  }
+
+  async function holdUser(userId: string): Promise<HeldConnection> {
+    return hold(`SELECT id FROM "user" WHERE id = $1 FOR UPDATE`, [userId]);
+  }
+
+  async function holdArtifact(id: string): Promise<HeldConnection> {
+    return hold(`SELECT id FROM artifact WHERE id = $1::uuid FOR UPDATE`, [id]);
+  }
+
+  async function hold(sql: string, values: unknown[]): Promise<HeldConnection> {
     const databaseUrl = process.env.DATABASE_URL;
     if (!databaseUrl) {
       throw new Error("DATABASE_URL is not set.");
@@ -697,13 +964,58 @@ describe("member removal", () => {
     const client = new Client({ connectionString: databaseUrl });
     await client.connect();
     await client.query("BEGIN");
-    await client.query(`SELECT id FROM organization WHERE id = $1 FOR UPDATE`, [organizationId]);
-    return {
-      release: async () => {
-        await client.query("ROLLBACK");
+    await client.query(sql, values);
+    let closed = false;
+    const finish = async (statement: "COMMIT" | "ROLLBACK"): Promise<void> => {
+      if (closed) {
+        return;
+      }
+      closed = true;
+      try {
+        await client.query(statement);
+      } catch {
+        // The transaction may already be closed.
+      }
+      try {
         await client.end();
-      },
+      } catch {
+        // The client may already be closed.
+      }
     };
+    const held = {
+      client,
+      release: () => finish("ROLLBACK"),
+      commit: () => finish("COMMIT"),
+    };
+    openHolds.push(held);
+    return held;
+  }
+
+  async function waitForLockQuery(fragment: string): Promise<void> {
+    const started = Date.now();
+    while (Date.now() - started < 3_000) {
+      const rows = await prisma.$queryRaw<Array<{ count: number }>>`
+        SELECT COUNT(*)::int AS count
+        FROM pg_stat_activity
+        WHERE datname = current_database()
+          AND wait_event_type = 'Lock'
+          AND pid <> pg_backend_pid()
+          AND query ILIKE ${`%${fragment}%`}
+      `;
+      if (Number(rows[0]?.count ?? 0) >= 1) {
+        return;
+      }
+      await delay(20);
+    }
+    throw new Error(`Timed out waiting for a lock on ${fragment}.`);
+  }
+
+  function waitForUserLock(): Promise<void> {
+    return waitForLockQuery('FROM "user"');
+  }
+
+  function waitForArtifactLock(): Promise<void> {
+    return waitForLockQuery("UPDATE artifact");
   }
 
   async function waitForOrganizationLockWaiters(minimum: number): Promise<void> {
@@ -737,6 +1049,12 @@ type Payload = {
   share?: { shareUrl?: string | null; shared?: boolean };
   grant?: { token?: string };
   error?: { code: string };
+  version?: string;
+};
+type HeldConnection = {
+  client: Client;
+  release: () => Promise<void>;
+  commit: () => Promise<void>;
 };
 type AuditRow = {
   action: string;
@@ -790,6 +1108,10 @@ async function createApp(): Promise<INestApplication> {
         } finally {
           await client.end();
         }
+      }
+      if (deleteGate.key === objectKey && deleteGate.release) {
+        deleteGate.entered?.();
+        await deleteGate.release;
       }
       if (failKeys.has(objectKey)) {
         throw new BlobStoreUnavailableError("Object storage is unavailable");

@@ -122,6 +122,7 @@ const REQUEST_EXAMPLES: Record<string, unknown> = {
     artifacts: "transfer",
     recipientMemberId: "member_example",
     privateArtifacts: "keep_private",
+    version: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   },
 };
 
@@ -235,6 +236,7 @@ function successExample(operationId: string, schemaName: string | undefined): un
     return {
       member: { id: "member_example", name: "Bea Member" },
       artifacts: { total: 2, private: 1, orgShared: 1, withPublicLink: 1 },
+      version: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     };
   }
   if (schemaName === "MemberRemovalResult") {

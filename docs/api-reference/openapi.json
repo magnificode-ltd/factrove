@@ -1464,7 +1464,7 @@
           "Artifacts"
         ],
         "summary": "Delete an artifact",
-        "description": "Owner only. Deletes the artifact row and the current HTML object. The creator is the only caller who can delete. Organization role is not consulted, so an organization admin who did not create the artifact cannot delete it. A missing id and a caller who is not the creator, including a member who can read an org_shared artifact, return the same 404 as an unknown id. The object for the revision that was read is removed first. The row is deleted only while that creator, revision, and object key are still current. A replace that commits in between keeps its row, and this request reads that row and tries again. A missing object still allows that row delete. After eight attempts that each lose to a newer replace, the response is `409 CONTENT_CONFLICT`. Retry DELETE. A storage failure keeps the row. The object may already be gone, so retry DELETE. A public link stops working because the row, including its share token, is gone. Older objects left behind by a failed content replace are not swept. Cookie-authenticated writes need an allowed Origin.",
+        "description": "Owner only. Deletes the artifact row and the current HTML object. The creator is the only caller who can delete. Organization role is not consulted, so an organization admin who did not create the artifact cannot delete it. A missing id and a caller who is not the creator, including a member who can read an org_shared artifact, return the same 404 as an unknown id. The row is claimed first, while the caller is still the creator and a member. The object for that revision is removed only after the claim. The row is deleted only while that claim, creator, revision, and object key are still current. A creator change that commits first leaves the object in place. A replace that commits in between keeps its row, and this request reads that row and tries again. A missing object still allows that row delete. After eight attempts that each lose to a newer replace, the response is `409 CONTENT_CONFLICT`. Retry DELETE. A storage failure keeps the row. The object may already be gone, so retry DELETE. A public link stops working because the row, including its share token, is gone. Older objects left behind by a failed content replace are not swept. Cookie-authenticated writes need an allowed Origin.",
         "security": [
           {
             "bearerAuth": []
@@ -3116,7 +3116,7 @@
           "Organization"
         ],
         "summary": "Preview removing a member",
-        "description": "Session cookie only. An API key is rejected. Only an owner of the current organization can call it. The organization is the caller's membership, never a client-supplied id. The response is the member's name and artifact counts: total, private, shared with the organization, and how many have a public link. It does not write. An unknown id and an id from another organization are `404 MEMBER_NOT_FOUND`. Removing yourself, or a member whose role is owner, is `403 FORBIDDEN`. A session with no organization is `403 ORGANIZATION_SETUP_REQUIRED`.",
+        "description": "Session cookie only. An API key is rejected. Only an owner of the current organization can call it. The organization is the caller's membership, never a client-supplied id. The response is the member's name, artifact counts (total, private, shared with the organization, and how many have a public link), and `version`, a fingerprint of those artifact ids. It does not write. The delete sends that `version` back. An unknown id and an id from another organization are `404 MEMBER_NOT_FOUND`. Removing yourself, or a member whose role is owner, is `403 FORBIDDEN`. A session with no organization is `403 ORGANIZATION_SETUP_REQUIRED`.",
         "security": [
           {
             "sessionCookie": []
@@ -3153,7 +3153,8 @@
                     "private": 1,
                     "orgShared": 1,
                     "withPublicLink": 1
-                  }
+                  },
+                  "version": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                 }
               }
             }
@@ -3226,7 +3227,7 @@
           "Organization"
         ],
         "summary": "Remove a member",
-        "description": "Session cookie only. An API key is rejected. Only an owner of the current organization can call it. The organization and the caller's role are read from the caller's membership inside the transaction, never from the request. `artifacts` is required. `transfer` moves that member's artifacts in this organization to `recipientMemberId`, who must be a current member of the same organization and not the member being removed. The recipient may be the acting owner. `privateArtifacts` is `keep_private` or `share_with_org`. Private artifacts stay private for the recipient, or all of them become shared with the organization. Artifacts that are already shared stay shared. Public links and passwords stay in place, and the new holder can revoke them. `delete` makes the artifacts private for the acting owner in the same transaction, then deletes each stored object and its row after commit. A storage failure leaves that artifact with the acting owner. The response then includes `failedToDelete` and `supportEmail`, which is `EMAIL_FROM_ADDRESS`. No address is hardcoded. The membership delete, the artifact change, and an audit row commit together. Email is sent after that commit. A send failure does not undo the removal. An unknown member is `404 MEMBER_NOT_FOUND`. A member or recipient who was already removed from this organization is `409 MEMBER_CHANGED`. A recipient in another organization, the member being removed, or a missing `artifacts` choice is `400 INVALID_REQUEST`. Removing yourself or an owner is `403 FORBIDDEN`. Cookie writes require an allowed Origin.",
+        "description": "Session cookie only. An API key is rejected. Only an owner of the current organization can call it. The organization and the caller's role are read from the caller's membership inside the transaction, never from the request. `artifacts` is required. `version` is required and is the fingerprint from the removal preview. A different artifact set is `409 MEMBER_CHANGED`. `transfer` moves that member's artifacts in this organization to `recipientMemberId`, who must be a current member of the same organization and not the member being removed. The recipient may be the acting owner. `privateArtifacts` is `keep_private` or `share_with_org`. Private artifacts stay private for the recipient, or all of them become shared with the organization. Artifacts that are already shared stay shared. Public links and passwords stay in place, and the new holder can revoke them. `delete` makes the artifacts private for the acting owner, clears their share token, share token hash, and password hash, then deletes each stored object and its row after commit. The removed member's API keys for this organization stop working in that same transaction. A storage failure leaves that artifact with the acting owner. The response then includes `failedToDelete` and `supportEmail`, which is `EMAIL_FROM_ADDRESS`. No address is hardcoded. The membership delete, the artifact change, and an audit row commit together. Email is sent after that commit. A send failure does not undo the removal. An unknown member is `404 MEMBER_NOT_FOUND`. A member or recipient who was already removed from this organization is `409 MEMBER_CHANGED`. A recipient in another organization, the member being removed, or a missing `artifacts` choice is `400 INVALID_REQUEST`. Removing yourself or an owner is `403 FORBIDDEN`. Cookie writes require an allowed Origin.",
         "security": [
           {
             "sessionCookie": []
@@ -3247,7 +3248,7 @@
         ],
         "requestBody": {
           "required": true,
-          "description": "Send { \"artifacts\": \"transfer\", \"recipientMemberId\", \"privateArtifacts\" } or { \"artifacts\": \"delete\" }. privateArtifacts is keep_private or share_with_org.",
+          "description": "Send { \"artifacts\": \"transfer\", \"recipientMemberId\", \"privateArtifacts\", \"version\" } or { \"artifacts\": \"delete\", \"version\" }. privateArtifacts is keep_private or share_with_org. version is the preview fingerprint.",
           "content": {
             "application/json": {
               "schema": {
@@ -3256,7 +3257,8 @@
               "example": {
                 "artifacts": "transfer",
                 "recipientMemberId": "member_example",
-                "privateArtifacts": "keep_private"
+                "privateArtifacts": "keep_private",
+                "version": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
               }
             }
           }
@@ -3281,7 +3283,7 @@
             }
           },
           "400": {
-            "description": "Wrong JSON shape, or the recipient is not a current member of this organization. Code `INVALID_REQUEST`. Send { \"artifacts\": \"transfer\", \"recipientMemberId\", \"privateArtifacts\" } or { \"artifacts\": \"delete\" }. privateArtifacts is keep_private or share_with_org.",
+            "description": "Wrong JSON shape, or the recipient is not a current member of this organization. Code `INVALID_REQUEST`. Send { \"artifacts\": \"transfer\", \"recipientMemberId\", \"privateArtifacts\", \"version\" } or { \"artifacts\": \"delete\", \"version\" }. privateArtifacts is keep_private or share_with_org. version is the preview fingerprint.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5375,11 +5377,16 @@
               "withPublicLink"
             ],
             "additionalProperties": false
+          },
+          "version": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
           }
         },
         "required": [
           "member",
-          "artifacts"
+          "artifacts",
+          "version"
         ],
         "additionalProperties": false
       },
@@ -5403,12 +5410,17 @@
                   "keep_private",
                   "share_with_org"
                 ]
+              },
+              "version": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
               }
             },
             "required": [
               "artifacts",
               "recipientMemberId",
-              "privateArtifacts"
+              "privateArtifacts",
+              "version"
             ],
             "additionalProperties": false
           },
@@ -5418,10 +5430,15 @@
               "artifacts": {
                 "type": "string",
                 "const": "delete"
+              },
+              "version": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
               }
             },
             "required": [
-              "artifacts"
+              "artifacts",
+              "version"
             ],
             "additionalProperties": false
           }

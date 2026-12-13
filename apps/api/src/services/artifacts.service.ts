@@ -32,7 +32,7 @@ import {
   type StoredMimeType,
 } from "@factrove/contracts";
 import { Prisma } from "@prisma/client";
-import { ArtifactsRepository, PrismaService, type ArtifactRecord } from "../database/index.js";
+import { ArtifactMembershipError, ArtifactsRepository, PrismaService, type ArtifactRecord } from "../database/index.js";
 import { convertHtmlToMarkdown } from "../rendering/convert-html-to-markdown.js";
 import { HtmlConversionError, readBoundedHtml } from "../rendering/html-to-markdown.js";
 import { ActorService, type Actor, type ActorWithOrganization, type HeaderSource } from "../auth/actor.service.js";
@@ -157,10 +157,14 @@ export class ArtifactsService {
         name,
         objectKey,
         uploadedAt: new Date(),
+        requireMembership: true,
       });
       return this.toDto(record, null);
     } catch (error) {
       await this.deleteOrphan(id, objectKey);
+      if (error instanceof ArtifactMembershipError) {
+        throw new ApiErrorException(403, "FORBIDDEN", "You are no longer a member of this organization.");
+      }
       throw error;
     }
   }
@@ -233,7 +237,7 @@ export class ArtifactsService {
   async rename(request: HeaderSource, id: string, readBody: () => unknown): Promise<ArtifactDto> {
     const record = await this.requireOwner(request, id);
     const name = readRenameName(readBody());
-    const updated = await this.artifacts.rename(record.id, name);
+    const updated = await this.artifacts.rename(record.id, name, ownerOf(record));
     if (!updated) {
       throw artifactNotFound();
     }
@@ -260,31 +264,57 @@ export class ArtifactsService {
     return this.toDto(updated, this.grantIssuer(request, actor));
   }
 
-  // Owner only. The object for the revision that was read is removed first, then the row
-  // is deleted only while that creator, revision, and object key are still current.
-  // A replace that commits in between leaves its row. This request reads that row and tries again.
-  // A missing object still allows the conditional row delete. A storage error keeps the row.
-  // The object may already be gone when that error is reported. Retry DELETE.
-  async deleteArtifact(request: HeaderSource, id: string): Promise<void> {
+  // Owner only. The row is claimed while the caller is still the creator and a member.
+  // The stored object is removed only after that claim. The row is deleted only while
+  // that claim, creator, revision, and object key are still current. A replace that
+  // commits first leaves its row and its object. A missing object still allows the
+  // row delete. A storage error releases the claim and keeps the row. Retry DELETE.
+  async deleteArtifact(request: HeaderSource, id: string, audit?: { auditId: string }): Promise<void> {
     const actor = await this.actors.requireCurrentOrganization(request);
     let record = await this.artifacts.findById(id);
     if (!record || !this.ownsInKeyOrganization(actor, record)) {
       throw artifactNotFound();
     }
     for (let attempt = 0; attempt < DELETE_REPLACE_ATTEMPTS; attempt += 1) {
+      const token = randomUUID();
+      const claimed = await this.artifacts.claimDeletion({
+        id: record.id,
+        token,
+        creatorUserId: actor.user.id,
+        organizationId: record.organizationId,
+        contentRevision: record.contentRevision,
+        objectKey: record.objectKey,
+      });
+      if (!claimed) {
+        const current = await this.artifacts.findById(record.id);
+        if (!current) {
+          return;
+        }
+        if (!this.ownsInKeyOrganization(actor, current)) {
+          throw artifactNotFound();
+        }
+        if (current.contentRevision !== record.contentRevision || current.objectKey !== record.objectKey) {
+          record = current;
+          continue;
+        }
+        throw artifactNotFound();
+      }
       try {
         await this.blobs.delete(storedObjectKey(record.id, record.objectKey));
       } catch (error) {
         if (!(error instanceof BlobNotFoundError)) {
+          await this.artifacts.releaseDeletionClaim(record.id, token);
           throw error;
         }
       }
-      const removed = await this.artifacts.deleteIfUnchanged({
+      const removed = await this.artifacts.finishDeletion({
         id: record.id,
-        creatorUserId: record.creatorUserId,
+        token,
+        creatorUserId: actor.user.id,
         contentRevision: record.contentRevision,
         objectKey: record.objectKey,
-        ...(actor.via === "api-key" ? { organizationId: actor.organization.id } : {}),
+        organizationId: record.organizationId,
+        ...(audit === undefined ? {} : { auditId: audit.auditId }),
       });
       if (removed) {
         return;
@@ -294,6 +324,7 @@ export class ArtifactsService {
         return;
       }
       if (!this.ownsInKeyOrganization(actor, current)) {
+        await this.artifacts.releaseDeletionClaim(record.id, token);
         throw artifactNotFound();
       }
       record = current;
@@ -333,7 +364,7 @@ export class ArtifactsService {
     if (!this.readShareToken(record) || !record.shareTokenHash || !record.sharePasswordHash) {
       return this.toShareState(record);
     }
-    const updated = await this.artifacts.clearSharePassword(record.id, record.shareTokenHash);
+    const updated = await this.artifacts.clearSharePassword(record.id, record.shareTokenHash, ownerOf(record));
     return this.toShareState(updated ?? (await this.requireOwner(request, id)));
   }
 
@@ -346,14 +377,14 @@ export class ArtifactsService {
       if (passwordHash === undefined) {
         return record;
       }
-      const updated = await this.artifacts.setSharePassword(record.id, record.shareTokenHash, passwordHash);
+      const updated = await this.artifacts.setSharePassword(record.id, record.shareTokenHash, passwordHash, ownerOf(record));
       if (!updated) {
         throw new ApiErrorException(500, "INTERNAL_ERROR", "An unexpected error occurred.");
       }
       return updated;
     }
     if (record.shareTokenHash) {
-      await this.artifacts.clearShare(record.id);
+      await this.artifacts.clearShare(record.id, ownerOf(record));
     }
     const token = createShareToken();
     let saved: ArtifactRecord | null;
@@ -363,6 +394,7 @@ export class ArtifactsService {
         encryptShareToken(token, this.shareKey(), record.id),
         hashShareToken(token),
         passwordHash ?? null,
+        ownerOf(record),
       );
     } catch (error) {
       const code = typeof error === "object" && error !== null && "code" in error ? String(error.code) : "unknown";
@@ -375,7 +407,7 @@ export class ArtifactsService {
         if (passwordHash === undefined) {
           return current;
         }
-        const updated = await this.artifacts.setSharePassword(current.id, current.shareTokenHash, passwordHash);
+        const updated = await this.artifacts.setSharePassword(current.id, current.shareTokenHash, passwordHash, ownerOf(current));
         if (!updated) {
           throw new ApiErrorException(500, "INTERNAL_ERROR", "An unexpected error occurred.");
         }
@@ -391,7 +423,11 @@ export class ArtifactsService {
     if (!record.shareTokenHash) {
       return { shared: false, shareUrl: null, passwordProtected: false };
     }
-    return this.toShareState(await this.artifacts.clearShare(record.id));
+    const cleared = await this.artifacts.clearShare(record.id, ownerOf(record));
+    if (!cleared) {
+      throw artifactNotFound();
+    }
+    return this.toShareState(cleared);
   }
 
   async openPublic(id: string, token: string, clientIp: string | null, grant: unknown): Promise<PublicArtifact> {
@@ -906,6 +942,8 @@ export class ArtifactsService {
         mimeType,
         sizeBytes: bytes.byteLength,
         uploadedAt,
+        creatorUserId: record.creatorUserId,
+        organizationId: record.organizationId,
         ...(name === undefined ? {} : { name }),
         ...(type === undefined ? {} : { type }),
       });
@@ -1052,6 +1090,10 @@ function markdownRenderError(error: unknown): ApiErrorException | undefined {
     return new ApiErrorException(422, "CONTENT_TOO_COMPLEX", error.message);
   }
   return undefined;
+}
+
+function ownerOf(record: ArtifactRecord): { creatorUserId: string; organizationId: string } {
+  return { creatorUserId: record.creatorUserId, organizationId: record.organizationId };
 }
 
 function artifactNotFound(): ApiErrorException {

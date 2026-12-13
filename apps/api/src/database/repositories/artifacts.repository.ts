@@ -9,6 +9,26 @@ import type {
 } from "../types/artifact-record.js";
 import { PrismaService } from "../prisma.service.js";
 
+export class ArtifactMembershipError extends Error {
+  override readonly name = "ArtifactMembershipError";
+}
+
+export type ArtifactOwner = {
+  creatorUserId: string;
+  organizationId: string;
+};
+
+function memberStillInOrganization(creatorUserId: string, organizationId: string): Prisma.Sql {
+  return Prisma.sql`
+    EXISTS (
+      SELECT 1
+      FROM member
+      WHERE "userId" = ${creatorUserId}
+        AND "organizationId" = ${organizationId}
+    )
+  `;
+}
+
 function toArtifactRecord(row: Artifact): ArtifactRecord {
   return {
     id: row.id,
@@ -35,21 +55,46 @@ export class ArtifactsRepository {
   constructor(@Inject(PrismaService) private readonly prisma: PrismaService) {}
 
   async create(input: CreateArtifactInput): Promise<ArtifactRecord> {
-    const row = await this.prisma.artifact.create({
-      data: {
-        id: input.id,
-        creatorUserId: input.creatorUserId,
-        organizationId: input.organizationId,
-        accessType: input.accessType,
-        type: input.type ?? "general",
-        mimeType: input.mimeType,
-        sizeBytes: input.sizeBytes,
-        name: input.name ?? null,
-        objectKey: input.objectKey ?? `${input.id}.html`,
-        uploadedAt: input.uploadedAt ?? null,
-      },
+    return this.prisma.$transaction(async (tx) => {
+      if (input.requireMembership) {
+        // Same prefix as removal and an invitation send: the user, then the
+        // organization, then the membership. The membership check is after the
+        // organization lock, so a removal that commits while this insert waits
+        // is visible and the row is refused.
+        await tx.$queryRaw`SELECT id FROM "user" WHERE id = ${input.creatorUserId} FOR UPDATE`;
+        const organization = await tx.$queryRaw<Array<{ id: string }>>`
+          SELECT id FROM organization WHERE id = ${input.organizationId} FOR UPDATE
+        `;
+        if (organization.length !== 1) {
+          throw new ArtifactMembershipError();
+        }
+        const membership = await tx.$queryRaw<Array<{ id: string }>>`
+          SELECT id
+          FROM member
+          WHERE "userId" = ${input.creatorUserId}
+            AND "organizationId" = ${input.organizationId}
+          FOR SHARE
+        `;
+        if (membership.length !== 1) {
+          throw new ArtifactMembershipError();
+        }
+      }
+      const row = await tx.artifact.create({
+        data: {
+          id: input.id,
+          creatorUserId: input.creatorUserId,
+          organizationId: input.organizationId,
+          accessType: input.accessType,
+          type: input.type ?? "general",
+          mimeType: input.mimeType,
+          sizeBytes: input.sizeBytes,
+          name: input.name ?? null,
+          objectKey: input.objectKey ?? `${input.id}.html`,
+          uploadedAt: input.uploadedAt ?? null,
+        },
+      });
+      return toArtifactRecord(row);
     });
-    return toArtifactRecord(row);
   }
 
   // Commits one immutable object. Share columns, access, and createdAt stay as they are.
@@ -63,22 +108,50 @@ export class ArtifactsRepository {
     mimeType: string;
     sizeBytes: number;
     uploadedAt: Date;
+    creatorUserId?: string;
+    organizationId?: string;
     name?: string;
     type?: ArtifactRecord["type"];
   }): Promise<boolean> {
-    const updated = await this.prisma.artifact.updateMany({
-      where: { id: input.id, contentRevision: input.expectedRevision },
-      data: {
-        objectKey: input.objectKey,
-        mimeType: input.mimeType,
-        sizeBytes: input.sizeBytes,
-        uploadedAt: input.uploadedAt,
-        contentRevision: { increment: 1 },
-        ...(input.name === undefined ? {} : { name: input.name }),
-        ...(input.type === undefined ? {} : { type: input.type }),
-      },
-    });
-    return updated.count === 1;
+    if (input.creatorUserId === undefined || input.organizationId === undefined) {
+      const updated = await this.prisma.artifact.updateMany({
+        where: { id: input.id, contentRevision: input.expectedRevision },
+        data: {
+          objectKey: input.objectKey,
+          mimeType: input.mimeType,
+          sizeBytes: input.sizeBytes,
+          uploadedAt: input.uploadedAt,
+          contentRevision: { increment: 1 },
+          ...(input.name === undefined ? {} : { name: input.name }),
+          ...(input.type === undefined ? {} : { type: input.type }),
+        },
+      });
+      return updated.count === 1;
+    }
+    const nameSql = input.name === undefined
+      ? Prisma.sql`name = name`
+      : Prisma.sql`name = ${input.name}`;
+    const typeSql = input.type === undefined
+      ? Prisma.sql`type = type`
+      : Prisma.sql`type = CAST(${input.type} AS "artifact_type")`;
+    const updated = await this.prisma.$executeRaw`
+      UPDATE artifact
+      SET object_key = ${input.objectKey},
+          mime_type = ${input.mimeType},
+          size_bytes = ${input.sizeBytes},
+          uploaded_at = ${input.uploadedAt},
+          content_revision = content_revision + 1,
+          updated_at = CURRENT_TIMESTAMP,
+          ${nameSql},
+          ${typeSql}
+      WHERE id = ${input.id}::uuid
+        AND content_revision = ${input.expectedRevision}
+        AND creator_user_id = ${input.creatorUserId}
+        AND organization_id = ${input.organizationId}
+        AND deletion_claim IS NULL
+        AND ${memberStillInOrganization(input.creatorUserId, input.organizationId)}
+    `;
+    return Number(updated) === 1;
   }
 
   // Switches private -> org_shared for this creator when the confirmed organization is still current.
@@ -142,13 +215,25 @@ export class ArtifactsRepository {
     });
   }
 
-  // Sets the library name only. Content, access, organization, and share columns stay as they are.
-  async rename(id: string, name: string): Promise<ArtifactRecord | null> {
-    const updated = await this.prisma.artifact.updateMany({
-      where: { id },
-      data: { name },
-    });
-    if (updated.count !== 1) {
+  // Sets the library name only while the creator is still that member of the organization.
+  // Content, access, organization, and share columns stay as they are.
+  async rename(id: string, name: string, owner?: ArtifactOwner): Promise<ArtifactRecord | null> {
+    const updated = owner
+      ? await this.prisma.$executeRaw`
+          UPDATE artifact
+          SET name = ${name},
+              updated_at = CURRENT_TIMESTAMP
+          WHERE id = ${id}::uuid
+            AND creator_user_id = ${owner.creatorUserId}
+            AND organization_id = ${owner.organizationId}
+            AND deletion_claim IS NULL
+            AND ${memberStillInOrganization(owner.creatorUserId, owner.organizationId)}
+        `
+      : await this.prisma.artifact.updateMany({
+          where: { id },
+          data: { name },
+        }).then((result) => result.count);
+    if (Number(updated) !== 1) {
       return null;
     }
     return this.findById(id);
@@ -246,47 +331,179 @@ export class ArtifactsRepository {
     shareToken: string,
     shareTokenHash: string,
     sharePasswordHash: string | null = null,
+    owner?: ArtifactOwner,
   ): Promise<ArtifactRecord | null> {
-    const updated = await this.prisma.artifact.updateMany({
-      where: { id, shareTokenHash: null },
-      data: { shareToken, shareTokenHash, sharePasswordHash },
-    });
-    if (updated.count !== 1) {
+    const updated = owner
+      ? await this.prisma.$executeRaw`
+          UPDATE artifact
+          SET share_token = ${shareToken},
+              share_token_hash = ${shareTokenHash},
+              share_password_hash = ${sharePasswordHash},
+              updated_at = CURRENT_TIMESTAMP
+          WHERE id = ${id}::uuid
+            AND share_token_hash IS NULL
+            AND creator_user_id = ${owner.creatorUserId}
+            AND organization_id = ${owner.organizationId}
+            AND deletion_claim IS NULL
+            AND ${memberStillInOrganization(owner.creatorUserId, owner.organizationId)}
+        `
+      : await this.prisma.artifact.updateMany({
+          where: { id, shareTokenHash: null },
+          data: { shareToken, shareTokenHash, sharePasswordHash },
+        }).then((result) => result.count);
+    if (Number(updated) !== 1) {
       return null;
     }
     return this.findById(id);
   }
 
-  async clearShare(id: string): Promise<ArtifactRecord> {
-    const row = await this.prisma.artifact.update({
-      where: { id },
-      data: { shareToken: null, shareTokenHash: null, sharePasswordHash: null },
-    });
-    return toArtifactRecord(row);
+  async clearShare(id: string, owner?: ArtifactOwner): Promise<ArtifactRecord | null> {
+    if (!owner) {
+      const row = await this.prisma.artifact.update({
+        where: { id },
+        data: { shareToken: null, shareTokenHash: null, sharePasswordHash: null },
+      });
+      return toArtifactRecord(row);
+    }
+    const updated = await this.prisma.$executeRaw`
+      UPDATE artifact
+      SET share_token = NULL,
+          share_token_hash = NULL,
+          share_password_hash = NULL,
+          updated_at = CURRENT_TIMESTAMP
+      WHERE id = ${id}::uuid
+        AND creator_user_id = ${owner.creatorUserId}
+        AND organization_id = ${owner.organizationId}
+        AND deletion_claim IS NULL
+        AND ${memberStillInOrganization(owner.creatorUserId, owner.organizationId)}
+    `;
+    if (Number(updated) !== 1) {
+      return null;
+    }
+    return this.findById(id);
   }
 
   // Applies only while the share with this hash is still active, so a revoke or a new
-  // token in between cannot receive the password.
-  async setSharePassword(id: string, shareTokenHash: string, sharePasswordHash: string): Promise<ArtifactRecord | null> {
-    const updated = await this.prisma.artifact.updateMany({
-      where: { id, shareTokenHash },
-      data: { sharePasswordHash },
-    });
-    if (updated.count !== 1) {
+  // token in between cannot receive the password. The creator must still be a member.
+  async setSharePassword(
+    id: string,
+    shareTokenHash: string,
+    sharePasswordHash: string,
+    owner?: ArtifactOwner,
+  ): Promise<ArtifactRecord | null> {
+    const updated = owner
+      ? await this.prisma.$executeRaw`
+          UPDATE artifact
+          SET share_password_hash = ${sharePasswordHash},
+              updated_at = CURRENT_TIMESTAMP
+          WHERE id = ${id}::uuid
+            AND share_token_hash = ${shareTokenHash}
+            AND creator_user_id = ${owner.creatorUserId}
+            AND organization_id = ${owner.organizationId}
+            AND deletion_claim IS NULL
+            AND ${memberStillInOrganization(owner.creatorUserId, owner.organizationId)}
+        `
+      : await this.prisma.artifact.updateMany({
+          where: { id, shareTokenHash },
+          data: { sharePasswordHash },
+        }).then((result) => result.count);
+    if (Number(updated) !== 1) {
       return null;
     }
     return this.findById(id);
   }
 
-  async clearSharePassword(id: string, shareTokenHash: string): Promise<ArtifactRecord | null> {
-    const updated = await this.prisma.artifact.updateMany({
-      where: { id, shareTokenHash },
-      data: { sharePasswordHash: null },
-    });
-    if (updated.count !== 1) {
+  async clearSharePassword(id: string, shareTokenHash: string, owner?: ArtifactOwner): Promise<ArtifactRecord | null> {
+    const updated = owner
+      ? await this.prisma.$executeRaw`
+          UPDATE artifact
+          SET share_password_hash = NULL,
+              updated_at = CURRENT_TIMESTAMP
+          WHERE id = ${id}::uuid
+            AND share_token_hash = ${shareTokenHash}
+            AND creator_user_id = ${owner.creatorUserId}
+            AND organization_id = ${owner.organizationId}
+            AND deletion_claim IS NULL
+            AND ${memberStillInOrganization(owner.creatorUserId, owner.organizationId)}
+        `
+      : await this.prisma.artifact.updateMany({
+          where: { id, shareTokenHash },
+          data: { sharePasswordHash: null },
+        }).then((result) => result.count);
+    if (Number(updated) !== 1) {
       return null;
     }
     return this.findById(id);
+  }
+
+  // Marks the row before the stored object is removed. A transfer that already
+  // changed the creator, or a membership that is already gone, claims nothing.
+  async claimDeletion(input: {
+    id: string;
+    token: string;
+    creatorUserId: string;
+    organizationId: string;
+    contentRevision: number;
+    objectKey: string;
+  }): Promise<boolean> {
+    const updated = await this.prisma.$executeRaw`
+      UPDATE artifact
+      SET deletion_claim = ${input.token},
+          updated_at = CURRENT_TIMESTAMP
+      WHERE id = ${input.id}::uuid
+        AND creator_user_id = ${input.creatorUserId}
+        AND organization_id = ${input.organizationId}
+        AND content_revision = ${input.contentRevision}
+        AND object_key = ${input.objectKey}
+        AND ${memberStillInOrganization(input.creatorUserId, input.organizationId)}
+    `;
+    return Number(updated) === 1;
+  }
+
+  async releaseDeletionClaim(id: string, token: string): Promise<void> {
+    await this.prisma.$executeRaw`
+      UPDATE artifact
+      SET deletion_claim = NULL,
+          updated_at = CURRENT_TIMESTAMP
+      WHERE id = ${id}::uuid
+        AND deletion_claim = ${token}
+    `;
+  }
+
+  // Deletes the claimed row. When an audit id is set, records that artifact in
+  // the same transaction so a stop after this commit keeps the deletion.
+  async finishDeletion(input: {
+    id: string;
+    token: string;
+    creatorUserId: string;
+    contentRevision: number;
+    objectKey: string;
+    organizationId: string;
+    auditId?: string;
+  }): Promise<boolean> {
+    return this.prisma.$transaction(async (tx) => {
+      const deleted = await tx.$executeRaw`
+        DELETE FROM artifact
+        WHERE id = ${input.id}::uuid
+          AND deletion_claim = ${input.token}
+          AND creator_user_id = ${input.creatorUserId}
+          AND organization_id = ${input.organizationId}
+          AND content_revision = ${input.contentRevision}
+          AND object_key = ${input.objectKey}
+      `;
+      if (Number(deleted) !== 1) {
+        return false;
+      }
+      if (input.auditId) {
+        await tx.$executeRaw`
+          UPDATE member_removal_audit
+          SET deleted_artifact_ids = deleted_artifact_ids || ARRAY[${input.id}]::text[]
+          WHERE id = ${input.auditId}::uuid
+            AND NOT (${input.id} = ANY(deleted_artifact_ids))
+        `;
+      }
+      return true;
+    });
   }
 
   // Public lookup uses the unique hash alone, then compares the id in memory.
@@ -407,6 +624,7 @@ async function shareWithOrganizationInTransaction(
     WHERE id = ${input.id}::uuid
       AND creator_user_id = ${input.creatorUserId}
       AND access_type = 'private'::"access_type"
+      AND deletion_claim IS NULL
       AND EXISTS (
         SELECT 1 FROM "user" WHERE id = artifact.creator_user_id
       )
