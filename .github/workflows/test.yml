@@ -1,0 +1,116 @@
+name: Test
+
+# Runs the workspace checks on pull requests and on pushes to main.
+# The token can only read the repository. This workflow does not use secrets.
+# pull_request runs in the pull request context, including forks, so a fork
+# does not receive repository secrets.
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: pnpm lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: pnpm lint
+        run: pnpm lint
+
+  typecheck:
+    name: pnpm typecheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: pnpm typecheck
+        run: pnpm typecheck
+
+  test:
+    name: pnpm test
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      # Same URL as apps/api/.env.example. pnpm infra:up publishes this port.
+      DATABASE_URL: postgresql://factrove:factrove@127.0.0.1:5432/factrove
+      # Storage integration tests stay skipped unless this is 1.
+      S3_INTEGRATION: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v5.0.0
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+
+      - name: Install
+        run: pnpm install --frozen-lockfile
+
+      - name: Install Playwright Chromium
+        run: |
+          pnpm --filter @factrove/web exec playwright install chromium
+          pnpm --filter @factrove/web exec playwright install-deps chromium
+
+      # database.integration.test.ts loads this file before it reads DATABASE_URL.
+      - name: Configure the API environment
+        run: cp apps/api/.env.example apps/api/.env
+
+      # PostgreSQL 17.11 and Garage v2.3.0, with the digests, health checks,
+      # ports, and Garage config in compose.yaml. Service containers start
+      # before checkout, and Garage needs infra/garage.toml, so this step
+      # starts those Compose services after the repository is present.
+      - name: Start PostgreSQL and Garage
+        run: pnpm infra:up
+
+      - name: pnpm test
+        run: pnpm test
