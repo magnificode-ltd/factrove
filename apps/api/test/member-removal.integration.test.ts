@@ -15,6 +15,7 @@ import { PrismaService } from "../src/database/prisma.service.js";
 import { seedLocalIdentities } from "../src/database/seed/seed-local-identities.js";
 import { EMAIL_SENDER, type EmailSender, type OutboundEmail } from "../src/mail/email-sender.js";
 import { API_CONFIG, type ApiConfig } from "../src/services/api-config.js";
+import { ArtifactsRepository } from "../src/database/index.js";
 import { ArtifactsService } from "../src/services/artifacts.service.js";
 import { BLOB_STORE, BlobNotFoundError, BlobStoreUnavailableError, type BlobStore } from "../src/storage/index.js";
 import { createSessionApiKey, TEST_AUTH_SECRET } from "./auth-session.js";
@@ -1306,18 +1307,30 @@ describe("member removal", () => {
       VALUES (${id}::uuid, ${firstAudit}::uuid)
     `;
     const held = await holdArtifact(id);
-    const removing = remove(ada.cookie, bea.memberId, {
-      artifacts: "transfer",
-      recipientMemberId: ada.memberId,
-      privateArtifacts: "keep_private",
-    });
-    await waitForArtifactRowLock(1);
-    const finishing = deleteArtifact(ada.cookie, id);
-    await waitForArtifactRowLock(2);
-    await held.release();
-    const [removed, finished] = await Promise.all([removing, finishing]);
-    expect(removed.status).toBe(200);
-    expect(finished.status).toBe(204);
+    const artifacts = app.get(ArtifactsService);
+    const originalComplete = artifacts.completeDeletion.bind(artifacts);
+    const originalNote = artifacts.noteDeleted.bind(artifacts);
+    // Removal cleanup must not write the late audit. Only the waiting DELETE can.
+    artifacts.completeDeletion = (artifactId, auditId, actor) => {
+      if (actor === null) {
+        return Promise.resolve("failed");
+      }
+      return originalComplete(artifactId, auditId, actor);
+    };
+    artifacts.noteDeleted = () => Promise.resolve();
+    try {
+      const removing = remove(ada.cookie, bea.memberId, {
+        artifacts: "transfer",
+        recipientMemberId: ada.memberId,
+        privateArtifacts: "keep_private",
+      });
+      await waitForArtifactRowLock(1);
+      const finishing = deleteArtifact(ada.cookie, id);
+      await waitForArtifactRowLock(2);
+      await held.release();
+      const [removed, finished] = await Promise.all([removing, finishing]);
+      expect(removed.status).toBe(200);
+      expect(finished.status).toBe(204);
     const first = await prisma.$queryRaw<Array<{ deleted_artifact_ids: string[] }>>`
       SELECT deleted_artifact_ids
       FROM member_removal_audit
@@ -1328,6 +1341,11 @@ describe("member removal", () => {
     expect(second.deleted_artifact_ids).toContain(id);
     expect(second.action).toBe("transfer");
     expect(await prisma.artifact.findUnique({ where: { id } })).toBeNull();
+    } finally {
+      artifacts.completeDeletion = originalComplete;
+      artifacts.noteDeleted = originalNote;
+      await held.release();
+    }
   });
 
   it("returns success when storage fails after another delete removed the row", async () => {
@@ -1365,6 +1383,77 @@ describe("member removal", () => {
       deleteGate.key = null;
       deleteGate.entered = null;
       deleteGate.release = null;
+      failKeys.delete(key);
+    }
+  });
+
+  it("does not confirm a foreign artifact by deleting it", async () => {
+    const ada = await owner("hidden-delete");
+    const id = await upload(ada.cookie, "hidden.html", "<p>hidden</p>");
+    const key = (await prisma.artifact.findUniqueOrThrow({ where: { id } })).objectKey;
+    await prisma.$executeRaw`
+      UPDATE artifact
+      SET deletion_claim = 'hidden',
+          deletion_claimed_at = CURRENT_TIMESTAMP
+      WHERE id = ${id}::uuid
+    `;
+    const other = await owner("hidden-caller");
+    const bea = await addMember(ada, "Bea Member");
+    let entered = false;
+    deleteGate.key = key;
+    deleteGate.release = new Promise(() => undefined);
+    deleteGate.entered = () => {
+      entered = true;
+    };
+    const held = await holdArtifact(id);
+    try {
+      const foreign = await deleteArtifact(other.cookie, id);
+      const member = await deleteArtifact(bea.cookie, id);
+      expect(foreign.status).toBe(404);
+      expect(member.status).toBe(404);
+      expect(entered).toBe(false);
+      expect(await claimToken(id)).toBe("hidden");
+      await held.release();
+      await prisma.$executeRaw`DELETE FROM artifact WHERE id = ${id}::uuid`;
+      const after = await deleteArtifact(other.cookie, id);
+      expect(after.status).toBe(404);
+    } finally {
+      deleteGate.key = null;
+      deleteGate.entered = null;
+      deleteGate.release = null;
+      await held.release();
+    }
+  });
+
+  it("returns storage unavailable when the follow-up read fails", async () => {
+    const ada = await owner("read-fail");
+    const id = await upload(ada.cookie, "read.html", "<p>read</p>");
+    const key = (await prisma.artifact.findUniqueOrThrow({ where: { id } })).objectKey;
+    await prisma.$executeRaw`
+      UPDATE artifact
+      SET deletion_claim = 'read',
+          deletion_claimed_at = CURRENT_TIMESTAMP
+      WHERE id = ${id}::uuid
+    `;
+    const repository = app.get(ArtifactsRepository);
+    const original = repository.findById.bind(repository);
+    let reads = 0;
+    repository.findById = async (artifactId: string) => {
+      reads += 1;
+      if (reads > 1) {
+        throw new Error("database read failed");
+      }
+      return original(artifactId);
+    };
+    failKeys.add(key);
+    try {
+      const failed = await deleteArtifact(ada.cookie, id);
+      expect(failed.status).toBe(503);
+      expect((await failed.json()).error.code).toBe("STORAGE_UNAVAILABLE");
+      expect(await claimToken(id)).toBe("read");
+      expect(objects.has(key)).toBe(true);
+    } finally {
+      repository.findById = original;
       failKeys.delete(key);
     }
   });

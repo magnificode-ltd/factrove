@@ -11,6 +11,7 @@ import type {
 import { PrismaService } from "../prisma.service.js";
 import {
   attachArtifactDeletionAudit,
+  callerMayDeleteArtifact,
   callerMayFinishDeletion,
   claimArtifactDeletion,
   claimArtifactsForRemoval as claimArtifactRowsForRemoval,
@@ -516,6 +517,10 @@ export class ArtifactsRepository {
 
   readDeletionClaim(id: string): Promise<DeletionClaim | null> {
     return readArtifactDeletionClaim(this.prisma, id);
+  }
+
+  callerMayDelete(id: string, caller: DeletionCaller): Promise<boolean> {
+    return callerMayDeleteArtifact(this.prisma, id, caller);
   }
 
   callerMayFinishDeletion(id: string, token: string, caller: DeletionCaller): Promise<boolean> {

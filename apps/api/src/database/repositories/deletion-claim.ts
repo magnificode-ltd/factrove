@@ -102,6 +102,19 @@ export async function readArtifactDeletionClaim(db: ClaimDb, id: string): Promis
   return rows[0] ?? null;
 }
 
+// The caller's active organization and eligibility, before any delete work.
+// An owner of that organization, or the row's creator in it, may continue.
+// Anyone else is the same as a missing row.
+export async function callerMayDeleteArtifact(db: ClaimDb, id: string, caller: DeletionCaller): Promise<boolean> {
+  const rows = await db.$queryRaw<Array<{ id: string }>>`
+    SELECT id::text AS id
+    FROM artifact
+    WHERE id = ${id}::uuid
+      ${finishCallerSql(caller)}
+  `;
+  return rows.length === 1;
+}
+
 // The same predicate as the row delete, so an unauthorized caller does not
 // remove the stored object. The delete statement repeats it.
 export async function callerMayFinishDeletion(

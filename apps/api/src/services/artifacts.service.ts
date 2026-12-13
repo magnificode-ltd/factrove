@@ -292,22 +292,25 @@ export class ArtifactsService {
 
   async deleteArtifact(request: HeaderSource, id: string, audit?: { auditId: string }): Promise<void> {
     const actor = await this.actors.requireCurrentOrganization(request);
-    const existing = await this.artifacts.findById(id);
-    if (!existing) {
+    const caller = { userId: actor.user.id, organizationId: actor.organization.id };
+    // Eligibility is decided before any later absence can become success.
+    // A row in another organization, or one this caller cannot delete, is 404.
+    const allowed = await this.artifacts.callerMayDelete(id, caller);
+    if (!allowed) {
       throw artifactNotFound();
     }
     const outcome = await this.completeDeletion(id, audit?.auditId, actor);
     if (outcome === "deleted") {
       return;
     }
-    const still = await this.artifacts.findById(id);
-    if (!still) {
+    const presence = await this.rowPresence(id);
+    if (presence === "gone") {
       return;
     }
-    if (outcome === "missing") {
+    if (outcome === "missing" && presence === "present") {
       throw artifactNotFound();
     }
-    if (outcome === "conflict") {
+    if (outcome === "conflict" && presence === "present") {
       throw new ApiErrorException(
         409,
         "CONTENT_CONFLICT",
@@ -424,20 +427,32 @@ export class ArtifactsService {
     return this.deletedIfGone(id, auditId, "conflict");
   }
 
-  // A finisher that finds the row already gone succeeded. Another delete removed it.
+  // Confirmed absence is success. A read that fails does not say the row is gone.
   private async deletedIfGone(
     id: string,
     auditId: string | undefined,
     otherwise: "failed" | "missing" | "conflict",
   ): Promise<"deleted" | "failed" | "missing" | "conflict"> {
-    const current = await this.artifacts.findById(id);
-    if (!current) {
+    const presence = await this.rowPresence(id);
+    if (presence === "gone") {
       if (auditId) {
         await this.artifacts.noteDeleted(auditId, id);
       }
       return "deleted";
     }
+    if (presence === "unknown" && otherwise === "failed") {
+      return "failed";
+    }
     return otherwise;
+  }
+
+  private async rowPresence(id: string): Promise<"present" | "gone" | "unknown"> {
+    try {
+      const current = await this.artifacts.findById(id);
+      return current ? "present" : "gone";
+    } catch {
+      return "unknown";
+    }
   }
 
   async list(
