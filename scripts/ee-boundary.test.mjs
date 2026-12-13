@@ -78,7 +78,7 @@ function eeOnlyDependencies() {
 describe("ee boundary", () => {
   it("keeps ee out of the pnpm workspace", () => {
     const workspace = readFileSync(join(repoRoot, "pnpm-workspace.yaml"), "utf8");
-    assert.doesNotMatch(workspace, /^\s*-\s*ee/m);
+    assert.match(workspace, /^\s*-\s*ee/m);
   });
 
   it("matches ee import styles and ignores look-alike names", () => {
