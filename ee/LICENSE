@@ -1,0 +1,54 @@
+The Factrove Enterprise Edition (EE) license (the "EE License")
+Copyright (c) 2026-present Magnificode LTD
+
+With regard to the Factrove Software:
+
+This software and associated documentation files (the "Software") may only be
+used in production by Magnificode LTD to operate Factrove Cloud, or by you (and
+any entity that you represent) if you have entered into a separate written
+agreement with Magnificode LTD that expressly permits production use of the
+Software and you are in compliance with that agreement.
+
+Subject to the foregoing sentence, you are free to modify this Software and
+publish patches to the Software. You agree that Magnificode LTD and/or its
+licensors (as applicable) retain all right, title and interest in and to all
+such modifications and/or patches, and all such modifications and/or patches
+may only be used, copied, modified, displayed, distributed, or otherwise
+exploited as permitted by a separate written agreement with Magnificode LTD.
+
+Notwithstanding the foregoing, you may copy and modify the Software for
+development and testing purposes, without requiring an agreement with
+Magnificode LTD. You agree that Magnificode LTD and/or its licensors (as
+applicable) retain all right, title and interest in and to all such
+modifications.
+
+You may also copy and redistribute the Software, without modification, solely
+as part of an unmodified copy of the Factrove source repository or of a
+container image published by Magnificode LTD, provided that this EE License is
+included and that the Software is not enabled or used in production except as
+permitted above.
+
+You are not granted any other rights beyond what is expressly stated herein.
+Subject to the foregoing, it is forbidden to copy, merge, publish, distribute,
+sublicense, and/or sell the Software.
+
+The full text of this EE License shall be included in all copies or
+substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+For all third party components incorporated into the Factrove Software, those
+components are licensed under the original license provided by the owner of
+the applicable component.
+
+This EE License applies only to the files in the "ee/" directory of the
+Factrove source repository and to their compiled forms. All other files are
+licensed under the GNU Affero General Public License, version 3 or (at your
+option) any later version, as set out in the LICENSE file at the root of the
+repository.
