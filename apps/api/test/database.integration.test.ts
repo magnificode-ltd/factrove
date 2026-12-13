@@ -140,6 +140,7 @@ describe("PostgreSQL artifact persistence", () => {
       "20261123140000_invitation_tokens_and_api_key_creator",
       "20261129150000_add_artifact_type",
       "20261205120000_check_artifact_mime_type",
+      "20261213150000_member_removal_audit",
     ]);
   });
 
@@ -167,6 +168,7 @@ describe("PostgreSQL artifact persistence", () => {
       "artifact",
       "invitation",
       "member",
+      "member_removal_audit",
       "organization",
       "session",
       "user",
