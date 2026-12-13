@@ -30,6 +30,7 @@ export function RemoveMemberDialog({
   const [privateArtifacts, setPrivateArtifacts] = useState<PrivateChoice>("keep_private");
   const [pending, setPending] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [unavailable, setUnavailable] = useState(false);
   const [failure, setFailure] = useState<Extract<MemberRemovalResult["artifacts"], { action: "delete" }> | null>(null);
 
   useEffect(() => {
@@ -79,7 +80,14 @@ export function RemoveMemberDialog({
     ? recipientMemberId
     : recipients[0]?.id ?? "";
   const confirmLabel = choice === null ? "Remove" : `Remove and ${choice} ${artifactPhrase(count)}`;
-  const canConfirm = preview !== null && choice !== null && (choice === "delete" || selectedRecipient.length > 0) && !pending;
+  const canConfirm = !unavailable && preview !== null && choice !== null && (choice === "delete" || selectedRecipient.length > 0) && !pending;
+
+  function markMemberGone() {
+    setUnavailable(true);
+    setChoice(null);
+    setPreview(null);
+    setSubmitError("This member was already removed.");
+  }
 
   async function onConfirm() {
     if (!canConfirm || choice === null) {
@@ -106,15 +114,29 @@ export function RemoveMemberDialog({
       }
       onClose();
     } catch (caught) {
-      if (caught instanceof FactroveApiError && caught.status === 409) {
+      if (caught instanceof FactroveApiError && (caught.status === 404 || caught.code === "MEMBER_NOT_FOUND")) {
+        markMemberGone();
+        return;
+      }
+      if (caught instanceof FactroveApiError && caught.status === 409 && caught.code === "MEMBER_CHANGED") {
         try {
-          const next = await createWebClient().previewMemberRemoval(member.id);
+          const client = createWebClient();
+          const [next, members] = await Promise.all([
+            client.previewMemberRemoval(member.id),
+            loadRoster(client),
+          ]);
           setPreview(next);
+          setRoster(members.filter((person) => person.id !== member.id));
           setChoice(null);
-        } catch {
-          // The message below still tells the owner to review the count.
+          setSubmitError("Those artifacts changed. Review the new count before removing this member.");
+        } catch (refreshError) {
+          if (refreshError instanceof FactroveApiError && refreshError.status === 404) {
+            markMemberGone();
+            return;
+          }
+          setChoice(null);
+          setSubmitError("Those artifacts changed. Review the new count before removing this member.");
         }
-        setSubmitError("Those artifacts changed. Review the new count before removing this member.");
         return;
       }
       setSubmitError(caught instanceof FactroveApiError ? caught.message : "This member could not be removed.");
@@ -236,7 +258,7 @@ export function RemoveMemberDialog({
           <Button type="button" variant="outline" className="h-11 bg-white" onClick={onClose}>
             {failure ? "Close" : "Cancel"}
           </Button>
-          {failure ? null : (
+          {failure || unavailable ? null : (
             <button
               type="button"
               className={

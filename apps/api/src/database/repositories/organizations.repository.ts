@@ -1,5 +1,6 @@
 import { Injectable } from "@nestjs/common";
 import { Prisma } from "@prisma/client";
+import { createdByMemberIdFrom, createdByUserIdFrom } from "../../auth/api-key-scope.js";
 import type { InvitationDb } from "../../auth/invitation-token.js";
 
 export type LockedUser = {
@@ -56,6 +57,7 @@ export type LockedMember = {
 export type MemberArtifactRow = {
   id: string;
   accessType: "private" | "org_shared";
+  hasPublicLink: boolean;
 };
 
 export type MemberArtifactCounts = {
@@ -247,10 +249,14 @@ export class OrganizationsRepository {
     return rows[0] ?? null;
   }
 
-  // Shared by every owner of this organization. An invitation send and a member
-  // removal lock the acting user first, then this row, then memberships. A
-  // transfer also locks the recipient user before this row. Artifact rows come
-  // after the memberships. Membership before this row can deadlock that transfer.
+  // Lock order: user rows ascending by id, then organization rows ascending by
+  // id, then memberships, then artifact rows ascending by id, then API keys.
+  // An invitation send and a member removal take the acting user before this
+  // row. A transfer also locks the recipient user, and the removed member's
+  // user, before this row. A share that can change organization_id locks every
+  // organization it references, in id order, before its artifact. A legacy key
+  // bind and an upload take the membership before the key. Membership or a
+  // key before this row can deadlock a transfer.
   async lockOrganization(db: InvitationDb, organizationId: string): Promise<boolean> {
     const rows = await db.$queryRaw<Array<{ id: string }>>`
       SELECT id
@@ -501,15 +507,24 @@ export class OrganizationsRepository {
     return rows[0] ?? null;
   }
 
-  async listMemberArtifactIds(db: InvitationDb, userId: string, organizationId: string): Promise<string[]> {
-    const rows = await db.$queryRaw<Array<{ id: string }>>`
-      SELECT id::text AS id
+  async listMemberArtifacts(
+    db: InvitationDb,
+    userId: string,
+    organizationId: string,
+    lock: boolean,
+  ): Promise<MemberArtifactRow[]> {
+    const locking = lock ? Prisma.sql`FOR UPDATE` : Prisma.empty;
+    return db.$queryRaw<MemberArtifactRow[]>`
+      SELECT
+        id::text AS id,
+        access_type AS "accessType",
+        (share_token_hash IS NOT NULL) AS "hasPublicLink"
       FROM artifact
       WHERE creator_user_id = ${userId}
         AND organization_id = ${organizationId}
       ORDER BY id
+      ${locking}
     `;
-    return rows.map((row) => row.id);
   }
 
   async invalidateMemberApiKeys(
@@ -525,9 +540,8 @@ export class OrganizationsRepository {
       FOR UPDATE
     `;
     for (const row of rows) {
-      const metadata = parseKeyMetadata(row.metadata);
-      const createdByUserId = metadata?.createdByUserId;
-      const createdByMemberId = metadata?.createdByMemberId;
+      const createdByUserId = createdByUserIdFrom(row.metadata);
+      const createdByMemberId = createdByMemberIdFrom(row.metadata);
       if (createdByUserId !== userId && createdByMemberId !== memberId) {
         continue;
       }
@@ -578,30 +592,10 @@ export class OrganizationsRepository {
     return rows.length > 0;
   }
 
-  async countMemberArtifacts(db: InvitationDb, userId: string, organizationId: string): Promise<MemberArtifactCounts> {
-    const rows = await db.$queryRaw<MemberArtifactCounts[]>`
-      SELECT
-        COUNT(*)::int AS total,
-        COUNT(*) FILTER (WHERE access_type = 'private')::int AS private,
-        COUNT(*) FILTER (WHERE access_type = 'org_shared')::int AS "orgShared",
-        COUNT(*) FILTER (WHERE share_token_hash IS NOT NULL)::int AS "withPublicLink"
-      FROM artifact
-      WHERE creator_user_id = ${userId}
-        AND organization_id = ${organizationId}
-    `;
-    return rows[0] ?? { total: 0, private: 0, orgShared: 0, withPublicLink: 0 };
-  }
-
   // Id order keeps two removers from locking the same artifacts in opposite orders.
+  // A claim older than 60 seconds is reclaimable. A live claim is left in place.
   async lockMemberArtifacts(db: InvitationDb, userId: string, organizationId: string): Promise<MemberArtifactRow[]> {
-    return db.$queryRaw<MemberArtifactRow[]>`
-      SELECT id::text AS id, access_type AS "accessType"
-      FROM artifact
-      WHERE creator_user_id = ${userId}
-        AND organization_id = ${organizationId}
-      ORDER BY id
-      FOR UPDATE
-    `;
+    return this.listMemberArtifacts(db, userId, organizationId, true);
   }
 
   async reassignMemberArtifacts(
@@ -626,11 +620,16 @@ export class OrganizationsRepository {
               WHEN access_type = 'private' THEN 'org_shared'::"access_type"
               ELSE access_type
             END,
+            deletion_claim = NULL,
+            deletion_claimed_at = NULL,
             updated_at = CURRENT_TIMESTAMP
         WHERE id IN (${ids})
           AND creator_user_id = ${input.fromUserId}
           AND organization_id = ${input.organizationId}
-          AND deletion_claim IS NULL
+          AND (
+            deletion_claim IS NULL
+            OR deletion_claimed_at < CURRENT_TIMESTAMP - INTERVAL '60 seconds'
+          )
       `;
     }
     if (input.privateArtifacts === "make_private") {
@@ -641,21 +640,31 @@ export class OrganizationsRepository {
             share_token = NULL,
             share_token_hash = NULL,
             share_password_hash = NULL,
+            deletion_claim = NULL,
+            deletion_claimed_at = NULL,
             updated_at = CURRENT_TIMESTAMP
         WHERE id IN (${ids})
           AND creator_user_id = ${input.fromUserId}
           AND organization_id = ${input.organizationId}
-          AND deletion_claim IS NULL
+          AND (
+            deletion_claim IS NULL
+            OR deletion_claimed_at < CURRENT_TIMESTAMP - INTERVAL '60 seconds'
+          )
       `;
     }
     return db.$executeRaw`
       UPDATE artifact
       SET creator_user_id = ${input.toUserId},
+          deletion_claim = NULL,
+          deletion_claimed_at = NULL,
           updated_at = CURRENT_TIMESTAMP
       WHERE id IN (${ids})
         AND creator_user_id = ${input.fromUserId}
         AND organization_id = ${input.organizationId}
-        AND deletion_claim IS NULL
+        AND (
+          deletion_claim IS NULL
+          OR deletion_claimed_at < CURRENT_TIMESTAMP - INTERVAL '60 seconds'
+        )
     `;
   }
 
@@ -713,25 +722,6 @@ export class OrganizationsRepository {
       SET deleted_artifact_ids = ${deleted}
       WHERE id = ${id}::uuid
     `;
-  }
-}
-
-function parseKeyMetadata(metadata: string | null): { createdByUserId?: string; createdByMemberId?: string } | null {
-  if (!metadata) {
-    return null;
-  }
-  try {
-    const parsed = JSON.parse(metadata) as unknown;
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-      return null;
-    }
-    const record = parsed as { createdByUserId?: unknown; createdByMemberId?: unknown };
-    return {
-      ...(typeof record.createdByUserId === "string" ? { createdByUserId: record.createdByUserId } : {}),
-      ...(typeof record.createdByMemberId === "string" ? { createdByMemberId: record.createdByMemberId } : {}),
-    };
-  } catch {
-    return null;
   }
 }
 

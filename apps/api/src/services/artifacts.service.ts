@@ -146,6 +146,9 @@ export class ArtifactsService {
     }
 
     try {
+      if (!actor.membershipId) {
+        throw new ArtifactMembershipError();
+      }
       const record = await this.artifacts.create({
         id,
         creatorUserId: actor.user.id,
@@ -157,7 +160,7 @@ export class ArtifactsService {
         name,
         objectKey,
         uploadedAt: new Date(),
-        requireMembership: true,
+        membership: { memberId: actor.membershipId, apiKeyId: actor.apiKey?.id ?? null },
       });
       return this.toDto(record, null);
     } catch (error) {
@@ -284,6 +287,7 @@ export class ArtifactsService {
         organizationId: record.organizationId,
         contentRevision: record.contentRevision,
         objectKey: record.objectKey,
+        ...(audit === undefined ? {} : { auditId: audit.auditId }),
       });
       if (!claimed) {
         const current = await this.artifacts.findById(record.id);
@@ -365,7 +369,14 @@ export class ArtifactsService {
       return this.toShareState(record);
     }
     const updated = await this.artifacts.clearSharePassword(record.id, record.shareTokenHash, ownerOf(record));
-    return this.toShareState(updated ?? (await this.requireOwner(request, id)));
+    if (updated) {
+      return this.toShareState(updated);
+    }
+    const current = await this.artifacts.findOwned(record.id, ownerOf(record));
+    if (!current) {
+      throw artifactNotFound();
+    }
+    return this.toShareState(current);
   }
 
   private async ensureShare(
@@ -402,7 +413,10 @@ export class ArtifactsService {
       throw new ApiErrorException(500, "INTERNAL_ERROR", "An unexpected error occurred.");
     }
     if (!saved?.shareToken) {
-      const current = await this.requireOwner(request, record.id);
+      const current = await this.artifacts.findOwned(record.id, ownerOf(record));
+      if (!current) {
+        throw artifactNotFound();
+      }
       if (current.shareToken && current.shareTokenHash) {
         if (passwordHash === undefined) {
           return current;
@@ -825,6 +839,7 @@ export class ArtifactsService {
       via: "session",
       sessionId: issuer.sessionId,
       apiKey: null,
+      membershipId: null,
     }, record);
   }
 

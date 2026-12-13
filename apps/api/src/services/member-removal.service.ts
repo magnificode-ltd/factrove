@@ -12,6 +12,7 @@ import {
   OrganizationsRepository,
   type LockedMember,
   type MemberArtifactCounts,
+  type MemberArtifactRow,
 } from "../database/repositories/organizations.repository.js";
 import { PrismaService } from "../database/index.js";
 import { EMAIL_SENDER, type EmailSender } from "../mail/email-sender.js";
@@ -79,12 +80,11 @@ export class MemberRemovalService {
         throw new ApiErrorException(404, "MEMBER_NOT_FOUND", NOT_FOUND_MESSAGE);
       }
       this.rejectTarget(actor, target);
-      const counts = normalizeCounts(await this.organizations.countMemberArtifacts(tx, target.userId, actor.organization.id));
-      const artifactIds = await this.organizations.listMemberArtifactIds(tx, target.userId, actor.organization.id);
+      const artifacts = await this.organizations.listMemberArtifacts(tx, target.userId, actor.organization.id, false);
       return {
         member: { id: target.id, name: target.name },
-        artifacts: counts,
-        version: artifactSetVersion(artifactIds),
+        artifacts: countsFrom(artifacts),
+        version: artifactSetVersion(artifacts),
       };
     });
   }
@@ -136,19 +136,19 @@ export class MemberRemovalService {
     memberId: string,
     choice: RemovalChoice,
   ): Promise<CommittedRemoval> {
-    // Lock order, shared with an invitation send and an artifact upload:
+    // Lock order, shared with an invitation send, an upload, a legacy key bind,
+    // and a cross-organization share:
     // 1. User rows in ascending id order. That is the acting user, the member
     //    being removed, and, for a transfer, the recipient. Reassignment drops
-    //    the removed user's creator reference, so that user is locked here,
-    //    before the organization. An upload locks the same creator first.
-    // 2. The organization FOR UPDATE.
+    //    the removed user's creator reference, so that user is locked here.
+    // 2. Organization rows in ascending id order. This removal locks one. A
+    //    share that can change organization_id locks every organization it
+    //    references before its artifact.
     // 3. The acting membership, then the target membership, then the recipient.
     // 4. The removed member's artifact rows in id order.
-    // An invitation send locks the acting user, then the organization, then
-    // that membership. Taking these users before the organization keeps a
-    // transfer from waiting on an owner who is already waiting on the
-    // organization, and keeps an upload from waiting on a removal that already
-    // holds the organization.
+    // 5. API keys for this organization.
+    // Taking a later step before an earlier one can deadlock a transfer, an
+    // upload, a key bind, or a share.
     const peekedTarget = await this.organizations.peekMember(tx, memberId, actor.organization.id);
     const peekedRecipient = choice.action === "transfer"
       ? await this.organizations.peekMember(tx, choice.recipientMemberId, actor.organization.id)
@@ -182,7 +182,7 @@ export class MemberRemovalService {
       : null;
     const artifacts = await this.organizations.lockMemberArtifacts(tx, target.userId, actor.organization.id);
     const artifactIds = artifacts.map((row) => row.id);
-    if (artifactSetVersion(artifactIds) !== choice.version) {
+    if (artifactSetVersion(artifacts) !== choice.version) {
       throw new ApiErrorException(409, "MEMBER_CHANGED", CHANGED_MESSAGE);
     }
     const reassigned = await this.organizations.reassignMemberArtifacts(tx, {
@@ -394,16 +394,19 @@ function readChoice(body: unknown): RemovalChoice {
   return { action: "delete", version: parsed.data.version };
 }
 
-export function artifactSetVersion(artifactIds: readonly string[]): string {
-  return createHash("sha256").update([...artifactIds].sort().join("\n")).digest("hex");
+export function artifactSetVersion(artifacts: readonly MemberArtifactRow[]): string {
+  const lines = [...artifacts]
+    .sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0))
+    .map((row) => `${row.id}\t${row.accessType}\t${row.hasPublicLink ? "1" : "0"}`);
+  return createHash("sha256").update(lines.join("\n")).digest("hex");
 }
 
-function normalizeCounts(counts: MemberArtifactCounts): MemberArtifactCounts {
+function countsFrom(artifacts: readonly MemberArtifactRow[]): MemberArtifactCounts {
   return {
-    total: Number(counts.total),
-    private: Number(counts.private),
-    orgShared: Number(counts.orgShared),
-    withPublicLink: Number(counts.withPublicLink),
+    total: artifacts.length,
+    private: artifacts.filter((row) => row.accessType === "private").length,
+    orgShared: artifacts.filter((row) => row.accessType === "org_shared").length,
+    withPublicLink: artifacts.filter((row) => row.hasPublicLink).length,
   };
 }
 

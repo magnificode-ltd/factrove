@@ -1152,7 +1152,7 @@ export const httpOperations: HttpOperation[] = [
     tags: ["Organization"],
     summary: "Preview removing a member",
     description:
-      "Session cookie only. An API key is rejected. Only an owner of the current organization can call it. The organization is the caller's membership, never a client-supplied id. The response is the member's name, artifact counts (total, private, shared with the organization, and how many have a public link), and `version`, a fingerprint of those artifact ids. It does not write. The delete sends that `version` back. An unknown id and an id from another organization are `404 MEMBER_NOT_FOUND`. Removing yourself, or a member whose role is owner, is `403 FORBIDDEN`. A session with no organization is `403 ORGANIZATION_SETUP_REQUIRED`.",
+      "Session cookie only. An API key is rejected. Only an owner of the current organization can call it. The organization is the caller's membership, never a client-supplied id. The response is the member's name, artifact counts (total, private, shared with the organization, and how many have a public link), and `version`, a fingerprint of those artifact ids together with each artifact's access and whether it has a public link. The counts and the fingerprint come from the same read. It does not write. The delete sends that `version` back. An unknown id and an id from another organization are `404 MEMBER_NOT_FOUND`. Removing yourself, or a member whose role is owner, is `403 FORBIDDEN`. A session with no organization is `403 ORGANIZATION_SETUP_REQUIRED`.",
     security: "session",
     pathParameters: [memberIdParam],
     responses: {

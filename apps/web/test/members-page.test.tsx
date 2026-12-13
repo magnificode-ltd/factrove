@@ -222,13 +222,47 @@ describe("Members page", () => {
       radios[1]?.click();
     });
     const confirm = [...container.querySelectorAll("button")].find((button) => button.textContent === "Remove and delete 1 artifact");
+    const rosterCalls = listOrganizationMembers.mock.calls.length;
     await act(async () => {
       confirm?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     });
     await flush();
     expect(container.textContent).toContain("Those artifacts changed. Review the new count before removing this member.");
     expect(container.textContent).toContain("Bea Member has 2 artifacts");
+    expect(container.textContent).not.toContain("Remove and delete 1 artifact");
     expect(previewMemberRemoval).toHaveBeenCalledTimes(2);
+    expect(listOrganizationMembers.mock.calls.length).toBeGreaterThan(rosterCalls);
+  });
+
+  it("closes the confirmation when the member is already gone", async () => {
+    listOrganizationMembers.mockResolvedValue(ownerPage);
+    previewMemberRemoval.mockResolvedValue({
+      member: { id: "member-bea", name: "Bea Member" },
+      artifacts: { total: 1, private: 1, orgShared: 0, withPublicLink: 0 },
+      version: "a".repeat(64),
+    });
+    removeOrganizationMember.mockRejectedValue(new FactroveApiError("Member was not found.", {
+      status: 404,
+      code: "MEMBER_NOT_FOUND",
+    }));
+    const container = await render(<MembersPage />);
+    await flush();
+    const remove = [...container.querySelectorAll("button")].find((button) => button.textContent === "Remove");
+    await act(async () => {
+      remove?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await flush();
+    const radios = [...container.querySelectorAll<HTMLInputElement>('input[name="artifact-action"]')];
+    await act(async () => {
+      radios[1]?.click();
+    });
+    const confirm = [...container.querySelectorAll("button")].find((button) => button.textContent === "Remove and delete 1 artifact");
+    await act(async () => {
+      confirm?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+    });
+    await flush();
+    expect(container.textContent).toContain("This member was already removed.");
+    expect([...container.querySelectorAll("button")].some((button) => button.textContent?.startsWith("Remove and"))).toBe(false);
   });
 
   it("sends a signed-in user with no organization to onboarding", async () => {
