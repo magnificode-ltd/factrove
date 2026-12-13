@@ -406,9 +406,14 @@ describe("local runtime", () => {
     assert.equal(stderr.includes("docker"), false);
   });
 
-  it("licenses the workspace under AGPL-3.0-or-later and ships that text with the CLI", () => {
+  it("licenses the workspace under AGPL-3.0-or-later outside ee/ and ships the AGPL text with the CLI", () => {
     const rootLicense = readFileSync(join(repoRoot, "LICENSE"), "utf8");
-    assert.equal(readFileSync(join(repoRoot, "apps/cli/LICENSE"), "utf8"), rootLicense);
+    const cliLicense = readFileSync(join(repoRoot, "apps/cli/LICENSE"), "utf8");
+    // The root file is the ee/ carve-out followed by the AGPL text. The CLI has no ee/ code, so it ships the AGPL text alone.
+    assert.match(rootLicense, /^Copyright \(c\) 2026-present Magnificode LTD\n\nPortions of this software are licensed as follows:/);
+    assert.match(rootLicense, /under the "ee\/" directory of this repository, if\n  that directory exists, is licensed under the license defined in "ee\/LICENSE"/);
+    assert.equal(rootLicense.endsWith(cliLicense), true);
+    assert.match(cliLicense, /^\s*GNU AFFERO GENERAL PUBLIC LICENSE/);
     assert.match(rootLicense, /GNU AFFERO GENERAL PUBLIC LICENSE/);
     assert.match(rootLicense, /Copyright \(C\) 2007 Free Software Foundation, Inc\./);
     assert.match(rootLicense, /Factrove - Share HTML artifacts with humans and reuse artifact context for future agents/);

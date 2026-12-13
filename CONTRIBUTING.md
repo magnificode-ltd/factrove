@@ -2,7 +2,7 @@
 
 Factrove is not accepting outside pull requests yet. Issues, bug reports, and ideas are welcome.
 
-Factrove is licensed under AGPL-3.0-or-later. See [LICENSE](LICENSE). The copyright line is in the How to Apply These Terms appendix. The [contributor license agreement](CLA.md) will apply once contributions open. You keep the copyright in your work. The agreement gives Magnificode LTD a license to use and relicense contributions, including under proprietary terms.
+Factrove is licensed under AGPL-3.0-or-later, except the `ee/` directory, which is under [ee/LICENSE](ee/LICENSE). See [LICENSE](LICENSE). The copyright line is in the How to Apply These Terms appendix. The [contributor license agreement](CLA.md) will apply once contributions open. You keep the copyright in your work. The agreement gives Magnificode LTD a license to use and relicense contributions, including under proprietary terms.
 
 If you run a modified version as a network service, you must offer its source to the people who use it. The web app shows a Source code link for that purpose, and `SOURCE_CODE_URL` points a fork at its own repository. The web UI components derived from shadcn/ui are MIT. That copyright and permission notice is in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [apps/web/src/components/ui/LICENSE](apps/web/src/components/ui/LICENSE).
 
