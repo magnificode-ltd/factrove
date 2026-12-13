@@ -71,7 +71,9 @@ describe("library page", () => {
     await HomePage({ searchParams: Promise.resolve({}) });
     await HomePage({ searchParams: Promise.resolve({ view: ["nope"] }) });
     expect(api.listArtifacts).toHaveBeenNthCalledWith(1, { view: "mine" });
-    expect(api.listArtifacts).toHaveBeenNthCalledWith(2, { view: "mine" });
+    expect(api.listArtifacts).toHaveBeenNthCalledWith(2, { state: "deletion_pending" });
+    expect(api.listArtifacts).toHaveBeenNthCalledWith(3, { view: "mine" });
+    expect(api.listArtifacts).toHaveBeenNthCalledWith(4, { state: "deletion_pending" });
   });
 
   it("renders the loading and unexpected-error states", () => {
