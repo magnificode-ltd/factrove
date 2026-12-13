@@ -66,6 +66,10 @@ jobs:
       - name: Install
         run: pnpm install --frozen-lockfile
 
+      # Typecheck reads the compiled declarations those packages export.
+      - name: Build shared packages
+        run: pnpm --filter @factrove/api-client... build
+
       - name: pnpm typecheck
         run: pnpm typecheck
 
