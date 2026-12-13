@@ -3152,7 +3152,8 @@
                     "total": 2,
                     "private": 1,
                     "orgShared": 1,
-                    "withPublicLink": 1
+                    "withPublicLink": 1,
+                    "deleting": 0
                   },
                   "version": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                 }
@@ -3347,7 +3348,7 @@
             }
           },
           "409": {
-            "description": "The member or recipient was removed before this request committed, or several memberships have no active organization. Codes `MEMBER_CHANGED` and `ORGANIZATION_SELECTION_REQUIRED`.",
+            "description": "The member or recipient was removed before this request committed, the artifact set changed after the preview, or a deletion claim appeared on that set. Codes `MEMBER_CHANGED` and `ORGANIZATION_SELECTION_REQUIRED`.",
             "content": {
               "application/json": {
                 "schema": {
@@ -5368,13 +5369,19 @@
                 "type": "integer",
                 "minimum": 0,
                 "maximum": 9007199254740991
+              },
+              "deleting": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
               }
             },
             "required": [
               "total",
               "private",
               "orgShared",
-              "withPublicLink"
+              "withPublicLink",
+              "deleting"
             ],
             "additionalProperties": false
           },
@@ -5467,6 +5474,15 @@
                   },
                   "recipientMemberId": {
                     "type": "string"
+                  },
+                  "failedToDelete": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  "supportEmail": {
+                    "type": "string",
+                    "minLength": 1
                   }
                 },
                 "required": [

@@ -235,7 +235,7 @@ function successExample(operationId: string, schemaName: string | undefined): un
   if (schemaName === "MemberRemovalPreview") {
     return {
       member: { id: "member_example", name: "Bea Member" },
-      artifacts: { total: 2, private: 1, orgShared: 1, withPublicLink: 1 },
+      artifacts: { total: 2, private: 1, orgShared: 1, withPublicLink: 1, deleting: 0 },
       version: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     };
   }

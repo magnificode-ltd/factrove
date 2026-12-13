@@ -1204,7 +1204,7 @@ export const httpOperations: HttpOperation[] = [
       },
       "404": { description: "No member with that id in this organization. Code `MEMBER_NOT_FOUND`.", schemaName: "ApiError" },
       "409": {
-        description: "The member or recipient was removed before this request committed, or several memberships have no active organization. Codes `MEMBER_CHANGED` and `ORGANIZATION_SELECTION_REQUIRED`.",
+        description: "The member or recipient was removed before this request committed, the artifact set changed after the preview, or a deletion claim appeared on that set. Codes `MEMBER_CHANGED` and `ORGANIZATION_SELECTION_REQUIRED`.",
         schemaName: "ApiError"
       }
     }

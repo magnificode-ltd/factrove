@@ -31,6 +31,7 @@ export function RemoveMemberDialog({
   const [pending, setPending] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [unavailable, setUnavailable] = useState(false);
+  const [refreshFailed, setRefreshFailed] = useState(false);
   const [failure, setFailure] = useState<Extract<MemberRemovalResult["artifacts"], { action: "delete" }> | null>(null);
 
   useEffect(() => {
@@ -80,7 +81,7 @@ export function RemoveMemberDialog({
     ? recipientMemberId
     : recipients[0]?.id ?? "";
   const confirmLabel = choice === null ? "Remove" : `Remove and ${choice} ${artifactPhrase(count)}`;
-  const canConfirm = !unavailable && preview !== null && choice !== null && (choice === "delete" || selectedRecipient.length > 0) && !pending;
+  const canConfirm = !unavailable && !refreshFailed && preview !== null && choice !== null && (choice === "delete" || selectedRecipient.length > 0) && !pending;
 
   function markMemberGone() {
     setUnavailable(true);
@@ -134,8 +135,9 @@ export function RemoveMemberDialog({
             markMemberGone();
             return;
           }
+          setRefreshFailed(true);
           setChoice(null);
-          setSubmitError("Those artifacts changed. Review the new count before removing this member.");
+          setSubmitError("The member list could not be refreshed. Close this dialog and try again.");
         }
         return;
       }
@@ -294,11 +296,16 @@ function artifactPhrase(count: number): string {
 }
 
 function countSentence(name: string, preview: MemberRemovalPreview): string {
-  const { total, private: privateCount, orgShared, withPublicLink } = preview.artifacts;
+  const { total, private: privateCount, orgShared, withPublicLink, deleting } = preview.artifacts;
   if (total === 0) {
     return `${name} has no artifacts.`;
   }
-  return `${name} has ${artifactPhrase(total)}. ${privateCount} ${privateCount === 1 ? "is" : "are"} private, ${orgShared} ${orgShared === 1 ? "is" : "are"} shared with the organization, and ${withPublicLink} ${withPublicLink === 1 ? "has" : "have"} a public link.`;
+  const deletingText = deleting === 0
+    ? ""
+    : deleting === 1
+      ? " 1 is already being deleted and will not be transferred."
+      : ` ${deleting} are already being deleted and will not be transferred.`;
+  return `${name} has ${artifactPhrase(total)}. ${privateCount} ${privateCount === 1 ? "is" : "are"} private, ${orgShared} ${orgShared === 1 ? "is" : "are"} shared with the organization, and ${withPublicLink} ${withPublicLink === 1 ? "has" : "have"} a public link.${deletingText}`;
 }
 
 function deleteWarning(preview: MemberRemovalPreview): string {

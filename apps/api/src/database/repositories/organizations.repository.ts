@@ -58,6 +58,7 @@ export type MemberArtifactRow = {
   id: string;
   accessType: "private" | "org_shared";
   hasPublicLink: boolean;
+  deleting: boolean;
 };
 
 export type MemberArtifactCounts = {
@@ -65,6 +66,7 @@ export type MemberArtifactCounts = {
   private: number;
   orgShared: number;
   withPublicLink: number;
+  deleting: number;
 };
 
 export type MemberRemovalAuditInput = {
@@ -518,7 +520,8 @@ export class OrganizationsRepository {
       SELECT
         id::text AS id,
         access_type AS "accessType",
-        (share_token_hash IS NOT NULL) AS "hasPublicLink"
+        (share_token_hash IS NOT NULL) AS "hasPublicLink",
+        (deletion_claim IS NOT NULL) AS deleting
       FROM artifact
       WHERE creator_user_id = ${userId}
         AND organization_id = ${organizationId}
@@ -533,13 +536,31 @@ export class OrganizationsRepository {
     userId: string,
     memberId: string,
   ): Promise<void> {
-    const rows = await db.$queryRaw<Array<{ id: string; metadata: string | null }>>`
+    const candidates = await db.$queryRaw<Array<{ id: string; metadata: string | null }>>`
       SELECT id, metadata
       FROM apikey
       WHERE "referenceId" = ${organizationId}
+    `;
+    const ids = candidates
+      .filter((row) => {
+        const createdByUserId = createdByUserIdFrom(row.metadata);
+        const createdByMemberId = createdByMemberIdFrom(row.metadata);
+        return createdByUserId === userId || createdByMemberId === memberId;
+      })
+      .map((row) => row.id)
+      .sort();
+    if (ids.length === 0) {
+      return;
+    }
+    const idList = Prisma.join(ids);
+    const locked = await db.$queryRaw<Array<{ id: string; metadata: string | null }>>`
+      SELECT id, metadata
+      FROM apikey
+      WHERE id IN (${idList})
+      ORDER BY id
       FOR UPDATE
     `;
-    for (const row of rows) {
+    for (const row of locked) {
       const createdByUserId = createdByUserIdFrom(row.metadata);
       const createdByMemberId = createdByMemberIdFrom(row.metadata);
       if (createdByUserId !== userId && createdByMemberId !== memberId) {
@@ -593,7 +614,7 @@ export class OrganizationsRepository {
   }
 
   // Id order keeps two removers from locking the same artifacts in opposite orders.
-  // A claim older than 60 seconds is reclaimable. A live claim is left in place.
+  // A claimed row is not moved. Removal resumes that deletion instead.
   async lockMemberArtifacts(db: InvitationDb, userId: string, organizationId: string): Promise<MemberArtifactRow[]> {
     return this.listMemberArtifacts(db, userId, organizationId, true);
   }
@@ -620,16 +641,11 @@ export class OrganizationsRepository {
               WHEN access_type = 'private' THEN 'org_shared'::"access_type"
               ELSE access_type
             END,
-            deletion_claim = NULL,
-            deletion_claimed_at = NULL,
             updated_at = CURRENT_TIMESTAMP
         WHERE id IN (${ids})
           AND creator_user_id = ${input.fromUserId}
           AND organization_id = ${input.organizationId}
-          AND (
-            deletion_claim IS NULL
-            OR deletion_claimed_at < CURRENT_TIMESTAMP - INTERVAL '60 seconds'
-          )
+          AND deletion_claim IS NULL
       `;
     }
     if (input.privateArtifacts === "make_private") {
@@ -640,31 +656,21 @@ export class OrganizationsRepository {
             share_token = NULL,
             share_token_hash = NULL,
             share_password_hash = NULL,
-            deletion_claim = NULL,
-            deletion_claimed_at = NULL,
             updated_at = CURRENT_TIMESTAMP
         WHERE id IN (${ids})
           AND creator_user_id = ${input.fromUserId}
           AND organization_id = ${input.organizationId}
-          AND (
-            deletion_claim IS NULL
-            OR deletion_claimed_at < CURRENT_TIMESTAMP - INTERVAL '60 seconds'
-          )
+          AND deletion_claim IS NULL
       `;
     }
     return db.$executeRaw`
       UPDATE artifact
       SET creator_user_id = ${input.toUserId},
-          deletion_claim = NULL,
-          deletion_claimed_at = NULL,
           updated_at = CURRENT_TIMESTAMP
       WHERE id IN (${ids})
         AND creator_user_id = ${input.fromUserId}
         AND organization_id = ${input.organizationId}
-        AND (
-          deletion_claim IS NULL
-          OR deletion_claimed_at < CURRENT_TIMESTAMP - INTERVAL '60 seconds'
-        )
+        AND deletion_claim IS NULL
     `;
   }
 

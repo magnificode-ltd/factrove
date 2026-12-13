@@ -119,7 +119,7 @@ describe("member removal", () => {
     const preview = await getJson(`/organization/members/${bea.memberId}/removal-preview`, ada.cookie);
     expect(preview.response.status).toBe(200);
     expect(preview.body.member).toEqual({ id: bea.memberId, name: "Bea Member" });
-    expect(preview.body.artifacts).toEqual({ total: 0, private: 0, orgShared: 0, withPublicLink: 0 });
+    expect(preview.body.artifacts).toEqual({ total: 0, private: 0, orgShared: 0, withPublicLink: 0, deleting: 0 });
     expect(await auditCount(ada.organizationId)).toBe(0);
 
     const crossPreview = await getJson(`/organization/members/${bea.memberId}/removal-preview`, other.cookie);
@@ -610,7 +610,7 @@ describe("member removal", () => {
     expect(new TextDecoder().decode(objects.get(before.objectKey))).toBe("<p>note</p>");
   });
 
-  it("makes a transfer conflict when a delete has already claimed the artifact", async () => {
+  it("does not transfer a claimed artifact or clear its claim while storage is unfinished", async () => {
     const ada = await owner("claim-first");
     const bea = await addMember(ada, "Bea Member");
     const id = await upload(bea.cookie, "claimed.html", "<p>claimed</p>");
@@ -628,22 +628,37 @@ describe("member removal", () => {
     deleteGate.release = releasePromise;
     const deleting = deleteArtifact(bea.cookie, id);
     await enteredPromise;
-    const transfer = await remove(ada.cookie, bea.memberId, {
+    const tokenWhileStalled = await claimToken(id);
+    expect(tokenWhileStalled).toBeTruthy();
+    const transfer = remove(ada.cookie, bea.memberId, {
       artifacts: "transfer",
       recipientMemberId: ada.memberId,
       privateArtifacts: "keep_private",
     });
-    expect(transfer.status).toBe(409);
-    expect((await transfer.json()).error.code).toBe("MEMBER_CHANGED");
-    expect(await prisma.member.findUnique({ where: { id: bea.memberId } })).not.toBeNull();
+    const second = deleteArtifact(bea.cookie, id);
+    const started = Date.now();
+    while (Date.now() - started < 3_000) {
+      const member = await prisma.member.findUnique({ where: { id: bea.memberId } });
+      if (!member) {
+        break;
+      }
+      await delay(20);
+    }
+    expect(await prisma.member.findUnique({ where: { id: bea.memberId } })).toBeNull();
+    expect(await claimToken(id)).toBe(tokenWhileStalled);
+    expect((await prisma.artifact.findUniqueOrThrow({ where: { id } })).creatorUserId).toBe(bea.userId);
+    expect(objects.has(key)).toBe(true);
     release();
-    const removed = await deleting;
+    const [removed, retried, finished] = await Promise.all([transfer, second, deleting]);
     deleteGate.key = null;
     deleteGate.entered = null;
     deleteGate.release = null;
-    expect(removed.status).toBe(204);
+    expect(removed.status).toBe(200);
+    expect(retried.status).not.toBe(500);
+    expect(finished.status).toBe(204);
     expect(objects.has(key)).toBe(false);
     expect(await prisma.artifact.findUnique({ where: { id } })).toBeNull();
+    expect((await latestAudit(ada.organizationId)).deleted_artifact_ids).toContain(id);
   });
 
   it("records a deletion before the next stored object is removed", async () => {
@@ -700,6 +715,7 @@ describe("member removal", () => {
     const other = await addMember(ada, "Other Owner");
     await prisma.member.update({ where: { id: other.memberId }, data: { role: "owner" } });
     const member = await addMember(ada, "Leaving");
+    await upload(member.cookie, "leaving.html", "<p>leaving</p>");
     const held = await holdUser(other.userId);
     const inviting = sendJson("POST", "/organization/invitations", other.cookie, { email: nextEmail("invitee") });
     const transferring = remove(ada.cookie, member.memberId, {
@@ -707,49 +723,35 @@ describe("member removal", () => {
       recipientMemberId: other.memberId,
       privateArtifacts: "keep_private",
     });
-    await waitForUserLock();
+    await waitForUserLock(2);
     await held.release();
     const [invited, removed] = await Promise.all([inviting, transferring]);
     expect(removed.status).toBe(200);
     expect(invited.status).toBe(201);
   });
 
-  it("does not let a second delete clear a live claim before removal", async () => {
-    const ada = await owner("two-deletes");
+  it("does not deadlock removal with a legacy key's first use", async () => {
+    const ada = await owner("bind-lock");
     const bea = await addMember(ada, "Bea Member");
-    const id = await upload(bea.cookie, "claimed.html", "<p>claimed</p>");
-    const key = (await prisma.artifact.findUniqueOrThrow({ where: { id } })).objectKey;
-    let entered!: () => void;
-    const enteredPromise = new Promise<void>((resolve) => {
-      entered = resolve;
-    });
-    let release!: () => void;
-    const releasePromise = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    deleteGate.key = key;
-    deleteGate.entered = entered;
-    deleteGate.release = releasePromise;
-    const first = deleteArtifact(bea.cookie, id);
-    await enteredPromise;
-    const second = await deleteArtifact(bea.cookie, id);
-    expect(second.status).not.toBe(204);
-    expect(await claimToken(id)).toBeTruthy();
-    const removal = await remove(ada.cookie, bea.memberId, {
-      artifacts: "transfer",
-      recipientMemberId: ada.memberId,
-      privateArtifacts: "keep_private",
-    });
-    expect(removal.status).toBe(409);
-    expect(objects.has(key)).toBe(true);
-    expect(await prisma.member.findUnique({ where: { id: bea.memberId } })).not.toBeNull();
-    release();
-    const finished = await first;
-    deleteGate.key = null;
-    deleteGate.entered = null;
-    deleteGate.release = null;
-    expect(finished.status).toBe(204);
-    expect(objects.has(key)).toBe(false);
+    await upload(bea.cookie, "bound.html", "<p>bound</p>");
+    const key = await createSessionApiKey(baseUrl, bea.cookie, "bea-bind");
+    await prisma.$executeRaw`
+      UPDATE apikey
+      SET metadata = ${JSON.stringify({ createdByUserId: bea.userId })}
+      WHERE id = ${key.keyId}
+    `;
+    const held = await holdUser(bea.userId);
+    const using = fetch(`${baseUrl}/api/v1/artifacts`, { headers: { authorization: `Bearer ${key.apiKey}` } });
+    const removing = remove(ada.cookie, bea.memberId, { artifacts: "delete" });
+    await waitForUserLock(2);
+    await held.release();
+    const [used, removed] = await Promise.all([using, removing]);
+    expect(removed.status).toBe(200);
+    expect([200, 401]).toContain(used.status);
+    const stored = await prisma.apikey.findUniqueOrThrow({ where: { id: key.keyId } });
+    expect(stored.key.startsWith("invalidated:")).toBe(true);
+    const again = await fetch(`${baseUrl}/api/v1/artifacts`, { headers: { authorization: `Bearer ${key.apiKey}` } });
+    expect(again.status).toBe(401);
   });
 
   it("does not return a new public link from a revoke that lost the creator", async () => {
@@ -838,7 +840,7 @@ describe("member removal", () => {
     expect(rows[0]?.deleted_artifact_ids).toContain(id);
   });
 
-  it("leaves a fresh deletion claim in place", async () => {
+  it("does not let a rename clear a live deletion claim", async () => {
     const ada = await owner("fresh-claim");
     const bea = await addMember(ada, "Bea Member");
     const id = await upload(bea.cookie, "fresh.html", "<p>fresh</p>");
@@ -849,8 +851,8 @@ describe("member removal", () => {
           deletion_claimed_at = CURRENT_TIMESTAMP
       WHERE id = ${id}::uuid
     `;
-    const deleted = await deleteArtifact(bea.cookie, id);
-    expect(deleted.status).not.toBe(204);
+    const renamed = await sendJson("PATCH", `/artifacts/${id}/name`, bea.cookie, { name: "Later" });
+    expect(renamed.status).toBe(404);
     expect(await claimToken(id)).toBe("live");
     expect(objects.has(key)).toBe(true);
   });
@@ -1236,7 +1238,7 @@ describe("member removal", () => {
     return held;
   }
 
-  async function waitForLockQuery(fragment: string): Promise<void> {
+  async function waitForLockQuery(fragment: string, minimum = 1): Promise<void> {
     const started = Date.now();
     while (Date.now() - started < 3_000) {
       const rows = await prisma.$queryRaw<Array<{ count: number }>>`
@@ -1247,16 +1249,16 @@ describe("member removal", () => {
           AND pid <> pg_backend_pid()
           AND query ILIKE ${`%${fragment}%`}
       `;
-      if (Number(rows[0]?.count ?? 0) >= 1) {
+      if (Number(rows[0]?.count ?? 0) >= minimum) {
         return;
       }
       await delay(20);
     }
-    throw new Error(`Timed out waiting for a lock on ${fragment}.`);
+    throw new Error(`Timed out waiting for ${minimum} locks on ${fragment}.`);
   }
 
-  function waitForUserLock(): Promise<void> {
-    return waitForLockQuery('FROM "user"');
+  function waitForUserLock(minimum = 1): Promise<void> {
+    return waitForLockQuery('FROM "user"', minimum);
   }
 
   function waitForArtifactLock(): Promise<void> {

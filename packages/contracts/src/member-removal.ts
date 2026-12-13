@@ -11,6 +11,7 @@ export const memberRemovalArtifactCountsSchema = z
     private: z.number().int().nonnegative(),
     orgShared: z.number().int().nonnegative(),
     withPublicLink: z.number().int().nonnegative(),
+    deleting: z.number().int().nonnegative(),
   })
   .strict();
 
@@ -53,6 +54,8 @@ export const memberRemovalTransferResultSchema = z
     action: z.literal("transfer"),
     count: z.number().int().nonnegative(),
     recipientMemberId: z.string(),
+    failedToDelete: z.number().int().nonnegative().optional(),
+    supportEmail: z.string().min(1).optional(),
   })
   .strict();
 

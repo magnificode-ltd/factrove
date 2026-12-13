@@ -50,6 +50,7 @@ type CommittedRemoval = {
   actorMemberId: string;
   removed: LockedMember;
   artifactIds: string[];
+  deleteIds: string[];
   choice: RemovalChoice;
   recipient: LockedMember | null;
 };
@@ -94,17 +95,19 @@ export class MemberRemovalService {
     const id = readMemberId(memberId);
     const choice = readChoice(body);
     const committed = await this.commitRemoval(actor, id, choice);
-    const failedToDelete = choice.action === "delete"
-      ? await this.deleteAfterCommit(request, committed)
-      : 0;
+    const failedToDelete = await this.deleteAfterCommit(committed);
     await this.sendAfterCommit(committed);
     if (choice.action === "transfer") {
       return {
         removed: true,
         artifacts: {
           action: "transfer",
-          count: committed.artifactIds.length,
+          count: committed.artifactIds.length - committed.deleteIds.length,
           recipientMemberId: choice.recipientMemberId,
+          ...(committed.deleteIds.length === 0 ? {} : {
+            failedToDelete,
+            supportEmail: this.config.emailFromAddress,
+          }),
         },
       };
     }
@@ -185,22 +188,40 @@ export class MemberRemovalService {
     if (artifactSetVersion(artifacts) !== choice.version) {
       throw new ApiErrorException(409, "MEMBER_CHANGED", CHANGED_MESSAGE);
     }
-    const reassigned = await this.organizations.reassignMemberArtifacts(tx, {
-      ids: artifactIds,
-      fromUserId: target.userId,
-      organizationId: actor.organization.id,
-      toUserId: recipient?.userId ?? actor.user.id,
-      privateArtifacts: choice.action === "transfer" ? choice.privateArtifacts : "make_private",
-    });
-    if (Number(reassigned) !== artifactIds.length) {
-      throw new ApiErrorException(409, "MEMBER_CHANGED", CHANGED_MESSAGE);
+    const claimedIds = artifacts.filter((row) => row.deleting).map((row) => row.id);
+    const freeIds = artifacts.filter((row) => !row.deleting).map((row) => row.id);
+    const auditId = randomUUID();
+    if (choice.action === "transfer") {
+      const reassigned = await this.organizations.reassignMemberArtifacts(tx, {
+        ids: freeIds,
+        fromUserId: target.userId,
+        organizationId: actor.organization.id,
+        toUserId: recipient?.userId ?? actor.user.id,
+        privateArtifacts: choice.privateArtifacts,
+      });
+      if (Number(reassigned) !== freeIds.length) {
+        throw new ApiErrorException(409, "MEMBER_CHANGED", CHANGED_MESSAGE);
+      }
+      await this.artifacts.attachDeletionAudit(tx, claimedIds, auditId);
+    } else {
+      const claimedNow = await this.artifacts.claimArtifactsForRemoval(tx, {
+        ids: freeIds,
+        token: randomUUID(),
+        fromUserId: target.userId,
+        toUserId: actor.user.id,
+        organizationId: actor.organization.id,
+        auditId,
+      });
+      if (claimedNow !== freeIds.length) {
+        throw new ApiErrorException(409, "MEMBER_CHANGED", CHANGED_MESSAGE);
+      }
+      await this.artifacts.attachDeletionAudit(tx, claimedIds, auditId);
     }
     const removed = await this.organizations.deleteMembership(tx, target.id, actor.organization.id);
     if (Number(removed) !== 1) {
       throw new ApiErrorException(409, "MEMBER_CHANGED", CHANGED_MESSAGE);
     }
     await this.organizations.invalidateMemberApiKeys(tx, actor.organization.id, target.userId, target.id);
-    const auditId = randomUUID();
     const identity = await this.organizations.organizationIdentity(tx, actor.organization.id);
     const actorName = (await this.organizations.userName(tx, actor.user.id)) ?? actor.user.name;
     await this.organizations.insertMemberRemovalAudit(tx, {
@@ -224,25 +245,23 @@ export class MemberRemovalService {
       actorMemberId,
       removed: target,
       artifactIds,
+      deleteIds: choice.action === "delete" ? artifactIds : claimedIds,
       choice,
       recipient,
     };
   }
 
-  private async deleteAfterCommit(request: HeaderSource, committed: CommittedRemoval): Promise<number> {
+  private async deleteAfterCommit(committed: CommittedRemoval): Promise<number> {
     let failed = 0;
-    for (const artifactId of committed.artifactIds) {
-      try {
-        await this.artifacts.deleteArtifact(request, artifactId, { auditId: committed.auditId });
-      } catch (error) {
-        if (isArtifactGone(error)) {
-          continue;
-        }
-        failed += 1;
-        this.logger.error(
-          `Artifact delete failed for organization ${committed.organizationId} artifact ${artifactId}.`,
-        );
+    for (const artifactId of committed.deleteIds) {
+      const outcome = await this.artifacts.completeDeletion(artifactId, committed.auditId, null);
+      if (outcome === "deleted") {
+        continue;
       }
+      failed += 1;
+      this.logger.error(
+        `Artifact delete failed for organization ${committed.organizationId} artifact ${artifactId}.`,
+      );
     }
     return failed;
   }
@@ -258,7 +277,7 @@ export class MemberRemovalService {
           ownerName: committed.actorName,
           memberName: committed.removed.name,
           organizationName: committed.organizationName,
-          artifactCount: committed.artifactIds.length,
+          artifactCount: committed.artifactIds.length - committed.deleteIds.length,
           supportEmail,
           siteUrl,
           logoUrl,
@@ -271,7 +290,9 @@ export class MemberRemovalService {
       buildMemberRemovalNoticeEmail({
         email: committed.removed.email,
         organizationName: committed.organizationName,
-        artifactCount: committed.artifactIds.length,
+        artifactCount: committed.choice.action === "delete"
+          ? committed.artifactIds.length
+          : committed.artifactIds.length - committed.deleteIds.length,
         action: committed.choice.action,
         recipientName: committed.recipient?.name ?? "",
         supportEmail,
@@ -397,7 +418,7 @@ function readChoice(body: unknown): RemovalChoice {
 export function artifactSetVersion(artifacts: readonly MemberArtifactRow[]): string {
   const lines = [...artifacts]
     .sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0))
-    .map((row) => `${row.id}\t${row.accessType}\t${row.hasPublicLink ? "1" : "0"}`);
+    .map((row) => `${row.id}\t${row.accessType}\t${row.hasPublicLink ? "1" : "0"}\t${row.deleting ? "1" : "0"}`);
   return createHash("sha256").update(lines.join("\n")).digest("hex");
 }
 
@@ -407,11 +428,8 @@ function countsFrom(artifacts: readonly MemberArtifactRow[]): MemberArtifactCoun
     private: artifacts.filter((row) => row.accessType === "private").length,
     orgShared: artifacts.filter((row) => row.accessType === "org_shared").length,
     withPublicLink: artifacts.filter((row) => row.hasPublicLink).length,
+    deleting: artifacts.filter((row) => row.deleting).length,
   };
-}
-
-function isArtifactGone(error: unknown): boolean {
-  return error instanceof ApiErrorException && error.status === 404 && error.code === "ARTIFACT_NOT_FOUND";
 }
 
 function isDeadlock(error: unknown): boolean {
