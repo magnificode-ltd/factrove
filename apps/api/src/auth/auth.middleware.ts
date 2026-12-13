@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { Inject, Injectable, type NestMiddleware } from "@nestjs/common";
 import { json, raw, urlencoded } from "express";
+import parseurl from "parseurl";
 
 type NextFunction = (error?: unknown) => void;
 
@@ -24,7 +25,7 @@ export class BetterAuthMiddleware implements NestMiddleware {
       next();
       return;
     }
-    if (this.rawBodyPaths.has(rawBodyRequestPath(url))) {
+    if (this.rawBodyPaths.has(rawBodyRequestPath(request))) {
       if (!isIdentityEncoding(request)) {
         writeUnsupportedEncoding(response);
         return;
@@ -94,18 +95,11 @@ export function normalizeRawBodyPath(path: string): string {
   return value.toLowerCase();
 }
 
-function rawBodyRequestPath(url: string): string {
-  const withoutFragment = url.split("#", 1)[0] ?? "";
-  const withoutQuery = withoutFragment.split("?", 1)[0] ?? "";
-  let path = withoutQuery;
-  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(path)) {
-    try {
-      path = new URL(path).pathname;
-    } catch {
-      return "";
-    }
-  }
-  return normalizeRawBodyPath(path);
+function rawBodyRequestPath(request: IncomingMessage): string {
+  // Express matches parseurl(req).pathname, then may trim that prefix off req.url
+  // before a route middleware runs. originalUrl still has the path it matched.
+  const pathname = parseurl.original(request)?.pathname ?? "";
+  return normalizeRawBodyPath(pathname);
 }
 
 function isIdentityEncoding(request: IncomingMessage): boolean {

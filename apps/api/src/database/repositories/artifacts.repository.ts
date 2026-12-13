@@ -8,6 +8,7 @@ import type {
   UpdateArtifactInput,
 } from "../types/artifact-record.js";
 import { PrismaService } from "../prisma.service.js";
+import { BlobStoreUnavailableError, STORAGE_REQUEST_TIMEOUT_MS } from "../../storage/blob-store.js";
 
 function toArtifactRecord(row: Artifact): ArtifactRecord {
   return {
@@ -29,6 +30,25 @@ function toArtifactRecord(row: Artifact): ArtifactRecord {
     sharePasswordHash: row.sharePasswordHash,
   };
 }
+
+// The storage client gives up at STORAGE_REQUEST_TIMEOUT_MS. The row lock lasts longer than
+// that, and the delete signal fires earlier still, so the request cannot finish after the lock.
+export const PURGE_LOCK_MARGIN_MS = 15_000;
+export const PURGE_STORAGE_DELETE_TIMEOUT_MS = STORAGE_REQUEST_TIMEOUT_MS - PURGE_LOCK_MARGIN_MS;
+export const PURGE_LOCK_TIMEOUT_MS = STORAGE_REQUEST_TIMEOUT_MS + PURGE_LOCK_MARGIN_MS;
+
+if (
+  PURGE_STORAGE_DELETE_TIMEOUT_MS + PURGE_LOCK_MARGIN_MS > PURGE_LOCK_TIMEOUT_MS
+  || STORAGE_REQUEST_TIMEOUT_MS >= PURGE_LOCK_TIMEOUT_MS
+) {
+  throw new Error("Purge storage delete must finish before the row lock expires.");
+}
+
+export type PurgeLockTiming = {
+  lockTimeoutMs?: number;
+  marginMs?: number;
+  storageTimeoutMs?: number;
+};
 
 @Injectable()
 export class ArtifactsRepository {
@@ -233,13 +253,18 @@ export class ArtifactsRepository {
     });
   }
 
-  // Holds the row lock across the caller's object delete. A move to another organization
-  // that commits first returns claimed false, and the caller must not delete the object.
+  // Holds the row lock across the caller's object delete. The delete receives a signal that
+  // aborts before this transaction can expire, including before the storage client's own
+  // request timeout. A move to another organization that commits first returns claimed false,
+  // and the caller must not delete the object.
   async withOrganizationLock<T>(
     id: string,
     organizationId: string,
-    run: (record: ArtifactRecord, deleteIfCurrent: () => Promise<boolean>) => Promise<T>,
+    run: (record: ArtifactRecord, deleteIfCurrent: () => Promise<boolean>, signal: AbortSignal) => Promise<T>,
+    timing?: PurgeLockTiming,
   ): Promise<{ claimed: false } | { claimed: true; value: T }> {
+    const limits = resolvePurgeLockTiming(timing);
+    const txStarted = Date.now();
     return this.prisma.$transaction(async (tx) => {
       const locked = await tx.$queryRaw<Array<{ organization_id: string }>>`
         SELECT organization_id FROM artifact WHERE id = ${id}::uuid FOR UPDATE
@@ -252,6 +277,7 @@ export class ArtifactsRepository {
         return { claimed: false as const };
       }
       const record = toArtifactRecord(current);
+      const signal = storageDeleteSignal(txStarted, limits);
       const value = await run(record, async () => {
         const deleted = await tx.artifact.deleteMany({
           where: {
@@ -263,9 +289,9 @@ export class ArtifactsRepository {
           },
         });
         return deleted.count === 1;
-      });
+      }, signal);
       return { claimed: true as const, value };
-    }, { maxWait: 5_000, timeout: 20_000 });
+    }, { maxWait: 5_000, timeout: limits.lockTimeoutMs });
   }
 
   async findById(id: string): Promise<ArtifactRecord | null> {
@@ -687,4 +713,32 @@ function errorCause(error: unknown): unknown {
     return undefined;
   }
   return error.cause;
+}
+
+function resolvePurgeLockTiming(timing?: PurgeLockTiming): {
+  lockTimeoutMs: number;
+  marginMs: number;
+  storageTimeoutMs: number;
+} {
+  const lockTimeoutMs = timing?.lockTimeoutMs ?? PURGE_LOCK_TIMEOUT_MS;
+  const marginMs = timing?.marginMs ?? PURGE_LOCK_MARGIN_MS;
+  const storageTimeoutMs = timing?.storageTimeoutMs ?? PURGE_STORAGE_DELETE_TIMEOUT_MS;
+  if (storageTimeoutMs <= 0 || marginMs <= 0 || storageTimeoutMs + marginMs > lockTimeoutMs) {
+    throw new Error("Purge storage delete must finish before the row lock expires.");
+  }
+  return { lockTimeoutMs, marginMs, storageTimeoutMs };
+}
+
+function storageDeleteSignal(txStarted: number, limits: {
+  lockTimeoutMs: number;
+  marginMs: number;
+  storageTimeoutMs: number;
+}): AbortSignal {
+  const lockDeadline = txStarted + limits.lockTimeoutMs;
+  const storageDeadline = Math.min(Date.now() + limits.storageTimeoutMs, lockDeadline - limits.marginMs);
+  const remaining = storageDeadline - Date.now();
+  if (remaining <= 0) {
+    throw new BlobStoreUnavailableError("Object storage delete was not started");
+  }
+  return AbortSignal.timeout(remaining);
 }

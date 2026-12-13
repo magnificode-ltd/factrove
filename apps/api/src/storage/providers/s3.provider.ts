@@ -4,6 +4,7 @@ import { Injectable, type OnModuleDestroy } from "@nestjs/common";
 import {
   BlobNotFoundError,
   BlobStoreUnavailableError,
+  STORAGE_REQUEST_TIMEOUT_MS,
   type BlobGetResult,
   type BlobPutInput,
   type BlobStore,
@@ -47,7 +48,7 @@ export function createS3Client(config: S3StorageConfig): S3Client {
     ...(endpoint ? { endpoint } : {}),
     requestHandler: {
       connectionTimeout: 10_000,
-      requestTimeout: 60_000,
+      requestTimeout: STORAGE_REQUEST_TIMEOUT_MS,
       throwOnRequestTimeout: true,
     },
     ...(config.credentials ? { credentials: config.credentials } : {}),
@@ -113,13 +114,14 @@ export class S3BlobStore implements BlobStore, OnModuleDestroy {
     return { body: encodeChunks(output.Body, objectKey) };
   }
 
-  async delete(objectKey: string): Promise<void> {
+  async delete(objectKey: string, signal?: AbortSignal): Promise<void> {
     try {
       await this.client.send(
         new DeleteObjectCommand({
           Bucket: this.bucket,
           Key: objectKey,
         }),
+        signal ? { abortSignal: signal } : undefined,
       );
     } catch (error) {
       if (isMissingObjectError(error)) {

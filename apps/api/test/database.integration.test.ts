@@ -733,7 +733,82 @@ describe("PostgreSQL artifact persistence", () => {
     expect(seen).toEqual([storedObjectKey(created.id, created.objectKey), "row-present"]);
     expect(await repository.findById(created.id)).toBeNull();
   });
+
+  it("aborts a stalled object delete before the row lock expires", async () => {
+    const created = await repository.create(artifactInput());
+    await prisma.organization.create({
+      data: { id: "purge-stall-org", name: "Purge Stall", slug: "purge-stall", createdAt: new Date() },
+    });
+    const order: string[] = [];
+    const deleted: string[] = [];
+    const databaseUrl = process.env.DATABASE_URL;
+    if (!databaseUrl) {
+      throw new Error("DATABASE_URL is required");
+    }
+    const mover = new Client({ connectionString: databaseUrl });
+    await mover.connect();
+    try {
+      const purgePromise = purgeOrganizationContent({
+        listByOrganizationId: async () => [created],
+        withOrganizationLock: (id, organizationId, run) => repository.withOrganizationLock(id, organizationId, run, {
+          lockTimeoutMs: 1_500,
+          marginMs: 400,
+          storageTimeoutMs: 300,
+        }),
+        deleteObject: (key, signal) => new Promise((resolve, reject) => {
+          order.push("delete-start");
+          const timer = setTimeout(() => {
+            deleted.push(key);
+            resolve();
+          }, 5_000);
+          const abort = () => {
+            clearTimeout(timer);
+            order.push("aborted");
+            reject(new Error("aborted"));
+          };
+          if (signal.aborted) {
+            abort();
+            return;
+          }
+          signal.addEventListener("abort", abort, { once: true });
+        }),
+      }, created.organizationId);
+
+      await waitForOrder(order, "delete-start");
+      order.push("move-start");
+      const movePromise = mover.query(
+        `UPDATE artifact SET organization_id = $1 WHERE id = $2::uuid`,
+        ["purge-stall-org", created.id],
+      ).then(() => {
+        order.push("moved");
+      });
+
+      const result = await purgePromise;
+      await movePromise;
+
+      expect(deleted).toEqual([]);
+      expect(order.indexOf("delete-start")).toBeLessThan(order.indexOf("move-start"));
+      expect(order.indexOf("aborted")).toBeGreaterThan(order.indexOf("move-start"));
+      expect(order.indexOf("aborted")).toBeLessThan(order.indexOf("moved"));
+      expect(result).toEqual({ deletedArtifactIds: [], keptArtifactIds: [created.id] });
+      const remaining = await repository.findById(created.id);
+      expect(remaining?.organizationId).toBe("purge-stall-org");
+      expect(remaining?.objectKey).toBe(created.objectKey);
+    } finally {
+      await mover.end();
+    }
+  });
 });
+
+async function waitForOrder(order: string[], value: string): Promise<void> {
+  const deadline = Date.now() + 2_000;
+  while (!order.includes(value)) {
+    if (Date.now() > deadline) {
+      throw new Error(`Timed out waiting for ${value}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
 
 describe("billing tables on an existing database", () => {
   const databaseName = "factrove_test_billing_existing";

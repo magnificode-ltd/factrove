@@ -1,5 +1,8 @@
-import { createServer, request as httpRequest, type IncomingMessage, type Server } from "node:http";
+import "reflect-metadata";
+import { createServer, request as httpRequest, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { Controller, Module, Post, Req, type MiddlewareConsumer, type NestModule } from "@nestjs/common";
+import { Test } from "@nestjs/testing";
 import express from "express";
 import { describe, expect, it } from "vitest";
 import {
@@ -222,7 +225,51 @@ describe("request body parsing", () => {
       expect(await identity.json()).toEqual({ kind: "buffer", base64: gzipBody.toString("base64") });
     });
   });
+
+  it("keeps the raw body on the Nest route Express selects for an absolute-form URL", async () => {
+    const moduleRef = await Test.createTestingModule({ imports: [RawHookModule] }).compile();
+    const app = moduleRef.createNestApplication({ bodyParser: false, logger: false });
+    await app.listen(0, "127.0.0.1");
+    const baseUrl = await app.getUrl();
+    try {
+      const matched = await sendRaw(baseUrl, "http://example.com/hooks/raw?x=1", rawBytes, {
+        "content-type": "application/json",
+      });
+      expect(matched.status).toBe(201);
+      expect(matched.json).toEqual({ kind: "buffer", base64: rawBytes.toString("base64") });
+
+      const dotSegment = await sendRaw(baseUrl, "http://example.com/hooks/foo/../raw", Buffer.from('{"a":1}'), {
+        "content-type": "application/json",
+      });
+      expect(dotSegment.status).toBe(404);
+    } finally {
+      await app.close();
+    }
+  });
 });
+
+@Controller()
+class RawHookController {
+  @Post("hooks/raw")
+  take(@Req() request: { body?: unknown }): { kind: string; base64?: string } {
+    const body = request.body;
+    if (!Buffer.isBuffer(body)) {
+      return { kind: "other" };
+    }
+    return { kind: "buffer", base64: body.toString("base64") };
+  }
+}
+
+@Module({ controllers: [RawHookController] })
+class RawHookModule implements NestModule {
+  configure(consumer: MiddlewareConsumer): void {
+    consumer.apply((request: IncomingMessage, response: ServerResponse, next: (error?: unknown) => void) => {
+      rawHookMiddleware.use(request, response, next);
+    }).forRoutes("{*path}");
+  }
+}
+
+const rawHookMiddleware = new BetterAuthMiddleware(["/hooks/raw"]);
 
 function sendRaw(
   baseUrl: string,

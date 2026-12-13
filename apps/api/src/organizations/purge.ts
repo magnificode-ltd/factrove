@@ -10,9 +10,10 @@ export type PurgeOrganizationContentDeps = {
   withOrganizationLock<T>(
     id: string,
     organizationId: string,
-    run: (record: ArtifactRecord, deleteIfCurrent: () => Promise<boolean>) => Promise<T>,
+    run: (record: ArtifactRecord, deleteIfCurrent: () => Promise<boolean>, signal: AbortSignal) => Promise<T>,
   ): Promise<OrganizationClaim<T>>;
-  deleteObject(objectKey: string): Promise<void>;
+  // Must reject when signal aborts and must not delete the object after that.
+  deleteObject(objectKey: string, signal: AbortSignal): Promise<void>;
 };
 
 export type PurgeOrganizationContentResult = {
@@ -36,9 +37,9 @@ export async function purgeOrganizationContent(
   const records = await deps.listByOrganizationId(organizationId);
   for (const record of records) {
     try {
-      const claim = await deps.withOrganizationLock(record.id, organizationId, async (current, deleteIfCurrent) => {
+      const claim = await deps.withOrganizationLock(record.id, organizationId, async (current, deleteIfCurrent, signal) => {
         try {
-          await deps.deleteObject(storedObjectKey(current.id, current.objectKey));
+          await deps.deleteObject(storedObjectKey(current.id, current.objectKey), signal);
         } catch (error) {
           if (!(error instanceof BlobNotFoundError)) {
             throw error;

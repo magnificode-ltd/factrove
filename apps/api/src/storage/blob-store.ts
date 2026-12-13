@@ -1,5 +1,9 @@
 export const BLOB_STORE = Symbol("BLOB_STORE");
 
+// One storage request. A purge aborts its delete before the row lock expires, and that
+// lock is longer than this so a client timeout cannot land after the lock is gone.
+export const STORAGE_REQUEST_TIMEOUT_MS = 60_000;
+
 export type BlobPutInput = {
   objectKey: string;
   body: Uint8Array;
@@ -13,7 +17,8 @@ export type BlobGetResult = {
 export interface BlobStore {
   put(input: BlobPutInput): Promise<void>;
   get(objectKey: string): Promise<BlobGetResult>;
-  delete(objectKey: string): Promise<void>;
+  // signal aborts the request. The promise must reject, and the delete must not finish after that.
+  delete(objectKey: string, signal?: AbortSignal): Promise<void>;
 }
 
 export class BlobNotFoundError extends Error {
