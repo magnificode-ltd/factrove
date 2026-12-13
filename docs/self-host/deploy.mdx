@@ -69,7 +69,7 @@ Each image has five tags:
 | `sha-` and the 7-character short SHA | That same commit |
 | `latest` | The newest publish from the default branch |
 
-A manual run from another branch publishes that commit's SHA tags, with and without the `sha-` prefix, and leaves `latest` where it is. Each image carries `org.opencontainers.image.source`, `org.opencontainers.image.revision` (the full commit SHA), and `org.opencontainers.image.licenses=AGPL-3.0-or-later AND LicenseRef-Factrove-EE`.
+A manual run from another branch publishes that commit's SHA tags, with and without the `sha-` prefix, and leaves `latest` where it is. Each image carries `org.opencontainers.image.source`, `org.opencontainers.image.revision` (the full commit SHA), and `org.opencontainers.image.licenses`. The API image sets it to `AGPL-3.0-or-later AND LicenseRef-Factrove-EE` because it contains `ee/`. The web image sets `AGPL-3.0-or-later`.
 
 Pull an image:
 
