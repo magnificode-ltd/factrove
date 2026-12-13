@@ -56,10 +56,6 @@ class UnusedBlobStore implements BlobStore {
   }
 
   async delete(): Promise<void> {}
-
-  async exists(): Promise<boolean> {
-    return false;
-  }
 }
 
 describe("sign-in rate limit", () => {

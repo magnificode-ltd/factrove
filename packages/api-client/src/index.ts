@@ -115,7 +115,7 @@ export interface FactroveClient {
   updateArtifactType(id: string, type: ArtifactType): Promise<ArtifactEnvelope>;
   /** Deletes the artifact and its stored HTML. The response is empty. */
   deleteArtifact(id: string): Promise<void>;
-  listArtifacts(input?: { view?: "mine" | "org"; type?: ArtifactType }): Promise<ArtifactListEnvelope>;
+  listArtifacts(input?: { view?: "mine" | "org"; type?: ArtifactType; state?: "deletion_pending" }): Promise<ArtifactListEnvelope>;
   getArtifact(id: string): Promise<ArtifactEnvelope>;
   getArtifactContent(id: string, input?: { format?: ContentFormat }): Promise<ArtifactContent>;
   getArtifactShare(id: string): Promise<ShareEnvelope>;
@@ -404,8 +404,13 @@ export function createFactroveClient(options: FactroveClientOptions): FactroveCl
         artifactEnvelopeSchema
       ),
     deleteArtifact: (id) => requestEmpty(`/artifacts/${encodeURIComponent(id)}`, { method: "DELETE" }),
-    listArtifacts: ({ view = "mine", type } = {}) => {
-      const query = new URLSearchParams({ view });
+    listArtifacts: ({ view = "mine", type, state } = {}) => {
+      const query = new URLSearchParams();
+      if (state === undefined) {
+        query.set("view", view);
+      } else {
+        query.set("state", state);
+      }
       if (type !== undefined) query.set("type", type);
       return request(`/artifacts?${query.toString()}`, { method: "GET" }, artifactListEnvelopeSchema);
     },

@@ -14,6 +14,7 @@ import {
   artifactTypeSchema,
   artifactEnvelopeSchema,
   artifactListEnvelopeSchema,
+  artifactListStateSchema,
   artifactViewSchema,
   contentFormatSchema,
   contextEnvelopeSchema,
@@ -735,18 +736,18 @@ export const httpOperations: HttpOperation[] = [
     tags: ["Artifacts"],
     summary: "Delete an artifact",
     description:
-      "Owner only. Deletes the artifact row and the current HTML object. The creator is the only caller who can delete. Organization role is not consulted, so an organization admin who did not create the artifact cannot delete it. A missing id and a caller who is not the creator, including a member who can read an org_shared artifact, return the same 404 as an unknown id. The row is claimed first, while the caller is still the creator and a member. The object for that revision is removed only after the claim. The row is deleted only while that claim, creator, revision, and object key are still current. A creator change that commits first leaves the object in place. A replace that commits in between keeps its row, and this request reads that row and tries again. A missing object still allows that row delete. After eight attempts that each lose to a newer replace, the response is `409 CONTENT_CONFLICT`. Retry DELETE. A storage failure keeps the row. The object may already be gone, so retry DELETE. A public link stops working because the row, including its share token, is gone. Older objects left behind by a failed content replace are not swept. Cookie-authenticated writes need an allowed Origin.",
+      "Deletes the artifact row and its current object. An unclaimed row can be deleted by its creator, acting in that artifact's organization, while they are still a member. That write claims the row, makes it private, and clears the share token, share token hash, and password hash. A claim is final: nothing clears it. The object for that revision is removed only after the claim. A missing object still deletes the row. A storage error keeps the claim and returns `503 STORAGE_UNAVAILABLE`. Retry DELETE. An owner of the artifact's organization, or the creator acting in that organization, finishes a claimed row with the same DELETE. The caller's active organization is the session's or the API key's, and that check is in the statement that deletes the row. A former creator whose active organization is different, and any other caller, gets the same `404 ARTIFACT_NOT_FOUND` as an unknown id. The row is not reopened. If another delete already removed the row, this request is `204`. A replace that commits before the claim is tried again, up to eight times, and then `409 CONTENT_CONFLICT`. Owners list claimed rows with `GET /api/v1/artifacts?state=deletion_pending`. Older objects left behind by a failed content replace are not swept. Cookie-authenticated writes need an allowed Origin.",
     security: "owner",
     pathParameters: [artifactIdParam],
     responses: {
       "204": {
-        description: "The artifact row and its current HTML object are gone. The response has no body."
+        description: "The artifact row and its current object are gone. The same response is returned when another delete already removed the row. The response has no body."
       },
       "401": { description: "Missing credentials. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
       "403": { description: "No organization membership is `ORGANIZATION_SETUP_REQUIRED`. A cookie write from a disallowed origin is `FORBIDDEN`.", schemaName: "ApiError" },
       "404": {
         description:
-          "Unknown artifact, or the caller is not the owner. An organization admin or another member who can read the artifact gets this same body. Code `ARTIFACT_NOT_FOUND`.",
+          "Unknown artifact, a caller who cannot delete it, or a caller whose active organization is not the artifact's. An owner can finish a claimed row in that organization. Code `ARTIFACT_NOT_FOUND`.",
         schemaName: "ApiError"
       },
       "409": {
@@ -772,7 +773,7 @@ export const httpOperations: HttpOperation[] = [
     tags: ["Artifacts"],
     summary: "List artifacts for the caller",
     description:
-      "`view=mine` (default) is artifacts the caller created. A session lists those artifacts in every organization. An API key lists only the ones that already belong to the key's organization. `view=org` is org_shared artifacts in the caller's current organization, including other creators. For an API key that organization is the key's. Optional `type` is `tech_spec` or `general` and keeps only that type. Omit `type` to return every type. An unknown type is `400 INVALID_REQUEST` with message `type must be tech_spec or general.` A caller with no organization is `403 ORGANIZATION_SETUP_REQUIRED`. Several memberships and no active organization is `409 ORGANIZATION_SELECTION_REQUIRED`. Sorted by createdAt descending, then id descending. The whole list is returned.",
+      "`view=mine` (default) is artifacts the caller created. A session lists those artifacts in every organization. An API key lists only the ones that already belong to the key's organization. `view=org` is org_shared artifacts in the caller's current organization, including other creators. For an API key that organization is the key's. Claimed rows are omitted from both views. `state=deletion_pending` lists claimed artifacts in the caller's active organization and ignores `view`. Only an owner of that organization can call it. A member is `403 FORBIDDEN`. Optional `type` is `tech_spec` or `general` and keeps only that type. Omit `type` to return every type. An unknown type is `400 INVALID_REQUEST` with message `type must be tech_spec or general.` An unknown `state` is `400 INVALID_REQUEST` with message `state must be deletion_pending.` A caller with no organization is `403 ORGANIZATION_SETUP_REQUIRED`. Several memberships and no active organization is `409 ORGANIZATION_SELECTION_REQUIRED`. Sorted by createdAt descending, then id descending. The whole list is returned.",
     security: "sessionOrApiKey",
     queryParameters: [
       {
@@ -780,6 +781,12 @@ export const httpOperations: HttpOperation[] = [
         required: false,
         description: "`mine` or `org`. Defaults to `mine`.",
         schema: artifactViewSchema
+      },
+      {
+        name: "state",
+        required: false,
+        description: "`deletion_pending` lists claimed artifacts for an owner of the caller's active organization. Omit it for the normal library list.",
+        schema: artifactListStateSchema
       },
       {
         name: "type",
@@ -794,10 +801,10 @@ export const httpOperations: HttpOperation[] = [
         schema: artifactListEnvelopeSchema,
         schemaName: "ArtifactListEnvelope"
       },
-      "400": { description: "Invalid view or type. Code `INVALID_REQUEST`.", schemaName: "ApiError" },
+      "400": { description: "Invalid view, type, or state. Code `INVALID_REQUEST`.", schemaName: "ApiError" },
       "401": { description: "Missing credentials. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
       "403": {
-        description: "Authenticated, with no organization membership. Code `ORGANIZATION_SETUP_REQUIRED`.",
+        description: "No organization membership is `ORGANIZATION_SETUP_REQUIRED`. `state=deletion_pending` for a caller who is not an owner is `FORBIDDEN`.",
         schemaName: "ApiError"
       },
       "409": {
@@ -1180,7 +1187,7 @@ export const httpOperations: HttpOperation[] = [
     tags: ["Organization"],
     summary: "Remove a member",
     description:
-      "Session cookie only. An API key is rejected. Only an owner of the current organization can call it. The organization and the caller's role are read from the caller's membership inside the transaction, never from the request. `artifacts` is required. `version` is required and is the fingerprint from the removal preview. A different artifact set is `409 MEMBER_CHANGED`. `transfer` moves that member's artifacts in this organization to `recipientMemberId`, who must be a current member of the same organization and not the member being removed. The recipient may be the acting owner. `privateArtifacts` is `keep_private` or `share_with_org`. Private artifacts stay private for the recipient, or all of them become shared with the organization. Artifacts that are already shared stay shared. Public links and passwords stay in place, and the new holder can revoke them. `delete` makes the artifacts private for the acting owner, clears their share token, share token hash, and password hash, then deletes each stored object and its row after commit. The removed member's API keys for this organization stop working in that same transaction. A storage failure leaves that artifact with the acting owner. The response then includes `failedToDelete` and `supportEmail`, which is `EMAIL_FROM_ADDRESS`. No address is hardcoded. The membership delete, the artifact change, and an audit row commit together. Email is sent after that commit. A send failure does not undo the removal. An unknown member is `404 MEMBER_NOT_FOUND`. A member or recipient who was already removed from this organization is `409 MEMBER_CHANGED`. A recipient in another organization, the member being removed, or a missing `artifacts` choice is `400 INVALID_REQUEST`. Removing yourself or an owner is `403 FORBIDDEN`. Cookie writes require an allowed Origin.",
+      "Session cookie only. An API key is rejected. Only an owner of the current organization can call it. The organization and the caller's role are read from the caller's membership inside the transaction, never from the request. `artifacts` is required. `version` is required and is the fingerprint from the removal preview. A different artifact set is `409 MEMBER_CHANGED`. `transfer` moves that member's artifacts in this organization to `recipientMemberId`, who must be a current member of the same organization and not the member being removed. The recipient may be the acting owner. `privateArtifacts` is `keep_private` or `share_with_org`. Private artifacts stay private for the recipient, or all of them become shared with the organization. Artifacts that are already shared stay shared. Public links and passwords stay in place, and the new holder can revoke them. `delete` makes the artifacts private for the acting owner, clears their share token, share token hash, and password hash, and claims them in that same write. A claim is final. After commit, each claimed object is deleted and then its row. A claim that was already on a row is not replaced. A transfer leaves that row claimed, makes it private, clears its share, and links this removal's audit. The removed member's API keys for this organization stop working in that same transaction. A storage failure, or a follow-up read that fails, leaves the claim and includes `failedToDelete` and `supportEmail`, which is `EMAIL_FROM_ADDRESS`, on both delete and transfer. An owner finishes a claimed row with `DELETE /api/v1/artifacts/{id}`. Owners list them with `GET /api/v1/artifacts?state=deletion_pending`. No address is hardcoded. The membership delete, the artifact change, and an audit row commit together. Email is sent after that commit. A send failure does not undo the removal. An unknown member is `404 MEMBER_NOT_FOUND`. A member or recipient who was already removed from this organization is `409 MEMBER_CHANGED`. A recipient in another organization, the member being removed, or a missing `artifacts` choice is `400 INVALID_REQUEST`. Removing yourself or an owner is `403 FORBIDDEN`. Cookie writes require an allowed Origin.",
     security: "session",
     pathParameters: [memberIdParam],
     requestBody: {
@@ -1192,7 +1199,7 @@ export const httpOperations: HttpOperation[] = [
     },
     responses: {
       "200": {
-        description: "The member was removed. `artifacts.action` is `transfer` or `delete`. A delete also reports `failedToDelete` and `supportEmail`.",
+        description: "The member was removed. `artifacts.action` is `transfer` or `delete`. A delete reports `failedToDelete` and `supportEmail`. A transfer reports them when a claimed artifact could not be finished.",
         schema: memberRemovalResultSchema,
         schemaName: "MemberRemovalResult"
       },

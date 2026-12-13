@@ -202,7 +202,7 @@ export class ArtifactsService {
   async shareWithOrganization(request: HeaderSource, id: string, readBody: () => unknown): Promise<ArtifactDto> {
     const actor = await this.actors.requireCurrentOrganization(request);
     const record = await this.artifacts.findById(id);
-    if (!record || !this.ownsInKeyOrganization(actor, record)) {
+    if (!record || record.deletionClaim || !this.ownsInKeyOrganization(actor, record)) {
       throw artifactNotFound();
     }
     const confirmed = readShareWithOrganizationBody(readBody());
@@ -270,9 +270,8 @@ export class ArtifactsService {
     return this.toDto(updated, this.grantIssuer(request, actor));
   }
 
-  // Owner only. Claims the row, or resumes a claim that is already there, then
-  // deletes that revision's object and the row. A claim is not cleared unless
-  // this call created it and storage confirmed the object is still there.
+  // Claims the row, or resumes a claim that is already there, then deletes
+  // that revision's object and the row. A claim is never cleared.
   attachDeletionAudit(db: Prisma.TransactionClient, ids: readonly string[], auditId: string): Promise<void> {
     return this.artifacts.attachDeletionAudit(db, ids, auditId);
   }
@@ -313,10 +312,10 @@ export class ArtifactsService {
     }
   }
 
-  // Resumes a claimed deletion, or claims the row when actor is still the creator.
-  // "deleted" means the row is gone. "failed" means the object is still there.
-  // "missing" means this caller cannot delete the row. An active claim is resumed,
-  // not reported as missing.
+  // Resumes a claimed deletion, or claims the row when the caller is the creator
+  // in their active organization. "deleted" means the row is gone, including when
+  // another finisher removed it first. "failed" leaves the claim in place.
+  // "missing" means this caller cannot delete the row.
   async completeDeletion(
     id: string,
     auditId: string | undefined,
@@ -329,18 +328,19 @@ export class ArtifactsService {
       }
       return actor === null ? "deleted" : "missing";
     }
+    const caller = actor === null ? null : { userId: actor.user.id, organizationId: actor.organization.id };
     for (let attempt = 0; attempt < DELETE_REPLACE_ATTEMPTS; attempt += 1) {
       let claim = await this.artifacts.readDeletionClaim(record.id);
-      if (actor && !(await this.mayDelete(actor, record, claim !== null))) {
-        return "missing";
-      }
       if (!claim) {
+        if (!caller) {
+          return "missing";
+        }
         const token = randomUUID();
         const claimed = await this.artifacts.claimDeletion({
           id: record.id,
           token,
-          creatorUserId: record.creatorUserId,
-          organizationId: record.organizationId,
+          creatorUserId: caller.userId,
+          organizationId: caller.organizationId,
           contentRevision: record.contentRevision,
           objectKey: record.objectKey,
           ...(auditId === undefined ? {} : { auditId }),
@@ -354,51 +354,47 @@ export class ArtifactsService {
             }
             return "deleted";
           }
-          if (actor && !(await this.mayDelete(actor, current, current.deletionClaim !== null))) {
-            return "missing";
-          }
           if (current.contentRevision !== record.contentRevision || current.objectKey !== record.objectKey) {
             record = current;
             continue;
           }
-          return "conflict";
+          return "missing";
         }
       }
       if (!claim) {
-        return "conflict";
+        const current = await this.artifacts.findById(record.id);
+        if (!current) {
+          if (auditId) {
+            await this.artifacts.noteDeleted(auditId, id);
+          }
+          return "deleted";
+        }
+        return "missing";
       }
-      const token = claim.token;
+      if (caller && !(await this.artifacts.callerMayFinishDeletion(record.id, claim.token, caller))) {
+        const current = await this.artifacts.findById(record.id);
+        if (!current) {
+          if (auditId) {
+            await this.artifacts.noteDeleted(auditId, id);
+          }
+          return "deleted";
+        }
+        return "missing";
+      }
       const objectKey = storedObjectKey(record.id, claim.objectKey);
-      let objectGone = false;
       try {
         await this.blobs.delete(objectKey);
-        objectGone = true;
       } catch (error) {
-        if (error instanceof BlobNotFoundError) {
-          objectGone = true;
-        } else {
-          const present = await this.objectStillPresent(objectKey);
-          if (present === true) {
-            await this.artifacts.releaseDeletionClaim(record.id, token);
-            return "failed";
-          }
-          if (present === false) {
-            objectGone = true;
-          } else {
-            return "failed";
-          }
+        if (!(error instanceof BlobNotFoundError)) {
+          return "failed";
         }
-      }
-      if (!objectGone) {
-        return "failed";
       }
       const removed = await this.artifacts.finishDeletion({
         id: record.id,
-        token,
+        token: claim.token,
         contentRevision: claim.contentRevision,
         objectKey: claim.objectKey,
-        creatorUserId: record.creatorUserId,
-        organizationId: record.organizationId,
+        caller,
         ...(auditId === undefined ? {} : { alsoAuditId: auditId }),
       });
       if (removed) {
@@ -411,7 +407,11 @@ export class ArtifactsService {
         }
         return "deleted";
       }
-      if (current.organizationId !== record.organizationId || current.creatorUserId !== record.creatorUserId) {
+      if (!current.deletionClaim && (current.contentRevision !== record.contentRevision || current.objectKey !== record.objectKey)) {
+        record = current;
+        continue;
+      }
+      if (caller && !(await this.artifacts.callerMayFinishDeletion(current.id, claim.token, caller))) {
         return "missing";
       }
       record = current;
@@ -419,34 +419,18 @@ export class ArtifactsService {
     return "conflict";
   }
 
-  // True only when storage confirms the object is still there. Unknown is null.
-  private async objectStillPresent(objectKey: string): Promise<boolean | null> {
-    try {
-      return await this.blobs.exists(objectKey);
-    } catch {
-      return null;
-    }
-  }
-
-  private async mayDelete(actor: ActorWithOrganization, record: ArtifactRecord, claimed: boolean): Promise<boolean> {
-    if (actor.via === "api-key" && record.organizationId !== actor.organization.id) {
-      return false;
-    }
-    if (actor.user.id === record.creatorUserId) {
-      return true;
-    }
-    if (!claimed || actor.organization.id !== record.organizationId) {
-      return false;
-    }
-    const membership = await this.prisma.member.findFirst({
-      where: { userId: actor.user.id, organizationId: record.organizationId },
-      select: { role: true },
-    });
-    return membership?.role === "owner";
-  }
-
-  async list(request: HeaderSource, view: ArtifactView, type?: ArtifactType): Promise<ArtifactDto[]> {
+  async list(
+    request: HeaderSource,
+    view: ArtifactView,
+    type?: ArtifactType,
+    state?: "deletion_pending",
+  ): Promise<ArtifactDto[]> {
     const actor = await this.actors.requireCurrentOrganization(request);
+    if (state === "deletion_pending") {
+      await this.requireDeletionListOwner(actor);
+      const records = await this.artifacts.listPendingDeletions(actor.organization.id);
+      return records.map((record) => this.toDto(record, null));
+    }
     const records = await this.artifacts.list({
       view,
       ...(type === undefined ? {} : { type }),
@@ -831,6 +815,16 @@ export class ArtifactsService {
 
   noteDeleted(auditId: string, artifactId: string): Promise<void> {
     return this.artifacts.noteDeleted(auditId, artifactId);
+  }
+
+  private async requireDeletionListOwner(actor: ActorWithOrganization): Promise<void> {
+    const membership = await this.prisma.member.findFirst({
+      where: { userId: actor.user.id, organizationId: actor.organization.id },
+      select: { role: true },
+    });
+    if (membership?.role !== "owner") {
+      throw new ApiErrorException(403, "FORBIDDEN", "Only an owner can list pending deletions.");
+    }
   }
 
   private async requireOwner(request: HeaderSource, id: string): Promise<ArtifactRecord> {

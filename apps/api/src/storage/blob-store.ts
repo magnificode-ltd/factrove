@@ -14,9 +14,6 @@ export interface BlobStore {
   put(input: BlobPutInput): Promise<void>;
   get(objectKey: string): Promise<BlobGetResult>;
   delete(objectKey: string): Promise<void>;
-  // True only when the object is confirmed present. A storage error throws
-  // BlobStoreUnavailableError instead of guessing.
-  exists(objectKey: string): Promise<boolean>;
 }
 
 export class BlobNotFoundError extends Error {

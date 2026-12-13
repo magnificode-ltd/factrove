@@ -196,10 +196,6 @@ class MemoryBlobStore implements BlobStore {
     this.releaseDeleteHold = null;
   }
 
-  async exists(objectKey: string): Promise<boolean> {
-    return this.objects.has(objectKey);
-  }
-
   async delete(objectKey: string): Promise<void> {
     if (this.holdNextDelete) {
       this.holdNextDelete = false;
@@ -1908,6 +1904,11 @@ describe("HTTP API", () => {
     const anonymousDelete = await globalThis.fetch(`${baseUrl}/api/v1/artifacts/${artifact.id}`, { method: "DELETE" });
     expect(anonymousDelete.status).toBe(401);
 
+    const share = shareEnvelopeSchema.parse(
+      await (await ownerFetch(`${baseUrl}/api/v1/artifacts/${artifact.id}/share`, { method: "POST" })).json(),
+    );
+    const token = share.share.shareUrl?.split("/").pop();
+    expect(token).toBeTruthy();
     store.failDelete = true;
     const blocked = await ownerFetch(`${baseUrl}/api/v1/artifacts/${artifact.id}`, { method: "DELETE" });
     expect(blocked.status).toBe(503);
@@ -1915,15 +1916,17 @@ describe("HTTP API", () => {
       code: "STORAGE_UNAVAILABLE",
       message: "Object storage is unavailable.",
     });
-    expect(await prisma.artifact.findUnique({ where: { id: artifact.id } })).not.toBeNull();
+    const claimed = await prisma.artifact.findUnique({ where: { id: artifact.id } });
+    expect(claimed?.deletionClaim).toBeTruthy();
+    expect(claimed?.accessType).toBe("private");
+    expect(claimed?.shareToken).toBeNull();
+    expect(claimed?.shareTokenHash).toBeNull();
+    expect(claimed?.sharePasswordHash).toBeNull();
     expect(store.objects.has(afterRename.objectKey)).toBe(true);
+    const hidden = await globalThis.fetch(`${baseUrl}/api/v1/public/artifacts/${artifact.id}/${token}`);
+    expect(hidden.status).toBe(404);
     store.failDelete = false;
 
-    const share = shareEnvelopeSchema.parse(
-      await (await ownerFetch(`${baseUrl}/api/v1/artifacts/${artifact.id}/share`, { method: "POST" })).json(),
-    );
-    const token = share.share.shareUrl?.split("/").pop();
-    expect(token).toBeTruthy();
     const deleted = await ownerFetch(`${baseUrl}/api/v1/artifacts/${artifact.id}`, { method: "DELETE" });
     expect(deleted.status).toBe(204);
     expect(deleted.headers.get("content-type")).toBeNull();
@@ -1981,14 +1984,18 @@ describe("HTTP API", () => {
     expect([...store.objects.keys()].some((key) => key.startsWith(artifact.id))).toBe(false);
   });
 
-  it("removes the row when storage deleted the object and then lost the acknowledgement", async () => {
+  it("keeps the claim when storage deletes the object and then loses the acknowledgement", async () => {
     const artifact = await upload(baseUrl, "ack.html", new TextEncoder().encode("<p>ack</p>"));
     const row = await prisma.artifact.findUniqueOrThrow({ where: { id: artifact.id } });
     store.throwAfterDelete = true;
     const failed = await ownerFetch(`${baseUrl}/api/v1/artifacts/${artifact.id}`, { method: "DELETE" });
-    expect(failed.status).toBe(204);
-    expect(await prisma.artifact.findUnique({ where: { id: artifact.id } })).toBeNull();
+    expect(failed.status).toBe(503);
+    const claimed = await prisma.artifact.findUnique({ where: { id: artifact.id } });
+    expect(claimed?.deletionClaim).toBeTruthy();
     expect(store.objects.has(row.objectKey)).toBe(false);
+    const retried = await ownerFetch(`${baseUrl}/api/v1/artifacts/${artifact.id}`, { method: "DELETE" });
+    expect(retried.status).toBe(204);
+    expect(await prisma.artifact.findUnique({ where: { id: artifact.id } })).toBeNull();
   });
 
   it("returns the same not-found response when replacing a missing artifact", async () => {

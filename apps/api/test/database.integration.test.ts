@@ -110,8 +110,8 @@ describe("PostgreSQL artifact persistence", () => {
   });
 
   beforeEach(async () => {
-    await prisma.memberRemovalAudit.deleteMany();
     await prisma.artifact.deleteMany();
+    await prisma.memberRemovalAudit.deleteMany();
     await prisma.apikey.deleteMany();
     await prisma.member.deleteMany();
     await prisma.invitation.deleteMany();
@@ -143,6 +143,7 @@ describe("PostgreSQL artifact persistence", () => {
       "20261213150000_member_removal_audit",
       "20261213170000_artifact_deletion_claim",
       "20261213180000_artifact_deletion_claim_recovery",
+      "20261213190000_artifact_deletion_audit_link",
     ]);
   });
 
@@ -168,6 +169,7 @@ describe("PostgreSQL artifact persistence", () => {
       "account",
       "apikey",
       "artifact",
+      "artifact_deletion_audit",
       "invitation",
       "member",
       "member_removal_audit",

@@ -11,12 +11,13 @@ import type {
 import { PrismaService } from "../prisma.service.js";
 import {
   attachArtifactDeletionAudit,
+  callerMayFinishDeletion,
   claimArtifactDeletion,
   claimArtifactsForRemoval as claimArtifactRowsForRemoval,
   finishArtifactDeletion,
   noteArtifactDeleted,
   readArtifactDeletionClaim,
-  releaseArtifactDeletionClaim,
+  type DeletionCaller,
   type DeletionClaim,
 } from "./deletion-claim.js";
 
@@ -500,7 +501,7 @@ export class ArtifactsRepository {
     return rows[0] ?? null;
   }
 
-  // See deletion-claim.ts. A claim stays until storage has a known outcome.
+  // See deletion-claim.ts. A claim is final.
   async claimDeletion(input: {
     id: string;
     token: string;
@@ -515,6 +516,10 @@ export class ArtifactsRepository {
 
   readDeletionClaim(id: string): Promise<DeletionClaim | null> {
     return readArtifactDeletionClaim(this.prisma, id);
+  }
+
+  callerMayFinishDeletion(id: string, token: string, caller: DeletionCaller): Promise<boolean> {
+    return callerMayFinishDeletion(this.prisma, id, token, caller);
   }
 
   attachDeletionAudit(db: Prisma.TransactionClient, ids: readonly string[], auditId: string): Promise<void> {
@@ -535,20 +540,25 @@ export class ArtifactsRepository {
     return claimArtifactRowsForRemoval(db, input);
   }
 
-  releaseDeletionClaim(id: string, token: string): Promise<void> {
-    return releaseArtifactDeletionClaim(this.prisma, id, token);
-  }
-
   finishDeletion(input: {
     id: string;
     token: string;
     contentRevision: number;
     objectKey: string;
-    creatorUserId: string;
-    organizationId: string;
+    caller: DeletionCaller | null;
     alsoAuditId?: string;
   }): Promise<boolean> {
     return this.prisma.$transaction((tx) => finishArtifactDeletion(tx, input));
+  }
+
+  listPendingDeletions(organizationId: string): Promise<ArtifactRecord[]> {
+    return this.prisma.artifact.findMany({
+      where: {
+        organizationId,
+        deletionClaim: { not: null },
+      },
+      orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+    }).then((rows) => rows.map(toArtifactRecord));
   }
 
   noteDeleted(auditId: string, artifactId: string): Promise<void> {
@@ -712,6 +722,9 @@ async function shareWithOrganizationInTransaction(
   if (input.apiKeyOrganizationId !== null && locked.organizationId !== input.apiKeyOrganizationId) {
     return { outcome: "not-found" };
   }
+  if (locked.deletionClaim != null) {
+    return { outcome: "not-found" };
+  }
   if (locked.accessType === "org_shared") {
     return { outcome: "already", record: toArtifactRecord(locked) };
   }
@@ -822,7 +835,7 @@ async function classifyShareRefusal(
   input: ShareAuthorizationInput,
 ): Promise<ShareWithOrganizationOutcome> {
   const row = await tx.artifact.findUnique({ where: { id: input.id } });
-  if (!row || row.creatorUserId !== input.creatorUserId) {
+  if (!row || row.creatorUserId !== input.creatorUserId || row.deletionClaim != null) {
     return { outcome: "not-found" };
   }
   if (input.apiKeyOrganizationId && row.organizationId !== input.apiKeyOrganizationId) {

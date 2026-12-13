@@ -1,4 +1,4 @@
-import { DeleteObjectCommand, GetObjectCommand, HeadObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import { DeleteObjectCommand, GetObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 import type { GetObjectCommandOutput } from "@aws-sdk/client-s3";
 import { Injectable, type OnModuleDestroy } from "@nestjs/common";
 import {
@@ -111,23 +111,6 @@ export class S3BlobStore implements BlobStore, OnModuleDestroy {
     }
 
     return { body: encodeChunks(output.Body, objectKey) };
-  }
-
-  async exists(objectKey: string): Promise<boolean> {
-    try {
-      await this.client.send(
-        new HeadObjectCommand({
-          Bucket: this.bucket,
-          Key: objectKey,
-        }),
-      );
-      return true;
-    } catch (error) {
-      if (isMissingObjectError(error)) {
-        return false;
-      }
-      throw unavailable(error);
-    }
   }
 
   async delete(objectKey: string): Promise<void> {

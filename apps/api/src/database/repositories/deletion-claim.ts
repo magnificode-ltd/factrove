@@ -1,23 +1,19 @@
 import { Prisma } from "@prisma/client";
 
-// A deletion claim is durable until storage has a known outcome.
+// A deletion claim is final. The row stays claimed until the stored object
+// and the row are both gone. Nothing clears the token.
 //
-// claim sets the claim only when the row has none. The audit id is written in
-// that same update. Nothing else replaces or clears another delete's token.
-// Transfer, rename, replace, and share skip a claimed row.
+// The claim write makes the row private and clears the share token, its hash,
+// and the password hash. A claimed row cannot serve a public link.
 //
-// resume is a later DELETE of a row that already has a claim. It reads that
-// claim and deletes the same object key again. It does not mint a new token.
+// finish deletes the row while the token still matches. When a caller is
+// present, that same statement requires the caller's organization and that
+// the caller is an owner of it or the row's creator in it. A row that is
+// already gone is not a conflict.
 //
-// finish deletes the row while that token, revision, and object key still
-// match, and appends the audit id stored on the claim.
-//
-// release clears the token only when storage has confirmed the object still
-// exists and the delete definitively failed. An ambiguous storage result
-// leaves the claim in place so a later DELETE can resume it.
-//
-// Member removal uses the same helpers. A transfer does not move a claimed
-// row; it attaches its audit id and then resumes the deletion.
+// Each removal that chooses the artifact inserts a row in
+// artifact_deletion_audit. Finishing appends the artifact id to every linked
+// audit, including the removal that finishes it.
 
 export const unclaimedArtifact = { deletionClaim: null } as const;
 
@@ -27,13 +23,24 @@ export type DeletionClaim = {
   token: string;
   objectKey: string;
   contentRevision: number;
-  auditId: string | null;
+};
+
+export type DeletionCaller = {
+  userId: string;
+  organizationId: string;
 };
 
 type ClaimDb = Prisma.TransactionClient | {
   $queryRaw: Prisma.TransactionClient["$queryRaw"];
   $executeRaw: Prisma.TransactionClient["$executeRaw"];
 };
+
+const privateUnsharedSql = Prisma.sql`
+  access_type = 'private',
+  share_token = NULL,
+  share_token_hash = NULL,
+  share_password_hash = NULL,
+`;
 
 export async function claimArtifactDeletion(
   db: ClaimDb,
@@ -48,9 +55,6 @@ export async function claimArtifactDeletion(
     memberRequired: boolean;
   },
 ): Promise<boolean> {
-  const auditSql = input.auditId
-    ? Prisma.sql`${input.auditId}::uuid`
-    : Prisma.sql`NULL`;
   const memberSql = input.memberRequired
     ? Prisma.sql`AND EXISTS (
         SELECT 1 FROM member
@@ -62,7 +66,7 @@ export async function claimArtifactDeletion(
     UPDATE artifact
     SET deletion_claim = ${input.token},
         deletion_claimed_at = CURRENT_TIMESTAMP,
-        deletion_audit_id = ${auditSql},
+        ${privateUnsharedSql}
         updated_at = CURRENT_TIMESTAMP
     WHERE id = ${input.id}::uuid
       AND deletion_claim IS NULL
@@ -72,7 +76,13 @@ export async function claimArtifactDeletion(
       AND object_key = ${input.objectKey}
       ${memberSql}
   `;
-  return Number(updated) === 1;
+  if (Number(updated) !== 1) {
+    return false;
+  }
+  if (input.auditId) {
+    await linkDeletionAudits(db, [input.id], input.auditId);
+  }
+  return true;
 }
 
 export async function readArtifactDeletionClaim(db: ClaimDb, id: string): Promise<DeletionClaim | null> {
@@ -80,13 +90,11 @@ export async function readArtifactDeletionClaim(db: ClaimDb, id: string): Promis
     token: string;
     objectKey: string;
     contentRevision: number;
-    auditId: string | null;
   }>>`
     SELECT
       deletion_claim AS token,
       object_key AS "objectKey",
-      content_revision AS "contentRevision",
-      deletion_audit_id::text AS "auditId"
+      content_revision AS "contentRevision"
     FROM artifact
     WHERE id = ${id}::uuid
       AND deletion_claim IS NOT NULL
@@ -94,23 +102,48 @@ export async function readArtifactDeletionClaim(db: ClaimDb, id: string): Promis
   return rows[0] ?? null;
 }
 
-// Records which removal a claimed row belongs to, without changing the token.
-export async function attachArtifactDeletionAudit(db: ClaimDb, ids: readonly string[], auditId: string): Promise<void> {
+// The same predicate as the row delete, so an unauthorized caller does not
+// remove the stored object. The delete statement repeats it.
+export async function callerMayFinishDeletion(
+  db: ClaimDb,
+  id: string,
+  token: string,
+  caller: DeletionCaller,
+): Promise<boolean> {
+  const rows = await db.$queryRaw<Array<{ id: string }>>`
+    SELECT id::text AS id
+    FROM artifact
+    WHERE id = ${id}::uuid
+      AND deletion_claim = ${token}
+      ${finishCallerSql(caller)}
+  `;
+  return rows.length === 1;
+}
+
+// A transfer that finds a claimed row keeps the token, makes the row private,
+// clears the share, and records this removal.
+export async function attachArtifactDeletionAudit(
+  db: ClaimDb,
+  ids: readonly string[],
+  auditId: string,
+): Promise<void> {
   if (ids.length === 0) {
     return;
   }
   const idList = Prisma.join(ids.map((id) => Prisma.sql`${id}::uuid`));
   await db.$executeRaw`
     UPDATE artifact
-    SET deletion_audit_id = COALESCE(deletion_audit_id, ${auditId}::uuid),
+    SET ${privateUnsharedSql}
         updated_at = CURRENT_TIMESTAMP
     WHERE id IN (${idList})
       AND deletion_claim IS NOT NULL
   `;
+  await linkDeletionAudits(db, ids, auditId);
 }
 
-// Claims every unclaimed id for a delete-mode removal. Shares are cleared and
-// the row becomes private for the acting owner in the same update as the claim.
+// Claims every chosen id for a delete-mode removal. An existing claim stays.
+// Shares are cleared and the row becomes private for the acting owner in the
+// same update. This removal is linked even when an earlier one already was.
 export async function claimArtifactsForRemoval(
   db: ClaimDb,
   input: {
@@ -133,29 +166,15 @@ export async function claimArtifactsForRemoval(
           WHEN deletion_claim IS NULL THEN CURRENT_TIMESTAMP
           ELSE deletion_claimed_at
         END,
-        deletion_audit_id = COALESCE(deletion_audit_id, ${input.auditId}::uuid),
+        ${privateUnsharedSql}
         creator_user_id = ${input.toUserId},
-        access_type = 'private',
-        share_token = NULL,
-        share_token_hash = NULL,
-        share_password_hash = NULL,
         updated_at = CURRENT_TIMESTAMP
     WHERE id IN (${idList})
       AND creator_user_id = ${input.fromUserId}
       AND organization_id = ${input.organizationId}
   `;
+  await linkDeletionAudits(db, input.ids, input.auditId);
   return Number(updated);
-}
-
-export async function releaseArtifactDeletionClaim(db: ClaimDb, id: string, token: string): Promise<void> {
-  await db.$executeRaw`
-    UPDATE artifact
-    SET deletion_claim = NULL,
-        deletion_claimed_at = NULL,
-        updated_at = CURRENT_TIMESTAMP
-    WHERE id = ${id}::uuid
-      AND deletion_claim = ${token}
-  `;
 }
 
 export async function finishArtifactDeletion(
@@ -165,28 +184,28 @@ export async function finishArtifactDeletion(
     token: string;
     contentRevision: number;
     objectKey: string;
-    creatorUserId: string;
-    organizationId: string;
+    caller: DeletionCaller | null;
     alsoAuditId?: string;
   },
 ): Promise<boolean> {
-  const deleted = await db.$queryRaw<Array<{ audit_id: string | null }>>`
+  const linked = await db.$queryRaw<Array<{ auditId: string }>>`
+    SELECT audit_id::text AS "auditId"
+    FROM artifact_deletion_audit
+    WHERE artifact_id = ${input.id}::uuid
+  `;
+  const deleted = await db.$queryRaw<Array<{ id: string }>>`
     DELETE FROM artifact
     WHERE id = ${input.id}::uuid
       AND deletion_claim = ${input.token}
       AND content_revision = ${input.contentRevision}
       AND object_key = ${input.objectKey}
-      AND creator_user_id = ${input.creatorUserId}
-      AND organization_id = ${input.organizationId}
-    RETURNING deletion_audit_id::text AS audit_id
+      ${finishCallerSql(input.caller)}
+    RETURNING id::text AS id
   `;
   if (deleted.length !== 1) {
     return false;
   }
-  const auditIds = new Set<string>();
-  if (deleted[0]?.audit_id) {
-    auditIds.add(deleted[0].audit_id);
-  }
+  const auditIds = new Set(linked.map((row) => row.auditId));
   if (input.alsoAuditId) {
     auditIds.add(input.alsoAuditId);
   }
@@ -202,5 +221,45 @@ export async function noteArtifactDeleted(db: ClaimDb, auditId: string, artifact
     SET deleted_artifact_ids = deleted_artifact_ids || ARRAY[${artifactId}]::text[]
     WHERE id = ${auditId}::uuid
       AND NOT (${artifactId} = ANY(deleted_artifact_ids))
+  `;
+}
+
+async function linkDeletionAudits(db: ClaimDb, ids: readonly string[], auditId: string): Promise<void> {
+  if (ids.length === 0) {
+    return;
+  }
+  const idList = Prisma.join(ids.map((id) => Prisma.sql`${id}::uuid`));
+  await db.$executeRaw`
+    INSERT INTO artifact_deletion_audit (artifact_id, audit_id)
+    SELECT id, ${auditId}::uuid
+    FROM artifact
+    WHERE id IN (${idList})
+      AND deletion_claim IS NOT NULL
+    ON CONFLICT DO NOTHING
+  `;
+}
+
+function finishCallerSql(caller: DeletionCaller | null): Prisma.Sql {
+  if (!caller) {
+    return Prisma.empty;
+  }
+  return Prisma.sql`
+    AND organization_id = ${caller.organizationId}
+    AND (
+      (
+        creator_user_id = ${caller.userId}
+        AND EXISTS (
+          SELECT 1 FROM member
+          WHERE "userId" = ${caller.userId}
+            AND "organizationId" = artifact.organization_id
+        )
+      )
+      OR EXISTS (
+        SELECT 1 FROM member
+        WHERE "userId" = ${caller.userId}
+          AND "organizationId" = artifact.organization_id
+          AND role = 'owner'
+      )
+    )
   `;
 }

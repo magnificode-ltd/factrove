@@ -191,6 +191,21 @@ export class MemberRemovalService {
     const claimedIds = artifacts.filter((row) => row.deleting).map((row) => row.id);
     const freeIds = artifacts.filter((row) => !row.deleting).map((row) => row.id);
     const auditId = randomUUID();
+    const identity = await this.organizations.organizationIdentity(tx, actor.organization.id);
+    const actorName = (await this.organizations.userName(tx, actor.user.id)) ?? actor.user.name;
+    await this.organizations.insertMemberRemovalAudit(tx, {
+      id: auditId,
+      organizationId: actor.organization.id,
+      actorUserId: actor.user.id,
+      actorMemberId,
+      removedUserId: target.userId,
+      removedMemberId: target.id,
+      action: choice.action,
+      recipientUserId: recipient?.userId ?? null,
+      recipientMemberId: recipient?.id ?? null,
+      privateArtifacts: choice.action === "transfer" ? choice.privateArtifacts : null,
+      artifactIds,
+    });
     if (choice.action === "transfer") {
       const reassigned = await this.organizations.reassignMemberArtifacts(tx, {
         ids: freeIds,
@@ -221,21 +236,6 @@ export class MemberRemovalService {
       throw new ApiErrorException(409, "MEMBER_CHANGED", CHANGED_MESSAGE);
     }
     await this.organizations.invalidateMemberApiKeys(tx, actor.organization.id, target.userId, target.id);
-    const identity = await this.organizations.organizationIdentity(tx, actor.organization.id);
-    const actorName = (await this.organizations.userName(tx, actor.user.id)) ?? actor.user.name;
-    await this.organizations.insertMemberRemovalAudit(tx, {
-      id: auditId,
-      organizationId: actor.organization.id,
-      actorUserId: actor.user.id,
-      actorMemberId,
-      removedUserId: target.userId,
-      removedMemberId: target.id,
-      action: choice.action,
-      recipientUserId: recipient?.userId ?? null,
-      recipientMemberId: recipient?.id ?? null,
-      privateArtifacts: choice.action === "transfer" ? choice.privateArtifacts : null,
-      artifactIds,
-    });
     return {
       auditId,
       organizationId: actor.organization.id,
@@ -258,30 +258,37 @@ export class MemberRemovalService {
         if (outcome === "deleted") {
           continue;
         }
-        const still = await this.artifacts.findArtifact(artifactId);
-        if (!still) {
+        const still = await this.readFinishedRow(artifactId);
+        if (still === "gone") {
           await this.artifacts.noteDeleted(committed.auditId, artifactId);
           continue;
         }
         failed += 1;
-        this.logger.error(
-          `Artifact delete failed for organization ${committed.organizationId} artifact ${artifactId}.`,
-        );
-      } catch (error) {
-        const still = await this.artifacts.findArtifact(artifactId).catch(() => null);
-        if (!still) {
+        this.logDeleteFailure(committed.organizationId, artifactId);
+      } catch {
+        const still = await this.readFinishedRow(artifactId);
+        if (still === "gone") {
           await this.artifacts.noteDeleted(committed.auditId, artifactId).catch(() => undefined);
           continue;
         }
         failed += 1;
-        this.logger.error(
-          error instanceof Error
-            ? `Artifact delete failed for organization ${committed.organizationId} artifact ${artifactId}.`
-            : `Artifact delete failed for organization ${committed.organizationId} artifact ${artifactId}.`,
-        );
+        this.logDeleteFailure(committed.organizationId, artifactId);
       }
     }
     return failed;
+  }
+
+  private async readFinishedRow(artifactId: string): Promise<"present" | "gone" | "unknown"> {
+    try {
+      const still = await this.artifacts.findArtifact(artifactId);
+      return still ? "present" : "gone";
+    } catch {
+      return "unknown";
+    }
+  }
+
+  private logDeleteFailure(organizationId: string, artifactId: string): void {
+    this.logger.error(`Artifact delete failed for organization ${organizationId} artifact ${artifactId}.`);
   }
 
   private async sendAfterCommit(committed: CommittedRemoval): Promise<void> {

@@ -68,6 +68,7 @@ describe("library requests", () => {
     const fetchImpl = stubFetch(async (url) => {
       urls.push(url);
       if (url.endsWith("/context")) return jsonResponse(context);
+      if (url.includes("state=deletion_pending")) return jsonResponse({ items: [] });
       if (url.endsWith("view=org")) return jsonResponse({ items: [artifact(sharedId, "org_shared"), artifact(otherId, "org_shared", "other-user")] });
       return jsonResponse({
         items: [artifact(mineId, "private", "local-user", "Quarterly plan"), artifact(sharedId, "org_shared")]
@@ -114,6 +115,24 @@ describe("library requests", () => {
     expect(orgHtml).toContain(`>${otherId}</a>`);
     expect(orgHtml).not.toContain(mineId);
     expect(mineHtml.indexOf(">Quarterly plan</a>")).toBeLessThan(mineHtml.indexOf(`>${sharedId}</a>`));
+    expect(mineHtml).not.toContain("Deletion pending");
+  });
+
+  it("shows a retry action for an owner's pending deletions", () => {
+    const html = renderToStaticMarkup(
+      <LibraryScreen
+        state={{
+          status: "ready",
+          view: "mine",
+          context,
+          items: [artifact(mineId, "private", "local-user", "Quarterly plan")],
+          pending: [artifact(sharedId, "private", "other-user", "Stuck notes")],
+        }}
+      />,
+    );
+    expect(html).toContain("Deletion pending");
+    expect(html).toContain("Stuck notes");
+    expect(html).toContain(">Retry</button>");
   });
 
   it("shows an empty organization list for a configured organization", () => {

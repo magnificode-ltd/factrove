@@ -934,9 +934,6 @@ async function createApp(appConfig: ApiConfig): Promise<INestApplication> {
       throw new Error("unused");
     },
     async delete() {},
-    async exists() {
-      return false;
-    },
   };
   const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
     .overrideProvider(API_CONFIG)
