@@ -264,7 +264,11 @@ describe("local runtime", () => {
     assert.match(apiExample, /^NEXT_PUBLIC_API_URL=http:\/\/localhost:3001$/m);
     assert.match(apiExample, /client bundle/);
     assert.match(apiExample, /^# FACTROVE_MCP_ENABLED=true$/m);
-    assert.equal(apiExample.replace(/^# FACTROVE_MCP_ENABLED=true$/m, "").includes("FACTROVE_"), false);
+    assert.match(apiExample, /^# FACTROVE_EE=true$/m);
+    assert.equal(
+      apiExample.replace(/^# FACTROVE_MCP_ENABLED=true$/m, "").replace(/^# FACTROVE_EE=true$/m, "").includes("FACTROVE_"),
+      false,
+    );
     assert.match(apiExample, /^DATABASE_URL=postgresql:\/\/factrove:factrove@127\.0\.0\.1:5432\/factrove$/m);
     assert.match(apiExample, /^S3_BUCKET=factrove$/m);
     assert.match(apiExample, /^S3_REGION=us-east-1$/m);

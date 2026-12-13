@@ -41,7 +41,8 @@ env:
   IMAGE_LABELS: |
     org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
     org.opencontainers.image.revision=${{ github.sha }}
-    org.opencontainers.image.licenses=AGPL-3.0-or-later
+    # ee/ inside the image is under ee/LICENSE. The rest is AGPL-3.0-or-later.
+    org.opencontainers.image.licenses=AGPL-3.0-or-later AND LicenseRef-Factrove-EE
 
 jobs:
   build-api:

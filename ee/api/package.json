@@ -3,5 +3,6 @@
   "private": true,
   "version": "0.0.0",
   "type": "module",
-  "description": "Factrove Cloud API code. Not part of the pnpm workspace. No license is set."
+  "description": "Factrove Cloud API code. Not part of the pnpm workspace. Licensed under ../LICENSE.",
+  "license": "SEE LICENSE IN ../LICENSE"
 }

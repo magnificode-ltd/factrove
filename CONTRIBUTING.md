@@ -44,6 +44,7 @@ From this repository, `pnpm factrove` runs the CLI in the checkout. That is the 
 | `apps/cli` | Standalone NestJS command-line application |
 | `packages/contracts` | Zod schemas and TypeScript types for the HTTP API |
 | `packages/api-client` | Framework-neutral HTTP client used by web and CLI |
+| `ee` | Cloud-only code under `ee/LICENSE`, not a pnpm workspace package, off unless `FACTROVE_EE` is set |
 | `fixtures` | Sample files for development and verification |
 | `scripts` | Repository tooling |
 | `docs` | Product and architecture documentation |

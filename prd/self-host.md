@@ -2,7 +2,7 @@
 
 ## Purpose
 
-This repository is the product you run yourself. PostgreSQL holds metadata. One S3-compatible bucket holds artifact bytes. A hosted service, Factrove Cloud, runs the same product. This tree does not configure that service. Instance URLs and the sender address come from environment variables.
+This repository is the product you run yourself. PostgreSQL holds metadata. One S3-compatible bucket holds artifact bytes. A hosted service, Factrove Cloud, runs the same product. This tree does not configure that service. Instance URLs and the sender address come from environment variables. The published images also contain `ee/`, Cloud-only code under `ee/LICENSE`. It runs only when `FACTROVE_EE=true`, and self-hosted installs leave that unset.
 
 ## Current behavior
 

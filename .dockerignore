@@ -33,5 +33,3 @@ agent-transcripts
 !LICENSE
 !THIRD_PARTY_NOTICES.md
 !apps/web/src/components/ui/LICENSE
-# Cloud-only tree. Self-host images are built from this context and must not contain it.
-ee

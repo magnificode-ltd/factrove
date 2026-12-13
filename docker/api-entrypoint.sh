@@ -3,6 +3,7 @@
 # serve (the default) starts the HTTP server and does not migrate.
 # migrate runs prisma migrate deploy and exits.
 # FACTROVE_MIGRATE=1 migrates and then serves. Any other value does not migrate.
+# FACTROVE_EE=true (trimmed, any case) makes serve run /app/ee/dist/main.js instead of dist/main.js.
 set -eu
 
 cd /app
@@ -15,6 +16,14 @@ case "${1:-serve}" in
   serve)
     if [ "${FACTROVE_MIGRATE:-}" = "1" ]; then
       run_migrate
+    fi
+    ee_flag=$(printf '%s' "${FACTROVE_EE:-}" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+    if [ "$ee_flag" = "true" ]; then
+      if [ ! -f /app/ee/dist/main.js ]; then
+        echo "FACTROVE_EE is true but /app/ee/dist/main.js is missing. Unset FACTROVE_EE or use an image that includes the ee build." >&2
+        exit 1
+      fi
+      exec node /app/ee/dist/main.js
     fi
     exec node dist/main.js
     ;;

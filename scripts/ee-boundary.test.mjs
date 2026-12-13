@@ -15,11 +15,9 @@ const skipDirectories = new Set(["node_modules", "dist", ".next", "coverage"]);
 const scannedExtensions = new Set([".mjs", ".js", ".cjs", ".ts", ".tsx", ".json", ".yml", ".yaml"]);
 
 describe("ee boundary", () => {
-  it("keeps ee out of the workspace and the self-host image context", () => {
+  it("keeps ee out of the pnpm workspace", () => {
     const workspace = readFileSync(join(repoRoot, "pnpm-workspace.yaml"), "utf8");
     assert.doesNotMatch(workspace, /^\s*-\s*ee/m);
-    const ignore = readFileSync(join(repoRoot, ".dockerignore"), "utf8");
-    assert.match(ignore, /^ee$/m);
   });
 
   it("does not let core source reference the ee packages or Paddle", () => {
