@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { ArtifactRecord } from "../src/database/index.js";
 import { purgeOrganizationContent } from "../src/organizations/purge.js";
-import { deleteStoredArtifact, DELETE_REPLACE_ATTEMPTS } from "../src/services/delete-stored-artifact.js";
+import { deleteStoredArtifact } from "../src/services/delete-stored-artifact.js";
 import { storedObjectKey } from "../src/rendering/html-policy.js";
 import { BlobNotFoundError, BlobStoreUnavailableError } from "../src/storage/index.js";
 
@@ -42,6 +42,32 @@ function memory(records: ArtifactRecord[]) {
       return [...rows.values()]
         .filter((row) => row.organizationId === organizationId)
         .sort((left, right) => left.id.localeCompare(right.id));
+    },
+    async withOrganizationLock<T>(
+      id: string,
+      organizationId: string,
+      run: (record: ArtifactRecord, deleteIfCurrent: () => Promise<boolean>) => Promise<T>,
+    ) {
+      const row = rows.get(id);
+      if (!row || row.organizationId !== organizationId) {
+        return { claimed: false as const };
+      }
+      const snapshot = { ...row };
+      const value = await run(snapshot, async () => {
+        const current = rows.get(id);
+        if (
+          !current
+          || current.organizationId !== organizationId
+          || current.creatorUserId !== snapshot.creatorUserId
+          || current.contentRevision !== snapshot.contentRevision
+          || current.objectKey !== snapshot.objectKey
+        ) {
+          return false;
+        }
+        rows.delete(id);
+        return true;
+      });
+      return { claimed: true as const, value };
     },
     async deleteObject(objectKey: string): Promise<void> {
       if (failingKeys.has(objectKey)) {
@@ -147,23 +173,37 @@ describe("purgeOrganizationContent", () => {
     expect(store.rows.has(htmlId)).toBe(false);
   });
 
-  it("keeps the current row when replaces win every attempt", async () => {
+  it("does not delete the object when the organization changes before the claim", async () => {
     const html = artifact({ id: htmlId, mimeType: "text/html", objectKey: `${htmlId}.html` });
     const store = memory([html]);
-    store.deps.deleteIfUnchanged = async (input) => {
-      const row = store.rows.get(input.id);
-      if (!row) {
-        return false;
+    const claim = store.deps.withOrganizationLock.bind(store.deps);
+    store.deps.withOrganizationLock = async (id, organizationId, run) => {
+      const row = store.rows.get(id);
+      if (row) {
+        row.organizationId = "org-2";
       }
-      row.contentRevision += 1;
-      row.objectKey = `${row.id}/next-${row.contentRevision}.html`;
-      store.objects.set(storedObjectKey(row.id, row.objectKey), Buffer.from("next"));
-      return false;
+      return claim(id, organizationId, run);
     };
 
     const result = await purgeOrganizationContent(store.deps, "org-1");
-    expect(result.keptArtifactIds).toEqual([htmlId]);
-    expect(store.rows.get(htmlId)?.contentRevision).toBe(DELETE_REPLACE_ATTEMPTS);
+    expect(result).toEqual({ deletedArtifactIds: [], keptArtifactIds: [] });
+    expect(store.deletedKeys).toEqual([]);
+    expect(store.objects.has(`${htmlId}.html`)).toBe(true);
+    expect(store.rows.get(htmlId)?.organizationId).toBe("org-2");
+  });
+
+  it("keeps the row when the locked delete does not match", async () => {
+    const html = artifact({ id: htmlId, mimeType: "text/html", objectKey: `${htmlId}.html` });
+    const store = memory([html]);
+    store.deps.withOrganizationLock = async (_id, _organizationId, run) => {
+      const value = await run(html, async () => false);
+      return { claimed: true, value };
+    };
+
+    const result = await purgeOrganizationContent(store.deps, "org-1");
+    expect(result).toEqual({ deletedArtifactIds: [], keptArtifactIds: [htmlId] });
+    expect(store.deletedKeys).toEqual([`${htmlId}.html`]);
+    expect(store.rows.has(htmlId)).toBe(true);
   });
 });
 

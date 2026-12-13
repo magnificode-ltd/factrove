@@ -87,7 +87,6 @@ model Organization {
   artifacts      Artifact[]
   apiKeys        Apikey[]
   subscription   Subscription?
-  billingEvents  BillingEvent[]
   billingNotices BillingNotice[]
 
   @@unique([slug])
@@ -216,6 +215,7 @@ model Apikey {
 }
 
 // Access records for an organization. apps/api does not read or write these tables.
+// Timestamps use timestamptz(3), the same as artifact.
 
 enum BillingInterval {
   month
@@ -225,6 +225,7 @@ enum BillingInterval {
 }
 
 enum SubscriptionStatus {
+  trialing
   active
   past_due
   paused
@@ -234,56 +235,56 @@ enum SubscriptionStatus {
 }
 
 model Subscription {
-  id                     String             @id
+  id                     String             @id @default(cuid())
   organizationId         String             @unique @map("organization_id")
   organization           Organization       @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  plan                   String
+  interval               BillingInterval
+  status                 SubscriptionStatus
+  extraSeats             Int                @default(0) @map("extra_seats")
+  currentPeriodEnd       DateTime?          @map("current_period_end") @db.Timestamptz(3)
+  cancelAtPeriodEnd      Boolean            @default(false) @map("cancel_at_period_end")
   provider               String
   providerCustomerId     String?            @map("provider_customer_id")
   providerSubscriptionId String?            @map("provider_subscription_id")
-  status                 SubscriptionStatus
-  planKey                String             @map("plan_key")
-  interval               BillingInterval
-  seats                  Int
-  extraSeats             Int                @default(0) @map("extra_seats")
-  providerUpdatedAt      DateTime?          @map("provider_updated_at") @db.Timestamptz(3)
+  providerUpdatedAt      DateTime           @map("provider_updated_at") @db.Timestamptz(3)
   deletesAt              DateTime?          @map("deletes_at") @db.Timestamptz(3)
   createdAt              DateTime           @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt              DateTime           @updatedAt @map("updated_at") @db.Timestamptz(3)
 
-  @@index([deletesAt])
-  @@index([providerSubscriptionId])
+  @@unique([provider, providerSubscriptionId])
   @@map("subscription")
 }
 
 model BillingEvent {
-  id                String        @id
-  organizationId    String?       @map("organization_id")
-  organization      Organization? @relation(fields: [organizationId], references: [id], onDelete: Restrict)
-  type              String
-  payload           Json
-  providerUpdatedAt DateTime?     @map("provider_updated_at") @db.Timestamptz(3)
-  createdAt         DateTime      @default(now()) @map("created_at") @db.Timestamptz(3)
+  id              String    @id @default(cuid())
+  provider        String
+  providerEventId String    @map("provider_event_id")
+  type            String
+  payload         Json
+  receivedAt      DateTime  @default(now()) @map("received_at") @db.Timestamptz(3)
+  processedAt     DateTime? @map("processed_at") @db.Timestamptz(3)
 
-  @@index([organizationId])
-  @@index([createdAt])
+  @@unique([provider, providerEventId])
   @@map("billing_event")
 }
 
 model BillingNotice {
-  id             String       @id
+  id             String       @id @default(cuid())
   organizationId String       @map("organization_id")
-  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   kind           String
+  periodEndsAt   DateTime     @map("period_ends_at") @db.Timestamptz(3)
   sentAt         DateTime     @default(now()) @map("sent_at") @db.Timestamptz(3)
 
-  @@unique([organizationId, kind])
+  @@unique([organizationId, kind, periodEndsAt])
   @@map("billing_notice")
 }
 
 // A marker row. apps/api does not read this table.
 
 model BillingGrantRun {
-  id    String   @id
+  id    String   @id @default(cuid())
   ranAt DateTime @map("ran_at") @db.Timestamptz(3)
 
   @@map("billing_grant_run")

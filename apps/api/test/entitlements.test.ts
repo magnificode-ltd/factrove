@@ -80,6 +80,10 @@ describe("entitlement response", () => {
       limits: {},
       banner: null,
     });
+    expect(entitlementsSchema.parse({ status: "active", limits: {} })).toEqual({
+      status: "active",
+      limits: {},
+    });
     expect(entitlementsSchema.parse({
       status: "active",
       limits: { members: null },
@@ -105,7 +109,18 @@ describe("entitlement response", () => {
       billing: { enabled: true },
     }).suspension?.redirectTo).toBe("/account");
 
-    for (const path of ["//evil.example", "/\\evil", "https://example.com/account", "account", "/%2F%2Fevil.example"]) {
+    for (const path of [
+      "//evil.example",
+      "/\\evil",
+      "https://example.com/account",
+      "account",
+      "/%2F%2Fevil.example",
+      "/account%2Fsecret",
+      "/account%2fsecret",
+      "/account%5Csecret",
+      "/account%5csecret",
+      "/account%252Fsecret",
+    ]) {
       expect(isSameOriginPath(path)).toBe(false);
       expect(entitlementsSchema.safeParse({
         status: "suspended",
@@ -124,6 +139,24 @@ describe("entitlement response", () => {
       limits: {},
       banner: { text: "Hello\nthere" },
     }).success).toBe(false);
+    for (const text of ["Hello\u0000", "Hello\u001F", "Hello\u007F", "Hello\u0085", "Hello\u009F"]) {
+      expect(entitlementsSchema.safeParse({
+        status: "active",
+        limits: {},
+        banner: { text },
+      }).success).toBe(false);
+      expect(entitlementsSchema.safeParse({
+        status: "suspended",
+        limits: {},
+        suspension: { redirectTo: "/account", shareNotice: text },
+        banner: null,
+      }).success).toBe(false);
+    }
+    expect(entitlementsSchema.safeParse({
+      status: "active",
+      limits: {},
+      banner: { text: "Hello \u00A0" },
+    }).success).toBe(true);
   });
 
   it("names the access and limit codes in the catalog", () => {

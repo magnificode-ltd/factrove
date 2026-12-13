@@ -17,13 +17,16 @@ export const entitlementActionSchema = z.enum(ENTITLEMENT_ACTIONS);
 export const entitlementStatusSchema = z.enum(["active", "suspended"]);
 
 const plainText = (maxLength: number) =>
-  z.string().min(1).max(maxLength).refine((value) => !/[\u0000-\u001F\u007F]/.test(value), {
+  z.string().min(1).max(maxLength).refine((value) => !/[\u0000-\u001F\u007F\u0080-\u009F]/.test(value), {
     message: "Must be plain text."
   });
 
-// A same-origin path: one leading slash, no scheme, no backslash, and no second slash after decoding.
+// Percent-encoded slash or backslash, including a second encoding that still contains one.
+const encodedSeparator = /%(?:2f|5c)/i;
+
+// A same-origin path: one leading slash, no scheme, and no slash or backslash hiding in the encoding.
 export function isSameOriginPath(value: string): boolean {
-  if (!isSingleSlashPath(value)) {
+  if (hasEncodedSeparator(value) || !isSingleSlashPath(value)) {
     return false;
   }
   let decoded = value;
@@ -32,7 +35,11 @@ export function isSameOriginPath(value: string): boolean {
   } catch {
     return false;
   }
-  return isSingleSlashPath(decoded);
+  return !hasEncodedSeparator(decoded) && isSingleSlashPath(decoded);
+}
+
+function hasEncodedSeparator(value: string): boolean {
+  return encodedSeparator.test(value) || value.includes("\\");
 }
 
 function isSingleSlashPath(value: string): boolean {
@@ -79,7 +86,7 @@ export const entitlementsSchema = z.object({
   limits: entitlementLimitsSchema,
   features: entitlementFeaturesSchema.optional(),
   suspension: entitlementSuspensionSchema.optional(),
-  banner: entitlementBannerSchema.nullable(),
+  banner: entitlementBannerSchema.nullable().optional(),
   billing: entitlementBillingSchema.optional()
 });
 

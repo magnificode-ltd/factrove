@@ -233,6 +233,41 @@ export class ArtifactsRepository {
     });
   }
 
+  // Holds the row lock across the caller's object delete. A move to another organization
+  // that commits first returns claimed false, and the caller must not delete the object.
+  async withOrganizationLock<T>(
+    id: string,
+    organizationId: string,
+    run: (record: ArtifactRecord, deleteIfCurrent: () => Promise<boolean>) => Promise<T>,
+  ): Promise<{ claimed: false } | { claimed: true; value: T }> {
+    return this.prisma.$transaction(async (tx) => {
+      const locked = await tx.$queryRaw<Array<{ organization_id: string }>>`
+        SELECT organization_id FROM artifact WHERE id = ${id}::uuid FOR UPDATE
+      `;
+      if (locked[0]?.organization_id !== organizationId) {
+        return { claimed: false as const };
+      }
+      const current = await tx.artifact.findUnique({ where: { id } });
+      if (!current || current.organizationId !== organizationId) {
+        return { claimed: false as const };
+      }
+      const record = toArtifactRecord(current);
+      const value = await run(record, async () => {
+        const deleted = await tx.artifact.deleteMany({
+          where: {
+            id: record.id,
+            creatorUserId: record.creatorUserId,
+            contentRevision: record.contentRevision,
+            objectKey: record.objectKey,
+            organizationId,
+          },
+        });
+        return deleted.count === 1;
+      });
+      return { claimed: true as const, value };
+    }, { maxWait: 5_000, timeout: 20_000 });
+  }
+
   async findById(id: string): Promise<ArtifactRecord | null> {
     const row = await this.prisma.artifact.findUnique({ where: { id } });
     return row ? toArtifactRecord(row) : null;

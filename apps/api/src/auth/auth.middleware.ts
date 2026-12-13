@@ -13,7 +13,7 @@ export class BetterAuthMiddleware implements NestMiddleware {
   private readonly rawBodyPaths: ReadonlySet<string>;
 
   constructor(@Inject(RAW_BODY_PATHS) rawBodyPaths: readonly string[] = []) {
-    this.rawBodyPaths = new Set(rawBodyPaths);
+    this.rawBodyPaths = new Set(rawBodyPaths.map(normalizeRawBodyPath));
   }
 
   use(request: IncomingMessage, response: ServerResponse, next: NextFunction): void {
@@ -24,8 +24,13 @@ export class BetterAuthMiddleware implements NestMiddleware {
       next();
       return;
     }
-    if (this.rawBodyPaths.has(requestPathname(url))) {
-      raw({ type: () => true, limit: RAW_BODY_MAX_BYTES })(request, response, (error?: unknown) => {
+    if (this.rawBodyPaths.has(rawBodyRequestPath(url))) {
+      if (!isIdentityEncoding(request)) {
+        writeUnsupportedEncoding(response);
+        return;
+      }
+      // inflate is off so a Content-Encoding cannot change the bytes that were checked above.
+      raw({ type: () => true, limit: RAW_BODY_MAX_BYTES, inflate: false })(request, response, (error?: unknown) => {
         if (error) {
           writeParseError(response, error);
           return;
@@ -78,6 +83,49 @@ function clientStatus(error: unknown): number | undefined {
 
 function requestPathname(url: string): string {
   return url.split("?", 1)[0] ?? "";
+}
+
+// Case and a trailing slash do not make a different path. An absolute-form target uses only its path.
+export function normalizeRawBodyPath(path: string): string {
+  let value = path;
+  if (value.length > 1 && value.endsWith("/")) {
+    value = value.slice(0, -1);
+  }
+  return value.toLowerCase();
+}
+
+function rawBodyRequestPath(url: string): string {
+  const withoutFragment = url.split("#", 1)[0] ?? "";
+  const withoutQuery = withoutFragment.split("?", 1)[0] ?? "";
+  let path = withoutQuery;
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(path)) {
+    try {
+      path = new URL(path).pathname;
+    } catch {
+      return "";
+    }
+  }
+  return normalizeRawBodyPath(path);
+}
+
+function isIdentityEncoding(request: IncomingMessage): boolean {
+  const header = request.headers["content-encoding"];
+  const values = Array.isArray(header) ? header : header === undefined ? [] : [header];
+  const codings = values.flatMap((value) => value.split(",")).map((value) => value.trim().toLowerCase()).filter((value) => value.length > 0);
+  return codings.every((coding) => coding === "identity");
+}
+
+function writeUnsupportedEncoding(response: ServerResponse): void {
+  if (response.headersSent) {
+    return;
+  }
+  response.statusCode = 415;
+  response.setHeader("Content-Type", "application/json; charset=utf-8");
+  response.setHeader("X-Content-Type-Options", "nosniff");
+  response.setHeader("Cache-Control", "no-store");
+  response.end(JSON.stringify({
+    error: { code: "UNSUPPORTED_FILE_TYPE", message: "The content encoding is not supported." },
+  }));
 }
 
 function isAuthPath(url: string): boolean {

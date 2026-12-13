@@ -1,4 +1,4 @@
-import { createServer, type Server } from "node:http";
+import { createServer, request as httpRequest, type IncomingMessage, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import express from "express";
 import { describe, expect, it } from "vitest";
@@ -164,4 +164,89 @@ describe("request body parsing", () => {
       expect(await mcp.json()).toEqual({ kind: "unread", base64: mcpBody.toString("base64") });
     });
   });
+
+  it("matches a raw path case-insensitively, with a trailing slash, and from an absolute-form URL", async () => {
+    await withMiddleware(["/hooks/raw"], async (baseUrl) => {
+      const upper = await fetch(`${baseUrl}/Hooks/Raw`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: rawBytes,
+      });
+      expect(upper.status).toBe(200);
+      expect(await upper.json()).toEqual({ kind: "buffer", base64: rawBytes.toString("base64") });
+
+      const slash = await fetch(`${baseUrl}/hooks/raw/`, {
+        method: "POST",
+        body: rawBytes,
+      });
+      expect(slash.status).toBe(200);
+      expect(await slash.json()).toEqual({ kind: "buffer", base64: rawBytes.toString("base64") });
+
+      const absolute = await sendRaw(baseUrl, "http://example.com/Hooks/Raw/?x=1", rawBytes, {
+        "content-type": "application/json",
+      });
+      expect(absolute.status).toBe(200);
+      expect(absolute.json).toEqual({ kind: "buffer", base64: rawBytes.toString("base64") });
+
+      const nested = await fetch(`${baseUrl}/hooks/raw/extra`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ nested: true }),
+      });
+      expect(nested.status).toBe(200);
+      expect(await nested.json()).toEqual({ kind: "parsed", body: { nested: true } });
+    });
+  });
+
+  it("rejects a content encoding other than identity and does not decompress it", async () => {
+    await withMiddleware(["/hooks/raw"], async (baseUrl) => {
+      const gzipBody = Buffer.from([0x1f, 0x8b, 0x08, 0x00]);
+      for (const encoding of ["gzip", "GZIP", "deflate", "identity, gzip"]) {
+        const rejected = await fetch(`${baseUrl}/hooks/raw`, {
+          method: "POST",
+          headers: { "content-encoding": encoding },
+          body: gzipBody,
+        });
+        expect(rejected.status, encoding).toBe(415);
+        expect(await rejected.json()).toEqual({
+          error: { code: "UNSUPPORTED_FILE_TYPE", message: "The content encoding is not supported." },
+        });
+      }
+
+      const identity = await fetch(`${baseUrl}/hooks/raw`, {
+        method: "POST",
+        headers: { "content-encoding": "identity" },
+        body: gzipBody,
+      });
+      expect(identity.status).toBe(200);
+      expect(await identity.json()).toEqual({ kind: "buffer", base64: gzipBody.toString("base64") });
+    });
+  });
 });
+
+function sendRaw(
+  baseUrl: string,
+  path: string,
+  body: Buffer,
+  headers: Record<string, string>,
+): Promise<{ status: number; json: unknown }> {
+  const url = new URL(baseUrl);
+  return new Promise((resolve, reject) => {
+    const request = httpRequest({
+      hostname: url.hostname,
+      port: url.port,
+      method: "POST",
+      path,
+      headers: { ...headers, "content-length": body.length },
+    }, (response: IncomingMessage) => {
+      const chunks: Buffer[] = [];
+      response.on("data", (chunk: Buffer) => chunks.push(Buffer.from(chunk)));
+      response.on("end", () => {
+        const text = Buffer.concat(chunks).toString("utf8");
+        resolve({ status: response.statusCode ?? 0, json: JSON.parse(text) as unknown });
+      });
+    });
+    request.on("error", reject);
+    request.end(body);
+  });
+}

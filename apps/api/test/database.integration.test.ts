@@ -10,6 +10,8 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { ARTIFACT_TYPES } from "@factrove/contracts";
 import type { CreateArtifactInput } from "../src/database/types/artifact-record.js";
 import { ArtifactsRepository } from "../src/database/repositories/artifacts.repository.js";
+import { purgeOrganizationContent } from "../src/organizations/purge.js";
+import { storedObjectKey } from "../src/rendering/html-policy.js";
 import { PrismaService } from "../src/database/prisma.service.js";
 import {
   localOrganizationFixture,
@@ -70,8 +72,8 @@ describe("Better Auth schema generation", () => {
     expect(after).toContain("model BillingNotice");
     expect(after).toContain("model BillingGrantRun");
     expect(after).toMatch(/subscription\s+Subscription\?/);
-    expect(after).toMatch(/billingEvents\s+BillingEvent\[\]/);
     expect(after).toMatch(/billingNotices\s+BillingNotice\[\]/);
+    expect(after).not.toMatch(/billingEvents/);
     expect(after).not.toMatch(/userId\s+String\s+@unique/);
     expect(after).not.toMatch(/@@unique\(\[userId\]\)/);
   });
@@ -685,6 +687,52 @@ describe("PostgreSQL artifact persistence", () => {
     expect(await prisma.billingNotice.count()).toBe(0);
     expect(await prisma.billingGrantRun.count()).toBe(0);
   });
+
+  it("does not delete an object when the artifact leaves the organization before the purge lock", async () => {
+    const created = await repository.create(artifactInput());
+    const objectKey = storedObjectKey(created.id, created.objectKey);
+    const deletedKeys: string[] = [];
+    await prisma.organization.create({
+      data: { id: "purge-other-org", name: "Purge Other", slug: "purge-other", createdAt: new Date() },
+    });
+    await prisma.artifact.update({
+      where: { id: created.id },
+      data: { organizationId: "purge-other-org" },
+    });
+
+    const result = await purgeOrganizationContent({
+      listByOrganizationId: async () => [created],
+      withOrganizationLock: (id, organizationId, run) => repository.withOrganizationLock(id, organizationId, run),
+      deleteObject: async (key) => {
+        deletedKeys.push(key);
+      },
+    }, created.organizationId);
+
+    expect(result).toEqual({ deletedArtifactIds: [], keptArtifactIds: [] });
+    expect(deletedKeys).toEqual([]);
+    const remaining = await repository.findById(created.id);
+    expect(remaining?.organizationId).toBe("purge-other-org");
+    expect(remaining?.objectKey).toBe(created.objectKey);
+    expect(objectKey).toBe(created.objectKey);
+  });
+
+  it("deletes the object before the row when the purge lock still matches", async () => {
+    const created = await repository.create(artifactInput({ mimeType: "text/markdown", objectKey: undefined }));
+    const seen: string[] = [];
+    const result = await purgeOrganizationContent({
+      listByOrganizationId: (organizationId) => repository.listByOrganizationId(organizationId),
+      withOrganizationLock: (id, organizationId, run) => repository.withOrganizationLock(id, organizationId, run),
+      deleteObject: async (key) => {
+        seen.push(key);
+        const row = await repository.findById(created.id);
+        seen.push(row ? "row-present" : "row-gone");
+      },
+    }, created.organizationId);
+
+    expect(result.deletedArtifactIds).toEqual([created.id]);
+    expect(seen).toEqual([storedObjectKey(created.id, created.objectKey), "row-present"]);
+    expect(await repository.findById(created.id)).toBeNull();
+  });
 });
 
 describe("billing tables on an existing database", () => {
@@ -770,7 +818,7 @@ describe("billing tables on an existing database", () => {
          WHERE t.typname = 'subscription_status'
          ORDER BY e.enumsortorder`,
       );
-      expect(statuses.rows.map((row) => row.enumlabel)).toEqual(["active", "past_due", "paused", "canceled"]);
+      expect(statuses.rows.map((row) => row.enumlabel)).toEqual(["trialing", "active", "past_due", "paused", "canceled"]);
     } finally {
       await client.end();
       const cleanup = new Client({ connectionString: withDatabase(baseUrl, "postgres") });

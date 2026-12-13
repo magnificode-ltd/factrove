@@ -85,7 +85,7 @@ export const apiErrorCatalog = [
     status: 413,
     code: "FILE_TOO_LARGE",
     description:
-      "The upload is larger than the 10 MiB limit. A JSON body larger than 102,400 bytes uses the same code with message The request is too large."
+      "The upload is larger than the 10 MiB limit. A JSON body larger than 102,400 bytes uses the same code with message The request is too large. A raw body larger than 1,048,576 bytes uses that same message."
   },
   {
     status: 413,
@@ -95,7 +95,8 @@ export const apiErrorCatalog = [
   {
     status: 415,
     code: "UNSUPPORTED_FILE_TYPE",
-    description: "The upload is not a .html, .htm, .md, or .markdown file."
+    description:
+      "The upload is not a .html, .htm, .md, or .markdown file. A path that keeps the raw body also uses this code when Content-Encoding is not identity."
   },
   {
     status: 422,
