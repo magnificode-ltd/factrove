@@ -537,9 +537,10 @@ export class OrganizationsRepository {
     memberId: string,
   ): Promise<void> {
     const candidates = await db.$queryRaw<Array<{ id: string; metadata: string | null }>>`
-      SELECT id, metadata
+      SELECT id, metadata, "key" AS key_digest
       FROM apikey
       WHERE "referenceId" = ${organizationId}
+        AND "key" NOT LIKE 'invalidated:%'
     `;
     const ids = candidates
       .filter((row) => {

@@ -46,7 +46,8 @@ const ARTIFACT_RETURNING = Prisma.sql`
     uploaded_at AS "uploadedAt",
     share_token AS "shareToken",
     share_token_hash AS "shareTokenHash",
-    share_password_hash AS "sharePasswordHash"
+    share_password_hash AS "sharePasswordHash",
+    deletion_claim AS "deletionClaim"
 `;
 
 function memberStillInOrganization(creatorUserId: string, organizationId: string): Prisma.Sql {
@@ -78,6 +79,7 @@ function toArtifactRecord(row: Artifact): ArtifactRecord {
     shareToken: row.shareToken,
     shareTokenHash: row.shareTokenHash,
     sharePasswordHash: row.sharePasswordHash,
+    deletionClaim: row.deletionClaim,
   };
 }
 
@@ -307,6 +309,7 @@ export class ArtifactsRepository {
         where: {
           id: input.id,
           creatorUserId: input.creatorUserId,
+          deletionClaim: null,
           ...(input.organizationId === undefined ? {} : { organizationId: input.organizationId }),
         },
         data: { type: input.type },
@@ -318,6 +321,7 @@ export class ArtifactsRepository {
       if (
         !row
         || row.creatorUserId !== input.creatorUserId
+        || row.deletionClaim !== null
         || (input.organizationId !== undefined && row.organizationId !== input.organizationId)
       ) {
         return null;
@@ -542,6 +546,7 @@ export class ArtifactsRepository {
     objectKey: string;
     creatorUserId: string;
     organizationId: string;
+    alsoAuditId?: string;
   }): Promise<boolean> {
     return this.prisma.$transaction((tx) => finishArtifactDeletion(tx, input));
   }
@@ -570,11 +575,13 @@ export class ArtifactsRepository {
         uploaded_at AS "uploadedAt",
         share_token AS "shareToken",
         share_token_hash AS "shareTokenHash",
-        share_password_hash AS "sharePasswordHash"
+        share_password_hash AS "sharePasswordHash",
+        deletion_claim AS "deletionClaim"
       FROM artifact
       WHERE id = ${id}::uuid
         AND creator_user_id = ${owner.creatorUserId}
         AND organization_id = ${owner.organizationId}
+        AND deletion_claim IS NULL
         AND ${memberStillInOrganization(owner.creatorUserId, owner.organizationId)}
     `;
     return rows[0] ?? null;
@@ -602,9 +609,10 @@ export class ArtifactsRepository {
         shareToken: true,
         shareTokenHash: true,
         sharePasswordHash: true,
+        deletionClaim: true,
       },
     });
-    if (!row || row.id !== id) {
+    if (!row || row.id !== id || row.deletionClaim !== null) {
       return null;
     }
     return row;
@@ -619,6 +627,7 @@ export class ArtifactsRepository {
         where: {
           organizationId: input.organizationId,
           accessType: "org_shared",
+          deletionClaim: null,
           ...(input.type === undefined ? {} : { type: input.type }),
         },
         orderBy: [{ createdAt: "desc" }, { id: "desc" }],
@@ -629,6 +638,7 @@ export class ArtifactsRepository {
     const rows = await this.prisma.artifact.findMany({
       where: {
         creatorUserId: input.userId,
+        deletionClaim: null,
         ...(input.mineOrganizationId ? { organizationId: input.mineOrganizationId } : {}),
         ...(input.type === undefined ? {} : { type: input.type }),
       },

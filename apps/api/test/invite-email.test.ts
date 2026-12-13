@@ -1062,6 +1062,9 @@ describe("API module", () => {
           throw new Error("unused");
         },
         async delete() {},
+        async exists() {
+          return false;
+        },
       })
       .compile();
     try {

@@ -205,17 +205,16 @@ export class MemberRemovalService {
       await this.artifacts.attachDeletionAudit(tx, claimedIds, auditId);
     } else {
       const claimedNow = await this.artifacts.claimArtifactsForRemoval(tx, {
-        ids: freeIds,
+        ids: artifactIds,
         token: randomUUID(),
         fromUserId: target.userId,
         toUserId: actor.user.id,
         organizationId: actor.organization.id,
         auditId,
       });
-      if (claimedNow !== freeIds.length) {
+      if (claimedNow !== artifactIds.length) {
         throw new ApiErrorException(409, "MEMBER_CHANGED", CHANGED_MESSAGE);
       }
-      await this.artifacts.attachDeletionAudit(tx, claimedIds, auditId);
     }
     const removed = await this.organizations.deleteMembership(tx, target.id, actor.organization.id);
     if (Number(removed) !== 1) {
@@ -254,14 +253,33 @@ export class MemberRemovalService {
   private async deleteAfterCommit(committed: CommittedRemoval): Promise<number> {
     let failed = 0;
     for (const artifactId of committed.deleteIds) {
-      const outcome = await this.artifacts.completeDeletion(artifactId, committed.auditId, null);
-      if (outcome === "deleted") {
-        continue;
+      try {
+        const outcome = await this.artifacts.completeDeletion(artifactId, committed.auditId, null);
+        if (outcome === "deleted") {
+          continue;
+        }
+        const still = await this.artifacts.findArtifact(artifactId);
+        if (!still) {
+          await this.artifacts.noteDeleted(committed.auditId, artifactId);
+          continue;
+        }
+        failed += 1;
+        this.logger.error(
+          `Artifact delete failed for organization ${committed.organizationId} artifact ${artifactId}.`,
+        );
+      } catch (error) {
+        const still = await this.artifacts.findArtifact(artifactId).catch(() => null);
+        if (!still) {
+          await this.artifacts.noteDeleted(committed.auditId, artifactId).catch(() => undefined);
+          continue;
+        }
+        failed += 1;
+        this.logger.error(
+          error instanceof Error
+            ? `Artifact delete failed for organization ${committed.organizationId} artifact ${artifactId}.`
+            : `Artifact delete failed for organization ${committed.organizationId} artifact ${artifactId}.`,
+        );
       }
-      failed += 1;
-      this.logger.error(
-        `Artifact delete failed for organization ${committed.organizationId} artifact ${artifactId}.`,
-      );
     }
     return failed;
   }

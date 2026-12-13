@@ -58,6 +58,7 @@ const sender: EmailSender = {
 const objects = new Map<string, Uint8Array>();
 const openHolds: Array<{ release: () => Promise<void> }> = [];
 const failKeys = new Set<string>();
+const ambiguousKeys = new Set<string>();
 const deletedKeys: string[] = [];
 const deleteGate: { key: string | null; entered: (() => void) | null; release: Promise<void> | null } = {
   key: null,
@@ -369,6 +370,37 @@ describe("member removal", () => {
     } finally {
       Logger.prototype.error = log;
       failKeys.clear();
+    }
+  });
+
+  it("keeps a claimed artifact with the owner when removal cannot tell whether storage deleted it", async () => {
+    const ada = await owner("crashed");
+    const bea = await addMember(ada, "Bea Member");
+    const id = await upload(bea.cookie, "public.html", "<p>public</p>");
+    const link = await sendJson("POST", `/artifacts/${id}/share`, bea.cookie, undefined);
+    expect(link.status).toBe(200);
+    const token = String(link.body.share?.shareUrl ?? "").split("/").pop() ?? "";
+    const key = (await prisma.artifact.findUniqueOrThrow({ where: { id } })).objectKey;
+    ambiguousKeys.add(key);
+    try {
+      const removed = await remove(ada.cookie, bea.memberId, { artifacts: "delete" });
+      expect(removed.status).toBe(200);
+      expect((await removed.json()).artifacts.failedToDelete).toBe(1);
+      const row = await prisma.artifact.findUniqueOrThrow({ where: { id } });
+      expect(row.creatorUserId).toBe(ada.userId);
+      expect(row.accessType).toBe("private");
+      expect(row.shareToken).toBeNull();
+      expect(row.deletionClaim).toBeTruthy();
+      const listed = await sendJson("GET", "/artifacts?view=mine", ada.cookie, undefined);
+      expect(JSON.stringify(listed.body)).not.toContain(id);
+      expect((await fetch(`${baseUrl}/api/v1/public/artifacts/${id}/${token}`)).status).toBe(404);
+      await expect(prisma.organization.delete({ where: { id: ada.organizationId } })).rejects.toThrow(/artifact/i);
+      ambiguousKeys.delete(key);
+      const finished = await deleteArtifact(ada.cookie, id);
+      expect(finished.status).toBe(204);
+      expect(await prisma.artifact.findUnique({ where: { id } })).toBeNull();
+    } finally {
+      ambiguousKeys.delete(key);
     }
   });
 
@@ -715,7 +747,7 @@ describe("member removal", () => {
     const other = await addMember(ada, "Other Owner");
     await prisma.member.update({ where: { id: other.memberId }, data: { role: "owner" } });
     const member = await addMember(ada, "Leaving");
-    await upload(member.cookie, "leaving.html", "<p>leaving</p>");
+    const artifactId = await upload(member.cookie, "leaving.html", "<p>leaving</p>");
     const held = await holdUser(other.userId);
     const inviting = sendJson("POST", "/organization/invitations", other.cookie, { email: nextEmail("invitee") });
     const transferring = remove(ada.cookie, member.memberId, {
@@ -728,6 +760,7 @@ describe("member removal", () => {
     const [invited, removed] = await Promise.all([inviting, transferring]);
     expect(removed.status).toBe(200);
     expect(invited.status).toBe(201);
+    expect((await prisma.artifact.findUniqueOrThrow({ where: { id: artifactId } })).creatorUserId).toBe(other.userId);
   });
 
   it("does not deadlock removal with a legacy key's first use", async () => {
@@ -1327,7 +1360,16 @@ async function createApp(): Promise<INestApplication> {
       }
       return { body: (async function* stream() { yield body; })() };
     },
+    async exists(objectKey) {
+      if (ambiguousKeys.has(objectKey)) {
+        throw new BlobStoreUnavailableError("Object storage is unavailable");
+      }
+      return objects.has(objectKey);
+    },
     async delete(objectKey) {
+      if (ambiguousKeys.has(objectKey)) {
+        throw new BlobStoreUnavailableError("Object storage is unavailable");
+      }
       deletedKeys.push(objectKey);
       if (storageWatch.ownerUserId && storageWatch.removedUserId && storageWatch.organizationId) {
         const databaseUrl = process.env.DATABASE_URL;

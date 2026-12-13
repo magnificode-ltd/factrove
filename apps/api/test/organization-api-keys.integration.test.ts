@@ -923,6 +923,9 @@ async function createApp(appConfig: ApiConfig): Promise<INestApplication> {
       }
       return { body: (async function* stream() { yield body; })() };
     },
+    async exists(objectKey) {
+      return objects.has(objectKey);
+    },
     async delete(objectKey) {
       const hook = beforeBlobDelete;
       beforeBlobDelete = undefined;

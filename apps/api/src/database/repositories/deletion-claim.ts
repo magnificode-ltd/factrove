@@ -19,6 +19,10 @@ import { Prisma } from "@prisma/client";
 // Member removal uses the same helpers. A transfer does not move a claimed
 // row; it attaches its audit id and then resumes the deletion.
 
+export const unclaimedArtifact = { deletionClaim: null } as const;
+
+export const unclaimedSql = Prisma.sql`deletion_claim IS NULL`;
+
 export type DeletionClaim = {
   token: string;
   objectKey: string;
@@ -124,9 +128,12 @@ export async function claimArtifactsForRemoval(
   const idList = Prisma.join(input.ids.map((id) => Prisma.sql`${id}::uuid`));
   const updated = await db.$executeRaw`
     UPDATE artifact
-    SET deletion_claim = ${input.token},
-        deletion_claimed_at = CURRENT_TIMESTAMP,
-        deletion_audit_id = ${input.auditId}::uuid,
+    SET deletion_claim = COALESCE(deletion_claim, ${input.token}),
+        deletion_claimed_at = CASE
+          WHEN deletion_claim IS NULL THEN CURRENT_TIMESTAMP
+          ELSE deletion_claimed_at
+        END,
+        deletion_audit_id = COALESCE(deletion_audit_id, ${input.auditId}::uuid),
         creator_user_id = ${input.toUserId},
         access_type = 'private',
         share_token = NULL,
@@ -134,7 +141,6 @@ export async function claimArtifactsForRemoval(
         share_password_hash = NULL,
         updated_at = CURRENT_TIMESTAMP
     WHERE id IN (${idList})
-      AND deletion_claim IS NULL
       AND creator_user_id = ${input.fromUserId}
       AND organization_id = ${input.organizationId}
   `;
@@ -161,6 +167,7 @@ export async function finishArtifactDeletion(
     objectKey: string;
     creatorUserId: string;
     organizationId: string;
+    alsoAuditId?: string;
   },
 ): Promise<boolean> {
   const deleted = await db.$queryRaw<Array<{ audit_id: string | null }>>`
@@ -173,16 +180,19 @@ export async function finishArtifactDeletion(
       AND organization_id = ${input.organizationId}
     RETURNING deletion_audit_id::text AS audit_id
   `;
-  const row = deleted[0];
-  if (!row?.audit_id) {
-    return deleted.length === 1;
+  if (deleted.length !== 1) {
+    return false;
   }
-  await db.$executeRaw`
-    UPDATE member_removal_audit
-    SET deleted_artifact_ids = deleted_artifact_ids || ARRAY[${input.id}]::text[]
-    WHERE id = ${row.audit_id}::uuid
-      AND NOT (${input.id} = ANY(deleted_artifact_ids))
-  `;
+  const auditIds = new Set<string>();
+  if (deleted[0]?.audit_id) {
+    auditIds.add(deleted[0].audit_id);
+  }
+  if (input.alsoAuditId) {
+    auditIds.add(input.alsoAuditId);
+  }
+  for (const auditId of auditIds) {
+    await noteArtifactDeleted(db, auditId, input.id);
+  }
   return true;
 }
 

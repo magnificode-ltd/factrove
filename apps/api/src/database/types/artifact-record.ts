@@ -17,6 +17,8 @@ export type ArtifactRecord = {
   shareToken: string | null;
   shareTokenHash: string | null;
   sharePasswordHash: string | null;
+  // Set while a deletion is unfinished. Library, content, and public reads omit it.
+  deletionClaim: string | null;
 };
 
 export type CreateArtifactInput = {

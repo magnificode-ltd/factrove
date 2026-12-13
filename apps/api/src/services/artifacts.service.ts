@@ -293,12 +293,20 @@ export class ArtifactsService {
 
   async deleteArtifact(request: HeaderSource, id: string, audit?: { auditId: string }): Promise<void> {
     const actor = await this.actors.requireCurrentOrganization(request);
-    const outcome = await this.completeDeletion(id, audit?.auditId, {
-      userId: actor.user.id,
-      organizationId: actor.organization.id,
-    });
+    const existing = await this.artifacts.findById(id);
+    if (!existing) {
+      throw artifactNotFound();
+    }
+    const outcome = await this.completeDeletion(id, audit?.auditId, actor);
     if (outcome === "missing") {
       throw artifactNotFound();
+    }
+    if (outcome === "conflict") {
+      throw new ApiErrorException(
+        409,
+        "CONTENT_CONFLICT",
+        "Another replace finished first. Delete again to remove the current artifact.",
+      );
     }
     if (outcome === "failed") {
       throw new ApiErrorException(503, "STORAGE_UNAVAILABLE", "Object storage is unavailable.");
@@ -312,27 +320,23 @@ export class ArtifactsService {
   async completeDeletion(
     id: string,
     auditId: string | undefined,
-    actor: { userId: string; organizationId: string } | null,
-  ): Promise<"deleted" | "failed" | "missing"> {
+    actor: ActorWithOrganization | null,
+  ): Promise<"deleted" | "failed" | "missing" | "conflict"> {
     let record = await this.artifacts.findById(id);
     if (!record) {
       if (auditId) {
         await this.artifacts.noteDeleted(auditId, id);
       }
-      return "deleted";
+      return actor === null ? "deleted" : "missing";
     }
     for (let attempt = 0; attempt < DELETE_REPLACE_ATTEMPTS; attempt += 1) {
       let claim = await this.artifacts.readDeletionClaim(record.id);
-      let created = false;
-      if (claim && actor && actor.userId !== record.creatorUserId) {
+      if (actor && !(await this.mayDelete(actor, record, claim !== null))) {
         return "missing";
       }
       if (!claim) {
-        if (!actor || actor.userId !== record.creatorUserId || (actor.organizationId !== record.organizationId)) {
-          return "missing";
-        }
         const token = randomUUID();
-        created = await this.artifacts.claimDeletion({
+        const claimed = await this.artifacts.claimDeletion({
           id: record.id,
           token,
           creatorUserId: record.creatorUserId,
@@ -342,7 +346,7 @@ export class ArtifactsService {
           ...(auditId === undefined ? {} : { auditId }),
         });
         claim = await this.artifacts.readDeletionClaim(record.id);
-        if (!claim) {
+        if (!claimed && !claim) {
           const current = await this.artifacts.findById(record.id);
           if (!current) {
             if (auditId) {
@@ -350,24 +354,43 @@ export class ArtifactsService {
             }
             return "deleted";
           }
+          if (actor && !(await this.mayDelete(actor, current, current.deletionClaim !== null))) {
+            return "missing";
+          }
           if (current.contentRevision !== record.contentRevision || current.objectKey !== record.objectKey) {
             record = current;
             continue;
           }
-          return "missing";
+          return "conflict";
         }
+      }
+      if (!claim) {
+        return "conflict";
       }
       const token = claim.token;
       const objectKey = storedObjectKey(record.id, claim.objectKey);
+      let objectGone = false;
       try {
         await this.blobs.delete(objectKey);
+        objectGone = true;
       } catch (error) {
-        if (!(error instanceof BlobNotFoundError)) {
-          if (created && error instanceof BlobStoreUnavailableError) {
+        if (error instanceof BlobNotFoundError) {
+          objectGone = true;
+        } else {
+          const present = await this.objectStillPresent(objectKey);
+          if (present === true) {
             await this.artifacts.releaseDeletionClaim(record.id, token);
+            return "failed";
           }
-          return "failed";
+          if (present === false) {
+            objectGone = true;
+          } else {
+            return "failed";
+          }
         }
+      }
+      if (!objectGone) {
+        return "failed";
       }
       const removed = await this.artifacts.finishDeletion({
         id: record.id,
@@ -376,6 +399,7 @@ export class ArtifactsService {
         objectKey: claim.objectKey,
         creatorUserId: record.creatorUserId,
         organizationId: record.organizationId,
+        ...(auditId === undefined ? {} : { alsoAuditId: auditId }),
       });
       if (removed) {
         return "deleted";
@@ -392,7 +416,33 @@ export class ArtifactsService {
       }
       record = current;
     }
-    return "failed";
+    return "conflict";
+  }
+
+  // True only when storage confirms the object is still there. Unknown is null.
+  private async objectStillPresent(objectKey: string): Promise<boolean | null> {
+    try {
+      return await this.blobs.exists(objectKey);
+    } catch {
+      return null;
+    }
+  }
+
+  private async mayDelete(actor: ActorWithOrganization, record: ArtifactRecord, claimed: boolean): Promise<boolean> {
+    if (actor.via === "api-key" && record.organizationId !== actor.organization.id) {
+      return false;
+    }
+    if (actor.user.id === record.creatorUserId) {
+      return true;
+    }
+    if (!claimed || actor.organization.id !== record.organizationId) {
+      return false;
+    }
+    const membership = await this.prisma.member.findFirst({
+      where: { userId: actor.user.id, organizationId: record.organizationId },
+      select: { role: true },
+    });
+    return membership?.role === "owner";
   }
 
   async list(request: HeaderSource, view: ArtifactView, type?: ArtifactType): Promise<ArtifactDto[]> {
@@ -763,7 +813,7 @@ export class ArtifactsService {
       this.actors.ensureCurrentOrganization(actor);
     }
     const record = await this.artifacts.findById(id);
-    if (!record) {
+    if (!record || record.deletionClaim) {
       throw artifactNotFound();
     }
     if (await this.grantCanRead(request, accessToken, record, format)) {
@@ -775,10 +825,18 @@ export class ArtifactsService {
     return record;
   }
 
+  findArtifact(id: string): Promise<ArtifactRecord | null> {
+    return this.artifacts.findById(id);
+  }
+
+  noteDeleted(auditId: string, artifactId: string): Promise<void> {
+    return this.artifacts.noteDeleted(auditId, artifactId);
+  }
+
   private async requireOwner(request: HeaderSource, id: string): Promise<ArtifactRecord> {
     const actor = await this.actors.requireCurrentOrganization(request);
     const record = await this.artifacts.findById(id);
-    if (!record || !this.ownsInKeyOrganization(actor, record)) {
+    if (!record || record.deletionClaim || !this.ownsInKeyOrganization(actor, record)) {
       throw artifactNotFound();
     }
     return record;

@@ -175,13 +175,13 @@ model Artifact {
   // Optional Argon2id PHC string for the active share. Never the plaintext password.
   // A check requires a share token hash whenever this is set.
   sharePasswordHash String?      @map("share_password_hash")
-  // Set only while a delete has claimed the row. A second delete can take it
-  // only after deletion_claimed_at is stale. Cleared with that delete's own
-  // token if the delete stops early. A live claim is not moved.
+  // Set for the life of a deletion until storage has a known outcome.
+  // Nothing replaces another delete's token. Cleared only when storage
+  // confirms the object is still present and the delete failed.
   deletionClaim     String?      @map("deletion_claim")
   deletionClaimedAt DateTime?    @map("deletion_claimed_at") @db.Timestamptz(3)
-  // Set when a member-removal delete claims the row. Whoever finishes the
-  // delete records this audit id, including a later delete of a stale claim.
+  // The removal that claimed the row. A later removal that finishes it also
+  // records the artifact on its own audit row.
   deletionAuditId   String?      @map("deletion_audit_id") @db.Uuid
 
   @@index([creatorUserId, createdAt(sort: Desc), id(sort: Desc)], map: "artifact_creator_created_id_idx")

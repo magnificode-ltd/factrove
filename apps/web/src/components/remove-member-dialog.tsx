@@ -32,7 +32,7 @@ export function RemoveMemberDialog({
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [unavailable, setUnavailable] = useState(false);
   const [refreshFailed, setRefreshFailed] = useState(false);
-  const [failure, setFailure] = useState<Extract<MemberRemovalResult["artifacts"], { action: "delete" }> | null>(null);
+  const [failure, setFailure] = useState<{ failedToDelete: number; supportEmail: string } | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -76,11 +76,13 @@ export function RemoveMemberDialog({
   }, [onClose]);
 
   const count = preview?.artifacts.total ?? 0;
+  const transferable = Math.max(0, count - (preview?.artifacts.deleting ?? 0));
   const recipients = roster.length > 0 ? roster : [];
   const selectedRecipient = recipients.some((person) => person.id === recipientMemberId)
     ? recipientMemberId
     : recipients[0]?.id ?? "";
-  const confirmLabel = choice === null ? "Remove" : `Remove and ${choice} ${artifactPhrase(count)}`;
+  const confirmCount = choice === "transfer" ? transferable : count;
+  const confirmLabel = choice === null ? "Remove" : `Remove and ${choice} ${artifactPhrase(confirmCount)}`;
   const canConfirm = !unavailable && !refreshFailed && preview !== null && choice !== null && (choice === "delete" || selectedRecipient.length > 0) && !pending;
 
   function markMemberGone() {
@@ -109,8 +111,11 @@ export function RemoveMemberDialog({
             },
       );
       onRemoved(result);
-      if (result.artifacts.action === "delete" && result.artifacts.failedToDelete > 0) {
-        setFailure(result.artifacts);
+      if ((result.artifacts.failedToDelete ?? 0) > 0 && result.artifacts.supportEmail) {
+        setFailure({
+          failedToDelete: result.artifacts.failedToDelete ?? 0,
+          supportEmail: result.artifacts.supportEmail,
+        });
         return;
       }
       onClose();

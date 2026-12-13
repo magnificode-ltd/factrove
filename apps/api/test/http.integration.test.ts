@@ -196,6 +196,10 @@ class MemoryBlobStore implements BlobStore {
     this.releaseDeleteHold = null;
   }
 
+  async exists(objectKey: string): Promise<boolean> {
+    return this.objects.has(objectKey);
+  }
+
   async delete(objectKey: string): Promise<void> {
     if (this.holdNextDelete) {
       this.holdNextDelete = false;
@@ -1964,7 +1968,7 @@ describe("HTTP API", () => {
     const pending = ownerFetch(`${baseUrl}/api/v1/artifacts/${artifact.id}`, { method: "DELETE" });
     await store.deleteEntered;
     const replaced = await putContent(baseUrl, artifact.id, "after.html", new TextEncoder().encode("<p>after</p>"));
-    expect(replaced.status).toBe(409);
+    expect(replaced.status).toBe(404);
     const during = await prisma.artifact.findUniqueOrThrow({ where: { id: artifact.id } });
     expect(during.objectKey).toBe(previous.objectKey);
     expect(during.contentRevision).toBe(previous.contentRevision);
@@ -1977,21 +1981,14 @@ describe("HTTP API", () => {
     expect([...store.objects.keys()].some((key) => key.startsWith(artifact.id))).toBe(false);
   });
 
-  it("keeps the row when storage deletes the object and then reports failure", async () => {
+  it("removes the row when storage deleted the object and then lost the acknowledgement", async () => {
     const artifact = await upload(baseUrl, "ack.html", new TextEncoder().encode("<p>ack</p>"));
     const row = await prisma.artifact.findUniqueOrThrow({ where: { id: artifact.id } });
     store.throwAfterDelete = true;
     const failed = await ownerFetch(`${baseUrl}/api/v1/artifacts/${artifact.id}`, { method: "DELETE" });
-    expect(failed.status).toBe(503);
-    expect(await errorOf(failed)).toEqual({
-      code: "STORAGE_UNAVAILABLE",
-      message: "Object storage is unavailable.",
-    });
-    expect(await prisma.artifact.findUnique({ where: { id: artifact.id } })).not.toBeNull();
-    expect(store.objects.has(row.objectKey)).toBe(false);
-    const retried = await ownerFetch(`${baseUrl}/api/v1/artifacts/${artifact.id}`, { method: "DELETE" });
-    expect(retried.status).toBe(204);
+    expect(failed.status).toBe(204);
     expect(await prisma.artifact.findUnique({ where: { id: artifact.id } })).toBeNull();
+    expect(store.objects.has(row.objectKey)).toBe(false);
   });
 
   it("returns the same not-found response when replacing a missing artifact", async () => {
