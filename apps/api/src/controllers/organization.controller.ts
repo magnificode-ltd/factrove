@@ -5,13 +5,18 @@ import {
   invitationEnvelopeSchema,
   invitationListSchema,
   invitationPreviewSchema,
+  memberRemovalPreviewSchema,
+  memberRemovalResultSchema,
   organizationMemberListSchema,
   type CreateOrganizationResponse,
   type InvitationEnvelope,
   type InvitationList,
   type InvitationPreview,
+  type MemberRemovalPreview,
+  type MemberRemovalResult,
   type OrganizationMemberList,
 } from "@factrove/contracts";
+import { MemberRemovalService } from "../services/member-removal.service.js";
 import { OrganizationMembershipService } from "../services/organization-membership.service.js";
 import { jsonBody } from "./json-body.js";
 
@@ -22,7 +27,10 @@ type JsonRequest = {
 
 @Controller()
 export class OrganizationController {
-  constructor(@Inject(OrganizationMembershipService) private readonly membership: OrganizationMembershipService) {}
+  constructor(
+    @Inject(OrganizationMembershipService) private readonly membership: OrganizationMembershipService,
+    @Inject(MemberRemovalService) private readonly removals: MemberRemovalService,
+  ) {}
 
   @Get("organization/members")
   async listMembers(
@@ -32,6 +40,19 @@ export class OrganizationController {
   ): Promise<OrganizationMemberList> {
     const page = await this.membership.listMembers(request, { limit, cursor });
     return organizationMemberListSchema.parse(page);
+  }
+
+  @Get("organization/members/:id/removal-preview")
+  async removalPreview(@Req() request: JsonRequest, @Param("id") id: string): Promise<MemberRemovalPreview> {
+    const preview = await this.removals.preview(request, id);
+    return memberRemovalPreviewSchema.parse(preview);
+  }
+
+  @Delete("organization/members/:id")
+  @HttpCode(200)
+  async removeMember(@Req() request: JsonRequest, @Param("id") id: string): Promise<MemberRemovalResult> {
+    const removed = await this.removals.remove(request, id, jsonBody(request));
+    return memberRemovalResultSchema.parse(removed);
   }
 
   @Get("organization/invitations")

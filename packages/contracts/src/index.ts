@@ -54,6 +54,16 @@ export {
   type OrganizationMemberList
 } from "./members.js";
 
+export {
+  REMOVE_MEMBER_REQUEST_MESSAGE,
+  memberRemovalPreviewSchema,
+  memberRemovalResultSchema,
+  removeMemberRequestSchema,
+  type MemberRemovalPreview,
+  type MemberRemovalResult,
+  type RemoveMemberRequest
+} from "./member-removal.js";
+
 export { invitationReturnPath, safeNextPath } from "./return-path.js";
 
 export const accessTypeSchema = z.enum(["private", "org_shared"]);
@@ -63,6 +73,7 @@ export const artifactTypeSchema = z.enum(ARTIFACT_TYPES);
 export const DEFAULT_ARTIFACT_TYPE = "general" satisfies z.infer<typeof artifactTypeSchema>;
 export const ARTIFACT_TYPE_MESSAGE = `type must be ${ARTIFACT_TYPES.join(" or ")}.`;
 export const artifactViewSchema = z.enum(["mine", "org"]);
+export const artifactListStateSchema = z.enum(["deletion_pending"]);
 export const contentFormatSchema = z.enum(["html", "markdown"]);
 export const storedFormatSchema = contentFormatSchema;
 export const storedMimeTypeSchema = z.enum(["text/html", "text/markdown"]);

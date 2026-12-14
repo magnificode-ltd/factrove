@@ -2,6 +2,7 @@ import type { IncomingHttpHeaders } from "node:http";
 import { Body, CanActivate, Controller, Delete, Get, HttpCode, Inject, Injectable, Param, Patch, Post, Put, Query, Req, Res, StreamableFile, UploadedFile, UseGuards, UseInterceptors, type ExecutionContext, type NestInterceptor } from "@nestjs/common";
 import {
   artifactDtoSchema,
+  artifactListStateSchema,
   artifactTypeSchema,
   artifactViewSchema,
   ARTIFACT_TYPE_MESSAGE,
@@ -112,8 +113,9 @@ export class ArtifactsController {
     @Req() request: HeaderRequest,
     @Query("view") view: unknown,
     @Query("type") type: unknown,
+    @Query("state") state: unknown,
   ): Promise<ArtifactListEnvelope> {
-    const records = await this.artifacts.list(request, parseView(view), parseArtifactType(type));
+    const records = await this.artifacts.list(request, parseView(view), parseArtifactType(type), parseListState(state));
     return { items: records };
   }
 
@@ -182,6 +184,17 @@ function parseArtifactType(value: unknown): ArtifactType | undefined {
   const parsed = artifactTypeSchema.safeParse(value);
   if (!parsed.success) {
     throw new ApiErrorException(400, "INVALID_REQUEST", ARTIFACT_TYPE_MESSAGE);
+  }
+  return parsed.data;
+}
+
+function parseListState(value: unknown): "deletion_pending" | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  const parsed = artifactListStateSchema.safeParse(value);
+  if (!parsed.success) {
+    throw new ApiErrorException(400, "INVALID_REQUEST", "state must be deletion_pending.");
   }
   return parsed.data;
 }

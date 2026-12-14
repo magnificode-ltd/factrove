@@ -22,6 +22,9 @@ export type Actor = ContextEnvelope & {
   organizationStatus: ResolvedOrganization["status"];
   // Set for an API key. The start is the stored prefix, not the secret.
   apiKey: { id: string; start: string } | null;
+  // The membership row that authenticated this request. A replacement
+  // membership after removal does not match.
+  membershipId: string | null;
 };
 
 export type ActorWithOrganization = Actor & {
@@ -125,6 +128,9 @@ export class ActorService {
       session.user.id,
       readActiveOrganizationId(session.session),
     );
+    const membershipId = resolved.status === "ready"
+      ? await this.membershipId(session.user.id, resolved.organization.id)
+      : null;
     return {
       user: { id: session.user.id, name: session.user.name },
       organization: resolved.status === "ready" ? resolved.organization : null,
@@ -132,6 +138,7 @@ export class ActorService {
       via: "session",
       sessionId: readSessionId(session.session),
       apiKey: null,
+      membershipId,
     };
   }
 
@@ -170,19 +177,35 @@ export class ActorService {
       via: "api-key",
       sessionId: null,
       apiKey: { id: result.key.id, start: storedKeyStart(keyStartFrom(result.key)) },
+      membershipId: createdByMemberId,
     };
   }
 
   // Keys created by the previous process after the migration lock have
   // createdByUserId and no membership id. Bind the creator's single current
   // membership in the key's organization, and only while the stored id is
-  // absent. The apikey row lock makes the check and the write one step.
+  // absent. Lock order matches removal: the user, the organization, the
+  // membership, then the key. The key lock makes the check and the write one step.
   private async bindMissingMembership(
     keyId: string,
     createdByUserId: string,
     organizationId: string,
   ): Promise<string | null> {
     return this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "user" WHERE id = ${createdByUserId} FOR UPDATE`;
+      const organization = await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT id FROM organization WHERE id = ${organizationId} FOR UPDATE
+      `;
+      if (organization.length !== 1) {
+        return null;
+      }
+      const members = await tx.$queryRaw<Array<{ id: string }>>`
+        SELECT id
+        FROM member
+        WHERE "userId" = ${createdByUserId}
+          AND "organizationId" = ${organizationId}
+        FOR SHARE
+      `;
       const locked = await tx.$queryRaw<Array<{ metadata: string | null; key_digest: string; enabled: boolean | null }>>`
         SELECT metadata, "key" AS key_digest, enabled
         FROM apikey
@@ -200,13 +223,6 @@ export class ActorService {
       if (createdByUserIdFrom(row.metadata) !== createdByUserId) {
         return null;
       }
-      const members = await tx.$queryRaw<Array<{ id: string }>>`
-        SELECT id
-        FROM member
-        WHERE "userId" = ${createdByUserId}
-          AND "organizationId" = ${organizationId}
-        FOR SHARE
-      `;
       if (members.length !== 1) {
         return null;
       }
@@ -222,6 +238,14 @@ export class ActorService {
       `;
       return memberId;
     });
+  }
+
+  private async membershipId(userId: string, organizationId: string): Promise<string | null> {
+    const member = await this.prisma.member.findFirst({
+      where: { userId, organizationId },
+      select: { id: true },
+    });
+    return member?.id ?? null;
   }
 }
 

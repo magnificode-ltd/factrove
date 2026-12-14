@@ -76,16 +76,17 @@ model Verification {
 }
 
 model Organization {
-  id          String       @id
-  name        String
-  slug        String
-  logo        String?
-  createdAt   DateTime
-  metadata    String?
-  members     Member[]
-  invitations Invitation[]
-  artifacts   Artifact[]
-  apiKeys     Apikey[]
+  id             String               @id
+  name           String
+  slug           String
+  logo           String?
+  createdAt      DateTime
+  metadata       String?
+  members        Member[]
+  invitations    Invitation[]
+  artifacts      Artifact[]
+  apiKeys        Apikey[]
+  memberRemovals MemberRemovalAudit[]
 
   @@unique([slug])
   @@map("organization")
@@ -146,34 +147,39 @@ enum ArtifactType {
 }
 
 model Artifact {
-  id                String       @id @db.Uuid
-  creatorUserId     String       @map("creator_user_id")
-  creator           User         @relation(fields: [creatorUserId], references: [id], onDelete: Restrict)
-  organizationId    String       @map("organization_id")
-  organization      Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
-  accessType        AccessType   @default(private) @map("access_type")
+  id                String                  @id @db.Uuid
+  creatorUserId     String                  @map("creator_user_id")
+  creator           User                    @relation(fields: [creatorUserId], references: [id], onDelete: Restrict)
+  organizationId    String                  @map("organization_id")
+  organization      Organization            @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  accessType        AccessType              @default(private) @map("access_type")
   // Artifact kind. general when a create request omits type.
-  type              ArtifactType @default(general) @map("type")
+  type              ArtifactType            @default(general) @map("type")
   // Human-readable library name. Null when the artifact has no name.
-  name              String?      @db.VarChar(120)
+  name              String?                 @db.VarChar(120)
   // text/html or text/markdown. The database CHECK is artifact_mime_type_check.
-  mimeType          String       @map("mime_type")
-  sizeBytes         Int          @map("size_bytes")
+  mimeType          String                  @map("mime_type")
+  sizeBytes         Int                     @map("size_bytes")
   // Current object. Readers use mimeType, not this key, to choose the format.
   // New writes use `{id}/{contentId}.html` or `{id}/{contentId}.md`. Older rows keep `{id}.html`.
-  objectKey         String       @map("object_key")
+  objectKey         String                  @map("object_key")
   // Increments when a replace commits. A replace updates the row only when this value is unchanged.
-  contentRevision   Int          @default(0) @map("content_revision")
-  createdAt         DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
-  updatedAt         DateTime     @updatedAt @map("updated_at") @db.Timestamptz(3)
-  uploadedAt        DateTime?    @map("uploaded_at") @db.Timestamptz(3)
+  contentRevision   Int                     @default(0) @map("content_revision")
+  createdAt         DateTime                @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt         DateTime                @updatedAt @map("updated_at") @db.Timestamptz(3)
+  uploadedAt        DateTime?               @map("uploaded_at") @db.Timestamptz(3)
   // AES-256-GCM ciphertext for a public link. The hash is the lookup key.
   // A check requires both columns to be null or both to be set. Never log the token.
-  shareToken        String?      @map("share_token")
-  shareTokenHash    String?      @unique @map("share_token_hash")
+  shareToken        String?                 @map("share_token")
+  shareTokenHash    String?                 @unique @map("share_token_hash")
   // Optional Argon2id PHC string for the active share. Never the plaintext password.
   // A check requires a share token hash whenever this is set.
-  sharePasswordHash String?      @map("share_password_hash")
+  sharePasswordHash String?                 @map("share_password_hash")
+  // Final. The same write makes the row private and clears its share.
+  // Nothing clears the token. The row stays until the object and the row are deleted.
+  deletionClaim     String?                 @map("deletion_claim")
+  deletionClaimedAt DateTime?               @map("deletion_claimed_at") @db.Timestamptz(3)
+  deletionAudits    ArtifactDeletionAudit[]
 
   @@index([creatorUserId, createdAt(sort: Desc), id(sort: Desc)], map: "artifact_creator_created_id_idx")
   @@index([organizationId, accessType, createdAt(sort: Desc), id(sort: Desc)], map: "artifact_org_access_created_id_idx")
@@ -210,4 +216,45 @@ model Apikey {
   @@index([referenceId])
   @@index([key])
   @@map("apikey")
+}
+
+// Written in the same transaction that removes a member. The member row is
+// deleted there, so this table keeps the ids. A later update records which
+// of the chosen artifacts were actually deleted.
+
+model MemberRemovalAudit {
+  id                 String       @id @db.Uuid
+  organizationId     String       @map("organization_id")
+  organization       Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  actorUserId        String       @map("actor_user_id")
+  actorMemberId      String       @map("actor_member_id")
+  removedUserId      String       @map("removed_user_id")
+  removedMemberId    String       @map("removed_member_id")
+  action             String
+  recipientUserId    String?      @map("recipient_user_id")
+  recipientMemberId  String?      @map("recipient_member_id")
+  privateArtifacts   String?      @map("private_artifacts")
+  artifactIds        String[]     @map("artifact_ids")
+  deletedArtifactIds String[]     @default([]) @map("deleted_artifact_ids")
+  artifactCount      Int          @map("artifact_count")
+  createdAt          DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  artifactDeletions ArtifactDeletionAudit[]
+
+  @@index([organizationId, removedMemberId], map: "member_removal_audit_org_removed_idx")
+  @@map("member_removal_audit")
+}
+
+// One row for each removal that chose a claimed artifact. Finishing the
+// artifact appends its id to deleted_artifact_ids on every linked audit.
+// Deleting the artifact removes these links. An audit row is kept.
+
+model ArtifactDeletionAudit {
+  artifactId String             @map("artifact_id") @db.Uuid
+  artifact   Artifact           @relation(fields: [artifactId], references: [id], onDelete: Cascade)
+  auditId    String             @map("audit_id") @db.Uuid
+  audit      MemberRemovalAudit @relation(fields: [auditId], references: [id], onDelete: Restrict)
+
+  @@id([artifactId, auditId])
+  @@map("artifact_deletion_audit")
 }
