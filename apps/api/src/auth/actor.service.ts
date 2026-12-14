@@ -1,6 +1,6 @@
 import type { IncomingHttpHeaders } from "node:http";
 import { Inject, Injectable } from "@nestjs/common";
-import { entitlementsSchema, type ContextEnvelope } from "@factrove/contracts";
+import { entitlementsSchema, type ContextEnvelope, type EntitlementsResponse } from "@factrove/contracts";
 import { fromNodeHeaders } from "better-auth/node";
 import { PrismaService } from "../database/index.js";
 import { ENTITLEMENTS, type Entitlements } from "../entitlements/entitlements.js";
@@ -80,9 +80,17 @@ export class ActorService {
     if (this.access.has(request)) {
       return;
     }
+    const response = await this.organizationAccess(actor.organization.id);
+    if (response.status === "suspended") {
+      throw new ApiErrorException(403, "ACCESS_SUSPENDED", "Access to this organization is suspended.");
+    }
+    this.access.set(request, true);
+  }
+
+  async organizationAccess(organizationId: string): Promise<EntitlementsResponse> {
     let response: unknown;
     try {
-      response = await this.entitlements.get(actor.organization.id);
+      response = await this.entitlements.get(organizationId);
     } catch {
       throw new ApiErrorException(503, "ACCESS_CHECK_UNAVAILABLE", "Organization access could not be checked. Try again.");
     }
@@ -90,10 +98,22 @@ export class ActorService {
     if (!parsed.success) {
       throw new ApiErrorException(503, "ACCESS_CHECK_UNAVAILABLE", "Organization access could not be checked. Try again.");
     }
-    if (parsed.data.status === "suspended") {
+    return parsed.data;
+  }
+
+  async ensureOrganizationAccessById(organizationId: string): Promise<void> {
+    const response = await this.organizationAccess(organizationId);
+    if (response.status === "suspended") {
       throw new ApiErrorException(403, "ACCESS_SUSPENDED", "Access to this organization is suspended.");
     }
-    this.access.set(request, true);
+  }
+
+  async publicShareNotice(organizationId: string): Promise<string | null> {
+    const response = await this.organizationAccess(organizationId);
+    if (response.status !== "suspended") {
+      return null;
+    }
+    return response.suspension?.shareNotice ?? "This link isn't available right now.";
   }
 
   ensureCurrentOrganization(actor: Actor): asserts actor is ActorWithOrganization {
