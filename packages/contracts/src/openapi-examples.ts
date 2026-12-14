@@ -98,6 +98,8 @@ const ERROR_BODIES: Record<string, { code: string; message: string }> = {
     code: "ORGANIZATION_CHANGED",
     message: ORGANIZATION_CHANGED_MESSAGE,
   },
+  MEMBER_NOT_FOUND: { code: "MEMBER_NOT_FOUND", message: "Member was not found." },
+  MEMBER_CHANGED: { code: "MEMBER_CHANGED", message: "That member changed. Refresh and try again." },
 };
 
 const REQUEST_EXAMPLES: Record<string, unknown> = {
@@ -116,6 +118,12 @@ const REQUEST_EXAMPLES: Record<string, unknown> = {
   ShareWithOrganizationRequest: { accessType: "org_shared", organizationId: "org_example" },
   RenameArtifactRequest: { name: "Launch notes" },
   PublicUnlockRequest: { password: "example-link-password" },
+  RemoveMemberRequest: {
+    artifacts: "transfer",
+    recipientMemberId: "member_example",
+    privateArtifacts: "keep_private",
+    version: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  },
 };
 
 export function requestExampleFor(schemaName: string): unknown | undefined {
@@ -223,6 +231,21 @@ function successExample(operationId: string, schemaName: string | undefined): un
   }
   if (schemaName === "DeleteApiKeyResponse") {
     return { success: true };
+  }
+  if (schemaName === "MemberRemovalPreview") {
+    return {
+      member: { id: "member_example", name: "Bea Member" },
+      artifacts: { total: 2, private: 1, orgShared: 1, withPublicLink: 1, deleting: 0 },
+      version: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    };
+  }
+  if (schemaName === "MemberRemovalResult") {
+    if (operationId === "removeOrganizationMember") {
+      return {
+        removed: true,
+        artifacts: { action: "transfer", count: 2, recipientMemberId: "member_owner" },
+      };
+    }
   }
   return undefined;
 }

@@ -141,8 +141,9 @@ export class OrganizationMembershipService {
     this.rates.chargeSend(actor.user.id, actor.organization.id, email);
     const token = createInvitationToken();
     const queued = await this.writeInvitation(() => this.prisma.$transaction(async (tx) => {
-      await this.lockOwner(tx, actor);
+      await this.lockUserSession(tx, actor);
       await this.lockSend(tx, actor.organization.id);
+      await this.assertOwner(tx, actor);
       await expireStalePendingInvitations(tx, { organizationId: actor.organization.id });
       if (await this.organizations.emailHasMembership(tx, actor.organization.id, email)) {
         throw new ApiErrorException(409, "ALREADY_MEMBER", ALREADY_MEMBER_MESSAGE);
@@ -177,8 +178,9 @@ export class OrganizationMembershipService {
     const token = createInvitationToken();
     this.rates.chargeSend(actor.user.id, actor.organization.id, normalizeInvitationEmail(existing.email));
     const queued = await this.writeInvitation(() => this.prisma.$transaction(async (tx) => {
-      await this.lockOwner(tx, actor);
+      await this.lockUserSession(tx, actor);
       await this.lockSend(tx, actor.organization.id);
+      await this.assertOwner(tx, actor);
       await expireStalePendingInvitations(tx, { organizationId: actor.organization.id });
       const row = await this.organizations.lockInvitation(tx, id, actor.organization.id);
       if (!row) {
@@ -342,9 +344,12 @@ export class OrganizationMembershipService {
     return { ...actor, sessionId: actor.sessionId };
   }
 
-  // The organization row is the shared resource for every owner. Holding it
-  // from the cooldown check through the invitation write stops a second owner
-  // from sending again after the first owner inserts and revokes.
+  // Lock order for a send: the acting user, then the organization, then the
+  // acting membership. Removal uses that same order, and a transfer also locks
+  // the recipient user before the organization. Membership before the
+  // organization can deadlock that transfer. Holding the organization from the
+  // cooldown check through the invitation write stops a second owner from
+  // sending again after the first owner inserts and revokes.
   private async lockSend(tx: Prisma.TransactionClient, organizationId: string): Promise<void> {
     const locked = await this.organizations.lockOrganization(tx, organizationId);
     if (!locked) {
@@ -352,15 +357,24 @@ export class OrganizationMembershipService {
     }
   }
 
-  private async lockOwner(tx: Prisma.TransactionClient, actor: OwnerActor): Promise<void> {
+  private async lockUserSession(tx: Prisma.TransactionClient, actor: OwnerActor): Promise<void> {
     const user = await this.organizations.lockUser(tx, actor.user.id);
     if (!user || !(await this.organizations.sessionIsCurrent(tx, actor.sessionId, actor.user.id))) {
       throw new ApiErrorException(401, "UNAUTHENTICATED", "Sign in to continue.");
     }
+  }
+
+  private async assertOwner(tx: Prisma.TransactionClient, actor: OwnerActor): Promise<void> {
     const role = await this.organizations.membershipRole(tx, actor.user.id, actor.organization.id);
     if (role !== "owner") {
       throw new ApiErrorException(403, "FORBIDDEN", OWNER_MESSAGE);
     }
+  }
+
+  // Reads that do not lock the organization: the acting user, then that membership.
+  private async lockOwner(tx: Prisma.TransactionClient, actor: OwnerActor): Promise<void> {
+    await this.lockUserSession(tx, actor);
+    await this.assertOwner(tx, actor);
   }
 
   private async rejectCooldown(tx: Prisma.TransactionClient, organizationId: string, email: string): Promise<void> {

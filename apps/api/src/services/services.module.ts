@@ -6,6 +6,7 @@ import { PublicViewLimiter } from "../sharing/public-view-limit.js";
 import { ShareTicketLedger } from "../sharing/share-grant.js";
 import { StorageModule } from "../storage/index.js";
 import { ArtifactsService } from "./artifacts.service.js";
+import { MemberRemovalService } from "./member-removal.service.js";
 import { OrganizationMembershipService } from "./organization-membership.service.js";
 
 @Module({
@@ -25,7 +26,8 @@ import { OrganizationMembershipService } from "./organization-membership.service
     },
     ArtifactsService,
     OrganizationMembershipService,
+    MemberRemovalService,
   ],
-  exports: [ArtifactsService, OrganizationMembershipService, PublicViewLimiter, PasswordAttemptLimiter, ShareTicketLedger],
+  exports: [ArtifactsService, OrganizationMembershipService, MemberRemovalService, PublicViewLimiter, PasswordAttemptLimiter, ShareTicketLedger],
 })
 export class ServicesModule {}

@@ -54,6 +54,8 @@ function lazyClient(config: CliConfigService): FactroveClient {
     getEntitlements: () => resolve().getEntitlements(),
     createOrganization: (name) => resolve().createOrganization(name),
     listOrganizationMembers: (input) => resolve().listOrganizationMembers(input),
+    previewMemberRemoval: (memberId) => resolve().previewMemberRemoval(memberId),
+    removeOrganizationMember: (memberId, body) => resolve().removeOrganizationMember(memberId, body),
     listOrganizationInvitations: (input) => resolve().listOrganizationInvitations(input),
     createOrganizationInvitation: (email) => resolve().createOrganizationInvitation(email),
     resendOrganizationInvitation: (id) => resolve().resendOrganizationInvitation(id),

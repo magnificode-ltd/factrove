@@ -525,6 +525,29 @@ describe("Factrove API client", () => {
     }
   });
 
+  it("sends the artifact choice when an owner removes a member", async () => {
+    let captured: { url: string; init?: RequestInit } | undefined;
+    const fetchStub = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      captured = { url: String(input), init };
+      return jsonResponse({
+        removed: true,
+        artifacts: { action: "delete", count: 2, failedToDelete: 0, supportEmail: "library@example.com" }
+      });
+    });
+    const client = createFactroveClient({
+      baseUrl: "http://localhost:3001",
+      cookie: "session=1",
+      fetch: fetchStub as typeof fetch
+    });
+    await expect(client.removeOrganizationMember("member-bea", { artifacts: "delete", version: "a".repeat(64) })).resolves.toEqual({
+      removed: true,
+      artifacts: { action: "delete", count: 2, failedToDelete: 0, supportEmail: "library@example.com" }
+    });
+    expect(captured?.url).toBe("http://localhost:3001/api/v1/organization/members/member-bea");
+    expect(captured?.init?.method).toBe("DELETE");
+    expect(JSON.parse(String(captured?.init?.body))).toEqual({ artifacts: "delete", version: "a".repeat(64) });
+  });
+
   it("maps fetch/network failures without inventing an HTTP status", async () => {
     const client = createFactroveClient({
       baseUrl: "http://localhost:3001",
