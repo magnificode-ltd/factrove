@@ -8,6 +8,7 @@
 | [sharing.md](sharing.md) | Public links and optional link passwords |
 | [auth.md](auth.md) | Email and password sessions |
 | [organizations.md](organizations.md) | The first organization and membership |
+| [entitlements.md](entitlements.md) | Organization access, limits, and the default that allows every action |
 | [api-keys.md](api-keys.md) | Organization API keys |
 | [cli.md](cli.md) | CLI commands, config precedence, and differences from `aws s3` |
 | [mcp.md](mcp.md) | Opt-in Streamable HTTP MCP endpoint |

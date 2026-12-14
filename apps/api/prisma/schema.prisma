@@ -1,4 +1,3 @@
-
 generator client {
   provider = "prisma-client-js"
 }
@@ -86,6 +85,8 @@ model Organization {
   invitations    Invitation[]
   artifacts      Artifact[]
   apiKeys        Apikey[]
+  subscription   Subscription?
+  billingNotices BillingNotice[]
   memberRemovals MemberRemovalAudit[]
 
   @@unique([slug])
@@ -216,6 +217,82 @@ model Apikey {
   @@index([referenceId])
   @@index([key])
   @@map("apikey")
+}
+
+// Access records for an organization. apps/api does not read or write these tables.
+// Timestamps use timestamptz(3), the same as artifact.
+
+enum BillingInterval {
+  month
+  year
+
+  @@map("billing_interval")
+}
+
+enum SubscriptionStatus {
+  trialing
+  active
+  past_due
+  paused
+  canceled
+
+  @@map("subscription_status")
+}
+
+model Subscription {
+  id                     String             @id @default(cuid())
+  organizationId         String             @unique @map("organization_id")
+  organization           Organization       @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  plan                   String
+  interval               BillingInterval
+  status                 SubscriptionStatus
+  extraSeats             Int                @default(0) @map("extra_seats")
+  currentPeriodEnd       DateTime?          @map("current_period_end") @db.Timestamptz(3)
+  cancelAtPeriodEnd      Boolean            @default(false) @map("cancel_at_period_end")
+  provider               String
+  providerCustomerId     String?            @map("provider_customer_id")
+  providerSubscriptionId String?            @map("provider_subscription_id")
+  providerUpdatedAt      DateTime           @map("provider_updated_at") @db.Timestamptz(3)
+  deletesAt              DateTime?          @map("deletes_at") @db.Timestamptz(3)
+  createdAt              DateTime           @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt              DateTime           @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@unique([provider, providerSubscriptionId])
+  @@map("subscription")
+}
+
+model BillingEvent {
+  id              String    @id @default(cuid())
+  provider        String
+  providerEventId String    @map("provider_event_id")
+  type            String
+  payload         Json
+  receivedAt      DateTime  @default(now()) @map("received_at") @db.Timestamptz(3)
+  processedAt     DateTime? @map("processed_at") @db.Timestamptz(3)
+
+  @@unique([provider, providerEventId])
+  @@map("billing_event")
+}
+
+model BillingNotice {
+  id             String       @id @default(cuid())
+  organizationId String       @map("organization_id")
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  kind           String
+  periodEndsAt   DateTime     @map("period_ends_at") @db.Timestamptz(3)
+  sentAt         DateTime     @default(now()) @map("sent_at") @db.Timestamptz(3)
+
+  @@unique([organizationId, kind, periodEndsAt])
+  @@map("billing_notice")
+}
+
+// A marker row. apps/api does not read this table.
+
+model BillingGrantRun {
+  id    String   @id @default(cuid())
+  ranAt DateTime @map("ran_at") @db.Timestamptz(3)
+
+  @@map("billing_grant_run")
 }
 
 // Written in the same transaction that removes a member. The member row is

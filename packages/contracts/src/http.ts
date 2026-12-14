@@ -44,6 +44,7 @@ import {
   invitationListSchema,
   invitationPreviewSchema,
   invitationTokenRequestSchema,
+  entitlementsSchema,
   organizationMemberListSchema,
   REMOVE_MEMBER_REQUEST_MESSAGE,
   memberRemovalPreviewSchema,
@@ -286,7 +287,8 @@ export const namedSchemas: Record<string, z.ZodType> = {
   InvitationPreview: invitationPreviewSchema,
   MemberRemovalPreview: memberRemovalPreviewSchema,
   RemoveMemberRequest: removeMemberRequestSchema,
-  MemberRemovalResult: memberRemovalResultSchema
+  MemberRemovalResult: memberRemovalResultSchema,
+  Entitlements: entitlementsSchema
 };
 
 export const httpOperations: HttpOperation[] = [
@@ -320,6 +322,35 @@ export const httpOperations: HttpOperation[] = [
         description: "The signed-in user and current organization.",
         schema: contextEnvelopeSchema,
         schemaName: "ContextEnvelope"
+      },
+      "401": {
+        description: "Missing or invalid credentials. Code `UNAUTHENTICATED`.",
+        schemaName: "ApiError"
+      },
+      "403": {
+        description: "Authenticated, with no organization membership. Code `ORGANIZATION_SETUP_REQUIRED`.",
+        schemaName: "ApiError"
+      },
+      "409": {
+        description: "Authenticated, with several memberships and no active organization that matches one of them. Code `ORGANIZATION_SELECTION_REQUIRED`.",
+        schemaName: "ApiError"
+      }
+    }
+  },
+  {
+    operationId: "getEntitlements",
+    method: "get",
+    path: "/api/v1/entitlements",
+    tags: ["Entitlements"],
+    summary: "Return access for the current organization",
+    description:
+      "Reads the session cookie or `Authorization: Bearer` API key, the same way as `GET /api/v1/context`. `status` is `active` or `suspended`. `limits` names numeric caps. An omitted limit, or null, means there is no cap. `features` names optional capabilities. An omitted feature is not restricted by this response. `banner` is omitted or null when there is nothing to show. `banner.text` is plain text and rejects C0 and C1 controls. `banner.href`, when present, is a same-origin path with one leading slash and no encoded slash or backslash. `suspension` is omitted when there is nothing to show. `suspension.redirectTo` uses the same path rule, and `suspension.shareNotice` is plain text without C0 or C1 controls. `billing.enabled` is false unless this server enables it. Omitting `billing` means the same thing. This server returns `active`, no limits, `banner: null`, no suspension, and `billing.enabled` false. Zero memberships is `403 ORGANIZATION_SETUP_REQUIRED`. More than one membership and no active organization that matches one of them is `409 ORGANIZATION_SELECTION_REQUIRED`.",
+    security: "sessionOrApiKey",
+    responses: {
+      "200": {
+        description: "Access for the caller's current organization.",
+        schema: entitlementsSchema,
+        schemaName: "Entitlements"
       },
       "401": {
         description: "Missing or invalid credentials. Code `UNAUTHENTICATED`.",

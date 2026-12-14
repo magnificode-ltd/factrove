@@ -185,6 +185,37 @@ describe("Factrove API client", () => {
     expect((await client.getArtifact(artifact.id)).artifact.id).toBe(artifact.id);
   });
 
+  it("reads access for the current organization", async () => {
+    let capturedUrl = "";
+    const fetchStub = vi.fn(async (input: RequestInfo | URL) => {
+      capturedUrl = String(input);
+      return jsonResponse({
+        status: "active",
+        limits: {},
+        banner: null,
+        billing: { enabled: false }
+      });
+    });
+    const client = createFactroveClient({
+      baseUrl: "http://localhost:3001",
+      apiKey: "test-key",
+      fetch: fetchStub as typeof fetch
+    });
+    await expect(client.getEntitlements()).resolves.toEqual({
+      status: "active",
+      limits: {},
+      banner: null,
+      billing: { enabled: false }
+    });
+    expect(capturedUrl).toBe("http://localhost:3001/api/v1/entitlements");
+    expect(fetchStub.mock.calls[0]?.[1]).toMatchObject({
+      method: "GET",
+      headers: expect.any(Headers)
+    });
+    const init = fetchStub.mock.calls[0]?.[1] as RequestInit;
+    expect(new Headers(init.headers).get("authorization")).toBe("Bearer test-key");
+  });
+
   it("maps documented API error envelopes", async () => {
     const fetchStub = vi.fn(async () => jsonResponse({ error: { code: "ARTIFACT_NOT_FOUND", message: "Artifact not found" } }, 404));
     const client = createFactroveClient({ baseUrl: "http://localhost:3001", fetch: fetchStub as typeof fetch });

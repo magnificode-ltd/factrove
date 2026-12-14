@@ -5165,7 +5165,7 @@ describe("HTTP API", () => {
 
 async function createApp(appConfig: ApiConfig, store: BlobStore): Promise<INestApplication> {
   const moduleRef = await Test.createTestingModule({
-    imports: [AppModule],
+    imports: [AppModule.register()],
   })
     .overrideProvider(API_CONFIG)
     .useValue(appConfig)

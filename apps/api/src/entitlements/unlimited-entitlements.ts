@@ -1,0 +1,31 @@
+import { Injectable } from "@nestjs/common";
+import {
+  entitlementsSchema,
+  type EntitlementAction,
+  type EntitlementsResponse,
+} from "@factrove/contracts";
+import type { Prisma } from "@prisma/client";
+import type { Entitlements } from "./entitlements.js";
+
+// The default for this server: nothing is capped, and billing is not enabled.
+export const unlimitedEntitlementsResponse = entitlementsSchema.parse({
+  status: "active",
+  limits: {},
+  banner: null,
+  billing: { enabled: false },
+});
+
+@Injectable()
+export class UnlimitedEntitlements implements Entitlements {
+  get(organizationId: string): Promise<EntitlementsResponse> {
+    void organizationId;
+    return Promise.resolve(unlimitedEntitlementsResponse);
+  }
+
+  assert(organizationId: string, action: EntitlementAction, tx?: Prisma.TransactionClient): Promise<void> {
+    void organizationId;
+    void action;
+    void tx;
+    return Promise.resolve();
+  }
+}

@@ -1050,7 +1050,7 @@ describe("invite mailer", () => {
 
 describe("API module", () => {
   it("constructs the log sender without a provider key", async () => {
-    const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
+    const moduleRef = await Test.createTestingModule({ imports: [AppModule.register()] })
       .overrideProvider(API_CONFIG)
       .useValue(apiConfig({}))
       .overrideProvider(PrismaService)

@@ -288,3 +288,36 @@ function finishCallerSql(caller: DeletionCaller | null): Prisma.Sql {
     )
   `;
 }
+
+// A purge claims every artifact row in the organization in one statement, so
+// the object delete for each row can never race a move. An existing claim
+// stays, and rows already claimed are included in the returned ids. The row
+// becomes private and its share data is cleared in the same update, so a
+// claimed row cannot be moved or replaced while the object delete is in flight.
+// The rows are locked in id::text order, the same order member removal uses
+// (its ORDER BY id sorts the text alias), so the two cannot deadlock.
+export async function claimOrganizationArtifactsForPurge(
+  db: ClaimDb,
+  input: { organizationId: string; token: string },
+): Promise<string[]> {
+  const rows = await db.$queryRaw<Array<{ id: string }>>`
+    WITH locked AS (
+      SELECT id FROM artifact
+      WHERE organization_id = ${input.organizationId}
+      ORDER BY id::text
+      FOR UPDATE
+    )
+    UPDATE artifact AS a
+    SET deletion_claim = COALESCE(a.deletion_claim, ${input.token}),
+        deletion_claimed_at = CASE
+          WHEN a.deletion_claim IS NULL THEN CURRENT_TIMESTAMP
+          ELSE a.deletion_claimed_at
+        END,
+        ${privateUnsharedSql}
+        updated_at = CURRENT_TIMESTAMP
+    FROM locked
+    WHERE a.id = locked.id
+    RETURNING a.id::text AS id
+  `;
+  return rows.map((row) => row.id);
+}

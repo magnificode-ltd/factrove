@@ -290,6 +290,10 @@ export class ArtifactsService {
     return this.artifacts.claimArtifactsForRemoval(db, input);
   }
 
+  claimOrganizationForPurge(organizationId: string): Promise<string[]> {
+    return this.artifacts.claimOrganizationForPurge(organizationId, randomUUID());
+  }
+
   async deleteArtifact(request: HeaderSource, id: string, audit?: { auditId: string }): Promise<void> {
     const actor = await this.actors.requireCurrentOrganization(request);
     const caller = { userId: actor.user.id, organizationId: actor.organization.id };

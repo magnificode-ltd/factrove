@@ -14,6 +14,7 @@ import {
   callerMayDeleteArtifact,
   callerMayFinishDeletion,
   claimArtifactDeletion,
+  claimOrganizationArtifactsForPurge,
   claimArtifactsForRemoval as claimArtifactRowsForRemoval,
   finishArtifactDeletion,
   noteArtifactDeleted,
@@ -543,6 +544,10 @@ export class ArtifactsRepository {
     },
   ): Promise<number> {
     return claimArtifactRowsForRemoval(db, input);
+  }
+
+  claimOrganizationForPurge(organizationId: string, token: string): Promise<string[]> {
+    return claimOrganizationArtifactsForPurge(this.prisma, { organizationId, token });
   }
 
   finishDeletion(input: {
