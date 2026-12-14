@@ -116,6 +116,12 @@ export const apiErrorCatalog = [
   },
   {
     status: 503,
+    code: "ACCESS_CHECK_UNAVAILABLE",
+    description:
+      "Organization access could not be checked. Try again."
+  },
+  {
+    status: 503,
     code: "STORAGE_UNAVAILABLE",
     description:
       "Object storage failed. A failed upload leaves no artifact row. A failed artifact delete keeps the row. The object may already be gone, so retry DELETE."

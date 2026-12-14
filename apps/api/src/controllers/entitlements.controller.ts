@@ -17,7 +17,7 @@ export class EntitlementsController {
 
   @Get("entitlements")
   async getEntitlements(@Req() request: HeaderRequest): Promise<EntitlementsResponse> {
-    const actor = await this.actors.requireCurrentOrganization(request);
+    const actor = await this.actors.requireOrganizationActor(request);
     return entitlementsSchema.parse(await this.entitlements.get(actor.organization.id));
   }
 }

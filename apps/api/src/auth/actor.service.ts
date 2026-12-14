@@ -1,8 +1,9 @@
 import type { IncomingHttpHeaders } from "node:http";
 import { Inject, Injectable } from "@nestjs/common";
-import type { ContextEnvelope } from "@factrove/contracts";
+import { entitlementsSchema, type ContextEnvelope } from "@factrove/contracts";
 import { fromNodeHeaders } from "better-auth/node";
 import { PrismaService } from "../database/index.js";
+import { ENTITLEMENTS, type Entitlements } from "../entitlements/entitlements.js";
 import { ApiErrorException } from "../services/api-error.js";
 import { createdByMemberIdFrom, createdByUserIdFrom } from "./api-key-scope.js";
 import { ApiKeyRateLimiter } from "./api-key-rate-limit.js";
@@ -41,11 +42,13 @@ export type HeaderSource = {
 @Injectable()
 export class ActorService {
   private readonly resolved = new WeakMap<object, Actor | null>();
+  private readonly access = new WeakMap<object, true>();
 
   constructor(
     @Inject(AuthService) private readonly auth: AuthService,
     @Inject(PrismaService) private readonly prisma: PrismaService,
     @Inject(ApiKeyRateLimiter) private readonly apiKeyRates: ApiKeyRateLimiter,
+    @Inject(ENTITLEMENTS) private readonly entitlements: Entitlements,
   ) {}
 
   async requireActor(request: HeaderSource): Promise<Actor> {
@@ -58,9 +61,39 @@ export class ActorService {
 
   // Authenticated product routes. Onboarding and auth stay on requireActor.
   async requireCurrentOrganization(request: HeaderSource): Promise<ActorWithOrganization> {
+    const actor = await this.requireOrganizationActor(request);
+    await this.ensureOrganizationAccess(request, actor);
+    return actor;
+  }
+
+  // Routes that must stay reachable while access is suspended use this
+  // explicitly; exemption is opt-in.
+  async requireOrganizationActor(request: HeaderSource): Promise<ActorWithOrganization> {
     const actor = await this.requireActor(request);
     this.ensureCurrentOrganization(actor);
     return actor;
+  }
+
+  // Enforces the organization access state. Memoizes only a successful active
+  // result per request object, so repeated calls do one lookup.
+  async ensureOrganizationAccess(request: HeaderSource, actor: ActorWithOrganization): Promise<void> {
+    if (this.access.has(request)) {
+      return;
+    }
+    let response: unknown;
+    try {
+      response = await this.entitlements.get(actor.organization.id);
+    } catch {
+      throw new ApiErrorException(503, "ACCESS_CHECK_UNAVAILABLE", "Organization access could not be checked. Try again.");
+    }
+    const parsed = entitlementsSchema.safeParse(response);
+    if (!parsed.success) {
+      throw new ApiErrorException(503, "ACCESS_CHECK_UNAVAILABLE", "Organization access could not be checked. Try again.");
+    }
+    if (parsed.data.status === "suspended") {
+      throw new ApiErrorException(403, "ACCESS_SUSPENDED", "Access to this organization is suspended.");
+    }
+    this.access.set(request, true);
   }
 
   ensureCurrentOrganization(actor: Actor): asserts actor is ActorWithOrganization {
