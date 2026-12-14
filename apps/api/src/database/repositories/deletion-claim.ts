@@ -294,8 +294,8 @@ function finishCallerSql(caller: DeletionCaller | null): Prisma.Sql {
 // stays, and rows already claimed are included in the returned ids. The row
 // becomes private and its share data is cleared in the same update, so a
 // claimed row cannot be moved or replaced while the object delete is in flight.
-// The rows are locked in id order, the same order member removal uses, so the
-// two cannot deadlock.
+// The rows are locked in id::text order, the same order member removal uses
+// (its ORDER BY id sorts the text alias), so the two cannot deadlock.
 export async function claimOrganizationArtifactsForPurge(
   db: ClaimDb,
   input: { organizationId: string; token: string },
@@ -304,7 +304,7 @@ export async function claimOrganizationArtifactsForPurge(
     WITH locked AS (
       SELECT id FROM artifact
       WHERE organization_id = ${input.organizationId}
-      ORDER BY id
+      ORDER BY id::text
       FOR UPDATE
     )
     UPDATE artifact AS a
