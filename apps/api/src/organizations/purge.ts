@@ -1,19 +1,6 @@
-import type { ArtifactRecord } from "../database/index.js";
-import { storedObjectKey } from "../rendering/html-policy.js";
-import { BlobNotFoundError } from "../storage/index.js";
-
-export type OrganizationClaim<T> = { claimed: false } | { claimed: true; value: T };
-
 export type PurgeOrganizationContentDeps = {
-  listByOrganizationId(organizationId: string): Promise<ArtifactRecord[]>;
-  // Locks the row and re-reads the organization before the callback deletes the object.
-  withOrganizationLock<T>(
-    id: string,
-    organizationId: string,
-    run: (record: ArtifactRecord, deleteIfCurrent: () => Promise<boolean>, signal: AbortSignal) => Promise<T>,
-  ): Promise<OrganizationClaim<T>>;
-  // Must reject when signal aborts and must not delete the object after that.
-  deleteObject(objectKey: string, signal: AbortSignal): Promise<void>;
+  claimOrganizationArtifacts(organizationId: string): Promise<string[]>;
+  completeDeletion(id: string): Promise<"deleted" | "failed" | "missing" | "conflict">;
 };
 
 export type PurgeOrganizationContentResult = {
@@ -21,43 +8,32 @@ export type PurgeOrganizationContentResult = {
   keptArtifactIds: string[];
 };
 
-// Deletes every artifact in the organization. The row is locked and the organization is
-// checked again before the object delete. The object still goes before the row.
-// A storage error keeps that row. A missing object still removes the row.
-// An artifact that left the organization is left alone, including its object.
-// Calling this again deletes only the rows that remain.
-// The artifact row stores the current object key only, so an earlier object left behind
-// by a failed replace is not removed here.
+// Claims every artifact row in the organization in one statement (a final
+// deletion claim: the row becomes private, share data is cleared, and the row
+// cannot be moved or replaced), then deletes each claimed row's object and then
+// the row. A failed or aborted storage delete keeps the claimed row so a later
+// call resumes it. Calling again claims nothing new but resumes the remaining
+// claimed rows. Artifacts that already left the organization are untouched. The
+// artifact row stores only the current object key, so an earlier object left
+// behind by a failed replace is not removed here.
 export async function purgeOrganizationContent(
   deps: PurgeOrganizationContentDeps,
   organizationId: string,
 ): Promise<PurgeOrganizationContentResult> {
   const deletedArtifactIds: string[] = [];
   const keptArtifactIds: string[] = [];
-  const records = await deps.listByOrganizationId(organizationId);
-  for (const record of records) {
+  const claimedIds = await deps.claimOrganizationArtifacts(organizationId);
+  for (const id of claimedIds) {
     try {
-      const claim = await deps.withOrganizationLock(record.id, organizationId, async (current, deleteIfCurrent, signal) => {
-        try {
-          await deps.deleteObject(storedObjectKey(current.id, current.objectKey), signal);
-        } catch (error) {
-          if (!(error instanceof BlobNotFoundError)) {
-            throw error;
-          }
-        }
-        return deleteIfCurrent();
-      });
-      if (!claim.claimed) {
-        continue;
-      }
-      if (claim.value) {
-        deletedArtifactIds.push(record.id);
+      const outcome = await deps.completeDeletion(id);
+      if (outcome === "deleted") {
+        deletedArtifactIds.push(id);
       } else {
-        keptArtifactIds.push(record.id);
+        keptArtifactIds.push(id);
       }
     } catch {
-      // A failed object delete keeps the row so a later call can retry that artifact.
-      keptArtifactIds.push(record.id);
+      // A failed object delete keeps the claimed row so a later call can retry it.
+      keptArtifactIds.push(id);
     }
   }
   return { deletedArtifactIds, keptArtifactIds };

@@ -11,7 +11,6 @@ import { ARTIFACT_TYPES } from "@factrove/contracts";
 import type { CreateArtifactInput } from "../src/database/types/artifact-record.js";
 import { ArtifactsRepository } from "../src/database/repositories/artifacts.repository.js";
 import { purgeOrganizationContent } from "../src/organizations/purge.js";
-import { storedObjectKey } from "../src/rendering/html-policy.js";
 import { PrismaService } from "../src/database/prisma.service.js";
 import {
   localOrganizationFixture,
@@ -695,10 +694,45 @@ describe("PostgreSQL artifact persistence", () => {
     expect(await prisma.billingGrantRun.count()).toBe(0);
   });
 
-  it("does not delete an object when the artifact leaves the organization before the purge lock", async () => {
+  it("claims every row of the organization and deletes the object before the row", async () => {
+    const first = await repository.create(artifactInput());
+    const second = await repository.create(artifactInput());
+    const order: string[] = [];
+    const deps = {
+      claimOrganizationArtifacts: (organizationId: string) =>
+        repository.claimOrganizationForPurge(organizationId, randomUUID()),
+      completeDeletion: async (id: string) => {
+        const claim = await repository.readDeletionClaim(id);
+        if (!claim) {
+          return "missing";
+        }
+        order.push("object:" + id);
+        const removed = await repository.finishDeletion({
+          id,
+          token: claim.token,
+          contentRevision: claim.contentRevision,
+          objectKey: claim.objectKey,
+          caller: null,
+        });
+        order.push("row:" + id);
+        return removed ? "deleted" : "conflict";
+      },
+    };
+
+    const result = await purgeOrganizationContent(deps, first.organizationId);
+
+    expect([...result.deletedArtifactIds].sort()).toEqual([first.id, second.id].sort());
+    expect(result.keptArtifactIds).toEqual([]);
+    expect(await repository.findById(first.id)).toBeNull();
+    expect(await repository.findById(second.id)).toBeNull();
+    for (const id of [first.id, second.id]) {
+      expect(order.indexOf("object:" + id)).toBeLessThan(order.indexOf("row:" + id));
+    }
+  });
+
+  it("does not claim or delete an artifact that left the organization before the purge", async () => {
     const created = await repository.create(artifactInput());
-    const objectKey = storedObjectKey(created.id, created.objectKey);
-    const deletedKeys: string[] = [];
+    const calls: string[] = [];
     await prisma.organization.create({
       data: { id: "purge-other-org", name: "Purge Other", slug: "purge-other", createdAt: new Date() },
     });
@@ -708,114 +742,60 @@ describe("PostgreSQL artifact persistence", () => {
     });
 
     const result = await purgeOrganizationContent({
-      listByOrganizationId: async () => [created],
-      withOrganizationLock: (id, organizationId, run) => repository.withOrganizationLock(id, organizationId, run),
-      deleteObject: async (key) => {
-        deletedKeys.push(key);
+      claimOrganizationArtifacts: (organizationId: string) =>
+        repository.claimOrganizationForPurge(organizationId, randomUUID()),
+      completeDeletion: async (id: string) => {
+        calls.push(id);
+        return "missing";
       },
     }, created.organizationId);
 
     expect(result).toEqual({ deletedArtifactIds: [], keptArtifactIds: [] });
-    expect(deletedKeys).toEqual([]);
+    expect(calls).toEqual([]);
     const remaining = await repository.findById(created.id);
     expect(remaining?.organizationId).toBe("purge-other-org");
-    expect(remaining?.objectKey).toBe(created.objectKey);
-    expect(objectKey).toBe(created.objectKey);
+    expect(remaining?.deletionClaim).toBeNull();
   });
 
-  it("deletes the object before the row when the purge lock still matches", async () => {
-    const created = await repository.create(artifactInput({ mimeType: "text/markdown", objectKey: undefined }));
-    const seen: string[] = [];
-    const result = await purgeOrganizationContent({
-      listByOrganizationId: (organizationId) => repository.listByOrganizationId(organizationId),
-      withOrganizationLock: (id, organizationId, run) => repository.withOrganizationLock(id, organizationId, run),
-      deleteObject: async (key) => {
-        seen.push(key);
-        const row = await repository.findById(created.id);
-        seen.push(row ? "row-present" : "row-gone");
-      },
+  it("keeps a claimed row when the storage delete fails and a later purge finishes it, and a claimed row stays in its organization", async () => {
+    const created = await repository.create(artifactInput());
+
+    const first = await purgeOrganizationContent({
+      claimOrganizationArtifacts: (organizationId: string) =>
+        repository.claimOrganizationForPurge(organizationId, randomUUID()),
+      completeDeletion: async () => "failed",
     }, created.organizationId);
 
-    expect(result.deletedArtifactIds).toEqual([created.id]);
-    expect(seen).toEqual([storedObjectKey(created.id, created.objectKey), "row-present"]);
+    expect(first.keptArtifactIds).toEqual([created.id]);
+    const kept = await repository.findById(created.id);
+    expect(kept).not.toBeNull();
+    expect(kept?.deletionClaim).not.toBeNull();
+    expect(kept?.accessType).toBe("private");
+
+    const deps = {
+      claimOrganizationArtifacts: (organizationId: string) =>
+        repository.claimOrganizationForPurge(organizationId, randomUUID()),
+      completeDeletion: async (id: string) => {
+        const claim = await repository.readDeletionClaim(id);
+        if (!claim) {
+          return "missing";
+        }
+        const removed = await repository.finishDeletion({
+          id,
+          token: claim.token,
+          contentRevision: claim.contentRevision,
+          objectKey: claim.objectKey,
+          caller: null,
+        });
+        return removed ? "deleted" : "conflict";
+      },
+    };
+    const second = await purgeOrganizationContent(deps, created.organizationId);
+
+    expect(second.deletedArtifactIds).toEqual([created.id]);
     expect(await repository.findById(created.id)).toBeNull();
   });
-
-  it("aborts a stalled object delete before the row lock expires", async () => {
-    const created = await repository.create(artifactInput());
-    await prisma.organization.create({
-      data: { id: "purge-stall-org", name: "Purge Stall", slug: "purge-stall", createdAt: new Date() },
-    });
-    const order: string[] = [];
-    const deleted: string[] = [];
-    const databaseUrl = process.env.DATABASE_URL;
-    if (!databaseUrl) {
-      throw new Error("DATABASE_URL is required");
-    }
-    const mover = new Client({ connectionString: databaseUrl });
-    await mover.connect();
-    try {
-      const purgePromise = purgeOrganizationContent({
-        listByOrganizationId: async () => [created],
-        withOrganizationLock: (id, organizationId, run) => repository.withOrganizationLock(id, organizationId, run, {
-          lockTimeoutMs: 1_500,
-          marginMs: 400,
-          storageTimeoutMs: 300,
-        }),
-        deleteObject: (key, signal) => new Promise((resolve, reject) => {
-          order.push("delete-start");
-          const timer = setTimeout(() => {
-            deleted.push(key);
-            resolve();
-          }, 5_000);
-          const abort = () => {
-            clearTimeout(timer);
-            order.push("aborted");
-            reject(new Error("aborted"));
-          };
-          if (signal.aborted) {
-            abort();
-            return;
-          }
-          signal.addEventListener("abort", abort, { once: true });
-        }),
-      }, created.organizationId);
-
-      await waitForOrder(order, "delete-start");
-      order.push("move-start");
-      const movePromise = mover.query(
-        `UPDATE artifact SET organization_id = $1 WHERE id = $2::uuid`,
-        ["purge-stall-org", created.id],
-      ).then(() => {
-        order.push("moved");
-      });
-
-      const result = await purgePromise;
-      await movePromise;
-
-      expect(deleted).toEqual([]);
-      expect(order.indexOf("delete-start")).toBeLessThan(order.indexOf("move-start"));
-      expect(order.indexOf("aborted")).toBeGreaterThan(order.indexOf("move-start"));
-      expect(order.indexOf("aborted")).toBeLessThan(order.indexOf("moved"));
-      expect(result).toEqual({ deletedArtifactIds: [], keptArtifactIds: [created.id] });
-      const remaining = await repository.findById(created.id);
-      expect(remaining?.organizationId).toBe("purge-stall-org");
-      expect(remaining?.objectKey).toBe(created.objectKey);
-    } finally {
-      await mover.end();
-    }
-  });
 });
-
-async function waitForOrder(order: string[], value: string): Promise<void> {
-  const deadline = Date.now() + 2_000;
-  while (!order.includes(value)) {
-    if (Date.now() > deadline) {
-      throw new Error(`Timed out waiting for ${value}`);
-    }
-    await new Promise((resolve) => setTimeout(resolve, 10));
-  }
-}
 
 describe("billing tables on an existing database", () => {
   const databaseName = "factrove_test_billing_existing";

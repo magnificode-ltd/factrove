@@ -288,3 +288,27 @@ function finishCallerSql(caller: DeletionCaller | null): Prisma.Sql {
     )
   `;
 }
+
+// A purge claims every artifact row in the organization in one statement, so
+// the object delete for each row can never race a move. An existing claim
+// stays, and rows already claimed are included in the returned ids. The row
+// becomes private and its share data is cleared in the same update, so a
+// claimed row cannot be moved or replaced while the object delete is in flight.
+export async function claimOrganizationArtifactsForPurge(
+  db: ClaimDb,
+  input: { organizationId: string; token: string },
+): Promise<string[]> {
+  const rows = await db.$queryRaw<Array<{ id: string }>>`
+    UPDATE artifact
+    SET deletion_claim = COALESCE(deletion_claim, ${input.token}),
+        deletion_claimed_at = CASE
+          WHEN deletion_claim IS NULL THEN CURRENT_TIMESTAMP
+          ELSE deletion_claimed_at
+        END,
+        ${privateUnsharedSql}
+        updated_at = CURRENT_TIMESTAMP
+    WHERE organization_id = ${input.organizationId}
+    RETURNING id::text AS id
+  `;
+  return rows.map((row) => row.id);
+}
