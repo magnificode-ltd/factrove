@@ -317,7 +317,10 @@ export class ArtifactsService {
         "Another replace finished first. Delete again to remove the current artifact.",
       );
     }
-    throw new ApiErrorException(503, "STORAGE_UNAVAILABLE", "Object storage is unavailable.");
+    if (outcome === "failed") {
+      throw new ApiErrorException(503, "STORAGE_UNAVAILABLE", "Object storage is unavailable.");
+    }
+    throw new Error("Unable to reconcile artifact deletion.");
   }
 
   // Resumes a claimed deletion, or claims the row when the caller is the creator
