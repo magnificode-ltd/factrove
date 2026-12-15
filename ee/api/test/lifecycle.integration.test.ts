@@ -1,0 +1,406 @@
+import "reflect-metadata";
+import { randomUUID } from "node:crypto";
+import { execFile } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { type INestApplication } from "@nestjs/common";
+import { Test } from "@nestjs/testing";
+import { PrismaClient } from "@prisma/client";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { AppModule } from "@factrove/api/dist/app.module.js";
+import { API_CONFIG, type ApiConfig } from "@factrove/api/dist/services/api-config.js";
+import { BLOB_STORE, type BlobStore } from "@factrove/api/dist/storage/blob-store.js";
+import { EMAIL_SENDER, type OutboundEmail } from "@factrove/api/dist/mail/email-sender.js";
+import { BILLING_ALERT_EMAIL, BillingAlerts } from "../src/billing/alerts.js";
+import { billingApiOptions } from "../src/billing/billing.module.js";
+import { CLOCK } from "../src/billing/clock.js";
+import { LIFECYCLE_LOCK_KEY, LifecycleJob } from "../src/billing/lifecycle.job.js";
+import { LIFECYCLE_CONFIG, type LifecycleConfig } from "../src/billing/lifecycle-config.js";
+import { ORG_PURGE } from "../src/billing/purge-port.js";
+import { TEST_AUTH_SECRET } from "../../../apps/api/test/auth-session.js";
+import { createIsolatedDatabase, dropIsolatedDatabase, type IsolatedDatabase } from "../../../apps/api/test/isolated-database.js";
+
+const execFileAsync = promisify(execFile);
+const apiRoot = fileURLToPath(new URL("../../../apps/api/", import.meta.url));
+
+const config: ApiConfig = {
+  host: "127.0.0.1",
+  port: 3001,
+  webOrigin: "http://localhost:3000",
+  apiPublicOrigin: "http://localhost:3001",
+  publicBaseUrl: "http://localhost:3000",
+  authSecret: TEST_AUTH_SECRET,
+  authCookieDomain: null,
+  trustedProxies: ["127.0.0.1"],
+  shareTokenKey: null,
+  turnstileSecret: null,
+  mcpEnabled: false,
+  apiKeyRateLimitPerMinute: 100_000,
+  emailTransport: "log",
+  emailFromAddress: "library@example.com",
+  emailFromName: "Factrove",
+  emailLogoUrl: null,
+  brevoApiKey: null,
+  smtp: null,
+  emailLogFullLinks: true,
+};
+
+class FixedClock {
+  constructor(public current: Date) {}
+
+  now(): Date {
+    return this.current;
+  }
+}
+
+const clock = new FixedClock(new Date("2027-06-01T00:00:00Z"));
+
+const store: BlobStore = {
+  async put() {},
+  async get() {
+    throw new Error("unused");
+  },
+  async delete() {},
+};
+
+const mailbox = {
+  sent: [] as OutboundEmail[],
+  failFor: new Set<string>(),
+  async send(message: OutboundEmail): Promise<void> {
+    if (this.failFor.has(message.to)) throw new Error("send failed");
+    this.sent.push(message);
+  },
+};
+
+const purgeFake = {
+  purged: [] as string[],
+  counts: new Map<string, number>(),
+  async countArtifacts(id: string): Promise<number> {
+    return this.counts.get(id) ?? 0;
+  },
+  async purge(id: string): Promise<{ deleted: number; kept: number }> {
+    this.purged.push(id);
+    return { deleted: this.counts.get(id) ?? 0, kept: 0 };
+  },
+};
+
+const lifecycleConfig: LifecycleConfig = {
+  enabled: false,
+  purgeLive: false,
+  purgeMaxOrganizations: 5,
+  billingUrl: "https://app.example.com/billing",
+};
+
+const previousDatabaseUrl = process.env.DATABASE_URL;
+let isolated: IsolatedDatabase;
+let prisma: PrismaClient;
+let app: INestApplication;
+let job: LifecycleJob;
+
+const DAY = 24 * 60 * 60 * 1000;
+const CREATED = new Date("2027-06-01T00:00:00Z");
+const at = (days: number): Date => new Date(CREATED.getTime() + days * DAY);
+
+const notices = (): OutboundEmail[] => mailbox.sent.filter((m) => m.purpose === "Notice email");
+const noticesTo = (addresses: string[]): OutboundEmail[] => notices().filter((m) => addresses.includes(m.to));
+const alertsSent = (): OutboundEmail[] => mailbox.sent.filter((m) => m.purpose === "Alert email");
+const alertWith = (text: string): OutboundEmail[] => alertsSent().filter((m) => m.subject.includes(text));
+
+async function seedOrganization(label: string, createdAt: Date, owners: number, members: number): Promise<{ organizationId: string; ownerEmails: string[]; ownerUserId: string }> {
+  const organizationId = randomUUID();
+  await prisma.organization.create({
+    data: { id: organizationId, name: label, slug: label + "-" + randomUUID().slice(0, 8), createdAt },
+  });
+  const ownerEmails: string[] = [];
+  let ownerUserId = "";
+  for (let i = 0; i < owners + members; i += 1) {
+    const role = i < owners ? "owner" : "member";
+    const userId = randomUUID();
+    const email = label + i + "-" + randomUUID().slice(0, 8) + "@example.com";
+    if (role === "owner") {
+      ownerEmails.push(email);
+      if (ownerUserId === "") ownerUserId = userId;
+    }
+    await prisma.user.create({ data: { id: userId, name: "User", email } });
+    await prisma.member.create({ data: { id: randomUUID(), organizationId, userId, role, createdAt } });
+  }
+  return { organizationId, ownerEmails, ownerUserId };
+}
+
+async function addArtifact(organizationId: string, userId: string): Promise<void> {
+  const id = randomUUID();
+  await prisma.artifact.create({
+    data: { id, creatorUserId: userId, organizationId, mimeType: "text/markdown", sizeBytes: 1, objectKey: id + ".md", uploadedAt: new Date() },
+  });
+}
+
+async function addSubscription(organizationId: string, provider: string, currentPeriodEnd: Date): Promise<void> {
+  await prisma.subscription.create({
+    data: {
+      id: randomUUID(),
+      organizationId,
+      plan: "team",
+      interval: "year",
+      status: "active",
+      extraSeats: 0,
+      currentPeriodEnd,
+      cancelAtPeriodEnd: provider === "grant",
+      provider,
+      providerUpdatedAt: new Date(),
+    },
+  });
+}
+
+async function noticeKinds(organizationId: string): Promise<string[]> {
+  const rows = await prisma.billingNotice.findMany({ where: { organizationId }, select: { kind: true } });
+  return rows.map((row) => row.kind).sort();
+}
+
+async function addMarker(): Promise<void> {
+  await prisma.billingGrantRun.create({ data: { id: randomUUID(), ranAt: new Date("2027-05-01T00:00:00Z") } });
+}
+
+beforeAll(async () => {
+  isolated = await createIsolatedDatabase();
+  process.env.DATABASE_URL = isolated.databaseUrl;
+  await execFileAsync("pnpm", ["exec", "prisma", "migrate", "deploy"], {
+    cwd: apiRoot,
+    env: { ...process.env, DATABASE_URL: isolated.databaseUrl },
+  });
+  prisma = new PrismaClient({ datasources: { db: { url: isolated.databaseUrl } } });
+  await prisma.$connect();
+  const moduleRef = await Test.createTestingModule({ imports: [AppModule.register(billingApiOptions)] })
+    .overrideProvider(API_CONFIG)
+    .useValue(config)
+    .overrideProvider(BLOB_STORE)
+    .useValue(store)
+    .overrideProvider(CLOCK)
+    .useValue(clock)
+    .overrideProvider(EMAIL_SENDER)
+    .useValue(mailbox)
+    .overrideProvider(BILLING_ALERT_EMAIL)
+    .useValue("ops@example.com")
+    .overrideProvider(ORG_PURGE)
+    .useValue(purgeFake)
+    .overrideProvider(LIFECYCLE_CONFIG)
+    .useValue(lifecycleConfig)
+    .compile();
+  app = moduleRef.createNestApplication({ logger: false, bodyParser: false });
+  await app.init();
+  job = app.get(LifecycleJob);
+});
+
+afterAll(async () => {
+  await app?.close();
+  await prisma?.$disconnect();
+  if (isolated !== undefined) await dropIsolatedDatabase(isolated);
+  if (previousDatabaseUrl === undefined) {
+    delete process.env.DATABASE_URL;
+  } else {
+    process.env.DATABASE_URL = previousDatabaseUrl;
+  }
+});
+
+beforeEach(async () => {
+  mailbox.sent.length = 0;
+  mailbox.failFor.clear();
+  purgeFake.purged.length = 0;
+  purgeFake.counts.clear();
+  lifecycleConfig.enabled = false;
+  lifecycleConfig.purgeLive = false;
+  lifecycleConfig.purgeMaxOrganizations = 5;
+  clock.current = CREATED;
+  // The alert sender remembers recent alerts per process; start each test clean.
+  (app.get(BillingAlerts) as unknown as { lastSent: Map<string, number> }).lastSent.clear();
+  await prisma.billingGrantRun.deleteMany();
+  await prisma.artifact.deleteMany();
+});
+
+describe("lifecycle job", () => {
+  it("sends the trial notice to every owner and only once", async () => {
+    const org = await seedOrganization("trial-notice", CREATED, 2, 1);
+    clock.current = at(11);
+    await job.run();
+    const sent = noticesTo(org.ownerEmails);
+    expect(sent.map((m) => m.to).sort()).toEqual([...org.ownerEmails].sort());
+    expect(sent.every((m) => m.subject.includes("ends in 3 days"))).toBe(true);
+    expect(await noticeKinds(org.organizationId)).toEqual(["trial_ending"]);
+    await job.run();
+    expect(noticesTo(org.ownerEmails)).toHaveLength(2);
+  });
+
+  it("walks the trial lifecycle one notice at a time", async () => {
+    const org = await seedOrganization("trial-walk", CREATED, 1, 0);
+    clock.current = at(10);
+    await job.run();
+    expect(noticesTo(org.ownerEmails)).toHaveLength(0);
+    const steps: [number, string][] = [
+      [11, "trial_ending"],
+      [14, "access_ended"],
+      [37, "deletion_7d"],
+      [43, "deletion_1d"],
+    ];
+    let expected: string[] = [];
+    for (const [day, kind] of steps) {
+      clock.current = at(day);
+      await job.run();
+      expected = [...expected, kind].sort();
+      expect(await noticeKinds(org.organizationId)).toEqual(expected);
+      expect(noticesTo(org.ownerEmails)).toHaveLength(expected.length);
+    }
+    const late = await seedOrganization("trial-late", CREATED, 1, 0);
+    clock.current = at(40);
+    await job.run();
+    expect(await noticeKinds(late.organizationId)).toEqual(["deletion_7d"]);
+  });
+
+  it("sends the grant notices on the grant schedule", async () => {
+    const org = await seedOrganization("grant-walk", CREATED, 1, 0);
+    await addSubscription(org.organizationId, "grant", new Date("2027-12-13T00:00:00Z"));
+    const steps: [string, string][] = [
+      ["2027-11-13T00:00:00Z", "grant_ending_30d"],
+      ["2027-12-06T00:00:00Z", "grant_ending_7d"],
+      ["2027-12-13T00:00:00Z", "access_ended"],
+      ["2028-01-05T00:00:00Z", "deletion_7d"],
+      ["2028-01-11T00:00:00Z", "deletion_1d"],
+    ];
+    const seen: string[] = [];
+    for (const [when, kind] of steps) {
+      clock.current = new Date(when);
+      await job.run();
+      seen.push(kind);
+      expect(await noticeKinds(org.organizationId)).toEqual([...seen].sort());
+    }
+    expect(noticesTo(org.ownerEmails)).toHaveLength(steps.length);
+  });
+
+  it("sends nothing to a paying organization", async () => {
+    const org = await seedOrganization("paying", CREATED, 1, 0);
+    await addSubscription(org.organizationId, "paddle", new Date("2028-06-01T00:00:00Z"));
+    for (const when of ["2027-06-12T00:00:00Z", "2027-07-16T00:00:00Z", "2027-11-01T00:00:00Z"]) {
+      clock.current = new Date(when);
+      await job.run();
+    }
+    expect(await noticeKinds(org.organizationId)).toEqual([]);
+    expect(noticesTo(org.ownerEmails)).toHaveLength(0);
+  });
+
+  it("retries a notice when every send fails and records it when one owner got it", async () => {
+    const org = await seedOrganization("send-fail", CREATED, 1, 0);
+    clock.current = at(11);
+    mailbox.failFor.add(org.ownerEmails[0]);
+    const failed = await job.run();
+    expect(failed.noticeFailures).toBeGreaterThanOrEqual(1);
+    expect(noticesTo(org.ownerEmails)).toHaveLength(0);
+    expect(await noticeKinds(org.organizationId)).toEqual([]);
+    mailbox.failFor.clear();
+    await job.run();
+    expect(noticesTo(org.ownerEmails)).toHaveLength(1);
+    expect(await noticeKinds(org.organizationId)).toEqual(["trial_ending"]);
+
+    const two = await seedOrganization("send-partial", CREATED, 2, 0);
+    mailbox.failFor.add(two.ownerEmails[0]);
+    await job.run();
+    expect(await noticeKinds(two.organizationId)).toEqual(["trial_ending"]);
+    expect(noticesTo([two.ownerEmails[1]])).toHaveLength(1);
+  });
+
+  it("alerts when an organization has no owner", async () => {
+    const org = await seedOrganization("no-owner", CREATED, 0, 1);
+    clock.current = at(11);
+    await job.run();
+    expect(await noticeKinds(org.organizationId)).toEqual([]);
+    const alerts = alertWith("notice.no_owner");
+    expect(alerts.length).toBeGreaterThanOrEqual(1);
+    expect(alerts.every((m) => m.to === "ops@example.com")).toBe(true);
+  });
+
+  it("does not delete anything without the marker, and only reports in dry run", async () => {
+    const org = await seedOrganization("purge-dry", CREATED, 1, 0);
+    await addArtifact(org.organizationId, org.ownerUserId);
+    clock.current = at(45);
+    await job.run();
+    expect(purgeFake.purged).toEqual([]);
+    expect(alertWith("purge.marker_missing")).toHaveLength(1);
+
+    await addMarker();
+    const dry = await job.run();
+    expect(purgeFake.purged).toEqual([]);
+    expect(alertWith("purge.dry_run").length).toBeGreaterThanOrEqual(1);
+    expect(dry.purgeCandidates).toBeGreaterThanOrEqual(1);
+
+    lifecycleConfig.purgeLive = true;
+    const live = await job.run();
+    expect(purgeFake.purged.filter((id) => id === org.organizationId)).toHaveLength(1);
+    expect(live.purged).toBeGreaterThanOrEqual(1);
+  });
+
+  it("never purges a paying, in-trial or pre-marker organization, and purges an expired grant", async () => {
+    await addMarker();
+    lifecycleConfig.purgeLive = true;
+    const paying = await seedOrganization("keep-paying", CREATED, 1, 0);
+    await addSubscription(paying.organizationId, "paddle", new Date("2028-06-01T00:00:00Z"));
+    await addArtifact(paying.organizationId, paying.ownerUserId);
+    const early = await seedOrganization("keep-early", new Date("2027-04-01T00:00:00Z"), 1, 0);
+    await addArtifact(early.organizationId, early.ownerUserId);
+    const expiredGrant = await seedOrganization("purge-grant", CREATED, 1, 0);
+    await addSubscription(expiredGrant.organizationId, "grant", new Date("2027-05-15T00:00:00Z"));
+    await addArtifact(expiredGrant.organizationId, expiredGrant.ownerUserId);
+    clock.current = at(45);
+    await job.run();
+    expect(purgeFake.purged).not.toContain(paying.organizationId);
+    expect(purgeFake.purged).not.toContain(early.organizationId);
+    expect(alertWith("purge.predates_grant_run").length).toBeGreaterThanOrEqual(1);
+    expect(purgeFake.purged).toContain(expiredGrant.organizationId);
+
+    purgeFake.purged.length = 0;
+    const inTrial = await seedOrganization("keep-trial", CREATED, 1, 0);
+    await addArtifact(inTrial.organizationId, inTrial.ownerUserId);
+    clock.current = at(30);
+    await job.run();
+    expect(purgeFake.purged).not.toContain(inTrial.organizationId);
+  });
+
+  it("purges at most the configured number of organizations per run", async () => {
+    await addMarker();
+    lifecycleConfig.purgeLive = true;
+    lifecycleConfig.purgeMaxOrganizations = 1;
+    const ids: string[] = [];
+    for (const label of ["cap-a", "cap-b"]) {
+      const org = await seedOrganization(label, CREATED, 1, 0);
+      await addArtifact(org.organizationId, org.ownerUserId);
+      ids.push(org.organizationId);
+    }
+    clock.current = at(45);
+    await job.run();
+    expect(purgeFake.purged.filter((id) => ids.includes(id))).toHaveLength(1);
+    expect(alertWith("purge.cap_exceeded").length).toBeGreaterThanOrEqual(1);
+  });
+
+  it("deletes only processed events older than the retention period", async () => {
+    clock.current = at(200);
+    const event = async (suffix: string, processedAt: Date | null, receivedAt: Date) =>
+      prisma.billingEvent.create({
+        data: { id: randomUUID(), provider: "test", providerEventId: "retention-" + suffix + "-" + randomUUID(), type: "t", payload: {}, receivedAt, processedAt },
+      });
+    const old = await event("old", new Date(clock.current.getTime() - 100 * DAY), new Date(clock.current.getTime() - 100 * DAY));
+    const recent = await event("recent", new Date(clock.current.getTime() - 10 * DAY), new Date(clock.current.getTime() - 10 * DAY));
+    const unprocessed = await event("unprocessed", null, new Date(clock.current.getTime() - 100 * DAY));
+    await job.run();
+    const left = await prisma.billingEvent.findMany({ where: { id: { in: [old.id, recent.id, unprocessed.id] } }, select: { id: true } });
+    expect(left.map((row) => row.id).sort()).toEqual([recent.id, unprocessed.id].sort());
+  });
+
+  it("lets only one instance run at a time", async () => {
+    await prisma.$transaction(
+      async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(${LIFECYCLE_LOCK_KEY}::bigint)`;
+        const summary = await job.run();
+        expect(summary.ran).toBe(false);
+      },
+      { timeout: 60_000 },
+    );
+    const after = await job.run();
+    expect(after.ran).toBe(true);
+  });
+});

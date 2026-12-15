@@ -174,13 +174,16 @@ describe("billing integration", () => {
     expect(app.get(BillingAlerts)).toBeInstanceOf(BillingAlerts);
   });
 
-  it("counts members and live pending invitations, not expired or canceled ones", async () => {
+  it("counts members and live pending invitations by the database clock, not expired or canceled ones", async () => {
     const clockNow = clock.current.getTime();
     const { organizationId, ownerUserId } = await seedOrganization("trial-org", new Date(clockNow - 24 * 60 * 60 * 1000), 9);
-    const expiredId = await invite(organizationId, ownerUserId, "pending", new Date(Date.now() - 60 * 60 * 1000));
-    await invite(organizationId, ownerUserId, "canceled", new Date(Date.now() + 7 * 24 * 60 * 60 * 1000));
+    const expiredId = await invite(organizationId, ownerUserId, "pending", new Date());
+    await prisma.$executeRaw`UPDATE invitation SET "expiresAt" = CURRENT_TIMESTAMP - interval '1 hour' WHERE id = ${expiredId}`;
+    const canceledId = await invite(organizationId, ownerUserId, "canceled", new Date());
+    await prisma.$executeRaw`UPDATE invitation SET "expiresAt" = CURRENT_TIMESTAMP + interval '7 days' WHERE id = ${canceledId}`;
     await assertSeats(organizationId, "members.invite");
-    const liveId = await invite(organizationId, ownerUserId, "pending", new Date(Date.now() + 7 * 24 * 60 * 60 * 1000));
+    const liveId = await invite(organizationId, ownerUserId, "pending", new Date());
+    await prisma.$executeRaw`UPDATE invitation SET "expiresAt" = CURRENT_TIMESTAMP + interval '7 days' WHERE id = ${liveId}`;
     await expectCode(assertSeats(organizationId, "members.invite"), "LIMIT_REACHED");
     await assertSeats(organizationId, "members.invite", undefined, { invitationId: liveId });
     await expectCode(
@@ -189,6 +192,41 @@ describe("billing integration", () => {
     );
     await prisma.$transaction((tx) => entitlements().assert(organizationId, "members.invite", tx, { invitationId: liveId }));
     await expectCode(assertSeats(organizationId, "members.invite", undefined, { invitationId: expiredId }), "LIMIT_REACHED");
+  });
+
+  it("counts an invitation created inside the caller's transaction", async () => {
+    const clockNow = clock.current.getTime();
+    const { organizationId, ownerUserId } = await seedOrganization("tx-org", new Date(clockNow - 24 * 60 * 60 * 1000), 9);
+    const rollback = new Error("rollback");
+    let insideCode = "";
+    try {
+      await prisma.$transaction(async (tx) => {
+        await tx.invitation.create({
+          data: {
+            id: randomUUID(),
+            organizationId,
+            email: randomUUID().slice(0, 8) + "@example.com",
+            role: "member",
+            status: "pending",
+            expiresAt: new Date(Date.now() + 7 * 24 * 60 * 60 * 1000),
+            inviterId: ownerUserId,
+            tokenHash: (randomUUID() + randomUUID()).replace(/-/g, ""),
+          },
+        });
+        try {
+          await entitlements().assert(organizationId, "members.invite", tx);
+        } catch (error) {
+          insideCode = error instanceof ApiErrorException ? error.code : "other";
+        }
+        // The uncommitted invitation is invisible to the base client, so only the transaction counts it.
+        await assertSeats(organizationId, "members.invite");
+        throw rollback;
+      });
+    } catch (error) {
+      expect(error).toBe(rollback);
+    }
+    expect(insideCode).toBe("LIMIT_REACHED");
+    await assertSeats(organizationId, "members.invite");
   });
 
   it("an organization past its trial is suspended", async () => {

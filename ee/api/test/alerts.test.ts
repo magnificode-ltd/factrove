@@ -65,25 +65,36 @@ describe("BillingAlerts", () => {
     expect(messages).toHaveLength(3);
   });
 
-  it("omits values that are not ids and drops detail keys with spaces", async () => {
+  it("keeps only an organization id and counts in the alert", async () => {
     messages.length = 0;
     const clock = new FixedClock(new Date("2026-01-01T00:00:00Z"));
     const alerts = new BillingAlerts(sender, clock, "ops@example.com");
     const sent = await alerts.send("purge.skipped", "org_1", {
+      organizationId: "a@b.com",
+      organizations: 2,
+      artifacts: Number.NaN,
+      kept: -1,
+      deleted: 1.5,
       email: "a@b.com",
       note: "has spaces",
-      count: 2,
-      bad: Number.NaN,
-      "with space": "x",
-    });
+    } as never);
     expect(sent).toBe(true);
     const text = messages[0].text;
-    expect(text).toContain("email: [omitted]");
-    expect(text).toContain("note: [omitted]");
-    expect(text).toContain("count: 2");
-    expect(text).toContain("bad: [omitted]");
+    expect(text).toContain("organizationId: [omitted]");
+    expect(text).toContain("organizations: 2");
+    expect(text).toContain("artifacts: [omitted]");
+    expect(text).toContain("kept: [omitted]");
+    expect(text).toContain("deleted: [omitted]");
     expect(text).not.toContain("a@b.com");
-    expect(text).not.toContain("with space");
+    expect(text).not.toContain("has spaces");
+    expect(text).not.toContain("note");
+  });
+
+  it("omits a subject that is not an id", async () => {
+    messages.length = 0;
+    const alerts = new BillingAlerts(sender, new FixedClock(new Date("2026-01-01T00:00:00Z")), "ops@example.com");
+    await alerts.send("purge.skipped", "token=abc.def", {});
+    expect(messages[0].text).toContain("Subject: [omitted]");
   });
 
   it("sends nothing when the configured address is null", async () => {

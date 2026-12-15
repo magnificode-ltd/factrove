@@ -31,12 +31,18 @@ The `api` target in the root `Dockerfile` copies `ee/api` into the deployed API 
 - `src/billing/plan-entitlements.ts`: works out each organization's state (trial, paying, grant, expired) from its `subscription` row and creation date, returns it in the core entitlements shape, and checks seats (members plus pending invitations that have not expired by the database clock) inside the caller's transaction.
 - `src/billing/clock.ts`: the `CLOCK` token, so dates can be tested with a fixed clock.
 - `src/billing/alerts.ts`: operational alerts by email through core's `EMAIL_SENDER`. One alert per condition and subject per 24 hours in each process. Alerts carry ids and counts only.
+- `src/billing/notices.ts`: the notice schedule and the notice wording. Only the latest due notice is sent, so a missed run never sends a stale one.
+- `src/billing/lifecycle.job.ts`: the daily job. A database advisory lock lets one instance run at a time. It sends each due notice to every owner of the organization and records it in `billing_notice`, so a rerun sends nothing twice. It purges organizations whose access ended and whose deletion date has passed, deleting each stored object and then its row through core. A purge never touches an organization with a current subscription or grant row, and an organization with no row that predates the grant run marker is alerted, not purged. When the marker is missing the job purges nothing and alerts. Processed `billing_event` rows older than 90 days are deleted.
+- `src/scripts/grant-existing-orgs.ts`: `node dist/scripts/grant-existing-orgs.js --dry-run` prints counts only. Without the flag it gives each organization without a subscription row a free access row and writes the grant run marker in the same transaction. A rerun changes nothing and keeps the first run time.
 
 ## Settings
 
 `ee/api/.env.example` lists every setting, all empty:
 
 - `BILLING_ALERT_EMAIL`: where alerts go. When it is empty, alerts are logged and not sent.
+- `BILLING_JOB_ENABLED`: set to `true` to run the daily lifecycle job. It is off otherwise.
+- `BILLING_PURGE_LIVE`: set to `true` to let the job delete the content of organizations whose access ended. Otherwise it is a dry run that only logs and alerts counts.
+- `BILLING_PURGE_MAX_ORGS`: the most organizations one run may purge (1 to 1000, default 5). A run that finds more sends an alert.
 
 ## Tests
 
