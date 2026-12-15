@@ -239,6 +239,12 @@ export class ArtifactsService {
     if (outcome.outcome === "organization-changed") {
       throw new ApiErrorException(409, "ORGANIZATION_CHANGED", ORGANIZATION_CHANGED_MESSAGE);
     }
+    if (outcome.outcome === "already") {
+      if (outcome.record.organizationId !== record.organizationId) {
+        throw new ApiErrorException(409, "ORGANIZATION_CHANGED", ORGANIZATION_CHANGED_MESSAGE);
+      }
+      return this.toDto(outcome.record, issuer);
+    }
     return this.toDto(outcome.record, issuer);
   }
 
@@ -255,7 +261,7 @@ export class ArtifactsService {
   }
 
   // Owner only. The type changes. Content, name, access, organization, and share columns do not.
-  // The write still has to match the creator, and for an API key the organization, that were read.
+  // The write must match the creator and the organization that were read and checked.
   // A re-home that lands first is 404 and leaves the type unchanged.
   async updateType(request: HeaderSource, id: string, readBody: () => unknown): Promise<ArtifactDto> {
     const actor = await this.actors.requireCurrentOrganization(request);
@@ -265,7 +271,7 @@ export class ArtifactsService {
       id: record.id,
       type,
       creatorUserId: record.creatorUserId,
-      ...(actor.via === "api-key" ? { organizationId: actor.organization.id } : {}),
+      organizationId: record.organizationId,
     });
     if (!updated) {
       throw artifactNotFound();
