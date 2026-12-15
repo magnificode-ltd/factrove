@@ -10,7 +10,8 @@ export type EntitlementCheck = { invitationId?: string };
 // check.invitationId names one of those pending invitations.
 // tx is the caller's database transaction, when the check has to count rows inside it.
 export interface Entitlements {
-  get(organizationId: string): Promise<EntitlementsResponse>;
+  // tx is the caller's transaction when the lookup runs inside one; read through it so no second connection is needed.
+  get(organizationId: string, tx?: Prisma.TransactionClient): Promise<EntitlementsResponse>;
   assert(
     organizationId: string,
     action: EntitlementAction,

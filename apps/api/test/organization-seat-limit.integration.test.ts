@@ -1,4 +1,5 @@
 import "reflect-metadata";
+import { randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -20,7 +21,6 @@ import { createIsolatedDatabase, dropIsolatedDatabase, type IsolatedDatabase } f
 
 const execFileAsync = promisify(execFile);
 const apiRoot = fileURLToPath(new URL("..", import.meta.url));
-const LIMIT = 2;
 
 const config: ApiConfig = {
   host: "127.0.0.1",
@@ -47,6 +47,8 @@ const config: ApiConfig = {
 
 @Injectable()
 class SeatLimitEntitlements implements Entitlements {
+  static limit = 2;
+
   constructor(@Inject(PrismaService) private readonly prisma: PrismaService) {}
 
   async get(organizationId: string): Promise<EntitlementsResponse> {
@@ -83,7 +85,7 @@ class SeatLimitEntitlements implements Entitlements {
         ? 0
         : 1;
     }
-    if (members + pending + newSeats > LIMIT) {
+    if (members + pending + newSeats > SeatLimitEntitlements.limit) {
       throw new ApiErrorException(403, "LIMIT_REACHED", "Limit reached.");
     }
   }
@@ -129,15 +131,35 @@ describe("organization seat limit", () => {
     }
   });
 
-  it("sends only one invitation when the owner is at the member limit", async () => {
+  it("sends only one invitation when two owners race on the last seat", async () => {
     const ada = await owner("limit-a");
-    const first = postJson("/organization/invitations", ada.cookie, { email: nextEmail("limit-a1") });
-    const second = postJson("/organization/invitations", ada.cookie, { email: nextEmail("limit-a2") });
-    const [a, b] = await Promise.all([first, second]);
-    const statuses = [a.response.status, b.response.status].sort();
-    expect(statuses).toEqual([201, 403]);
-    const rejected = a.response.status === 403 ? a : b;
-    expect(rejected.body.error?.code).toBe("LIMIT_REACHED");
+    const second = await register({ email: nextEmail("limit-a2"), password: "password-123", name: "Second Owner" });
+    await prisma.member.create({
+      data: {
+        id: randomUUID(),
+        organizationId: ada.organizationId,
+        userId: second.userId,
+        role: "owner",
+        createdAt: new Date(),
+      },
+    });
+    await prisma.session.updateMany({
+      where: { userId: second.userId },
+      data: { activeOrganizationId: ada.organizationId },
+    });
+    await verify(second.userId);
+    SeatLimitEntitlements.limit = 3;
+    try {
+      const first = postJson("/organization/invitations", ada.cookie, { email: nextEmail("limit-a1") });
+      const secondSend = postJson("/organization/invitations", second.cookie, { email: nextEmail("limit-a3") });
+      const [a, b] = await Promise.all([first, secondSend]);
+      const statuses = [a.response.status, b.response.status].sort();
+      expect(statuses).toEqual([201, 403]);
+      const rejected = a.response.status === 403 ? a : b;
+      expect(rejected.body.error?.code).toBe("LIMIT_REACHED");
+    } finally {
+      SeatLimitEntitlements.limit = 2;
+    }
   });
 
   it("resends the reserved invitation at capacity", async () => {

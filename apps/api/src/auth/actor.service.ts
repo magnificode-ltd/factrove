@@ -2,6 +2,7 @@ import type { IncomingHttpHeaders } from "node:http";
 import { Inject, Injectable } from "@nestjs/common";
 import { entitlementsSchema, type ContextEnvelope, type EntitlementsResponse } from "@factrove/contracts";
 import { fromNodeHeaders } from "better-auth/node";
+import type { Prisma } from "@prisma/client";
 import { PrismaService } from "../database/index.js";
 import { ENTITLEMENTS, type Entitlements } from "../entitlements/entitlements.js";
 import { ApiErrorException } from "../services/api-error.js";
@@ -87,10 +88,10 @@ export class ActorService {
     this.access.set(request, true);
   }
 
-  async organizationAccess(organizationId: string): Promise<EntitlementsResponse> {
+  async organizationAccess(organizationId: string, tx?: Prisma.TransactionClient): Promise<EntitlementsResponse> {
     let response: unknown;
     try {
-      response = await this.entitlements.get(organizationId);
+      response = await this.entitlements.get(organizationId, tx);
     } catch {
       throw new ApiErrorException(503, "ACCESS_CHECK_UNAVAILABLE", "Organization access could not be checked. Try again.");
     }
@@ -101,8 +102,8 @@ export class ActorService {
     return parsed.data;
   }
 
-  async ensureOrganizationAccessById(organizationId: string): Promise<void> {
-    const response = await this.organizationAccess(organizationId);
+  async ensureOrganizationAccessById(organizationId: string, tx?: Prisma.TransactionClient): Promise<void> {
+    const response = await this.organizationAccess(organizationId, tx);
     if (response.status === "suspended") {
       throw new ApiErrorException(403, "ACCESS_SUSPENDED", "Access to this organization is suspended.");
     }

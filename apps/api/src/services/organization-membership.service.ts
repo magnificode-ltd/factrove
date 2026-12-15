@@ -297,7 +297,7 @@ export class OrganizationMembershipService {
       if (await this.organizations.membershipCount(tx, actor.user.id) > 0) {
         throw new ApiErrorException(409, "ORGANIZATION_EXISTS", EXISTS_MESSAGE);
       }
-      await this.actors.ensureOrganizationAccessById(row.organizationId);
+      await this.actors.ensureOrganizationAccessById(row.organizationId, tx);
       await this.entitlements.assert(row.organizationId, "members.invite", tx, { invitationId: row.id });
       const organization = await this.organizations.organizationIdentity(tx, row.organizationId);
       if (!organization) {

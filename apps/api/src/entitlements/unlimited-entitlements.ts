@@ -17,8 +17,9 @@ export const unlimitedEntitlementsResponse = entitlementsSchema.parse({
 
 @Injectable()
 export class UnlimitedEntitlements implements Entitlements {
-  get(organizationId: string): Promise<EntitlementsResponse> {
+  get(organizationId: string, tx?: Prisma.TransactionClient): Promise<EntitlementsResponse> {
     void organizationId;
+    void tx;
     return Promise.resolve(unlimitedEntitlementsResponse);
   }
 
