@@ -30,11 +30,22 @@ RUN pnpm --filter @factrove/api deploy --prod --legacy /prod/api \
   && cd /prod/api && node node_modules/prisma/build/index.js generate \
   && node --input-type=module -e 'import { rmSync, readdirSync } from "node:fs"; const prefixes = ["next@", "@next+", "happy-dom@", "sharp@", "@img+sharp", "lightningcss", "@esbuild+", "esbuild@", "typescript@", "caniuse-lite@", "@babel+", "react@", "react-dom@", "vite@", "vitest@", "rollup@", "postcss@", "tailwindcss@", "@tailwindcss+", "tsx@", "playwright@"]; const root = "node_modules/.pnpm"; for (const name of readdirSync(root)) { if (prefixes.some((prefix) => name.startsWith(prefix))) rmSync(root + "/" + name, { recursive: true, force: true }); }'
 
-# ee/ ships in the image and runs only when FACTROVE_EE=true. The repo layout is kept so
-# ee/api/package.json still points at ../LICENSE: /ee-out/api and /ee-out/LICENSE.
-RUN mkdir -p /ee-out/api \
-  && cp -R ee/api/. /ee-out/api/ \
-  && cp ee/LICENSE /ee-out/LICENSE
+# ee/ ships in the image and runs only when FACTROVE_EE=true. It is placed inside the deployed API
+# tree, so the repo layout is kept (ee/api/package.json points at ../LICENSE) and it lands at /app/ee.
+# ee/api/package.json lists only ee-only packages. Nest, Prisma, Zod and reflect-metadata resolve from
+# the API's node_modules one level up, so ee and core share one copy of each. @factrove/api is a
+# relative link to the API root (/app in the image). tsc is the workspace TypeScript in /src.
+# The last step fails the build if ee and core would load different copies.
+RUN mkdir -p /prod/api/ee/api \
+  && cp -R ee/api/. /prod/api/ee/api/ \
+  && cp ee/LICENSE /prod/api/ee/LICENSE \
+  && cd /prod/api/ee/api \
+  && pnpm install --ignore-workspace --frozen-lockfile --prod \
+  && mkdir -p node_modules/@factrove \
+  && ln -s ../../../.. node_modules/@factrove/api \
+  && /src/node_modules/.bin/tsc -p tsconfig.json \
+  && test -f dist/main.js \
+  && node --input-type=module -e 'import { createRequire } from "node:module"; import { realpathSync } from "node:fs"; const core = createRequire("/prod/api/dist/main.js"); const ee = createRequire("/prod/api/ee/api/dist/main.js"); for (const name of ["@nestjs/common", "@nestjs/core", "@prisma/client", "zod", "reflect-metadata"]) { const fromCore = realpathSync(core.resolve(name)); const fromEe = realpathSync(ee.resolve(name)); if (fromCore !== fromEe) { console.error(name + " resolves to two copies: " + fromCore + " and " + fromEe); process.exit(1); } } if (realpathSync(ee.resolve("@factrove/api/package.json")) !== "/prod/api/package.json") { console.error("@factrove/api does not resolve to the API root"); process.exit(1); } console.log("ee and core share one copy of Nest, Prisma, Zod and reflect-metadata");'
 
 FROM ${NODE_IMAGE} AS api
 RUN apt-get update \
@@ -43,8 +54,7 @@ RUN apt-get update \
 WORKDIR /app
 COPY --from=build --chown=node:node /prod/api ./
 COPY --from=build --chown=node:node /src/LICENSE ./LICENSE
-# Cloud-only code under ee/LICENSE. The entry is /app/ee/api/dist/main.js and the licence is /app/ee/LICENSE.
-COPY --from=build --chown=node:node /ee-out ./ee
+# /prod/api includes ee/ (Cloud-only code under ee/LICENSE). The entry is /app/ee/api/dist/main.js and the licence is /app/ee/LICENSE.
 COPY --chown=node:node docker/api-entrypoint.sh /usr/local/bin/factrove-api
 RUN chmod 755 /usr/local/bin/factrove-api
 USER node
