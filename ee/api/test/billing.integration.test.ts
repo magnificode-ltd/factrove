@@ -115,6 +115,7 @@ async function invite(organizationId: string, inviterId: string, status: string,
       status,
       expiresAt,
       inviterId,
+      tokenHash: status === "pending" ? (randomUUID() + randomUUID()).replace(/-/g, "") : null,
     },
   });
   return id;
