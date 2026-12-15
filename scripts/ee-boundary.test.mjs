@@ -59,20 +59,38 @@ function dependencyNames(manifest) {
   return names;
 }
 
+// A name that core's own manifests also declare (for example @nestjs/common or zod) is shared:
+// ee resolves it from the API's node_modules and does not bring its own copy. Only the rest is ee-only.
+export function eeOnlyNames(eeNames, coreNames) {
+  return [...new Set(eeNames)].filter((name) => !name.startsWith("@factrove/") && !coreNames.has(name));
+}
+
+function coreDependencyNames() {
+  const names = new Set(dependencyNames(readJson(join(repoRoot, "package.json"))));
+  for (const area of ["apps", "packages"]) {
+    for (const entry of readdirSync(join(repoRoot, area))) {
+      const path = join(repoRoot, area, entry, "package.json");
+      if (!existsSync(path)) {
+        continue;
+      }
+      for (const name of dependencyNames(readJson(path))) {
+        names.add(name);
+      }
+    }
+  }
+  return names;
+}
+
 function eeOnlyDependencies() {
-  const names = new Set();
+  const names = [];
   for (const area of ["api", "web"]) {
     const path = join(repoRoot, "ee", area, "package.json");
     if (!existsSync(path)) {
       continue;
     }
-    for (const name of dependencyNames(readJson(path))) {
-      if (!name.startsWith("@factrove/")) {
-        names.add(name);
-      }
-    }
+    names.push(...dependencyNames(readJson(path)));
   }
-  return [...names];
+  return eeOnlyNames(names, coreDependencyNames());
 }
 
 describe("ee boundary", () => {
@@ -131,6 +149,15 @@ describe("ee boundary", () => {
     for (const sample of negative) {
       assert.equal(importsPackage(sample, "pkg"), false, sample);
     }
+  });
+
+  it("treats names core also declares as shared and keeps the rest ee-only", () => {
+    const core = new Set(["@nestjs/common", "zod", "@prisma/client"]);
+    assert.deepEqual(
+      eeOnlyNames(["@nestjs/common", "zod", "ee-only-sdk", "@factrove/api", "ee-only-sdk", "@prisma/client"], core),
+      ["ee-only-sdk"],
+    );
+    assert.deepEqual(eeOnlyNames([], core), []);
   });
 
   it("does not let core depend on or import ee packages and ee-only dependencies", () => {
