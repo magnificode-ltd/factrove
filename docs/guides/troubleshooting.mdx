@@ -66,3 +66,9 @@ printf '%s' "$LINK_PASSWORD" | pnpm factrove share "$artifact_id" --password-std
 ## Content tickets
 
 A signed-in viewer loads HTML through a short `access` query on the content URL. That grant lasts five minutes and is tied to the current session and the current HTML. Refresh the viewer to mint another one. Replacing the HTML, signing out, or losing access makes the old grant stop working. A password-protected public link uses a separate `ticket` query that lasts 60 seconds and is honored at most three times per API process. Refresh the share page to mint another ticket. Reverse proxies should not log either query.
+
+## Organization access
+
+- **Requests return `ACCESS_SUSPENDED`.** The organization is suspended, so its product routes refuse with `403` and `Access to this organization is suspended.`. The self-hosted default never suspends; this appears only when a server configures an Entitlements implementation.
+- **Requests return `ACCESS_CHECK_UNAVAILABLE`.** The organization's access could not be checked, so the route fails closed with `503` and `Organization access could not be checked. Try again.`. The default never produces it; it appears only when a server configures an Entitlements implementation.
+- **An action returns `LIMIT_REACHED`.** The organization has no cap on the default server, so this appears only when a server configures an Entitlements implementation. A blocked action answers `403 LIMIT_REACHED` with a message.

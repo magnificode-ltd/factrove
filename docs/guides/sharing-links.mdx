@@ -48,6 +48,8 @@ The token is 32 bytes of base64url. The API stores AES-256-GCM ciphertext bound 
 
 An invalid id, an invalid token, an unshared artifact, and a revoked token all return the same `404 ARTIFACT_NOT_FOUND` body. Those responses do not say whether the artifact exists. The share page shows the same case as `This link isn't available`, and says the link may be wrong, or the owner may have stopped sharing or deleted the artifact. A `/share` URL whose id or token has the wrong shape shows that notice too, and it is still HTTP 404. The notice does not link to the library.
 
+A public link to a suspended organization answers `403 ACCESS_SUSPENDED` and shows the organization's share notice, or `This link isn't available right now.`, before any password prompt. No artifact data is returned, and the notice does not link to the library.
+
 ## Password-protected links
 
 A share can carry an optional password. The owner sets it on create or later with `POST /share` and JSON `{ "password": "..." }`. `DELETE /api/v1/artifacts/{id}/share/password` keeps the URL and clears the password. Revoking the share also clears the password.
