@@ -359,7 +359,7 @@ describe("rows that must not grant access", () => {
   });
 
   it("gives a canceled row without a recorded period end no access", () => {
-    const state = resolveState({ createdAt: created }, sub({ status: "canceled", currentPeriodEnd: null }), now);
+    const state = resolveState({ createdAt: created }, sub({ status: "canceled", currentPeriodEnd: null, providerUpdatedAt: future }), now);
     expect(state.kind).toBe("expired");
   });
 });

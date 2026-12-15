@@ -3,22 +3,32 @@
 // @factrove/api points at apps/api, and every other shared package at the copy apps/api uses.
 import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, readlinkSync, symlinkSync, unlinkSync } from "node:fs";
-import { dirname, join, relative } from "node:path";
+import { dirname, join, relative, sep } from "node:path";
 import { repoRoot } from "./local-runtime.mjs";
 
 const eeApi = join(repoRoot, "ee", "api");
 const apiRoot = join(repoRoot, "apps", "api");
 const shared = ["@factrove/contracts", "@nestjs/common", "@nestjs/core", "@nestjs/testing", "@prisma/client", "reflect-metadata", "zod"];
 
-function link(name, target) {
-  const path = join(eeApi, "node_modules", name);
-  mkdirSync(dirname(path), { recursive: true });
-  // No directory between ee/api and the link may itself be a link, so nothing outside ee/api is touched.
-  for (let dir = dirname(path); dir !== eeApi; dir = dirname(dir)) {
-    if (isLink(dir)) {
-      throw new Error("Refusing to use a linked directory: " + dir);
+// Creates one directory level at a time under the checkout, and refuses any level that is a link, so
+// nothing outside the checkout is created or changed.
+function ensureRealDirectory(path) {
+  const parts = relative(repoRoot, path).split(sep);
+  let current = repoRoot;
+  for (const part of parts) {
+    current = join(current, part);
+    if (isLink(current)) {
+      throw new Error("Refusing to use a linked directory: " + current);
+    }
+    if (!existsSync(current)) {
+      mkdirSync(current);
     }
   }
+}
+
+function link(name, target) {
+  const path = join(eeApi, "node_modules", name);
+  ensureRealDirectory(dirname(path));
   const wanted = relative(dirname(path), target);
   if (isLink(path)) {
     if (readlinkSync(path) === wanted) {

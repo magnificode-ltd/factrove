@@ -11,7 +11,7 @@ export const ALERT_DEDUPE_MS = 24 * 60 * 60 * 1000;
 
 export type AlertDetails = Record<string, string | number>;
 
-const SINGLE_MAILBOX = /^[^\s<>(),;:"@]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
+const SINGLE_MAILBOX = /^[^\s<>(),;:"@]+@(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,}$/;
 const SAFE_TOKEN = /^[A-Za-z0-9_.:-]{1,200}$/;
 
 export function readAlertEmail(env: Record<string, string | undefined>): string | null {
