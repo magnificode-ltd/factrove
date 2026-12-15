@@ -15,7 +15,8 @@ import { seedLocalIdentities } from "../src/database/seed/seed-local-identities.
 import type { Entitlements } from "../src/entitlements/entitlements.js";
 import { API_CONFIG, type ApiConfig } from "../src/services/api-config.js";
 import { BLOB_STORE, type BlobStore } from "../src/storage/blob-store.js";
-import type { EntitlementsResponse } from "@factrove/contracts";
+import { ApiErrorException } from "../src/services/api-error.js";
+import type { EntitlementAction, EntitlementsResponse } from "@factrove/contracts";
 import { createFirstOrganization, createSessionApiKey, signUp, TEST_AUTH_SECRET } from "./auth-session.js";
 import { createIsolatedDatabase, dropIsolatedDatabase, type IsolatedDatabase } from "./isolated-database.js";
 
@@ -47,6 +48,7 @@ const config: ApiConfig = {
 @Injectable()
 class SwitchableEntitlements implements Entitlements {
   static mode: "active" | "suspended" | "error" = "active";
+  static denied = new Set<string>();
 
   async get(): Promise<EntitlementsResponse> {
     const mode = SwitchableEntitlements.mode;
@@ -67,7 +69,11 @@ class SwitchableEntitlements implements Entitlements {
     return { status: "active", limits: {}, banner: null };
   }
 
-  async assert(): Promise<void> {}
+  async assert(_orgId: string, action: EntitlementAction): Promise<void> {
+    if (SwitchableEntitlements.denied.has(action)) {
+      throw new ApiErrorException(403, "LIMIT_REACHED", "Limit reached.");
+    }
+  }
 }
 
 function listRoutes(): string[] {
@@ -105,15 +111,12 @@ const EXEMPT = new Set([
   "POST /api/v1/invitations/preview",
 ]);
 
-// not gated yet; the next change gates these and deletes this list.
-const PENDING_PART_2 = new Set([
-  "GET /api/v1/artifacts/:id",
-  "GET /api/v1/artifacts/:id/content",
+// checked by dedicated tests, not by the suspended loop.
+const CHECKED_SEPARATELY = new Set([
   "GET /api/v1/public/artifacts/:id/:token",
   "GET /api/v1/public/artifacts/:id/:token/content",
   "POST /api/v1/public/artifacts/:id/:token/unlock",
   "POST /api/v1/invitations/accept",
-  "POST /api/auth/api-key/create",
 ]);
 
 describe("route inventory", () => {
@@ -157,6 +160,7 @@ describe("route inventory", () => {
 
   afterEach(() => {
     SwitchableEntitlements.mode = "active";
+    SwitchableEntitlements.denied.clear();
   });
 
   afterAll(async () => {
@@ -178,7 +182,7 @@ describe("route inventory", () => {
     for (const route of EXEMPT) {
       expect(routes).toContain(route);
     }
-    for (const route of PENDING_PART_2) {
+    for (const route of CHECKED_SEPARATELY) {
       expect(routes).toContain(route);
     }
   });
@@ -187,7 +191,7 @@ describe("route inventory", () => {
     SwitchableEntitlements.mode = "suspended";
     const failures: string[] = [];
     for (const route of routes) {
-      if (EXEMPT.has(route) || PENDING_PART_2.has(route)) {
+      if (EXEMPT.has(route) || CHECKED_SEPARATELY.has(route)) {
         continue;
       }
       const [method, path] = route.split(" ");
@@ -229,8 +233,8 @@ describe("route inventory", () => {
       const text = await response.text();
       let code = "";
       try {
-        const json = JSON.parse(text) as { error?: { code?: string } };
-        code = json.error?.code ?? "";
+        const json = JSON.parse(text) as { error?: { code?: string }; code?: string };
+        code = json.error?.code ?? json.code ?? "";
       } catch {
         // response body was not JSON
       }
@@ -281,15 +285,118 @@ describe("route inventory", () => {
     });
     expect(response.status).toBe(200);
   });
+
+  it("hides a shared artifact of a suspended organization", async () => {
+    const form = new FormData();
+    form.append("file", new Blob([new TextEncoder().encode("<p>hidden</p>")]), "hidden-title.html");
+    const created = await fetch(`${baseUrl}/api/v1/artifacts`, {
+      method: "POST",
+      headers: { cookie, origin: "http://localhost:3000" },
+      body: form,
+    });
+    expect(created.status).toBe(201);
+    const artifact = (await created.json()) as { artifact: { id: string } };
+    const share = await fetch(`${baseUrl}/api/v1/artifacts/${artifact.artifact.id}/share`, {
+      method: "POST",
+      headers: { cookie, origin: "http://localhost:3000", "content-type": "application/json" },
+      body: "{}",
+    });
+    expect(share.status).toBe(200);
+    const shareUrl = ((await share.json()) as { share: { shareUrl: string } }).share.shareUrl;
+    const segments = shareUrl.split("/");
+    const token = segments.at(-1) ?? "";
+    const id = segments.at(-2) ?? "";
+
+    SwitchableEntitlements.mode = "suspended";
+    const detail = await fetch(`${baseUrl}/api/v1/public/artifacts/${id}/${token}`);
+    expect(detail.status).toBe(403);
+    const detailText = await detail.text();
+    expect(detailText).not.toContain("hidden-title");
+    const detailJson = JSON.parse(detailText) as { error: { code: string; message: string } };
+    expect(detailJson.error.code).toBe("ACCESS_SUSPENDED");
+    expect(detailJson.error.message).toBe("This link isn't available right now.");
+
+    const content = await fetch(`${baseUrl}/api/v1/public/artifacts/${id}/${token}/content`);
+    expect(content.status).toBe(403);
+    const contentText = await content.text();
+    expect(contentText).not.toContain("hidden-title");
+    const contentJson = JSON.parse(contentText) as { error: { code: string; message: string } };
+    expect(contentJson.error.code).toBe("ACCESS_SUSPENDED");
+    expect(contentJson.error.message).toBe("This link isn't available right now.");
+
+    const unlock = await fetch(`${baseUrl}/api/v1/public/artifacts/${id}/${token}/unlock`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ password: "x" }),
+    });
+    expect(unlock.status).toBe(403);
+    const unlockJson = (await unlock.json()) as { error: { code: string } };
+    expect(unlockJson.error.code).toBe("ACCESS_SUSPENDED");
+
+    SwitchableEntitlements.mode = "active";
+    const again = await fetch(`${baseUrl}/api/v1/public/artifacts/${id}/${token}`);
+    expect(again.status).toBe(200);
+  });
+
+  it("refuses a share password when the feature is off", async () => {
+    const form = new FormData();
+    form.append("file", new Blob([new TextEncoder().encode("<p>hidden</p>")]), "password.html");
+    const created = await fetch(`${baseUrl}/api/v1/artifacts`, {
+      method: "POST",
+      headers: { cookie, origin: "http://localhost:3000" },
+      body: form,
+    });
+    expect(created.status).toBe(201);
+    const artifact = (await created.json()) as { artifact: { id: string } };
+
+    SwitchableEntitlements.denied.add("share.password");
+    const response = await fetch(`${baseUrl}/api/v1/artifacts/${artifact.artifact.id}/share`, {
+      method: "POST",
+      headers: { cookie, origin: "http://localhost:3000", "content-type": "application/json" },
+      body: JSON.stringify({ password: "a-long-share-password-1" }),
+    });
+    expect(response.status).toBe(403);
+    const json = (await response.json()) as { error: { code: string } };
+    expect(json.error.code).toBe("LIMIT_REACHED");
+
+    SwitchableEntitlements.denied.clear();
+    const again = await fetch(`${baseUrl}/api/v1/artifacts/${artifact.artifact.id}/share`, {
+      method: "POST",
+      headers: { cookie, origin: "http://localhost:3000", "content-type": "application/json" },
+      body: JSON.stringify({ password: "a-long-share-password-1" }),
+    });
+    expect(again.status).toBe(200);
+  });
+
+  it("refuses invitations at the member limit", async () => {
+    SwitchableEntitlements.denied.add("members.invite");
+    const response = await fetch(`${baseUrl}/api/v1/organization/invitations`, {
+      method: "POST",
+      headers: { cookie, origin: "http://localhost:3000", "content-type": "application/json" },
+      body: JSON.stringify({ email: "new@example.com" }),
+    });
+    expect(response.status).toBe(403);
+    const json = (await response.json()) as { error: { code: string } };
+    expect(json.error.code).toBe("LIMIT_REACHED");
+  });
 });
 
 async function createApp(appConfig: ApiConfig): Promise<INestApplication> {
+  const objects = new Map<string, Uint8Array>();
   const store: BlobStore = {
-    async put() {},
-    async get() {
-      throw new Error("unused");
+    async put(input) {
+      objects.set(input.objectKey, input.body);
     },
-    async delete() {},
+    async get(objectKey) {
+      const body = objects.get(objectKey);
+      if (!body) {
+        throw new Error("missing object");
+      }
+      return { body: (async function* stream() { yield body; })() };
+    },
+    async delete(objectKey) {
+      objects.delete(objectKey);
+    },
   };
   const moduleRef = await Test.createTestingModule({ imports: [AppModule.register({ entitlements: SwitchableEntitlements })] })
     .overrideProvider(API_CONFIG)

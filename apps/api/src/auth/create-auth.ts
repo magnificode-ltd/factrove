@@ -62,6 +62,8 @@ export type CreateAuthInput = {
   // Unset skips the signup check. Sign-in and password reset never use it.
   turnstileSecret?: string | null;
   turnstileFetch?: typeof fetch;
+  // Unset skips the check. Called before an organization API key is created.
+  organizationAccess?: (organizationId: string) => Promise<"active" | "suspended">;
 };
 
 export type FactroveAuth = {
@@ -281,6 +283,23 @@ export function createAuth(input: CreateAuthInput): FactroveAuth {
             message: ORGANIZATION_SELECTION_REQUIRED_MESSAGE,
             code: "ORGANIZATION_SELECTION_REQUIRED",
           });
+        }
+        if (ctx.path?.endsWith("/api-key/create") && input.organizationAccess) {
+          let status: "active" | "suspended";
+          try {
+            status = await input.organizationAccess(resolved.organization.id);
+          } catch {
+            throw new APIError("SERVICE_UNAVAILABLE", {
+              message: "Organization access could not be checked. Try again.",
+              code: "ACCESS_CHECK_UNAVAILABLE",
+            });
+          }
+          if (status === "suspended") {
+            throw new APIError("FORBIDDEN", {
+              message: "Access to this organization is suspended.",
+              code: "ACCESS_SUSPENDED",
+            });
+          }
         }
         const scoped = await scopeOrganizationApiKeyRequest(ctx, {
           prisma: input.prisma,
