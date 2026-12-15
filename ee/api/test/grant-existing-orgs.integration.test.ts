@@ -67,7 +67,7 @@ describe("grant script", () => {
   });
 
   it("grants organizations without a row, keeps other rows, and keeps the first marker time on a rerun", async () => {
-    const marker = await prisma.billingGrantRun.findFirstOrThrow();
+    await prisma.billingGrantRun.deleteMany();
     const big = await seedOrganization("big", 13);
     const small = await seedOrganization("small", 3);
     const paid = await seedOrganization("paid", 2);
@@ -86,11 +86,12 @@ describe("grant script", () => {
     });
 
     const dry = await countGrantTargets(prisma);
-    expect(dry).toEqual({ organizations: 3, withoutSubscription: 2, markerExists: true });
+    expect(dry).toEqual({ organizations: 3, withoutSubscription: 2, markerExists: false });
     expect(await prisma.subscription.count()).toBe(1);
 
     const run = await grantExistingOrganizations(prisma, { dryRun: false });
-    expect(run).toMatchObject({ granted: 2, markerWritten: false, withoutSubscription: 0 });
+    expect(run).toMatchObject({ granted: 2, markerWritten: true, withoutSubscription: 0 });
+    const marker = await prisma.billingGrantRun.findFirstOrThrow();
 
     const rows = await prisma.subscription.findMany({ where: { provider: "grant" } });
     expect(rows).toHaveLength(2);
