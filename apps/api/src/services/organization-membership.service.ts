@@ -31,6 +31,7 @@ import { ActorService, type ActorWithOrganization, type HeaderSource } from "../
 import { OrganizationsRepository, type InvitationRecord } from "../database/repositories/organizations.repository.js";
 import { PrismaService } from "../database/index.js";
 import { InviteMailer } from "../mail/invite-mailer.js";
+import { ENTITLEMENTS, type Entitlements } from "../entitlements/entitlements.js";
 import { API_CONFIG, type ApiConfig } from "./api-config.js";
 import { ApiErrorException } from "./api-error.js";
 import { InvitationRateLimiter } from "./invitation-rate-limit.js";
@@ -68,6 +69,7 @@ export class OrganizationMembershipService {
     @Inject(OrganizationsRepository) private readonly organizations: OrganizationsRepository,
     @Inject(InviteMailer) private readonly mailer: InviteMailer,
     @Inject(API_CONFIG) private readonly config: ApiConfig,
+    @Inject(ENTITLEMENTS) private readonly entitlements: Entitlements,
   ) {}
 
   async list(request: HeaderSource, query: { limit?: string; cursor?: string }): Promise<InvitationList> {
@@ -152,6 +154,7 @@ export class OrganizationMembershipService {
         throw new ApiErrorException(409, "INVITATION_PENDING", PENDING_MESSAGE);
       }
       await this.rejectCooldown(tx, actor.organization.id, email);
+      await this.entitlements.assert(actor.organization.id, "members.invite", tx);
       const invitation = await this.organizations.insertInvitation(tx, {
         id: randomUUID(),
         organizationId: actor.organization.id,
@@ -192,6 +195,7 @@ export class OrganizationMembershipService {
       if (row.status !== "pending" && row.status !== "expired") {
         throw new ApiErrorException(404, "INVITATION_NOT_FOUND", NOT_FOUND_MESSAGE);
       }
+      await this.entitlements.assert(actor.organization.id, "members.invite", tx, { invitationId: row.id });
       const email = normalizeInvitationEmail(row.email);
       await this.rejectCooldown(tx, actor.organization.id, email);
       if (await this.organizations.pendingId(tx, actor.organization.id, email, row.id)) {
@@ -293,6 +297,8 @@ export class OrganizationMembershipService {
       if (await this.organizations.membershipCount(tx, actor.user.id) > 0) {
         throw new ApiErrorException(409, "ORGANIZATION_EXISTS", EXISTS_MESSAGE);
       }
+      await this.actors.ensureOrganizationAccessById(row.organizationId, tx);
+      await this.entitlements.assert(row.organizationId, "members.invite", tx, { invitationId: row.id });
       const organization = await this.organizations.organizationIdentity(tx, row.organizationId);
       if (!organization) {
         throw new ApiErrorException(404, "INVITATION_INVALID", INVALID_MESSAGE);

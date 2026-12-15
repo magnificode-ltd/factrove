@@ -33,6 +33,7 @@ import {
 } from "@factrove/contracts";
 import { Prisma } from "@prisma/client";
 import { ArtifactMembershipError, ArtifactsRepository, PrismaService, type ArtifactRecord } from "../database/index.js";
+import { ENTITLEMENTS, type Entitlements } from "../entitlements/entitlements.js";
 import { convertHtmlToMarkdown } from "../rendering/convert-html-to-markdown.js";
 import { HtmlConversionError, readBoundedHtml } from "../rendering/html-to-markdown.js";
 import { ActorService, type Actor, type ActorWithOrganization, type HeaderSource } from "../auth/actor.service.js";
@@ -111,6 +112,7 @@ export class ArtifactsService {
     @Inject(PublicViewLimiter) private readonly publicViews: PublicViewLimiter,
     @Inject(PasswordAttemptLimiter) private readonly passwordAttempts: PasswordAttemptLimiter,
     @Inject(ShareTicketLedger) private readonly tickets: ShareTicketLedger,
+    @Inject(ENTITLEMENTS) private readonly entitlements: Entitlements,
   ) {}
 
   async upload(request: HeaderSource, file: unknown, body: unknown): Promise<ArtifactDto> {
@@ -205,6 +207,7 @@ export class ArtifactsService {
     if (!record || record.deletionClaim || !this.ownsInKeyOrganization(actor, record)) {
       throw artifactNotFound();
     }
+    await this.actors.ensureOrganizationAccessById(record.organizationId);
     const confirmed = readShareWithOrganizationBody(readBody());
     const issuer = this.grantIssuer(request, actor);
     if (record.accessType === "org_shared") {
@@ -236,6 +239,12 @@ export class ArtifactsService {
     if (outcome.outcome === "organization-changed") {
       throw new ApiErrorException(409, "ORGANIZATION_CHANGED", ORGANIZATION_CHANGED_MESSAGE);
     }
+    if (outcome.outcome === "already") {
+      if (outcome.record.organizationId !== record.organizationId) {
+        throw new ApiErrorException(409, "ORGANIZATION_CHANGED", ORGANIZATION_CHANGED_MESSAGE);
+      }
+      return this.toDto(outcome.record, issuer);
+    }
     return this.toDto(outcome.record, issuer);
   }
 
@@ -252,7 +261,7 @@ export class ArtifactsService {
   }
 
   // Owner only. The type changes. Content, name, access, organization, and share columns do not.
-  // The write still has to match the creator, and for an API key the organization, that were read.
+  // The write must match the creator and the organization that were read and checked.
   // A re-home that lands first is 404 and leaves the type unchanged.
   async updateType(request: HeaderSource, id: string, readBody: () => unknown): Promise<ArtifactDto> {
     const actor = await this.actors.requireCurrentOrganization(request);
@@ -262,7 +271,7 @@ export class ArtifactsService {
       id: record.id,
       type,
       creatorUserId: record.creatorUserId,
-      ...(actor.via === "api-key" ? { organizationId: actor.organization.id } : {}),
+      organizationId: record.organizationId,
     });
     if (!updated) {
       throw artifactNotFound();
@@ -481,7 +490,23 @@ export class ArtifactsService {
       organizationId: actor.organization.id,
       mineOrganizationId: actor.via === "api-key" ? actor.organization.id : undefined,
     });
-    return records.map((record) => this.toDto(record, null));
+    const otherOrganizationIds = [
+      ...new Set(records.map((record) => record.organizationId)),
+    ].filter((id) => id !== actor.organization.id);
+    const suspendedOrganizations = new Set<string>();
+    if (otherOrganizationIds.length > 0) {
+      const statuses = await Promise.all(
+        otherOrganizationIds.map((id) => this.actors.organizationAccess(id)),
+      );
+      otherOrganizationIds.forEach((id, index) => {
+        if (statuses[index]?.status === "suspended") {
+          suspendedOrganizations.add(id);
+        }
+      });
+    }
+    return records
+      .filter((record) => !suspendedOrganizations.has(record.organizationId))
+      .map((record) => this.toDto(record, null));
   }
 
   async shareState(request: HeaderSource, id: string): Promise<ShareState> {
@@ -491,6 +516,9 @@ export class ArtifactsService {
   async createShare(request: HeaderSource, id: string, readBody: () => unknown): Promise<ShareState> {
     const owned = await this.requireOwner(request, id);
     const input = readCreateShareInput(readBody());
+    if (input.password !== undefined) {
+      await this.entitlements.assert(owned.organizationId, "share.password");
+    }
     const passwordHash = input.password === undefined ? undefined : await hashSharePassword(input.password);
     return this.toShareState(await this.ensureShare(request, owned, passwordHash));
   }
@@ -579,6 +607,10 @@ export class ArtifactsService {
   async openPublic(id: string, token: string, clientIp: string | null, grant: unknown): Promise<PublicArtifact> {
     this.chargePublicView(clientIp, "view");
     const record = await this.findPublic(id, token);
+    const notice = await this.actors.publicShareNotice(record.organizationId);
+    if (notice !== null) {
+      throw new ApiErrorException(403, "ACCESS_SUSPENDED", notice);
+    }
     const scope = this.grantScope(record);
     if (scope && !shareGrantAllows(grant, scope, this.grantKey())) {
       throw passwordRequired();
@@ -612,6 +644,10 @@ export class ArtifactsService {
   ): Promise<OpenedArtifactContent> {
     this.chargePublicView(clientIp, "content");
     const record = await this.findPublic(id, token);
+    const notice = await this.actors.publicShareNotice(record.organizationId);
+    if (notice !== null) {
+      throw new ApiErrorException(403, "ACCESS_SUSPENDED", notice);
+    }
     const scope = this.grantScope(record);
     if (scope) {
       const redeemable = readShareTicket(ticket, scope, this.grantKey());
@@ -653,6 +689,17 @@ export class ArtifactsService {
         this.passwordAttempts.refundClient(clientCharge);
       }
       throw error;
+    }
+    let notice: string | null;
+    try {
+      notice = await this.actors.publicShareNotice(record.organizationId);
+    } catch (error) {
+      this.passwordAttempts.refundClient(clientCharge);
+      throw error;
+    }
+    if (notice !== null) {
+      this.passwordAttempts.refundClient(clientCharge);
+      throw new ApiErrorException(403, "ACCESS_SUSPENDED", notice);
     }
     const scope = this.grantScope(record);
     if (!scope || !record.sharePasswordHash || !record.shareTokenHash) {
@@ -838,17 +885,20 @@ export class ArtifactsService {
     const actor = await this.actors.resolve(request);
     if (actor) {
       this.actors.ensureCurrentOrganization(actor);
+      await this.actors.ensureOrganizationAccess(request, actor);
     }
     const record = await this.artifacts.findById(id);
     if (!record || record.deletionClaim) {
       throw artifactNotFound();
     }
     if (await this.grantCanRead(request, accessToken, record, format)) {
+      await this.actors.ensureOrganizationAccessById(record.organizationId);
       return record;
     }
     if (!actor || !(await this.canRead(actor, record))) {
       throw artifactNotFound();
     }
+    await this.actors.ensureOrganizationAccessById(record.organizationId);
     return record;
   }
 
@@ -876,6 +926,7 @@ export class ArtifactsService {
     if (!record || record.deletionClaim || !this.ownsInKeyOrganization(actor, record)) {
       throw artifactNotFound();
     }
+    await this.actors.ensureOrganizationAccessById(record.organizationId);
     return record;
   }
 

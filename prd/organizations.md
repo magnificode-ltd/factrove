@@ -12,6 +12,8 @@ User and Organization are Better Auth models. Membership is a row in `member`. T
 
 Until the user has an organization, product routes return `403 ORGANIZATION_SETUP_REQUIRED` with message `Create an organization to continue.` The web app sends that response to `/onboarding`. A user who already has an organization is sent home from that page. Health, public share pages, get-session, and sign-out stay available. `POST /api/v1/onboarding/organization` is the authenticated exception to the 403.
 
+A suspended organization refuses product routes, invitation accept, and API key creation with `403 ACCESS_SUSPENDED`. Members can still read `GET /api/v1/entitlements` and list or delete the organization's API keys.
+
 The current organization for a session is the active organization when the user is a member of it. Otherwise it is the user's only membership. Several memberships and no active organization that matches a membership resolve to none. The API does not pick the oldest row. That caller receives `409 ORGANIZATION_SELECTION_REQUIRED` with message `Choose an organization to continue.` An API key does not use the single-membership fallback. It acts in the organization that owns the key. See [api-keys.md](api-keys.md).
 
 Every `/api/auth/organization/*` route returns 403 with `This organization action is not available.` and does not change the stored session. That includes create, update, delete, invite, cancel, accept, reject, remove member, update role, leave, `set-active`, list, check-slug, member reads, and invitation reads. The web app and the CLI do not call those paths. `allowUserToCreateOrganization` is false. `disableOrganizationDeletion` is true. `organizationLimit` is not set, so the schema can hold another membership later.

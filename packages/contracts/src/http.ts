@@ -246,7 +246,7 @@ const ownerShareReadErrors = {
 const ownerShareWriteErrors = {
   ...ownerShareReadErrors,
   "403": {
-    description: "No organization membership is `ORGANIZATION_SETUP_REQUIRED`. A cookie write from an origin that is not allowed is `FORBIDDEN`.",
+    description: "No organization membership is `ORGANIZATION_SETUP_REQUIRED`. A cookie write from an origin that is not allowed is `FORBIDDEN`. A suspended organization is 403 `ACCESS_SUSPENDED`, and 503 `ACCESS_CHECK_UNAVAILABLE` when access cannot be checked.",
     schemaName: "ApiError"
   }
 } as const;
@@ -469,7 +469,7 @@ export const httpOperations: HttpOperation[] = [
     tags: ["Auth"],
     summary: "Create an API key",
     description:
-      "Requires a browser session that already belongs to an organization. The new key belongs to that session's active organization. Any member of the organization can create one. An organization id or creating user in the body is ignored. Do not send `Authorization`. A request that also sends it is 401 with message `API key management requires a browser session.` A session with no organization is 403 `ORGANIZATION_SETUP_REQUIRED`. Several memberships and no active organization is 409 `ORGANIZATION_SELECTION_REQUIRED`. Cookie writes need `Origin` or `Referer` to be `WEB_ORIGIN` or `PUBLIC_BASE_URL`. A missing or different origin is 403 `FORBIDDEN` before Better Auth runs. The secret is returned once in `key`. The plugin stores only a hash. Keys use the `ftrv_` prefix. `expiresIn` is optional and is a lifetime in seconds: omit it for 90 days, or send 2592000, 7776000, 31536000, or null. null does not expire. Any other value is rejected. A key that already exists keeps its stored expiry. The plugin's own per-key rate limit is off. Factrove limits requests that authenticate with a key.",
+      "Requires a browser session that already belongs to an organization. The new key belongs to that session's active organization. Any member of the organization can create one. An organization id or creating user in the body is ignored. Do not send `Authorization`. A request that also sends it is 401 with message `API key management requires a browser session.` A session with no organization is 403 `ORGANIZATION_SETUP_REQUIRED`. Several memberships and no active organization is 409 `ORGANIZATION_SELECTION_REQUIRED`. Cookie writes need `Origin` or `Referer` to be `WEB_ORIGIN` or `PUBLIC_BASE_URL`. A missing or different origin is 403 `FORBIDDEN` before Better Auth runs. The secret is returned once in `key`. The plugin stores only a hash. Keys use the `ftrv_` prefix. `expiresIn` is optional and is a lifetime in seconds: omit it for 90 days, or send 2592000, 7776000, 31536000, or null. null does not expire. Any other value is rejected. A key that already exists keeps its stored expiry. The plugin's own per-key rate limit is off. Factrove limits requests that authenticate with a key. A suspended organization is 403 `ACCESS_SUSPENDED`; when access cannot be checked it is 503 `ACCESS_CHECK_UNAVAILABLE`.",
     security: "session",
     requestBody: {
       contentType: "application/json",
@@ -491,7 +491,11 @@ export const httpOperations: HttpOperation[] = [
       "401": { description: "No browser session, or Authorization was also sent." },
       "403": {
         description:
-          "Cookie write whose Origin or Referer is not WEB_ORIGIN or PUBLIC_BASE_URL. Code `FORBIDDEN`.",
+          "Cookie write whose Origin or Referer is not WEB_ORIGIN or PUBLIC_BASE_URL. Code `FORBIDDEN`. A suspended organization is 403 `ACCESS_SUSPENDED`.",
+        schemaName: "ApiError"
+      },
+      "503": {
+        description: "Organization access could not be checked. Code `ACCESS_CHECK_UNAVAILABLE`.",
         schemaName: "ApiError"
       }
     }
@@ -961,7 +965,11 @@ export const httpOperations: HttpOperation[] = [
         schema: shareEnvelopeSchema,
         schemaName: "ShareEnvelope"
       },
-      ...ownerShareWriteErrors
+      ...ownerShareWriteErrors,
+      "403": {
+        description: "No organization membership is `ORGANIZATION_SETUP_REQUIRED`. A cookie write from an origin that is not allowed is `FORBIDDEN`. A suspended organization is 403 `ACCESS_SUSPENDED`, and 503 `ACCESS_CHECK_UNAVAILABLE` when access cannot be checked. The organization's limit can block the action with `LIMIT_REACHED`.",
+        schemaName: "ApiError"
+      }
     }
   },
   {
@@ -1031,6 +1039,10 @@ export const httpOperations: HttpOperation[] = [
         schemaName: "ApiError"
       },
       "404": { description: "The link is not active. Code `ARTIFACT_NOT_FOUND`.", schemaName: "ApiError" },
+      "403": {
+        description: "The link's organization is suspended: `ACCESS_SUSPENDED` with the organization's notice, or `This link isn't available right now.`, and no artifact data.",
+        schemaName: "ApiError"
+      },
       "429": {
         description:
           "The visitor view allowance is already spent, including when the response would have been 401 or 404. Code `RATE_LIMITED`. No Retry-After. Charged per address before lookup. IPv6 addresses share a /64.",
@@ -1067,6 +1079,10 @@ export const httpOperations: HttpOperation[] = [
         schemaName: "ApiError"
       },
       "404": { description: "The link is not active. Code `ARTIFACT_NOT_FOUND`.", schemaName: "ApiError" },
+      "403": {
+        description: "The link's organization is suspended: `ACCESS_SUSPENDED` with the organization's notice, or `This link isn't available right now.`, and no artifact data.",
+        schemaName: "ApiError"
+      },
       "429": {
         description:
           "Too many password attempts for this client or this share. Code `RATE_LIMITED`. Every password-throttle 429 sends Retry-After. Counters are in memory on each API process.",
@@ -1074,7 +1090,7 @@ export const httpOperations: HttpOperation[] = [
         headers: [retryAfterHeader]
       },
       "503": {
-        description: "Password verification is busy. Code `UNLOCK_UNAVAILABLE`. Includes Retry-After.",
+        description: "Password verification is busy, or organization access could not be checked. Codes `UNLOCK_UNAVAILABLE` and `ACCESS_CHECK_UNAVAILABLE`. `UNLOCK_UNAVAILABLE` includes Retry-After.",
         schemaName: "ApiError",
         headers: [retryAfterHeader]
       }
@@ -1120,6 +1136,10 @@ export const httpOperations: HttpOperation[] = [
         schemaName: "ApiError"
       },
       "404": { description: "The link is not active. Code `ARTIFACT_NOT_FOUND`.", schemaName: "ApiError" },
+      "403": {
+        description: "The link's organization is suspended: `ACCESS_SUSPENDED` with the organization's notice, or `This link isn't available right now.`, and no artifact data.",
+        schemaName: "ApiError"
+      },
       "429": {
         description:
           "The visitor view allowance is already spent, including when the link is missing or the ticket check would fail. Code `RATE_LIMITED`. No Retry-After. Charged per address before lookup, unless a companion grant from a recent detail remains. IPv6 addresses share a /64.",
@@ -1317,7 +1337,7 @@ export const httpOperations: HttpOperation[] = [
       "400": { description: `Wrong JSON shape or email. Code \`INVALID_REQUEST\`. ${INVITATION_EMAIL_MESSAGE}`, schemaName: "ApiError" },
       "401": { description: "No session, or the caller sent an API key. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
       "403": {
-        description: "The caller is not an owner, has no organization, or the cookie origin is not allowed. Codes `FORBIDDEN` and `ORGANIZATION_SETUP_REQUIRED`.",
+        description: "The caller is not an owner, has no organization, the cookie origin is not allowed, or the organization's limit blocks the action. Codes `FORBIDDEN`, `ORGANIZATION_SETUP_REQUIRED`, and `LIMIT_REACHED`.",
         schemaName: "ApiError"
       },
       "409": {
@@ -1349,7 +1369,7 @@ export const httpOperations: HttpOperation[] = [
       },
       "401": { description: "No session, or the caller sent an API key. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
       "403": {
-        description: "The caller is not an owner, has no organization, or the cookie origin is not allowed.",
+        description: "The caller is not an owner, has no organization, the cookie origin is not allowed, or the organization's limit blocks the action. Codes `FORBIDDEN`, `ORGANIZATION_SETUP_REQUIRED`, and `LIMIT_REACHED`.",
         schemaName: "ApiError"
       },
       "404": { description: "No invitation with that id in this organization. Code `INVITATION_NOT_FOUND`.", schemaName: "ApiError" },
@@ -1434,7 +1454,7 @@ export const httpOperations: HttpOperation[] = [
       "400": { description: `Wrong JSON shape. Code \`INVALID_REQUEST\`. ${INVITATION_TOKEN_REQUEST_MESSAGE}`, schemaName: "ApiError" },
       "401": { description: "No session, or the caller sent an API key. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
       "403": {
-        description: "The email does not match, the email is not verified, or the cookie origin is not allowed. Codes `INVITATION_EMAIL_MISMATCH`, `EMAIL_VERIFICATION_REQUIRED`, and `FORBIDDEN`.",
+        description: "The email does not match, the email is not verified, the cookie origin is not allowed, the inviting organization is suspended, or the organization's limit blocks the action. Codes `INVITATION_EMAIL_MISMATCH`, `EMAIL_VERIFICATION_REQUIRED`, `FORBIDDEN`, `ACCESS_SUSPENDED`, and `LIMIT_REACHED`.",
         schemaName: "ApiError"
       },
       "404": { description: "The token is not a live invitation. Code `INVITATION_INVALID`.", schemaName: "ApiError" },

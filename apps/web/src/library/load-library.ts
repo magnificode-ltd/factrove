@@ -1,6 +1,7 @@
 import { FactroveApiError, type FactroveClient } from "@factrove/api-client";
 import type { ArtifactDto, ArtifactView, ContextEnvelope } from "@factrove/contracts";
 import { unavailableMessage } from "@/api/errors";
+import { isAccessSuspended, suspendedRedirectPath } from "@/organization/access";
 
 export type LibraryView = ArtifactView;
 
@@ -9,6 +10,7 @@ export type LibraryModel =
   | { status: "empty"; view: LibraryView; context: ContextEnvelope; pending?: ArtifactDto[] }
   | { status: "no-organization"; view: "org"; context: ContextEnvelope }
   | { status: "setup-required"; view: LibraryView }
+  | { status: "suspended"; view: LibraryView; redirectTo: string | null }
   | { status: "signed-out"; view: LibraryView }
   | { status: "unavailable"; view: LibraryView; message: string };
 
@@ -35,6 +37,9 @@ export async function loadLibrary(client: FactroveClient, view: LibraryView): Pr
     }
     if (isOrganizationSetupRequired(error)) {
       return { status: "setup-required", view };
+    }
+    if (isAccessSuspended(error)) {
+      return { status: "suspended", view, redirectTo: await suspendedRedirectPath(client, "/") };
     }
     return { status: "unavailable", view, message: unavailableMessage(error) };
   }

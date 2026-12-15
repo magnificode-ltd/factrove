@@ -18,6 +18,8 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 import { authClient } from "@/auth/client";
+import { createWebClient } from "@/api/client";
+import { suspendedRedirectPath } from "@/organization/access";
 import { authPageHref } from "@/auth/return-path";
 
 const loginHref = authPageHref("login", "/account/api-keys");
@@ -27,6 +29,13 @@ function organizationSetupRequired(error: { status?: number; code?: string; mess
     return false;
   }
   return error.code === "ORGANIZATION_SETUP_REQUIRED" || error.message === "Create an organization to continue.";
+}
+
+async function suspendedPath(error: { status?: number; code?: string } | null | undefined): Promise<string | null> {
+  if (!error || error.status !== 403 || error.code !== "ACCESS_SUSPENDED") {
+    return null;
+  }
+  return suspendedRedirectPath(createWebClient(), window.location.pathname);
 }
 
 type ListedKey = {
@@ -77,6 +86,11 @@ export default function ApiKeysPage() {
         window.location.assign("/onboarding");
         return;
       }
+      const suspended = await suspendedPath(result.error);
+      if (suspended) {
+        window.location.assign(suspended);
+        return;
+      }
       setError(result.error.message ?? "API keys could not be loaded.");
       setLoaded(true);
       return;
@@ -110,6 +124,11 @@ export default function ApiKeysPage() {
         window.location.assign("/onboarding");
         return;
       }
+      const suspended = await suspendedPath(result.error);
+      if (suspended) {
+        window.location.assign(suspended);
+        return;
+      }
       setError(result.error?.message ?? "The API key could not be created.");
       return;
     }
@@ -129,6 +148,11 @@ export default function ApiKeysPage() {
       }
       if (organizationSetupRequired(result.error)) {
         window.location.assign("/onboarding");
+        return;
+      }
+      const suspended = await suspendedPath(result.error);
+      if (suspended) {
+        window.location.assign(suspended);
         return;
       }
       setError(result.error.message ?? "The API key could not be revoked.");

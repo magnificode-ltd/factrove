@@ -58,6 +58,7 @@ function serviceWith({ findById, readDeletionClaim, claimDeletion, callerMayFini
     {} as never,
     {} as never,
     {} as never,
+    { get: async () => ({ status: "active", limits: {} }), assert: async () => {} } as never,
   );
   return { service, blobs };
 }
