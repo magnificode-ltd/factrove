@@ -5,7 +5,7 @@ import {
   type EntitlementsResponse,
 } from "@factrove/contracts";
 import type { Prisma } from "@prisma/client";
-import type { Entitlements } from "./entitlements.js";
+import type { EntitlementCheck, Entitlements } from "./entitlements.js";
 
 // The default for this server: nothing is capped, and billing is not enabled.
 export const unlimitedEntitlementsResponse = entitlementsSchema.parse({
@@ -22,10 +22,16 @@ export class UnlimitedEntitlements implements Entitlements {
     return Promise.resolve(unlimitedEntitlementsResponse);
   }
 
-  assert(organizationId: string, action: EntitlementAction, tx?: Prisma.TransactionClient): Promise<void> {
+  assert(
+    organizationId: string,
+    action: EntitlementAction,
+    tx?: Prisma.TransactionClient,
+    check?: EntitlementCheck,
+  ): Promise<void> {
     void organizationId;
     void action;
     void tx;
+    void check;
     return Promise.resolve();
   }
 }

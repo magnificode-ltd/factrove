@@ -146,7 +146,6 @@ export class OrganizationMembershipService {
       await this.lockUserSession(tx, actor);
       await this.lockSend(tx, actor.organization.id);
       await this.assertOwner(tx, actor);
-      await this.entitlements.assert(actor.organization.id, "members.invite", tx);
       await expireStalePendingInvitations(tx, { organizationId: actor.organization.id });
       if (await this.organizations.emailHasMembership(tx, actor.organization.id, email)) {
         throw new ApiErrorException(409, "ALREADY_MEMBER", ALREADY_MEMBER_MESSAGE);
@@ -155,6 +154,7 @@ export class OrganizationMembershipService {
         throw new ApiErrorException(409, "INVITATION_PENDING", PENDING_MESSAGE);
       }
       await this.rejectCooldown(tx, actor.organization.id, email);
+      await this.entitlements.assert(actor.organization.id, "members.invite", tx);
       const invitation = await this.organizations.insertInvitation(tx, {
         id: randomUUID(),
         organizationId: actor.organization.id,
@@ -184,7 +184,6 @@ export class OrganizationMembershipService {
       await this.lockUserSession(tx, actor);
       await this.lockSend(tx, actor.organization.id);
       await this.assertOwner(tx, actor);
-      await this.entitlements.assert(actor.organization.id, "members.invite", tx);
       await expireStalePendingInvitations(tx, { organizationId: actor.organization.id });
       const row = await this.organizations.lockInvitation(tx, id, actor.organization.id);
       if (!row) {
@@ -196,6 +195,7 @@ export class OrganizationMembershipService {
       if (row.status !== "pending" && row.status !== "expired") {
         throw new ApiErrorException(404, "INVITATION_NOT_FOUND", NOT_FOUND_MESSAGE);
       }
+      await this.entitlements.assert(actor.organization.id, "members.invite", tx, { invitationId: row.id });
       const email = normalizeInvitationEmail(row.email);
       await this.rejectCooldown(tx, actor.organization.id, email);
       if (await this.organizations.pendingId(tx, actor.organization.id, email, row.id)) {
@@ -298,7 +298,7 @@ export class OrganizationMembershipService {
         throw new ApiErrorException(409, "ORGANIZATION_EXISTS", EXISTS_MESSAGE);
       }
       await this.actors.ensureOrganizationAccessById(row.organizationId);
-      await this.entitlements.assert(row.organizationId, "members.invite", tx);
+      await this.entitlements.assert(row.organizationId, "members.invite", tx, { invitationId: row.id });
       const organization = await this.organizations.organizationIdentity(tx, row.organizationId);
       if (!organization) {
         throw new ApiErrorException(404, "INVITATION_INVALID", INVALID_MESSAGE);
