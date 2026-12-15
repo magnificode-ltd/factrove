@@ -24,6 +24,15 @@ export function ViewerScreen({ state }: { state: ViewerModel }) {
   if (state.status === "setup-required") {
     return null;
   }
+  if (state.status === "suspended") {
+    return (
+      <div className="flex h-full items-center px-6 sm:px-10">
+        <p role="alert" className="text-lg text-destructive">
+          Access to this organization is suspended.
+        </p>
+      </div>
+    );
+  }
   if (state.status === "signed-out") {
     return <SignInGate message={state.message} returnTo={state.returnTo} />;
   }

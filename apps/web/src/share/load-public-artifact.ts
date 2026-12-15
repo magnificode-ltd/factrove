@@ -6,6 +6,7 @@ export type PublicShareModel =
   | { status: "ready"; artifact: PublicArtifact }
   | { status: "locked"; expired: boolean }
   | { status: "missing"; message: string }
+  | { status: "suspended"; message: string }
   | { status: "unavailable"; message: string };
 
 export type UnlockResult =
@@ -45,6 +46,9 @@ export async function loadPublicArtifact(
     }
     if (error instanceof FactroveApiError && error.status === 429) {
       return { status: "unavailable", message: "Too many requests. Try again later." };
+    }
+    if (error instanceof FactroveApiError && error.status === 403 && error.code === "ACCESS_SUSPENDED") {
+      return { status: "suspended", message: error.message.trim() || "This link isn't available right now." };
     }
     return { status: "unavailable", message: unavailableMessage(error) };
   }

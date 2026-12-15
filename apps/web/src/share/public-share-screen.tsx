@@ -52,6 +52,9 @@ function shareTitle(state: PublicShareModel): string | undefined {
   if (state.status === "locked") {
     return "Locked artifact";
   }
+  if (state.status === "suspended") {
+    return undefined;
+  }
   if (state.status === "unavailable") {
     return "Artifact not found";
   }
@@ -97,7 +100,7 @@ function ReadyShare({
   );
 }
 
-function ShareNotice({ state }: { state: Extract<PublicShareModel, { status: "unavailable" }> }) {
+function ShareNotice({ state }: { state: Extract<PublicShareModel, { status: "unavailable" | "suspended" }> }) {
   return (
     <div className="flex h-full items-center px-6 sm:px-10">
       <p role="alert" className="text-lg text-destructive">

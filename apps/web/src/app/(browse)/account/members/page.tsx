@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import { FactroveApiError } from "@factrove/api-client";
 import type { OrganizationMember, OrganizationMemberList } from "@factrove/contracts";
 import { createWebClient } from "@/api/client";
+import { suspendedRedirectPath } from "@/organization/access";
 import { authPageHref } from "@/auth/return-path";
 import { AppBar } from "@/components/chrome";
 import { AuthField } from "@/components/auth-field";
@@ -44,7 +45,7 @@ function expiryLabel(iso: string): string {
   return `${formatted} UTC`;
 }
 
-function redirectFor(error: FactroveApiError): boolean {
+async function redirectFor(error: FactroveApiError): Promise<boolean> {
   if (error.status === 401) {
     window.location.assign(loginHref);
     return true;
@@ -52,6 +53,13 @@ function redirectFor(error: FactroveApiError): boolean {
   if (error.status === 403 && error.code === "ORGANIZATION_SETUP_REQUIRED") {
     window.location.assign("/onboarding");
     return true;
+  }
+  if (error.status === 403 && error.code === "ACCESS_SUSPENDED") {
+    const path = await suspendedRedirectPath(createWebClient(), window.location.pathname);
+    if (path) {
+      window.location.assign(path);
+      return true;
+    }
   }
   return false;
 }
@@ -78,7 +86,7 @@ export default function MembersPage() {
       });
       setError(null);
     } catch (caught) {
-      if (caught instanceof FactroveApiError && redirectFor(caught)) {
+      if (caught instanceof FactroveApiError && await redirectFor(caught)) {
         return;
       }
       setError(caught instanceof FactroveApiError ? caught.message : "Members could not be loaded.");
@@ -103,7 +111,7 @@ export default function MembersPage() {
       toast.success("Invitation sent");
       await load(null, false);
     } catch (caught) {
-      if (caught instanceof FactroveApiError && redirectFor(caught)) {
+      if (caught instanceof FactroveApiError && await redirectFor(caught)) {
         return;
       }
       setError(caught instanceof FactroveApiError ? caught.message : "The invitation could not be sent.");
@@ -120,7 +128,7 @@ export default function MembersPage() {
       toast.success("Invitation sent again");
       await load(null, false);
     } catch (caught) {
-      if (caught instanceof FactroveApiError && redirectFor(caught)) {
+      if (caught instanceof FactroveApiError && await redirectFor(caught)) {
         return;
       }
       setError(caught instanceof FactroveApiError ? caught.message : "The invitation could not be sent again.");
@@ -137,7 +145,7 @@ export default function MembersPage() {
       toast.success("Invitation revoked");
       await load(null, false);
     } catch (caught) {
-      if (caught instanceof FactroveApiError && redirectFor(caught)) {
+      if (caught instanceof FactroveApiError && await redirectFor(caught)) {
         return;
       }
       setError(caught instanceof FactroveApiError ? caught.message : "The invitation could not be revoked.");

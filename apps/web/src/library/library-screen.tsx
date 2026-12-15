@@ -102,6 +102,13 @@ function LibraryBody({ state, now }: { state: LibraryModel; now: number }) {
       </Card>
     );
   }
+  if (state.status === "suspended") {
+    return (
+      <Alert variant="destructive" className="mt-10 max-w-2xl bg-white">
+        <AlertDescription className="text-base text-destructive">Access to this organization is suspended.</AlertDescription>
+      </Alert>
+    );
+  }
   if (state.status === "unavailable") {
     return (
       <Alert variant="destructive" className="mt-10 max-w-2xl bg-white">
