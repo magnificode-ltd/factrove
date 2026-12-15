@@ -2,7 +2,7 @@
 // shares with the core API into ee/api/node_modules, the same layout the API image uses:
 // @factrove/api points at apps/api, and every other shared package at the copy apps/api uses.
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readlinkSync, symlinkSync, unlinkSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { repoRoot } from "./local-runtime.mjs";
 
@@ -13,10 +13,22 @@ const shared = ["@factrove/contracts", "@nestjs/common", "@nestjs/core", "@nestj
 function link(name, target) {
   const path = join(eeApi, "node_modules", name);
   mkdirSync(dirname(path), { recursive: true });
-  if (existsSync(path) || isLink(path)) {
-    rmSync(path, { recursive: true, force: true });
+  // No directory between ee/api and the link may itself be a link, so nothing outside ee/api is touched.
+  for (let dir = dirname(path); dir !== eeApi; dir = dirname(dir)) {
+    if (isLink(dir)) {
+      throw new Error("Refusing to use a linked directory: " + dir);
+    }
   }
-  symlinkSync(relative(dirname(path), target), path, "dir");
+  const wanted = relative(dirname(path), target);
+  if (isLink(path)) {
+    if (readlinkSync(path) === wanted) {
+      return;
+    }
+    unlinkSync(path);
+  } else if (existsSync(path)) {
+    throw new Error("Refusing to replace a real path: " + path);
+  }
+  symlinkSync(wanted, path, "dir");
 }
 
 function isLink(path) {

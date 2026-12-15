@@ -129,4 +129,10 @@ describe("BillingAlerts", () => {
     expect(readAlertEmail({})).toBeNull();
     expect(readAlertEmail({ BILLING_ALERT_EMAIL: "  " })).toBeNull();
   });
+
+  it("accepts only a single plain mailbox", () => {
+    for (const value of ["a@example.com, b@example.com", "Ops <ops@example.com>", "ops", "a@b", "a@example.com;b@example.com"]) {
+      expect(readAlertEmail({ BILLING_ALERT_EMAIL: value })).toBeNull();
+    }
+  });
 });

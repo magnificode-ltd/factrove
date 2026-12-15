@@ -41,23 +41,38 @@ export function resolveState(organization: { createdAt: Date }, subscription: Su
   if (!isPlanKey(plan)) {
     throw new Error("Unknown plan key.");
   }
+  const paying: OrganizationState = { kind: "paying", plan, extraSeats: subscription.extraSeats, grantEndsAt: null };
+  // Anything that is not an explicit case below fails the lookup, so a bad row never grants access.
   if (subscription.provider === "grant") {
-    if (subscription.currentPeriodEnd !== null && now.getTime() < subscription.currentPeriodEnd.getTime()) {
-      return { kind: "paying", plan, extraSeats: subscription.extraSeats, grantEndsAt: subscription.currentPeriodEnd };
+    const endsAt = subscription.currentPeriodEnd;
+    if (subscription.status !== "active" || plan !== "team" || endsAt === null) {
+      throw new Error("Invalid grant row.");
     }
-    return expired(subscription.currentPeriodEnd ?? subscription.providerUpdatedAt, subscription.deletesAt);
+    if (now.getTime() < endsAt.getTime()) {
+      return { ...paying, grantEndsAt: endsAt };
+    }
+    return expired(endsAt, subscription.deletesAt);
   }
-  if (subscription.status === "active" || subscription.status === "past_due") {
-    return { kind: "paying", plan, extraSeats: subscription.extraSeats, grantEndsAt: null };
+  if (subscription.provider !== "paddle") {
+    throw new Error("Unknown provider.");
   }
-  if (subscription.status === "paused") {
-    return expired(subscription.providerUpdatedAt, subscription.deletesAt);
+  switch (subscription.status) {
+    case "active":
+    case "past_due":
+      return paying;
+    case "paused":
+      return expired(subscription.providerUpdatedAt, subscription.deletesAt);
+    case "canceled": {
+      // Access lasts to the end of the last paid period. Without a recorded end there is none.
+      const endsAt = subscription.currentPeriodEnd ?? subscription.providerUpdatedAt;
+      if (subscription.currentPeriodEnd !== null && now.getTime() < endsAt.getTime()) {
+        return paying;
+      }
+      return expired(endsAt, subscription.deletesAt);
+    }
+    default:
+      throw new Error("Unsupported subscription status.");
   }
-  const endsAt = subscription.currentPeriodEnd ?? subscription.providerUpdatedAt;
-  if (now.getTime() < endsAt.getTime()) {
-    return { kind: "paying", plan, extraSeats: subscription.extraSeats, grantEndsAt: null };
-  }
-  return expired(endsAt, subscription.deletesAt);
 }
 
 function expired(endsAt: Date, deletesAt: Date | null): OrganizationState {

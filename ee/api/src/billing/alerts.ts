@@ -11,11 +11,13 @@ export const ALERT_DEDUPE_MS = 24 * 60 * 60 * 1000;
 
 export type AlertDetails = Record<string, string | number>;
 
+const SINGLE_MAILBOX = /^[^\s<>(),;:"@]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
 const SAFE_TOKEN = /^[A-Za-z0-9_.:-]{1,200}$/;
 
 export function readAlertEmail(env: Record<string, string | undefined>): string | null {
   const value = env.BILLING_ALERT_EMAIL?.trim();
-  return value ? value : null;
+  // One plain mailbox only: a list or a display name could reach more recipients.
+  return value && SINGLE_MAILBOX.test(value) ? value : null;
 }
 
 export function safeToken(value: string): string {
@@ -54,6 +56,9 @@ export class BillingAlerts {
     const now = this.clock.now().getTime();
     const last = this.lastSent.get(key);
     if (last !== undefined && now - last < ALERT_DEDUPE_MS) return false;
+    for (const [oldKey, at] of this.lastSent) {
+      if (now - at >= ALERT_DEDUPE_MS) this.lastSent.delete(oldKey);
+    }
     this.lastSent.set(key, now);
     if (this.to === null) {
       this.logger.warn("Alert " + safeToken(condition) + " for " + safeToken(subjectId) + " not sent: BILLING_ALERT_EMAIL is not set.");

@@ -335,3 +335,31 @@ describe("PlanEntitlements", () => {
     expect(sql).not.toContain("org-1");
   });
 });
+
+
+describe("rows that must not grant access", () => {
+  const created = at("2026-01-01T00:00:00Z");
+  const now = at("2027-03-01T00:00:00Z");
+  const future = at("2027-06-01T00:00:00Z");
+
+  it("rejects an unknown provider", () => {
+    expect(() => resolveState({ createdAt: created }, sub({ provider: "other" }), now)).toThrow();
+  });
+
+  it("rejects a paused or canceled grant, a standard grant and a grant without an end", () => {
+    const grant = { provider: "grant", currentPeriodEnd: future };
+    expect(() => resolveState({ createdAt: created }, sub({ ...grant, status: "paused" }), now)).toThrow();
+    expect(() => resolveState({ createdAt: created }, sub({ ...grant, status: "canceled" }), now)).toThrow();
+    expect(() => resolveState({ createdAt: created }, sub({ ...grant, plan: "standard" }), now)).toThrow();
+    expect(() => resolveState({ createdAt: created }, sub({ provider: "grant", currentPeriodEnd: null }), now)).toThrow();
+  });
+
+  it("rejects a trialing row with a future period", () => {
+    expect(() => resolveState({ createdAt: created }, sub({ status: "trialing", currentPeriodEnd: future }), now)).toThrow();
+  });
+
+  it("gives a canceled row without a recorded period end no access", () => {
+    const state = resolveState({ createdAt: created }, sub({ status: "canceled", currentPeriodEnd: null }), now);
+    expect(state.kind).toBe("expired");
+  });
+});
