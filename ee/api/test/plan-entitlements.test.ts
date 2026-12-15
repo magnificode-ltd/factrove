@@ -331,7 +331,7 @@ describe("PlanEntitlements", () => {
     expect(db.calls.length).toBeGreaterThan(0);
     const sql = db.calls[0];
     expect(sql).toContain("status = 'pending'");
-    expect(sql).toContain('"expiresAt" > CURRENT_TIMESTAMP');
+    expect(sql).toContain("\"expiresAt\" > (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')");
     expect(sql).not.toContain("org-1");
   });
 });

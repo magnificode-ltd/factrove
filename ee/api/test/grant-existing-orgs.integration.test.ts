@@ -113,12 +113,12 @@ describe("grant script", () => {
     expect(markerAfter[0]?.ranAt.toISOString()).toBe(marker.ranAt.toISOString());
   });
 
-  it("grants an organization created after the first run on a later run and still keeps the first marker", async () => {
+  it("does not grant an organization created after the first run, and keeps the first marker", async () => {
     const marker = await prisma.billingGrantRun.findFirstOrThrow();
     const late = await seedOrganization("late", 1);
     const run = await grantExistingOrganizations(prisma, { dryRun: false });
-    expect(run).toMatchObject({ granted: 1, markerWritten: false });
-    expect(await prisma.subscription.findUnique({ where: { organizationId: late } })).not.toBeNull();
+    expect(run).toMatchObject({ granted: 0, markerWritten: false, markerExists: true });
+    expect(await prisma.subscription.findUnique({ where: { organizationId: late } })).toBeNull();
     expect((await prisma.billingGrantRun.findFirstOrThrow()).ranAt.toISOString()).toBe(marker.ranAt.toISOString());
   });
 });

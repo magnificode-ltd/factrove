@@ -178,12 +178,12 @@ describe("billing integration", () => {
     const clockNow = clock.current.getTime();
     const { organizationId, ownerUserId } = await seedOrganization("trial-org", new Date(clockNow - 24 * 60 * 60 * 1000), 9);
     const expiredId = await invite(organizationId, ownerUserId, "pending", new Date());
-    await prisma.$executeRaw`UPDATE invitation SET "expiresAt" = CURRENT_TIMESTAMP - interval '1 hour' WHERE id = ${expiredId}`;
+    await prisma.$executeRaw`UPDATE invitation SET "expiresAt" = (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - interval '1 hour' WHERE id = ${expiredId}`;
     const canceledId = await invite(organizationId, ownerUserId, "canceled", new Date());
-    await prisma.$executeRaw`UPDATE invitation SET "expiresAt" = CURRENT_TIMESTAMP + interval '7 days' WHERE id = ${canceledId}`;
+    await prisma.$executeRaw`UPDATE invitation SET "expiresAt" = (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') + interval '7 days' WHERE id = ${canceledId}`;
     await assertSeats(organizationId, "members.invite");
     const liveId = await invite(organizationId, ownerUserId, "pending", new Date());
-    await prisma.$executeRaw`UPDATE invitation SET "expiresAt" = CURRENT_TIMESTAMP + interval '7 days' WHERE id = ${liveId}`;
+    await prisma.$executeRaw`UPDATE invitation SET "expiresAt" = (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') + interval '7 days' WHERE id = ${liveId}`;
     await expectCode(assertSeats(organizationId, "members.invite"), "LIMIT_REACHED");
     await assertSeats(organizationId, "members.invite", undefined, { invitationId: liveId });
     await expectCode(
@@ -192,6 +192,30 @@ describe("billing integration", () => {
     );
     await prisma.$transaction((tx) => entitlements().assert(organizationId, "members.invite", tx, { invitationId: liveId }));
     await expectCode(assertSeats(organizationId, "members.invite", undefined, { invitationId: expiredId }), "LIMIT_REACHED");
+  });
+
+  it("judges invitation expiry in UTC whatever the session time zone is", async () => {
+    const clockNow = clock.current.getTime();
+    const { organizationId, ownerUserId } = await seedOrganization("zone-org", new Date(clockNow - 24 * 60 * 60 * 1000), 9);
+    const expiredId = await invite(organizationId, ownerUserId, "pending", new Date());
+    await prisma.$executeRaw`UPDATE invitation SET "expiresAt" = (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - interval '1 hour' WHERE id = ${expiredId}`;
+    for (const zone of ["Pacific/Kiritimati", "Pacific/Pago_Pago"]) {
+      await prisma.$transaction(async (tx) => {
+        await tx.$executeRawUnsafe("SET LOCAL TIME ZONE '" + zone + "'");
+        await entitlements().assert(organizationId, "members.invite", tx);
+      });
+    }
+    const liveId = await invite(organizationId, ownerUserId, "pending", new Date());
+    await prisma.$executeRaw`UPDATE invitation SET "expiresAt" = (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') + interval '1 hour' WHERE id = ${liveId}`;
+    for (const zone of ["Pacific/Kiritimati", "Pacific/Pago_Pago"]) {
+      await expectCode(
+        prisma.$transaction(async (tx) => {
+          await tx.$executeRawUnsafe("SET LOCAL TIME ZONE '" + zone + "'");
+          await entitlements().assert(organizationId, "members.invite", tx);
+        }),
+        "LIMIT_REACHED",
+      );
+    }
   });
 
   it("counts an invitation created inside the caller's transaction", async () => {

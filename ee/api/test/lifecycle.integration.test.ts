@@ -16,7 +16,7 @@ import { billingApiOptions } from "../src/billing/billing.module.js";
 import { CLOCK } from "../src/billing/clock.js";
 import { LIFECYCLE_LOCK_KEY, LifecycleJob } from "../src/billing/lifecycle.job.js";
 import { LIFECYCLE_CONFIG, type LifecycleConfig } from "../src/billing/lifecycle-config.js";
-import { ORG_PURGE } from "../src/billing/purge-port.js";
+import { CoreOrgPurge, ORG_PURGE, type Recheck } from "../src/billing/purge-port.js";
 import { TEST_AUTH_SECRET } from "../../../apps/api/test/auth-session.js";
 import { createIsolatedDatabase, dropIsolatedDatabase, type IsolatedDatabase } from "../../../apps/api/test/isolated-database.js";
 
@@ -74,11 +74,14 @@ const mailbox = {
 
 const purgeFake = {
   purged: [] as string[],
+  beforeRecheck: null as null | ((id: string) => Promise<void>),
   counts: new Map<string, number>(),
   async countArtifacts(id: string): Promise<number> {
     return this.counts.get(id) ?? 0;
   },
-  async purge(id: string): Promise<{ deleted: number; kept: number }> {
+  async purge(id: string, recheck: Recheck): Promise<{ deleted: number; kept: number } | null> {
+    if (this.beforeRecheck !== null) await this.beforeRecheck(id);
+    if (!(await recheck(prisma))) return null;
     this.purged.push(id);
     return { deleted: this.counts.get(id) ?? 0, kept: 0 };
   },
@@ -89,6 +92,7 @@ const lifecycleConfig: LifecycleConfig = {
   purgeLive: false,
   purgeMaxOrganizations: 5,
   billingUrl: "https://app.example.com/billing",
+  runBudgetMs: 20 * 60 * 1000,
 };
 
 const previousDatabaseUrl = process.env.DATABASE_URL;
@@ -106,12 +110,13 @@ const noticesTo = (addresses: string[]): OutboundEmail[] => notices().filter((m)
 const alertsSent = (): OutboundEmail[] => mailbox.sent.filter((m) => m.purpose === "Alert email");
 const alertWith = (text: string): OutboundEmail[] => alertsSent().filter((m) => m.subject.includes(text));
 
-async function seedOrganization(label: string, createdAt: Date, owners: number, members: number): Promise<{ organizationId: string; ownerEmails: string[]; ownerUserId: string }> {
+async function seedOrganization(label: string, createdAt: Date, owners: number, members: number): Promise<{ organizationId: string; ownerEmails: string[]; memberEmails: string[]; ownerUserId: string }> {
   const organizationId = randomUUID();
   await prisma.organization.create({
     data: { id: organizationId, name: label, slug: label + "-" + randomUUID().slice(0, 8), createdAt },
   });
   const ownerEmails: string[] = [];
+  const memberEmails: string[] = [];
   let ownerUserId = "";
   for (let i = 0; i < owners + members; i += 1) {
     const role = i < owners ? "owner" : "member";
@@ -120,11 +125,13 @@ async function seedOrganization(label: string, createdAt: Date, owners: number, 
     if (role === "owner") {
       ownerEmails.push(email);
       if (ownerUserId === "") ownerUserId = userId;
+    } else {
+      memberEmails.push(email);
     }
     await prisma.user.create({ data: { id: userId, name: "User", email } });
     await prisma.member.create({ data: { id: randomUUID(), organizationId, userId, role, createdAt } });
   }
-  return { organizationId, ownerEmails, ownerUserId };
+  return { organizationId, ownerEmails, memberEmails, ownerUserId };
 }
 
 async function addArtifact(organizationId: string, userId: string): Promise<void> {
@@ -209,6 +216,8 @@ beforeEach(async () => {
   lifecycleConfig.enabled = false;
   lifecycleConfig.purgeLive = false;
   lifecycleConfig.purgeMaxOrganizations = 5;
+  lifecycleConfig.runBudgetMs = 20 * 60 * 1000;
+  purgeFake.beforeRecheck = null;
   clock.current = CREATED;
   // The alert sender remembers recent alerts per process; start each test clean.
   (app.get(BillingAlerts) as unknown as { lastSent: Map<string, number> }).lastSent.clear();
@@ -221,7 +230,7 @@ describe("lifecycle job", () => {
     const org = await seedOrganization("trial-notice", CREATED, 2, 1);
     clock.current = at(11);
     await job.run();
-    const sent = noticesTo(org.ownerEmails);
+    const sent = noticesTo([...org.ownerEmails, ...org.memberEmails]);
     expect(sent.map((m) => m.to).sort()).toEqual([...org.ownerEmails].sort());
     expect(sent.every((m) => m.subject.includes("ends in 3 days"))).toBe(true);
     expect(await noticeKinds(org.organizationId)).toEqual(["trial_ending"]);
@@ -230,6 +239,7 @@ describe("lifecycle job", () => {
   });
 
   it("walks the trial lifecycle one notice at a time", async () => {
+    await addMarker();
     const org = await seedOrganization("trial-walk", CREATED, 1, 0);
     clock.current = at(10);
     await job.run();
@@ -255,6 +265,7 @@ describe("lifecycle job", () => {
   });
 
   it("sends the grant notices on the grant schedule", async () => {
+    await addMarker();
     const org = await seedOrganization("grant-walk", CREATED, 1, 0);
     await addSubscription(org.organizationId, "grant", new Date("2027-12-13T00:00:00Z"));
     const steps: [string, string][] = [
@@ -303,6 +314,7 @@ describe("lifecycle job", () => {
     await job.run();
     expect(await noticeKinds(two.organizationId)).toEqual(["trial_ending"]);
     expect(noticesTo([two.ownerEmails[1]])).toHaveLength(1);
+    expect(alertWith("notice.partial").length).toBeGreaterThanOrEqual(1);
   });
 
   it("alerts when an organization has no owner", async () => {
@@ -319,11 +331,13 @@ describe("lifecycle job", () => {
     const org = await seedOrganization("purge-dry", CREATED, 1, 0);
     await addArtifact(org.organizationId, org.ownerUserId);
     clock.current = at(45);
+    lifecycleConfig.purgeLive = true;
     await job.run();
     expect(purgeFake.purged).toEqual([]);
     expect(alertWith("purge.marker_missing")).toHaveLength(1);
 
     await addMarker();
+    lifecycleConfig.purgeLive = false;
     const dry = await job.run();
     expect(purgeFake.purged).toEqual([]);
     expect(alertWith("purge.dry_run").length).toBeGreaterThanOrEqual(1);
@@ -375,6 +389,72 @@ describe("lifecycle job", () => {
     await job.run();
     expect(purgeFake.purged.filter((id) => ids.includes(id))).toHaveLength(1);
     expect(alertWith("purge.cap_exceeded").length).toBeGreaterThanOrEqual(1);
+  });
+
+  it("does not purge an organization whose access is restored before the claim", async () => {
+    await addMarker();
+    lifecycleConfig.purgeLive = true;
+    const org = await seedOrganization("restored", CREATED, 1, 0);
+    await addArtifact(org.organizationId, org.ownerUserId);
+    purgeFake.beforeRecheck = async (id) => {
+      if (id === org.organizationId) await addSubscription(id, "paddle", new Date("2028-06-01T00:00:00Z"));
+    };
+    clock.current = at(45);
+    const summary = await job.run();
+    expect(purgeFake.purged).not.toContain(org.organizationId);
+    expect(summary.purgeCandidates).toBeGreaterThanOrEqual(1);
+  });
+
+  it("skips and reports rows without a verified access end or with a shortened deletion date", async () => {
+    await addMarker();
+    lifecycleConfig.purgeLive = true;
+    const noEnd = await seedOrganization("no-end", CREATED, 1, 0);
+    await prisma.subscription.create({
+      data: { id: randomUUID(), organizationId: noEnd.organizationId, plan: "team", interval: "month", status: "canceled", extraSeats: 0, currentPeriodEnd: null, cancelAtPeriodEnd: false, provider: "paddle", providerUpdatedAt: new Date("2027-05-01T00:00:00Z") },
+    });
+    const shortened = await seedOrganization("shortened", CREATED, 1, 0);
+    await prisma.subscription.create({
+      data: { id: randomUUID(), organizationId: shortened.organizationId, plan: "team", interval: "month", status: "paused", extraSeats: 0, currentPeriodEnd: null, cancelAtPeriodEnd: false, provider: "paddle", providerUpdatedAt: new Date("2027-05-01T00:00:00Z"), deletesAt: new Date("2027-05-02T00:00:00Z") },
+    });
+    await addArtifact(noEnd.organizationId, noEnd.ownerUserId);
+    await addArtifact(shortened.organizationId, shortened.ownerUserId);
+    clock.current = at(45);
+    await job.run();
+    expect(purgeFake.purged).not.toContain(noEnd.organizationId);
+    expect(purgeFake.purged).not.toContain(shortened.organizationId);
+    expect(alertWith("purge.inconsistent_row").length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("does not announce a deletion date for an organization the purge will skip", async () => {
+    await addMarker();
+    const early = await seedOrganization("early-notice", new Date("2027-04-01T00:00:00Z"), 1, 0);
+    clock.current = new Date("2027-05-10T00:00:00Z");
+    await job.run();
+    expect(await noticeKinds(early.organizationId)).toEqual([]);
+    expect(noticesTo(early.ownerEmails)).toHaveLength(0);
+  });
+
+  it("stops starting work when the run budget is spent", async () => {
+    const org = await seedOrganization("budget", CREATED, 1, 0);
+    clock.current = at(11);
+    lifecycleConfig.runBudgetMs = -1;
+    const summary = await job.run();
+    expect(summary.ran).toBe(true);
+    expect(summary.budgetExceeded).toBe(true);
+    expect(await noticeKinds(org.organizationId)).toEqual([]);
+  });
+
+  it("claims and deletes the content through the real purge port only while the recheck holds", async () => {
+    const port = app.get(CoreOrgPurge);
+    const kept = await seedOrganization("real-kept", CREATED, 1, 0);
+    await addArtifact(kept.organizationId, kept.ownerUserId);
+    expect(await port.purge(kept.organizationId, async () => false)).toBeNull();
+    expect(await prisma.artifact.count({ where: { organizationId: kept.organizationId, deletionClaim: null } })).toBe(1);
+
+    const gone = await seedOrganization("real-gone", CREATED, 1, 0);
+    await addArtifact(gone.organizationId, gone.ownerUserId);
+    expect(await port.purge(gone.organizationId, async () => true)).toEqual({ deleted: 1, kept: 0 });
+    expect(await prisma.artifact.count({ where: { organizationId: gone.organizationId } })).toBe(0);
   });
 
   it("deletes only processed events older than the retention period", async () => {

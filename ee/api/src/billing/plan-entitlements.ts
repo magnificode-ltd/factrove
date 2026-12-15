@@ -141,10 +141,10 @@ export class PlanEntitlements implements Entitlements {
 export async function countSeatsInUse(db: Prisma.TransactionClient | PrismaService, organizationId: string, invitationId?: string): Promise<{ members: number; pending: number; newSeats: number }> {
   const [row] = await db.$queryRaw<{ members: number; pending: number }[]>` SELECT
       (SELECT count(*)::int FROM member WHERE "organizationId" = ${organizationId}) AS members,
-      (SELECT count(*)::int FROM invitation WHERE "organizationId" = ${organizationId} AND status = 'pending' AND "expiresAt" > CURRENT_TIMESTAMP) AS pending`;
+      (SELECT count(*)::int FROM invitation WHERE "organizationId" = ${organizationId} AND status = 'pending' AND "expiresAt" > (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')) AS pending`;
   let newSeats = 1;
   if (invitationId !== undefined) {
-    const [named] = await db.$queryRaw<{ held: boolean }[]>` SELECT EXISTS (SELECT 1 FROM invitation WHERE id = ${invitationId} AND "organizationId" = ${organizationId} AND status = 'pending' AND "expiresAt" > CURRENT_TIMESTAMP) AS held`;
+    const [named] = await db.$queryRaw<{ held: boolean }[]>` SELECT EXISTS (SELECT 1 FROM invitation WHERE id = ${invitationId} AND "organizationId" = ${organizationId} AND status = 'pending' AND "expiresAt" > (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')) AS held`;
     if (named?.held === true) newSeats = 0;
   }
   return { members: row?.members ?? 0, pending: row?.pending ?? 0, newSeats };

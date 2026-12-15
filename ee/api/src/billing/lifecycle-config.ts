@@ -5,9 +5,12 @@ export type LifecycleConfig = {
   purgeLive: boolean;
   purgeMaxOrganizations: number;
   billingUrl: string;
+  // A run stops starting new work after this long, well inside the lock transaction timeout.
+  runBudgetMs: number;
 };
 
 export const DEFAULT_PURGE_MAX_ORGANIZATIONS = 5;
+export const RUN_BUDGET_MS = 20 * 60 * 1000;
 
 export function readLifecycleConfig(
   env: Record<string, string | undefined>,
@@ -24,5 +27,5 @@ export function readLifecycleConfig(
 
   const billingUrl = webOrigin.replace(/\/+$/, "") + "/billing";
 
-  return { enabled, purgeLive, purgeMaxOrganizations, billingUrl };
+  return { enabled, purgeLive, purgeMaxOrganizations, billingUrl, runBudgetMs: RUN_BUDGET_MS };
 }

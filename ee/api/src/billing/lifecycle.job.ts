@@ -13,7 +13,7 @@ import { LIFECYCLE_CONFIG, type LifecycleConfig } from "./lifecycle-config.js";
 import { buildNotice, latestDueNotice, scheduledNotices } from "./notices.js";
 import { addDays, resolveState } from "./plan-entitlements.js";
 import { DELETE_AFTER_DAYS } from "./plans.js";
-import { ORG_PURGE, type OrgPurge } from "./purge-port.js";
+import { ORG_PURGE, type OrgPurge, type Recheck } from "./purge-port.js";
 
 export const LIFECYCLE_LOCK_KEY = 4_217_001;
 export const EVENT_RETENTION_DAYS = 90;
@@ -21,6 +21,7 @@ export const ORGANIZATION_PAGE_SIZE = 100;
 
 export type LifecycleSummary = {
   ran: boolean;
+  budgetExceeded: boolean;
   noticesSent: number;
   noticeFailures: number;
   purgeCandidates: number;
@@ -49,8 +50,12 @@ export const ORGANIZATION_SELECT = {
 
 type OrganizationRow = Prisma.OrganizationGetPayload<{ select: typeof ORGANIZATION_SELECT }>;
 
+type PurgeVerdict = "eligible" | "not_due" | "predates_marker" | "inconsistent";
+const DELETION_KINDS = ["deletion_7d", "deletion_1d"];
+
 @Injectable()
 export class LifecycleJob {
+  private deadline = 0;
   private readonly logger = new Logger("LifecycleJob");
 
   constructor(
@@ -65,6 +70,7 @@ export class LifecycleJob {
   async run(): Promise<LifecycleSummary> {
     const summary: LifecycleSummary = {
       ran: false,
+      budgetExceeded: false,
       noticesSent: 0,
       noticeFailures: 0,
       purgeCandidates: 0,
@@ -80,6 +86,7 @@ export class LifecycleJob {
           return;
         }
         summary.ran = true;
+        this.deadline = Date.now() + this.config.runBudgetMs;
         await this.step("notices", () => this.sendNotices(summary));
         await this.step("purge", () => this.purgeExpired(summary));
         await this.step("retention", () => this.deleteOldEvents(summary));
@@ -87,6 +94,16 @@ export class LifecycleJob {
       { maxWait: 10_000, timeout: 30 * 60 * 1000 },
     );
     return summary;
+  }
+
+  // The lock lives as long as the transaction that holds it. Past the budget no new work starts, so a slow
+  // run never keeps working after its lock could have been released.
+  private overBudget(summary: LifecycleSummary): boolean {
+    if (Date.now() > this.deadline) {
+      summary.budgetExceeded = true;
+      return true;
+    }
+    return false;
   }
 
   private async step(name: string, work: () => Promise<void>): Promise<void> {
@@ -118,9 +135,43 @@ export class LifecycleJob {
     }
   }
 
+  private verdict(org: OrganizationRow, markerAt: Date, now: Date): PurgeVerdict {
+    let state;
+    try {
+      state = resolveState(org, org.subscription, now);
+    } catch {
+      return "inconsistent";
+    }
+    if (state.kind !== "expired") {
+      return "not_due";
+    }
+    if (!Number.isFinite(state.endsAt.getTime()) || !Number.isFinite(state.deletesAt.getTime())) {
+      return "inconsistent";
+    }
+    // A stored deletion date can only extend the grace period, never shorten it.
+    if (state.deletesAt.getTime() < addDays(state.endsAt, DELETE_AFTER_DAYS).getTime()) {
+      return "inconsistent";
+    }
+    // A canceled row with no recorded paid-period end has no verified access end.
+    if (org.subscription !== null && org.subscription.provider !== "grant" && org.subscription.status === "canceled" && org.subscription.currentPeriodEnd === null) {
+      return "inconsistent";
+    }
+    if (state.deletesAt.getTime() > now.getTime()) {
+      return "not_due";
+    }
+    if (org.subscription === null && org.createdAt.getTime() < markerAt.getTime()) {
+      return "predates_marker";
+    }
+    return "eligible";
+  }
+
   private async sendNotices(summary: LifecycleSummary): Promise<void> {
     const now = this.clock.now();
+    const marker = await this.prisma.billingGrantRun.findFirst({ orderBy: { ranAt: "asc" }, select: { ranAt: true } });
     for await (const org of this.organizations()) {
+      if (this.overBudget(summary)) {
+        return;
+      }
       let state;
       try {
         state = resolveState(org, org.subscription, now);
@@ -133,6 +184,10 @@ export class LifecycleJob {
       }
       const due = latestDueNotice(scheduledNotices(state, org.subscription), now);
       if (due === null) {
+        continue;
+      }
+      // Never announce a deletion date that the purge will not honor.
+      if (DELETION_KINDS.includes(due.kind) && (marker === null || (org.subscription === null && org.createdAt.getTime() < marker.ranAt.getTime()))) {
         continue;
       }
       const claimed = await this.prisma.billingNotice.createMany({
@@ -180,6 +235,10 @@ export class LifecycleJob {
         continue;
       }
       summary.noticesSent += sent;
+      if (sent < owners.length) {
+        // The notice stays recorded, so the owners who did not get it are not retried. Tell the Cloud team.
+        await this.alerts.send("notice.partial", org.id, { organizationId: org.id, count: owners.length - sent });
+      }
     }
   }
 
@@ -196,21 +255,17 @@ export class LifecycleJob {
     }
     const candidates: string[] = [];
     for await (const org of this.organizations({ artifacts: { some: {} } })) {
-      let state;
-      try {
-        state = resolveState(org, org.subscription, now);
-      } catch {
-        await this.alerts.send("state.invalid", org.id, {});
-        continue;
+      if (this.overBudget(summary)) {
+        return;
       }
-      if (state.kind !== "expired" || state.deletesAt.getTime() > now.getTime()) {
-        continue;
-      }
-      if (org.subscription === null && org.createdAt.getTime() < marker.ranAt.getTime()) {
+      const verdict = this.verdict(org, marker.ranAt, now);
+      if (verdict === "inconsistent") {
+        await this.alerts.send("purge.inconsistent_row", org.id, { organizationId: org.id });
+      } else if (verdict === "predates_marker") {
         await this.alerts.send("purge.predates_grant_run", org.id, { organizationId: org.id });
-        continue;
+      } else if (verdict === "eligible") {
+        candidates.push(org.id);
       }
-      candidates.push(org.id);
     }
     summary.purgeCandidates = candidates.length;
     if (candidates.length > this.config.purgeMaxOrganizations) {
@@ -232,30 +287,24 @@ export class LifecycleJob {
       return;
     }
     for (const id of batch) {
-      // Check again just before deleting, with fresh rows and the current time.
-      const fresh = await this.prisma.organization.findUnique({ where: { id }, select: ORGANIZATION_SELECT });
-      if (fresh === null) {
-        continue;
+      if (this.overBudget(summary)) {
+        return;
       }
-      const checkedAt = this.clock.now();
-      let state;
+      // Runs inside the organization lock, right before the content is claimed, with fresh rows.
+      const recheck: Recheck = async (db) => {
+        const fresh = await db.organization.findUnique({ where: { id }, select: ORGANIZATION_SELECT });
+        return fresh !== null && this.verdict(fresh, marker.ranAt, this.clock.now()) === "eligible";
+      };
       try {
-        state = resolveState(fresh, fresh.subscription, checkedAt);
-      } catch {
-        continue;
-      }
-      if (state.kind !== "expired" || state.deletesAt.getTime() > checkedAt.getTime()) {
-        continue;
-      }
-      if (fresh.subscription === null && fresh.createdAt.getTime() < marker.ranAt.getTime()) {
-        continue;
-      }
-      try {
-        const result = await this.orgPurge.purge(id);
+        const result = await this.orgPurge.purge(id, recheck);
+        if (result === null) {
+          this.logger.log("Purge skipped for organization " + id + ": it is no longer eligible.");
+          continue;
+        }
         summary.purged += 1;
         summary.artifactsDeleted += result.deleted;
         summary.artifactsKept += result.kept;
-        this.logger.log("Purged organization " + id + ": " + result.deleted + " artifacts deleted, " + result.kept + " kept at " + checkedAt.toISOString() + ".");
+        this.logger.log("Purged organization " + id + ": " + result.deleted + " artifacts deleted, " + result.kept + " kept at " + this.clock.now().toISOString() + ".");
         if (result.kept > 0) {
           await this.alerts.send("purge.kept", id, { organizationId: id, kept: result.kept });
         }

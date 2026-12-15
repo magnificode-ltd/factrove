@@ -1,6 +1,6 @@
 // Gives every organization that exists now a free Team subscription row that ends on GRANT_ENDS_AT, and
 // records when it ran in the grant run marker, in the same transaction. Run it once, just before the
-// Cloud build is switched on. A rerun changes nothing and keeps the first run time.
+// Cloud build is switched on. A rerun after the marker exists changes nothing.
 //
 //   node dist/scripts/grant-existing-orgs.js --dry-run   prints counts only
 //   node dist/scripts/grant-existing-orgs.js             writes the rows and the marker
@@ -35,6 +35,11 @@ export async function grantExistingOrganizations(prisma: PrismaClient, options: 
     async (tx) => {
       // One run at a time, so two runs cannot both write a marker.
       await tx.$executeRaw`SELECT pg_advisory_xact_lock(${GRANT_LOCK_KEY}::bigint)`;
+      // The marker means the one-time grant already ran. A rerun must not grant newer organizations.
+      const before = await countGrantTargets(tx);
+      if (before.markerExists) {
+        return { ...before, dryRun: false, granted: 0, markerWritten: false };
+      }
       const granted = await tx.$executeRaw`
         INSERT INTO subscription (
           id, organization_id, plan, interval, status, extra_seats,

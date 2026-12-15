@@ -9,6 +9,7 @@ describe("readLifecycleConfig", () => {
       purgeLive: false,
       purgeMaxOrganizations: 5,
       billingUrl: "https://app.example.com/billing",
+      runBudgetMs: 20 * 60 * 1000,
     });
   });
 

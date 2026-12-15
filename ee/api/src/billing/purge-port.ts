@@ -1,4 +1,5 @@
 import { Inject, Injectable } from "@nestjs/common";
+import type { Prisma } from "@prisma/client";
 
 import { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
 import { ArtifactsRepository } from "@factrove/api/dist/database/repositories/artifacts.repository.js";
@@ -15,9 +16,22 @@ export const ORG_PURGE = Symbol("BILLING_ORG_PURGE");
 
 export type PurgeResult = { deleted: number; kept: number };
 
+// Called inside the organization lock, right before the content is claimed, with fresh rows.
+// Returns false when the organization must no longer be purged.
+export type Recheck = (db: Prisma.TransactionClient) => Promise<boolean>;
+
 export interface OrgPurge {
   countArtifacts(organizationId: string): Promise<number>;
-  purge(organizationId: string): Promise<PurgeResult>;
+  // Returns null when the recheck said no and nothing was claimed.
+  purge(organizationId: string, recheck: Recheck): Promise<PurgeResult | null>;
+}
+
+export const ORG_LOCK_NAMESPACE = 4_217_100;
+
+// Every writer that can restore access to an organization (a subscription change) must take this lock in
+// its transaction before it writes, so a purge claim and a restore never interleave.
+export async function lockOrganization(tx: Pick<Prisma.TransactionClient, "$executeRaw">, organizationId: string): Promise<void> {
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(${ORG_LOCK_NAMESPACE}::int, hashtext(${organizationId}::text))`;
 }
 
 @Injectable()
@@ -32,15 +46,26 @@ export class CoreOrgPurge implements OrgPurge {
     return this.prisma.artifact.count({ where: { organizationId } });
   }
 
-  async purge(organizationId: string): Promise<PurgeResult> {
+  async purge(organizationId: string, recheck: Recheck): Promise<PurgeResult | null> {
+    let skipped = false;
     const result = await purgeOrganizationContent(
       {
         claimOrganizationArtifacts: (id) =>
-          this.artifacts.claimOrganizationForPurge(id, newToken()),
+          this.prisma.$transaction(
+            async (tx) => {
+              await lockOrganization(tx, id);
+              if (!(await recheck(tx))) {
+                skipped = true;
+                return [];
+              }
+              return this.artifacts.claimOrganizationForPurge(id, newToken());
+            },
+            { maxWait: 10_000, timeout: 60_000 },
+          ),
         completeDeletion: (id) => this.service.completeDeletion(id, undefined, null),
       },
       organizationId,
     );
-    return { deleted: result.deletedArtifactIds.length, kept: result.keptArtifactIds.length };
+    return skipped ? null : { deleted: result.deletedArtifactIds.length, kept: result.keptArtifactIds.length };
   }
 }
