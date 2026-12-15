@@ -467,7 +467,9 @@ describe("route inventory", () => {
     });
     expect(detail.status).toBe(200);
     const detailJson = (await detail.json()) as { artifact: { contentUrl: string } };
-    const contentUrl = detailJson.artifact.contentUrl;
+    // The DTO uses the configured public API origin; send the same path and grant to this test server.
+    const grantUrl = new URL(detailJson.artifact.contentUrl);
+    const contentUrl = baseUrl + grantUrl.pathname + grantUrl.search;
 
     const allowed = await fetch(contentUrl);
     expect(allowed.status).toBe(200);
