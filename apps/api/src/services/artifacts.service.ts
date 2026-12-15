@@ -207,6 +207,7 @@ export class ArtifactsService {
     if (!record || record.deletionClaim || !this.ownsInKeyOrganization(actor, record)) {
       throw artifactNotFound();
     }
+    await this.actors.ensureOrganizationAccessById(record.organizationId);
     const confirmed = readShareWithOrganizationBody(readBody());
     const issuer = this.grantIssuer(request, actor);
     if (record.accessType === "org_shared") {
@@ -483,7 +484,23 @@ export class ArtifactsService {
       organizationId: actor.organization.id,
       mineOrganizationId: actor.via === "api-key" ? actor.organization.id : undefined,
     });
-    return records.map((record) => this.toDto(record, null));
+    const otherOrganizationIds = [
+      ...new Set(records.map((record) => record.organizationId)),
+    ].filter((id) => id !== actor.organization.id);
+    const suspendedOrganizations = new Set<string>();
+    if (otherOrganizationIds.length > 0) {
+      const statuses = await Promise.all(
+        otherOrganizationIds.map((id) => this.actors.organizationAccess(id)),
+      );
+      otherOrganizationIds.forEach((id, index) => {
+        if (statuses[index]?.status === "suspended") {
+          suspendedOrganizations.add(id);
+        }
+      });
+    }
+    return records
+      .filter((record) => !suspendedOrganizations.has(record.organizationId))
+      .map((record) => this.toDto(record, null));
   }
 
   async shareState(request: HeaderSource, id: string): Promise<ShareState> {
@@ -903,6 +920,7 @@ export class ArtifactsService {
     if (!record || record.deletionClaim || !this.ownsInKeyOrganization(actor, record)) {
       throw artifactNotFound();
     }
+    await this.actors.ensureOrganizationAccessById(record.organizationId);
     return record;
   }
 

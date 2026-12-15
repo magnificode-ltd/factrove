@@ -27,7 +27,7 @@ export async function loadArtifact(client: FactroveClient, id: string): Promise<
     return { status: "setup-required" };
   }
   if (isSuspended(contextResult) || isSuspended(artifactResult)) {
-    return { status: "suspended", redirectTo: await suspendedRedirectPath(client, "/") };
+    return { status: "suspended", redirectTo: await suspendedRedirectPath(client, `/artifacts/${id}`) };
   }
   if (artifactResult.status === "fulfilled") {
     const artifact = artifactResult.value.artifact;
