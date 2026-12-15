@@ -38,6 +38,7 @@ RUN pnpm --filter @factrove/api deploy --prod --legacy /prod/api \
 # The last step fails the build if ee and core would load different copies, through require or import.
 RUN mkdir -p /prod/api/ee/api \
   && cp -R ee/api/. /prod/api/ee/api/ \
+  && rm -rf /prod/api/ee/api/test /prod/api/ee/api/vitest.config.ts \
   && cp ee/LICENSE /prod/api/ee/LICENSE \
   && cd /prod/api/ee/api \
   && pnpm install --ignore-workspace --frozen-lockfile --prod \
