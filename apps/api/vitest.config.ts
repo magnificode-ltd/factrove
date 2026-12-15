@@ -13,21 +13,17 @@ export default defineConfig({
       { find: /^next\/navigation$/, replacement: navigationStub },
     ],
   },
-  esbuild: {
-    tsconfigRaw: {
-      compilerOptions: {
-        experimentalDecorators: true,
-        jsx: "react-jsx",
-      },
+  oxc: {
+    jsx: {
+      runtime: "automatic",
+    },
+    decorator: {
+      legacy: true,
     },
   },
   test: {
     environment: "node",
-    poolOptions: {
-      forks: {
-        execArgv: ["--expose-gc"],
-      },
-    },
+    execArgv: ["--expose-gc"],
     fileParallelism: false,
     hookTimeout: 60_000,
     testTimeout: 60_000,
