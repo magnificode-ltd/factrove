@@ -33,7 +33,7 @@ RUN pnpm --filter @factrove/api deploy --prod --legacy /prod/api \
 # ee/ ships in the image and runs only when FACTROVE_EE=true. It is placed inside the deployed API
 # tree, so the repo layout is kept (ee/api/package.json points at ../LICENSE) and it lands at /app/ee.
 # ee/api/package.json lists only ee-only packages. Nest, Prisma, Zod and reflect-metadata resolve from
-# the API's node_modules one level up, so ee and core share one copy of each. @factrove/api is a
+# /app/node_modules, two levels above ee/api, so ee and core share one copy of each. @factrove/api is a
 # relative link to the API root (/app in the image). tsc is the workspace TypeScript in /src.
 # The last step fails the build if ee and core would load different copies, through require or import.
 RUN mkdir -p /prod/api/ee/api \
