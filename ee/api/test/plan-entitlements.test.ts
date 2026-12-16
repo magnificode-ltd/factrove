@@ -331,7 +331,7 @@ describe("PlanEntitlements", () => {
     expect(db.calls.length).toBeGreaterThan(0);
     const sql = db.calls[0];
     expect(sql).toContain("status = 'pending'");
-    expect(sql).toContain('"expiresAt" > CURRENT_TIMESTAMP');
+    expect(sql).toContain("\"expiresAt\" > (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')");
     expect(sql).not.toContain("org-1");
   });
 });
@@ -361,5 +361,25 @@ describe("rows that must not grant access", () => {
   it("gives a canceled row without a recorded period end no access", () => {
     const state = resolveState({ createdAt: created }, sub({ status: "canceled", currentPeriodEnd: null, providerUpdatedAt: future }), now);
     expect(state.kind).toBe("expired");
+  });
+});
+
+describe("seat counts and lookup failures", () => {
+  const created = at("2026-01-01T00:00:00Z");
+  const now = at("2027-03-01T00:00:00Z");
+
+  it("rejects a negative or fractional extra seat count", () => {
+    expect(() => resolveState({ createdAt: created }, sub({ extraSeats: -2 }), now)).toThrow();
+    expect(() => resolveState({ createdAt: created }, sub({ extraSeats: 1.5 }), now)).toThrow();
+  });
+
+  it("maps a failed lookup inside assert to a 503", async () => {
+    const broken = fakeDb({ createdAt: created, subscription: null });
+    broken.organization.findUnique = async () => {
+      throw new Error("database down");
+    };
+    const entitlements = new PlanEntitlements(broken as unknown as PrismaService, new FixedClock(now));
+    await expectApiError(entitlements.assert("org-1", "members.invite"), "ACCESS_CHECK_UNAVAILABLE");
+    await expectApiError(entitlements.assert("org-1", "share.password"), "ACCESS_CHECK_UNAVAILABLE");
   });
 });

@@ -11,6 +11,7 @@ export const DAY_MS = 86_400_000;
 export const BILLING_PATH = "/billing";
 export const GRANT_BANNER_DAYS = 30;
 export const SHARE_NOTICE = "This link isn't available because its owner's subscription has ended. If someone sent it to you, ask them to renew.";
+export const ACCESS_CHECK_MESSAGE = "Organization access could not be checked. Try again.";
 export const SUSPENDED_MESSAGE = "Access to this organization is suspended.";
 export const SEATS_FULL_MESSAGE = "All seats are in use. Add seats in Billing.";
 export const PASSWORD_PLAN_MESSAGE = "Password-protected links need the Team plan. Change plans in Billing.";
@@ -40,6 +41,9 @@ export function resolveState(organization: { createdAt: Date }, subscription: Su
   const plan = subscription.plan;
   if (!isPlanKey(plan)) {
     throw new Error("Unknown plan key.");
+  }
+  if (!Number.isSafeInteger(subscription.extraSeats) || subscription.extraSeats < 0) {
+    throw new Error("Invalid seat count.");
   }
   const paying: OrganizationState = { kind: "paying", plan, extraSeats: subscription.extraSeats, grantEndsAt: null };
   // Anything that is not an explicit case below fails the lookup, so a bad row never grants access.
@@ -115,7 +119,12 @@ export class PlanEntitlements implements Entitlements {
   }
 
   async assert(organizationId: string, action: EntitlementAction, tx?: Prisma.TransactionClient, check?: EntitlementCheck): Promise<void> {
-    const entitlements = await this.get(organizationId, tx);
+    let entitlements: EntitlementsResponse;
+    try {
+      entitlements = await this.get(organizationId, tx);
+    } catch {
+      throw new ApiErrorException(503, "ACCESS_CHECK_UNAVAILABLE", ACCESS_CHECK_MESSAGE);
+    }
     if (entitlements.status === "suspended") throw new ApiErrorException(403, "ACCESS_SUSPENDED", SUSPENDED_MESSAGE);
     if (action === "share.password") {
       if (entitlements.features?.["share.password"] !== true) throw new ApiErrorException(403, "LIMIT_REACHED", PASSWORD_PLAN_MESSAGE);
@@ -132,10 +141,10 @@ export class PlanEntitlements implements Entitlements {
 export async function countSeatsInUse(db: Prisma.TransactionClient | PrismaService, organizationId: string, invitationId?: string): Promise<{ members: number; pending: number; newSeats: number }> {
   const [row] = await db.$queryRaw<{ members: number; pending: number }[]>` SELECT
       (SELECT count(*)::int FROM member WHERE "organizationId" = ${organizationId}) AS members,
-      (SELECT count(*)::int FROM invitation WHERE "organizationId" = ${organizationId} AND status = 'pending' AND "expiresAt" > CURRENT_TIMESTAMP) AS pending`;
+      (SELECT count(*)::int FROM invitation WHERE "organizationId" = ${organizationId} AND status = 'pending' AND "expiresAt" > (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')) AS pending`;
   let newSeats = 1;
   if (invitationId !== undefined) {
-    const [named] = await db.$queryRaw<{ held: boolean }[]>` SELECT EXISTS (SELECT 1 FROM invitation WHERE id = ${invitationId} AND "organizationId" = ${organizationId} AND status = 'pending' AND "expiresAt" > CURRENT_TIMESTAMP) AS held`;
+    const [named] = await db.$queryRaw<{ held: boolean }[]>` SELECT EXISTS (SELECT 1 FROM invitation WHERE id = ${invitationId} AND "organizationId" = ${organizationId} AND status = 'pending' AND "expiresAt" > (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')) AS held`;
     if (named?.held === true) newSeats = 0;
   }
   return { members: row?.members ?? 0, pending: row?.pending ?? 0, newSeats };

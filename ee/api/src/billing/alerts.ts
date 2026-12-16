@@ -9,10 +9,13 @@ export const BILLING_ALERT_EMAIL = Symbol("BILLING_ALERT_EMAIL");
 
 export const ALERT_DEDUPE_MS = 24 * 60 * 60 * 1000;
 
-export type AlertDetails = Record<string, string | number>;
+// Only these fields can appear in an alert: one organization id and counts.
+export const ALERT_COUNT_KEYS = ["organizations", "artifacts", "kept", "deleted", "cap", "count"] as const;
+export type AlertDetails = { organizationId?: string } & Partial<Record<(typeof ALERT_COUNT_KEYS)[number], number>>;
 
+const ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+const CONDITION_PATTERN = /^[a-z][a-z0-9_.]{0,60}$/;
 const SINGLE_MAILBOX = /^[^\s<>(),;:"@]+@(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,}$/;
-const SAFE_TOKEN = /^[A-Za-z0-9_.:-]{1,200}$/;
 
 export function readAlertEmail(env: Record<string, string | undefined>): string | null {
   const value = env.BILLING_ALERT_EMAIL?.trim();
@@ -20,20 +23,24 @@ export function readAlertEmail(env: Record<string, string | undefined>): string 
   return value && SINGLE_MAILBOX.test(value) ? value : null;
 }
 
-export function safeToken(value: string): string {
-  return SAFE_TOKEN.test(value) ? value : "[omitted]";
+export function safeCondition(value: string): string {
+  return CONDITION_PATTERN.test(value) ? value : "[omitted]";
+}
+
+export function safeId(value: string): string {
+  return ID_PATTERN.test(value) ? value : "[omitted]";
 }
 
 export function formatAlert(condition: string, subjectId: string, details: AlertDetails): { subject: string; text: string } {
-  const c = safeToken(condition);
-  const s = safeToken(subjectId);
-  const lines = ["Condition: " + c, "Subject: " + s];
-  for (const [key, value] of Object.entries(details)) {
-    if (!SAFE_TOKEN.test(key)) continue;
-    if (typeof value === "number") {
-      lines.push(key + ": " + (Number.isFinite(value) ? String(value) : "[omitted]"));
-    } else {
-      lines.push(key + ": " + safeToken(value));
+  const c = safeCondition(condition);
+  const lines = ["Condition: " + c, "Subject: " + safeId(subjectId)];
+  if (details.organizationId !== undefined) {
+    lines.push("organizationId: " + safeId(details.organizationId));
+  }
+  for (const key of ALERT_COUNT_KEYS) {
+    const value = details[key];
+    if (value !== undefined) {
+      lines.push(key + ": " + (Number.isSafeInteger(value) && value >= 0 ? String(value) : "[omitted]"));
     }
   }
   return { subject: "Factrove alert: " + c, text: lines.join("\n") + "\n" };
@@ -52,7 +59,7 @@ export class BillingAlerts {
 
   async send(condition: string, subjectId: string, details: AlertDetails = {}): Promise<boolean> {
     const { subject, text } = formatAlert(condition, subjectId, details);
-    const key = safeToken(condition) + "|" + safeToken(subjectId);
+    const key = safeCondition(condition) + "|" + safeId(subjectId);
     const now = this.clock.now().getTime();
     const last = this.lastSent.get(key);
     if (last !== undefined && now - last < ALERT_DEDUPE_MS) return false;
@@ -61,7 +68,7 @@ export class BillingAlerts {
     }
     this.lastSent.set(key, now);
     if (this.to === null) {
-      this.logger.warn("Alert " + safeToken(condition) + " for " + safeToken(subjectId) + " not sent: BILLING_ALERT_EMAIL is not set.");
+      this.logger.warn("Alert " + safeCondition(condition) + " for " + safeId(subjectId) + " not sent: BILLING_ALERT_EMAIL is not set.");
       return false;
     }
     try {
@@ -69,7 +76,7 @@ export class BillingAlerts {
       return true;
     } catch {
       this.lastSent.delete(key);
-      this.logger.error("Alert " + safeToken(condition) + " for " + safeToken(subjectId) + " failed to send.");
+      this.logger.error("Alert " + safeCondition(condition) + " for " + safeId(subjectId) + " failed to send.");
       return false;
     }
   }
