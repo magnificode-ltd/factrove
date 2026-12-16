@@ -252,10 +252,18 @@ export class LifecycleJob {
       if (claimed.count === 0) {
         continue;
       }
-      const owners = await this.prisma.member.findMany({
+      let owners;
+      try {
+        owners = await this.prisma.member.findMany({
         where: { organizationId: org.id, role: "owner" },
         select: { user: { select: { email: true } } },
-      });
+        });
+      } catch {
+        // Nothing was sent, so release the claim and let the next run try again.
+        await this.releaseClaim(org.id, claimId);
+        summary.noticeFailures += 1;
+        continue;
+      }
       const endsAt = due.periodEndsAt;
       const deletesAt = state.kind === "expired" ? state.deletesAt : addDays(endsAt, DELETE_AFTER_DAYS);
       const message = buildNotice(due.kind, {
