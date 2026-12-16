@@ -52,6 +52,13 @@ function lazyClient(config: CliConfigService): FactroveClient {
   return {
     getContext: () => resolve().getContext(),
     getEntitlements: () => resolve().getEntitlements(),
+    getBillingSubscription: () => resolve().getBillingSubscription(),
+    listOfferedPlans: () => resolve().listOfferedPlans(),
+    getCheckoutConfig: () => resolve().getCheckoutConfig(),
+    createCheckoutSession: (body) => resolve().createCheckoutSession(body),
+    createPortalSession: () => resolve().createPortalSession(),
+    previewPlanChange: (body) => resolve().previewPlanChange(body),
+    changeSubscription: (body) => resolve().changeSubscription(body),
     createOrganization: (name) => resolve().createOrganization(name),
     listOrganizationMembers: (input) => resolve().listOrganizationMembers(input),
     previewMemberRemoval: (memberId) => resolve().previewMemberRemoval(memberId),

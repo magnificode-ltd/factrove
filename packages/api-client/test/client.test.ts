@@ -548,6 +548,135 @@ describe("Factrove API client", () => {
     expect(JSON.parse(String(captured?.init?.body))).toEqual({ artifacts: "delete", version: "a".repeat(64) });
   });
 
+  it("reads the billing subscription and offered plans", async () => {
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    const fetchStub = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({ url: String(input), init });
+      if (String(input).endsWith("/billing/plans")) {
+        return jsonResponse({
+          plans: [
+            {
+              key: "team_v2",
+              interval: "month",
+              includedSeats: 5,
+              allowsExtraSeats: true,
+              price: { amount: 2000, currency: "USD" },
+              extraSeatPrice: { amount: 500, currency: "USD" }
+            }
+          ]
+        });
+      }
+      return jsonResponse({ subscription: null });
+    });
+    const client = createFactroveClient({ baseUrl: "http://localhost:3001", cookie: "session=1", fetch: fetchStub as typeof fetch });
+
+    await expect(client.getBillingSubscription()).resolves.toEqual({ subscription: null });
+    await expect(client.listOfferedPlans()).resolves.toEqual({
+      plans: [
+        {
+          key: "team_v2",
+          interval: "month",
+          includedSeats: 5,
+          allowsExtraSeats: true,
+          price: { amount: 2000, currency: "USD" },
+          extraSeatPrice: { amount: 500, currency: "USD" }
+        }
+      ]
+    });
+
+    expect(calls.map((call) => `${call.init?.method} ${call.url}`)).toEqual([
+      "GET http://localhost:3001/api/v1/billing/subscription",
+      "GET http://localhost:3001/api/v1/billing/plans"
+    ]);
+  });
+
+  it("reads the checkout configuration", async () => {
+    let captured: { url: string; init?: RequestInit } | undefined;
+    const fetchStub = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      captured = { url: String(input), init };
+      return jsonResponse({ environment: "sandbox", clientToken: "pk_test_1" });
+    });
+    const client = createFactroveClient({ baseUrl: "http://localhost:3001", cookie: "session=1", fetch: fetchStub as typeof fetch });
+
+    await expect(client.getCheckoutConfig()).resolves.toEqual({ environment: "sandbox", clientToken: "pk_test_1" });
+    expect(captured?.url).toBe("http://localhost:3001/api/v1/billing/checkout-config");
+    expect(captured?.init?.method).toBe("GET");
+  });
+
+  it("sends the plan change body for checkout, preview, and change", async () => {
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    const fetchStub = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({ url: String(input), init });
+      const url = String(input);
+      if (url.endsWith("/billing/plan-change-previews")) {
+        return jsonResponse({ amountDueNow: 1200, currency: "USD", nextBilledAt: "2027-01-16T00:00:00.000Z" });
+      }
+      if (url.endsWith("/billing/subscription")) {
+        return jsonResponse({ status: "pending" }, 202);
+      }
+      return jsonResponse({ url: "https://checkout.example.com/session/1" }, 201);
+    });
+    const client = createFactroveClient({ baseUrl: "http://localhost:3001", cookie: "session=1", fetch: fetchStub as typeof fetch });
+    const body = { plan: "team_v2", interval: "month", extraSeats: 3 };
+
+    await expect(client.createCheckoutSession(body)).resolves.toEqual({ url: "https://checkout.example.com/session/1" });
+    await expect(client.previewPlanChange(body)).resolves.toEqual({
+      amountDueNow: 1200,
+      currency: "USD",
+      nextBilledAt: "2027-01-16T00:00:00.000Z"
+    });
+    await expect(client.changeSubscription(body)).resolves.toEqual({ status: "pending" });
+
+    expect(calls.map((call) => `${call.init?.method} ${call.url}`)).toEqual([
+      "POST http://localhost:3001/api/v1/billing/checkout-sessions",
+      "POST http://localhost:3001/api/v1/billing/plan-change-previews",
+      "PUT http://localhost:3001/api/v1/billing/subscription"
+    ]);
+    for (const call of calls) {
+      expect(call.init?.headers).toBeInstanceOf(Headers);
+      expect(new Headers(call.init?.headers).get("content-type")).toBe("application/json");
+      expect(JSON.parse(String(call.init?.body))).toEqual(body);
+    }
+  });
+
+  it("creates a portal session without a body", async () => {
+    let captured: { url: string; init?: RequestInit } | undefined;
+    const fetchStub = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      captured = { url: String(input), init };
+      return jsonResponse({ url: "https://portal.example.com/session/1" }, 201);
+    });
+    const client = createFactroveClient({ baseUrl: "http://localhost:3001", cookie: "session=1", fetch: fetchStub as typeof fetch });
+
+    await expect(client.createPortalSession()).resolves.toEqual({ url: "https://portal.example.com/session/1" });
+    expect(captured?.url).toBe("http://localhost:3001/api/v1/billing/portal-sessions");
+    expect(captured?.init?.method).toBe("POST");
+    expect(captured?.init?.body).toBeUndefined();
+  });
+
+  it("rejects billing responses with unknown fields or a bad shape", async () => {
+    const fetchStub = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/billing/subscription")) {
+        return jsonResponse({ subscription: null, secret: "extra" });
+      }
+      if (url.endsWith("/billing/plans")) {
+        return jsonResponse({ plans: [{ key: "team_v2", interval: "decade" }] });
+      }
+      return jsonResponse({ url: "not-a-url" });
+    });
+    const client = createFactroveClient({ baseUrl: "http://localhost:3001", cookie: "session=1", fetch: fetchStub as typeof fetch });
+
+    for (const call of [client.getBillingSubscription(), client.listOfferedPlans(), client.createPortalSession()]) {
+      try {
+        await call;
+        throw new Error("expected request to fail");
+      } catch (error) {
+        expect(error).toBeInstanceOf(FactroveApiError);
+        expect(error).toMatchObject({ code: "INVALID_RESPONSE" });
+      }
+    }
+  });
+
   it("maps fetch/network failures without inventing an HTTP status", async () => {
     const client = createFactroveClient({
       baseUrl: "http://localhost:3001",

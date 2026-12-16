@@ -2,6 +2,10 @@ import {
   apiErrorSchema,
   artifactEnvelopeSchema,
   artifactListEnvelopeSchema,
+  billingRedirectResponseSchema,
+  billingSubscriptionResponseSchema,
+  changeSubscriptionResponseSchema,
+  checkoutConfigResponseSchema,
   contentMediaTypes,
   contextEnvelopeSchema,
   createOrganizationResponseSchema,
@@ -11,7 +15,9 @@ import {
   invitationPreviewSchema,
   memberRemovalPreviewSchema,
   memberRemovalResultSchema,
+  offeredPlansResponseSchema,
   organizationMemberListSchema,
+  planChangePreviewResponseSchema,
   publicArtifactEnvelopeSchema,
   publicUnlockEnvelopeSchema,
   SHARE_GRANT_HEADER,
@@ -20,6 +26,11 @@ import {
   type ArtifactType,
   type ArtifactEnvelope,
   type ArtifactListEnvelope,
+  type BillingChangeRequest,
+  type BillingRedirectResponse,
+  type BillingSubscriptionResponse,
+  type ChangeSubscriptionResponse,
+  type CheckoutConfigResponse,
   type ContentFormat,
   type ContentMediaType,
   type ContextEnvelope,
@@ -30,7 +41,9 @@ import {
   type InvitationPreview,
   type MemberRemovalPreview,
   type MemberRemovalResult,
+  type OfferedPlansResponse,
   type OrganizationMemberList,
+  type PlanChangePreviewResponse,
   type RemoveMemberRequest,
   type PublicArtifactEnvelope,
   type PublicUnlockEnvelope,
@@ -88,6 +101,20 @@ export interface FactroveClient {
   getContext(): Promise<ContextEnvelope>;
   /** Access for the caller's current organization. billing.enabled is false unless the server enables it. */
   getEntitlements(): Promise<EntitlementsResponse>;
+  /** The caller's current organization subscription. Session only. */
+  getBillingSubscription(): Promise<BillingSubscriptionResponse>;
+  /** Plans the server offers. Session only. */
+  listOfferedPlans(): Promise<OfferedPlansResponse>;
+  /** Client-side checkout configuration. Session only. */
+  getCheckoutConfig(): Promise<CheckoutConfigResponse>;
+  /** Creates a checkout session for the caller's current organization. Session owner only. */
+  createCheckoutSession(body: BillingChangeRequest): Promise<BillingRedirectResponse>;
+  /** Creates a billing portal session. Session owner only. */
+  createPortalSession(): Promise<BillingRedirectResponse>;
+  /** Previews a subscription plan change. Session owner only. Writes nothing. */
+  previewPlanChange(body: BillingChangeRequest): Promise<PlanChangePreviewResponse>;
+  /** Applies a subscription plan change. Session owner only. */
+  changeSubscription(body: BillingChangeRequest): Promise<ChangeSubscriptionResponse>;
   /** Creates the signed-in user's first organization. Session cookie only. */
   createOrganization(name: string): Promise<CreateOrganizationResponse>;
   /** Lists members. Owners also receive pending invitations. Session only. */
@@ -285,6 +312,41 @@ export function createFactroveClient(options: FactroveClientOptions): FactroveCl
   return {
     getContext: () => request("/context", { method: "GET" }, contextEnvelopeSchema),
     getEntitlements: () => request("/entitlements", { method: "GET" }, entitlementsSchema),
+    getBillingSubscription: () => request("/billing/subscription", { method: "GET" }, billingSubscriptionResponseSchema),
+    listOfferedPlans: () => request("/billing/plans", { method: "GET" }, offeredPlansResponseSchema),
+    getCheckoutConfig: () => request("/billing/checkout-config", { method: "GET" }, checkoutConfigResponseSchema),
+    createCheckoutSession: (body) =>
+      request(
+        "/billing/checkout-sessions",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body)
+        },
+        billingRedirectResponseSchema
+      ),
+    createPortalSession: () =>
+      request("/billing/portal-sessions", { method: "POST" }, billingRedirectResponseSchema),
+    previewPlanChange: (body) =>
+      request(
+        "/billing/plan-change-previews",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body)
+        },
+        planChangePreviewResponseSchema
+      ),
+    changeSubscription: (body) =>
+      request(
+        "/billing/subscription",
+        {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(body)
+        },
+        changeSubscriptionResponseSchema
+      ),
     createOrganization: (name) =>
       request(
         "/onboarding/organization",

@@ -41,6 +41,12 @@ export function buildOpenApiDocument(options?: { version?: string }): OpenApiDoc
 
   const paths: Record<string, Record<string, unknown>> = {};
   for (const operation of httpOperations) {
+    // Unpublished operations stay out of the reference. Their schemaName
+    // references never reach the built document, so no Billing schema enters
+    // components.schemas.
+    if (operation.published === false) {
+      continue;
+    }
     const pathItem = paths[operation.path] ?? {};
     pathItem[operation.method] = operationToPathItem(operation);
     paths[operation.path] = pathItem;
