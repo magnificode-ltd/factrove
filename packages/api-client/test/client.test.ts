@@ -677,6 +677,19 @@ describe("Factrove API client", () => {
     }
   });
 
+  it("rejects a billing redirect URL with a non-http scheme", async () => {
+    const fetchStub = vi.fn(async () => jsonResponse({ url: "mailto:billing@example.com" }, 201));
+    const client = createFactroveClient({ baseUrl: "http://localhost:3001", cookie: "session=1", fetch: fetchStub as typeof fetch });
+
+    try {
+      await client.createPortalSession();
+      throw new Error("expected request to fail");
+    } catch (error) {
+      expect(error).toBeInstanceOf(FactroveApiError);
+      expect(error).toMatchObject({ code: "INVALID_RESPONSE" });
+    }
+  });
+
   it("maps fetch/network failures without inventing an HTTP status", async () => {
     const client = createFactroveClient({
       baseUrl: "http://localhost:3001",

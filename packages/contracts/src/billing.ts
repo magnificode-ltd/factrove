@@ -26,7 +26,21 @@ export const changeSubscriptionRequestSchema = billingChangeRequestSchema;
 // Used by checkout-sessions and portal-sessions, 201.
 export const billingRedirectResponseSchema = z
   .object({
-    url: z.string().url().max(2000)
+    url: z
+      .string()
+      .url()
+      .max(2000)
+      .refine(
+        (value) => {
+          try {
+            const protocol = new URL(value).protocol;
+            return protocol === "http:" || protocol === "https:";
+          } catch {
+            return false;
+          }
+        },
+        { message: "Redirect URL must use the http or https scheme" }
+      )
   })
   .strict();
 
