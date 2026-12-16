@@ -12,6 +12,7 @@ import { CLOCK, type Clock } from "./clock.js";
 import { LIFECYCLE_CONFIG, type LifecycleConfig } from "./lifecycle-config.js";
 import { buildNotice, latestDueNotice, scheduledNotices } from "./notices.js";
 import { addDays, resolveState } from "./plan-entitlements.js";
+import { GRANT_ENDS_AT } from "./grant.js";
 import { DELETE_AFTER_DAYS } from "./plans.js";
 import { ORG_PURGE, type OrgPurge, type Recheck } from "./purge-port.js";
 
@@ -51,7 +52,8 @@ export const ORGANIZATION_SELECT = {
 type OrganizationRow = Prisma.OrganizationGetPayload<{ select: typeof ORGANIZATION_SELECT }>;
 
 type PurgeVerdict = "eligible" | "not_due" | "predates_marker" | "inconsistent";
-const DELETION_KINDS = ["deletion_7d", "deletion_1d"];
+const DELETION_KINDS = ["access_ended", "deletion_7d", "deletion_1d"];
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 @Injectable()
 export class LifecycleJob {
@@ -87,9 +89,9 @@ export class LifecycleJob {
         }
         summary.ran = true;
         this.deadline = Date.now() + this.config.runBudgetMs;
-        await this.step("notices", () => this.sendNotices(summary));
-        await this.step("purge", () => this.purgeExpired(summary));
-        await this.step("retention", () => this.deleteOldEvents(summary));
+        await this.step("notices", () => this.sendNotices(summary), summary);
+        await this.step("purge", () => this.purgeExpired(summary), summary);
+        await this.step("retention", () => this.deleteOldEvents(summary), summary);
       },
       { maxWait: 10_000, timeout: 30 * 60 * 1000 },
     );
@@ -106,7 +108,10 @@ export class LifecycleJob {
     return false;
   }
 
-  private async step(name: string, work: () => Promise<void>): Promise<void> {
+  private async step(name: string, work: () => Promise<void>, summary: LifecycleSummary): Promise<void> {
+    if (this.overBudget(summary)) {
+      return;
+    }
     try {
       await work();
     } catch {
@@ -152,6 +157,10 @@ export class LifecycleJob {
     if (state.deletesAt.getTime() < addDays(state.endsAt, DELETE_AFTER_DAYS).getTime()) {
       return "inconsistent";
     }
+    // A grant row that ends before the fixed grant date was not written by the grant script.
+    if (org.subscription !== null && org.subscription.provider === "grant" && org.subscription.currentPeriodEnd !== null && org.subscription.currentPeriodEnd.getTime() < GRANT_ENDS_AT.getTime()) {
+      return "inconsistent";
+    }
     // A canceled row with no recorded paid-period end has no verified access end.
     if (org.subscription !== null && org.subscription.provider !== "grant" && org.subscription.status === "canceled" && org.subscription.currentPeriodEnd === null) {
       return "inconsistent";
@@ -187,7 +196,10 @@ export class LifecycleJob {
         continue;
       }
       // Never announce a deletion date that the purge will not honor.
-      if (DELETION_KINDS.includes(due.kind) && (marker === null || (org.subscription === null && org.createdAt.getTime() < marker.ranAt.getTime()))) {
+      if (
+        DELETION_KINDS.includes(due.kind) &&
+        (marker === null || (org.subscription === null && org.createdAt.getTime() < marker.ranAt.getTime()) || this.verdict(org, marker.ranAt, now) === "inconsistent")
+      ) {
         continue;
       }
       const claimed = await this.prisma.billingNotice.createMany({
@@ -274,7 +286,9 @@ export class LifecycleJob {
         cap: this.config.purgeMaxOrganizations,
       });
     }
-    const batch = candidates.slice(0, this.config.purgeMaxOrganizations);
+    // Start at a different candidate each day, so one that keeps failing cannot take every slot.
+    const offset = candidates.length === 0 ? 0 : Math.floor(now.getTime() / DAY_MS) % candidates.length;
+    const batch = [...candidates.slice(offset), ...candidates.slice(0, offset)].slice(0, this.config.purgeMaxOrganizations);
     if (!this.config.purgeLive) {
       let artifacts = 0;
       for (const id of batch) {
@@ -296,7 +310,7 @@ export class LifecycleJob {
         return fresh !== null && this.verdict(fresh, marker.ranAt, this.clock.now()) === "eligible";
       };
       try {
-        const result = await this.orgPurge.purge(id, recheck);
+        const result = await this.orgPurge.purge(id, recheck, () => this.overBudget(summary));
         if (result === null) {
           this.logger.log("Purge skipped for organization " + id + ": it is no longer eligible.");
           continue;

@@ -4,6 +4,7 @@ import type { Prisma } from "@prisma/client";
 import { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
 import { ArtifactsRepository } from "@factrove/api/dist/database/repositories/artifacts.repository.js";
 import { ArtifactsService } from "@factrove/api/dist/services/artifacts.service.js";
+import { claimOrganizationArtifactsForPurge } from "@factrove/api/dist/database/repositories/deletion-claim.js";
 import { purgeOrganizationContent } from "@factrove/api/dist/organizations/purge.js";
 
 // The one place ee deletes organization content; it reuses core's owner-delete
@@ -23,7 +24,8 @@ export type Recheck = (db: Prisma.TransactionClient) => Promise<boolean>;
 export interface OrgPurge {
   countArtifacts(organizationId: string): Promise<number>;
   // Returns null when the recheck said no and nothing was claimed.
-  purge(organizationId: string, recheck: Recheck): Promise<PurgeResult | null>;
+  // shouldStop is asked before each artifact deletion; once true the rest stay claimed for the next run.
+  purge(organizationId: string, recheck: Recheck, shouldStop: () => boolean): Promise<PurgeResult | null>;
 }
 
 export const ORG_LOCK_NAMESPACE = 4_217_100;
@@ -46,7 +48,7 @@ export class CoreOrgPurge implements OrgPurge {
     return this.prisma.artifact.count({ where: { organizationId } });
   }
 
-  async purge(organizationId: string, recheck: Recheck): Promise<PurgeResult | null> {
+  async purge(organizationId: string, recheck: Recheck, shouldStop: () => boolean): Promise<PurgeResult | null> {
     let skipped = false;
     const result = await purgeOrganizationContent(
       {
@@ -58,11 +60,12 @@ export class CoreOrgPurge implements OrgPurge {
                 skipped = true;
                 return [];
               }
-              return this.artifacts.claimOrganizationForPurge(id, newToken());
+              // The claim runs in this transaction, so it holds the organization lock until the claim is committed.
+              return claimOrganizationArtifactsForPurge(tx, { organizationId: id, token: newToken() });
             },
             { maxWait: 10_000, timeout: 60_000 },
           ),
-        completeDeletion: (id) => this.service.completeDeletion(id, undefined, null),
+        completeDeletion: async (id) => (shouldStop() ? "failed" : this.service.completeDeletion(id, undefined, null)),
       },
       organizationId,
     );

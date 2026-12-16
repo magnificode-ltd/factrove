@@ -1,4 +1,4 @@
-import { Global, Module } from "@nestjs/common";
+import { Global, Logger, Module } from "@nestjs/common";
 import type { CreateApiAppOptions } from "@factrove/api/dist/create-app.js";
 import { MailModule } from "@factrove/api/dist/mail/mail.module.js";
 import { API_CONFIG, type ApiConfig } from "@factrove/api/dist/services/api-config.js";
@@ -23,7 +23,15 @@ const readEnv = (): EnvLike => (globalThis as { process?: { env: EnvLike } }).pr
     { provide: BILLING_ALERT_EMAIL, useFactory: () => readAlertEmail(readEnv()) },
     {
       provide: LIFECYCLE_CONFIG,
-      useFactory: (config: ApiConfig) => readLifecycleConfig(readEnv(), config.webOrigin),
+      useFactory: (config: ApiConfig) => {
+        const lifecycle = readLifecycleConfig(readEnv(), config.webOrigin);
+        if (lifecycle.enabled && config.emailTransport === "log") {
+          // The log transport reports success without delivering anything, so notices would be recorded unsent.
+          new Logger("BillingModule").warn("The lifecycle job is off: set a real mail transport to turn it on.");
+          return { ...lifecycle, enabled: false };
+        }
+        return lifecycle;
+      },
       inject: [API_CONFIG],
     },
     CoreOrgPurge,

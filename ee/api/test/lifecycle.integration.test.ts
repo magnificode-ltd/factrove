@@ -14,6 +14,7 @@ import { EMAIL_SENDER, type OutboundEmail } from "@factrove/api/dist/mail/email-
 import { BILLING_ALERT_EMAIL, BillingAlerts } from "../src/billing/alerts.js";
 import { billingApiOptions } from "../src/billing/billing.module.js";
 import { CLOCK } from "../src/billing/clock.js";
+import { GRANT_ENDS_AT } from "../src/billing/grant.js";
 import { LIFECYCLE_LOCK_KEY, LifecycleJob } from "../src/billing/lifecycle.job.js";
 import { LIFECYCLE_CONFIG, type LifecycleConfig } from "../src/billing/lifecycle-config.js";
 import { CoreOrgPurge, ORG_PURGE, type Recheck } from "../src/billing/purge-port.js";
@@ -357,15 +358,25 @@ describe("lifecycle job", () => {
     await addArtifact(paying.organizationId, paying.ownerUserId);
     const early = await seedOrganization("keep-early", new Date("2027-04-01T00:00:00Z"), 1, 0);
     await addArtifact(early.organizationId, early.ownerUserId);
-    const expiredGrant = await seedOrganization("purge-grant", CREATED, 1, 0);
-    await addSubscription(expiredGrant.organizationId, "grant", new Date("2027-05-15T00:00:00Z"));
-    await addArtifact(expiredGrant.organizationId, expiredGrant.ownerUserId);
+    const earlyGrant = await seedOrganization("grant-too-early", CREATED, 1, 0);
+    await addSubscription(earlyGrant.organizationId, "grant", new Date("2027-05-15T00:00:00Z"));
+    await addArtifact(earlyGrant.organizationId, earlyGrant.ownerUserId);
     clock.current = at(45);
     await job.run();
     expect(purgeFake.purged).not.toContain(paying.organizationId);
     expect(purgeFake.purged).not.toContain(early.organizationId);
+    expect(purgeFake.purged).not.toContain(earlyGrant.organizationId);
     expect(alertWith("purge.predates_grant_run").length).toBeGreaterThanOrEqual(1);
+    expect(alertWith("purge.inconsistent_row").length).toBeGreaterThanOrEqual(1);
+
+    const expiredGrant = await seedOrganization("purge-grant", CREATED, 1, 0);
+    await addSubscription(expiredGrant.organizationId, "grant", GRANT_ENDS_AT);
+    await addArtifact(expiredGrant.organizationId, expiredGrant.ownerUserId);
+    clock.current = new Date("2028-02-01T00:00:00Z");
+    await job.run();
     expect(purgeFake.purged).toContain(expiredGrant.organizationId);
+    expect(purgeFake.purged).not.toContain(earlyGrant.organizationId);
+    purgeFake.purged.length = 0;
 
     purgeFake.purged.length = 0;
     const inTrial = await seedOrganization("keep-trial", CREATED, 1, 0);
@@ -448,13 +459,29 @@ describe("lifecycle job", () => {
     const port = app.get(CoreOrgPurge);
     const kept = await seedOrganization("real-kept", CREATED, 1, 0);
     await addArtifact(kept.organizationId, kept.ownerUserId);
-    expect(await port.purge(kept.organizationId, async () => false)).toBeNull();
+    expect(await port.purge(kept.organizationId, async () => false, () => false)).toBeNull();
     expect(await prisma.artifact.count({ where: { organizationId: kept.organizationId, deletionClaim: null } })).toBe(1);
 
     const gone = await seedOrganization("real-gone", CREATED, 1, 0);
     await addArtifact(gone.organizationId, gone.ownerUserId);
-    expect(await port.purge(gone.organizationId, async () => true)).toEqual({ deleted: 1, kept: 0 });
+    expect(await port.purge(gone.organizationId, async () => true, () => false)).toEqual({ deleted: 1, kept: 0 });
     expect(await prisma.artifact.count({ where: { organizationId: gone.organizationId } })).toBe(0);
+
+    const stopped = await seedOrganization("real-stopped", CREATED, 1, 0);
+    await addArtifact(stopped.organizationId, stopped.ownerUserId);
+    expect(await port.purge(stopped.organizationId, async () => true, () => true)).toEqual({ deleted: 0, kept: 1 });
+    expect(await prisma.artifact.count({ where: { organizationId: stopped.organizationId } })).toBe(1);
+  });
+
+  it("does not announce deletion in a notice when the subscription row is inconsistent", async () => {
+    await addMarker();
+    const org = await seedOrganization("notice-inconsistent", CREATED, 1, 0);
+    await prisma.subscription.create({
+      data: { id: randomUUID(), organizationId: org.organizationId, plan: "team", interval: "month", status: "paused", extraSeats: 0, currentPeriodEnd: null, cancelAtPeriodEnd: false, provider: "paddle", providerUpdatedAt: new Date("2027-05-01T00:00:00Z"), deletesAt: new Date("2027-05-02T00:00:00Z") },
+    });
+    clock.current = at(10);
+    await job.run();
+    expect(await noticeKinds(org.organizationId)).toEqual([]);
   });
 
   it("deletes only processed events older than the retention period", async () => {

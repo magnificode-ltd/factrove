@@ -8,7 +8,9 @@
 // Only counts are printed. DATABASE_URL comes from the environment.
 import { PrismaClient } from "@prisma/client";
 
-export const GRANT_ENDS_AT = new Date("2027-12-13T00:00:00Z");
+import { GRANT_ENDS_AT } from "../billing/grant.js";
+
+export { GRANT_ENDS_AT };
 export const GRANT_LOCK_KEY = 4_217_002;
 const INCLUDED_SEATS = 10;
 
