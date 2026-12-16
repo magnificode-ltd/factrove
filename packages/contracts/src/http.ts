@@ -1492,7 +1492,7 @@ export const httpOperations: HttpOperation[] = [
       },
       "401": { description: "No session, or the caller sent an API key. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
       "403": {
-        description: "Authenticated, with no organization membership, or the organization is suspended. Codes `ORGANIZATION_SETUP_REQUIRED` and `ACCESS_SUSPENDED`.",
+        description: "Authenticated, with no organization membership. Code `ORGANIZATION_SETUP_REQUIRED`.",
         schemaName: "ApiError"
       },
       "404": { description: "Billing is not configured on this server. Code `BILLING_NOT_CONFIGURED`.", schemaName: "ApiError" },
@@ -1520,7 +1520,7 @@ export const httpOperations: HttpOperation[] = [
       },
       "401": { description: "No session, or the caller sent an API key. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
       "403": {
-        description: "Authenticated, with no organization membership, or the organization is suspended. Codes `ORGANIZATION_SETUP_REQUIRED` and `ACCESS_SUSPENDED`.",
+        description: "Authenticated, with no organization membership. Code `ORGANIZATION_SETUP_REQUIRED`.",
         schemaName: "ApiError"
       },
       "404": { description: "Billing is not configured on this server. Code `BILLING_NOT_CONFIGURED`.", schemaName: "ApiError" },
@@ -1548,7 +1548,7 @@ export const httpOperations: HttpOperation[] = [
       },
       "401": { description: "No session, or the caller sent an API key. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
       "403": {
-        description: "Authenticated, with no organization membership, or the organization is suspended. Codes `ORGANIZATION_SETUP_REQUIRED` and `ACCESS_SUSPENDED`.",
+        description: "Authenticated, with no organization membership. Code `ORGANIZATION_SETUP_REQUIRED`.",
         schemaName: "ApiError"
       },
       "404": { description: "Billing is not configured on this server. Code `BILLING_NOT_CONFIGURED`.", schemaName: "ApiError" },

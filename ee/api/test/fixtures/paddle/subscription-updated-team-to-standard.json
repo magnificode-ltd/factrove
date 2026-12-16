@@ -1,0 +1,39 @@
+{
+  "event_id": "evt_01jf8k2m3n4p5q6r7s8t9v0w3",
+  "event_type": "subscription.updated",
+  "occurred_at": "2027-03-04T10:20:00.000Z",
+  "notification_id": "ntf_01hv01jf8k2m3n4p5q6r7s8t9v0w3",
+  "data": {
+    "id": "sub_01hv7x2k9m3n4p5q6r7s8t9v0w",
+    "status": "active",
+    "customer_id": "ctm_01hv7wzq1a2b3c4d5e6f7g8h9j",
+    "billing_cycle": {
+      "interval": "month",
+      "frequency": 1
+    },
+    "current_billing_period": {
+      "starts_at": "2027-03-04T10:15:22Z",
+      "ends_at": "2027-04-04T10:15:22Z"
+    },
+    "scheduled_change": null,
+    "custom_data": {
+      "organizationId": "org_123"
+    },
+    "items": [
+      {
+        "quantity": 1,
+        "price": {
+          "id": "pri_01hvstandard_month_base",
+          "unit_price": {
+            "amount": "1000",
+            "currency_code": "USD"
+          },
+          "custom_data": {
+            "plan": "standard",
+            "item": "base"
+          }
+        }
+      }
+    ]
+  }
+}
