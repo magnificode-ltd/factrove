@@ -124,6 +124,27 @@ export class LifecycleJob {
     return row?.held === true && Date.now() <= this.deadline;
   }
 
+  // A failed check counts as lock lost: the run stops instead of sending on a doubt.
+  private async lockHeldSafe(): Promise<boolean> {
+    try {
+      return await this.lockHeld(this.prisma);
+    } catch {
+      return false;
+    }
+  }
+
+  private async releaseClaim(organizationId: string, kind: string, periodEndsAt: Date): Promise<void> {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        await this.prisma.billingNotice.deleteMany({ where: { organizationId, kind, periodEndsAt } });
+        return;
+      } catch {
+        this.logger.warn("Releasing a notice claim for organization " + organizationId + " failed, attempt " + (attempt + 1) + ".");
+      }
+    }
+    await this.alerts.send("notice.claim_stuck", organizationId, { organizationId });
+  }
+
   private async step(name: string, work: () => Promise<void>, summary: LifecycleSummary): Promise<void> {
     if (this.overBudget(summary)) {
       return;
@@ -218,7 +239,7 @@ export class LifecycleJob {
       ) {
         continue;
       }
-      if (!(await this.lockHeld(this.prisma))) {
+      if (!(await this.lockHeldSafe())) {
         summary.budgetExceeded = true;
         return;
       }
@@ -245,7 +266,7 @@ export class LifecycleJob {
       let aborted = false;
       for (const owner of owners) {
         // Check the lock right before every send, so nothing is sent after the lock is lost.
-        if (!(await this.lockHeld(this.prisma))) {
+        if (!(await this.lockHeldSafe())) {
           aborted = true;
           break;
         }
@@ -263,9 +284,7 @@ export class LifecycleJob {
         }
       }
       if (sent === 0) {
-        await this.prisma.billingNotice.deleteMany({
-          where: { organizationId: org.id, kind: due.kind, periodEndsAt: due.periodEndsAt },
-        });
+        await this.releaseClaim(org.id, due.kind, due.periodEndsAt);
         if (aborted) {
           summary.budgetExceeded = true;
           return;
