@@ -58,6 +58,8 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 @Injectable()
 export class LifecycleJob {
   private deadline = 0;
+  // The database session that holds the lifecycle lock for the current run.
+  private lockPid = -1;
   private readonly logger = new Logger("LifecycleJob");
 
   constructor(
@@ -88,6 +90,8 @@ export class LifecycleJob {
           return;
         }
         summary.ran = true;
+        const [session] = await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
+        this.lockPid = session?.pid ?? -1;
         this.deadline = Date.now() + this.config.runBudgetMs;
         await this.step("notices", () => this.sendNotices(summary), summary);
         await this.step("purge", () => this.purgeExpired(summary), summary);
@@ -106,6 +110,18 @@ export class LifecycleJob {
       return true;
     }
     return false;
+  }
+
+  // True only while the session that took the lifecycle lock still holds it. A lost lock (restart,
+  // failover, timeout) makes this false, so no new irreversible work starts.
+  private async lockHeld(db: Pick<Prisma.TransactionClient, "$queryRaw">): Promise<boolean> {
+    const [row] = await db.$queryRaw<{ held: boolean }[]>`
+      SELECT EXISTS (
+        SELECT 1 FROM pg_locks
+        WHERE locktype = 'advisory' AND granted AND objsubid = 1
+          AND classid = 0::oid AND objid = ${LIFECYCLE_LOCK_KEY}::oid AND pid = ${this.lockPid}::int
+      ) AS held`;
+    return row?.held === true && Date.now() <= this.deadline;
   }
 
   private async step(name: string, work: () => Promise<void>, summary: LifecycleSummary): Promise<void> {
@@ -201,6 +217,10 @@ export class LifecycleJob {
         (marker === null || (org.subscription === null && org.createdAt.getTime() < marker.ranAt.getTime()) || this.verdict(org, marker.ranAt, now) === "inconsistent")
       ) {
         continue;
+      }
+      if (!(await this.lockHeld(this.prisma))) {
+        summary.budgetExceeded = true;
+        return;
       }
       const claimed = await this.prisma.billingNotice.createMany({
         data: [{ organizationId: org.id, kind: due.kind, periodEndsAt: due.periodEndsAt }],
@@ -307,7 +327,7 @@ export class LifecycleJob {
       // Runs inside the organization lock, right before the content is claimed, with fresh rows.
       const recheck: Recheck = async (db) => {
         const fresh = await db.organization.findUnique({ where: { id }, select: ORGANIZATION_SELECT });
-        return fresh !== null && this.verdict(fresh, marker.ranAt, this.clock.now()) === "eligible";
+        return (await this.lockHeld(db)) && fresh !== null && this.verdict(fresh, marker.ranAt, this.clock.now()) === "eligible";
       };
       try {
         const result = await this.orgPurge.purge(id, recheck, () => this.overBudget(summary));
@@ -330,6 +350,10 @@ export class LifecycleJob {
   }
 
   private async deleteOldEvents(summary: LifecycleSummary): Promise<void> {
+    if (!(await this.lockHeld(this.prisma))) {
+      summary.budgetExceeded = true;
+      return;
+    }
     const cutoff = addDays(this.clock.now(), -EVENT_RETENTION_DAYS);
     const result = await this.prisma.billingEvent.deleteMany({
       where: { processedAt: { not: null, lt: cutoff } },

@@ -104,7 +104,7 @@ describe("buildNotice", () => {
     const deletesAt = at("2027-03-03T00:00:00Z");
     const billingUrl = "https://billing.example.com/org";
     const long = buildNotice("deletion_7d", { organizationName: "x".repeat(200), endsAt, deletesAt, billingUrl });
-    expect(long.subject).toHaveLength(80 + " will be deleted in 7 days".length);
+    expect(long.subject).toBe("x".repeat(80) + " will be deleted by 2027-03-03 00:00 UTC");
 
     const access = buildNotice("access_ended", { organizationName: "Acme Corp", endsAt, deletesAt, billingUrl });
     expect(access.text).toContain(endsAt.toISOString().slice(0, 10));

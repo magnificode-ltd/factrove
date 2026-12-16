@@ -445,6 +445,19 @@ describe("lifecycle job", () => {
     expect(noticesTo(early.ownerEmails)).toHaveLength(0);
   });
 
+  it("does not claim content once the lifecycle lock is no longer held", async () => {
+    await addMarker();
+    lifecycleConfig.purgeLive = true;
+    const org = await seedOrganization("lock-lost", CREATED, 1, 0);
+    await addArtifact(org.organizationId, org.ownerUserId);
+    purgeFake.beforeRecheck = async () => {
+      (job as unknown as { lockPid: number }).lockPid = -1;
+    };
+    clock.current = at(45);
+    await job.run();
+    expect(purgeFake.purged).not.toContain(org.organizationId);
+  });
+
   it("stops starting work when the run budget is spent", async () => {
     const org = await seedOrganization("budget", CREATED, 1, 0);
     clock.current = at(11);

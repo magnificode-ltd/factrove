@@ -49,6 +49,7 @@ export type NoticeContext = { organizationName: string; endsAt: Date; deletesAt:
 export function buildNotice(kind: NoticeKind, context: NoticeContext): { subject: string; text: string; html: string } {
   const name = cleanName(context.organizationName);
   const day = (date: Date) => date.toISOString().slice(0, 10);
+  const stamp = (date: Date) => date.toISOString().slice(0, 16).replace("T", " ") + " UTC";
 
   let subject: string;
   let body: string;
@@ -67,15 +68,15 @@ export function buildNotice(kind: NoticeKind, context: NoticeContext): { subject
       break;
     case "access_ended":
       subject = "Access to " + name + " has ended";
-      body = "Access to " + name + " ended on " + day(context.endsAt) + " (UTC). Your artifacts are kept until " + day(context.deletesAt) + " (UTC) and then deleted. Choose a plan to restore access at once.";
+      body = "Access to " + name + " ended on " + day(context.endsAt) + " (UTC). Your artifacts are kept until " + stamp(context.deletesAt) + " and then deleted. Choose a plan to restore access at once.";
       break;
     case "deletion_7d":
-      subject = name + " will be deleted in 7 days";
-      body = "The artifacts and stored files of " + name + " will be deleted on " + day(context.deletesAt) + " (UTC) unless you choose a plan.";
+      subject = name + " will be deleted by " + stamp(context.deletesAt);
+      body = "The artifacts and stored files of " + name + " will be deleted at or after " + stamp(context.deletesAt) + " unless you choose a plan.";
       break;
     case "deletion_1d":
-      subject = name + " will be deleted tomorrow";
-      body = "The artifacts and stored files of " + name + " will be deleted tomorrow, on " + day(context.deletesAt) + " (UTC), unless you choose a plan.";
+      subject = name + " will be deleted by " + stamp(context.deletesAt);
+      body = "The artifacts and stored files of " + name + " will be deleted at or after " + stamp(context.deletesAt) + " unless you choose a plan. This is the final notice.";
       break;
   }
 
