@@ -49,7 +49,7 @@ export type NoticeContext = { organizationName: string; endsAt: Date; deletesAt:
 export function buildNotice(kind: NoticeKind, context: NoticeContext): { subject: string; text: string; html: string } {
   const name = cleanName(context.organizationName);
   const day = (date: Date) => date.toISOString().slice(0, 10);
-  const stamp = (date: Date) => date.toISOString().slice(0, 16).replace("T", " ") + " UTC";
+  const stamp = (date: Date) => date.toISOString().slice(0, 19).replace("T", " ") + " UTC";
 
   let subject: string;
   let body: string;
@@ -71,12 +71,12 @@ export function buildNotice(kind: NoticeKind, context: NoticeContext): { subject
       body = "Access to " + name + " ended on " + day(context.endsAt) + " (UTC). Your artifacts are kept until " + stamp(context.deletesAt) + " and then deleted. Choose a plan to restore access at once.";
       break;
     case "deletion_7d":
-      subject = name + " will be deleted by " + stamp(context.deletesAt);
-      body = "The artifacts and stored files of " + name + " will be deleted at or after " + stamp(context.deletesAt) + " unless you choose a plan.";
+      subject = name + ": artifacts will be deleted from " + stamp(context.deletesAt);
+      body = "The artifacts and stored files of " + name + " will be deleted from " + stamp(context.deletesAt) + " (the earliest deletion time) unless you choose a plan.";
       break;
     case "deletion_1d":
-      subject = name + " will be deleted by " + stamp(context.deletesAt);
-      body = "The artifacts and stored files of " + name + " will be deleted at or after " + stamp(context.deletesAt) + " unless you choose a plan. This is the final notice.";
+      subject = name + ": artifacts will be deleted from " + stamp(context.deletesAt);
+      body = "The artifacts and stored files of " + name + " will be deleted from " + stamp(context.deletesAt) + " (the earliest deletion time) unless you choose a plan. This is the final notice.";
       break;
   }
 

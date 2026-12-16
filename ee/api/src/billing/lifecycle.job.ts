@@ -242,7 +242,13 @@ export class LifecycleJob {
         billingUrl: this.config.billingUrl,
       });
       let sent = 0;
+      let aborted = false;
       for (const owner of owners) {
+        // Check the lock right before every send, so nothing is sent after the lock is lost.
+        if (!(await this.lockHeld(this.prisma))) {
+          aborted = true;
+          break;
+        }
         try {
           await this.email.send({
             to: owner.user.email,
@@ -260,6 +266,10 @@ export class LifecycleJob {
         await this.prisma.billingNotice.deleteMany({
           where: { organizationId: org.id, kind: due.kind, periodEndsAt: due.periodEndsAt },
         });
+        if (aborted) {
+          summary.budgetExceeded = true;
+          return;
+        }
         summary.noticeFailures += 1;
         if (owners.length === 0) {
           await this.alerts.send("notice.no_owner", org.id, { organizationId: org.id });
@@ -270,6 +280,10 @@ export class LifecycleJob {
       if (sent < owners.length) {
         // The notice stays recorded, so the owners who did not get it are not retried. Tell the Cloud team.
         await this.alerts.send("notice.partial", org.id, { organizationId: org.id, count: owners.length - sent });
+      }
+      if (aborted) {
+        summary.budgetExceeded = true;
+        return;
       }
     }
   }

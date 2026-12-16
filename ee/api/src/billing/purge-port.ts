@@ -28,6 +28,8 @@ export interface OrgPurge {
   purge(organizationId: string, recheck: Recheck, shouldStop: () => boolean): Promise<PurgeResult | null>;
 }
 
+class ClaimRolledBack extends Error {}
+
 export const ORG_LOCK_NAMESPACE = 4_217_100;
 
 // Every writer that can restore access to an organization (a subscription change) must take this lock in
@@ -50,25 +52,37 @@ export class CoreOrgPurge implements OrgPurge {
 
   async purge(organizationId: string, recheck: Recheck, shouldStop: () => boolean): Promise<PurgeResult | null> {
     let skipped = false;
-    const result = await purgeOrganizationContent(
-      {
-        claimOrganizationArtifacts: (id) =>
-          this.prisma.$transaction(
-            async (tx) => {
-              await lockOrganization(tx, id);
-              if (!(await recheck(tx))) {
-                skipped = true;
-                return [];
-              }
-              // The claim runs in this transaction, so it holds the organization lock until the claim is committed.
-              return claimOrganizationArtifactsForPurge(tx, { organizationId: id, token: newToken() });
-            },
-            { maxWait: 10_000, timeout: 60_000 },
-          ),
-        completeDeletion: async (id) => (shouldStop() ? "failed" : this.service.completeDeletion(id, undefined, null)),
-      },
-      organizationId,
-    );
-    return skipped ? null : { deleted: result.deletedArtifactIds.length, kept: result.keptArtifactIds.length };
+    try {
+      const result = await purgeOrganizationContent(
+        {
+          claimOrganizationArtifacts: (id) =>
+            this.prisma.$transaction(
+              async (tx) => {
+                await lockOrganization(tx, id);
+                if (!(await recheck(tx))) {
+                  skipped = true;
+                  return [];
+                }
+                // The claim runs in this transaction, so it holds the organization lock until the claim is committed.
+                const claimed = await claimOrganizationArtifactsForPurge(tx, { organizationId: id, token: newToken() });
+                // The claim may have waited on row locks. Check again before the commit makes it final.
+                if (!(await recheck(tx))) {
+                  throw new ClaimRolledBack();
+                }
+                return claimed;
+              },
+              { maxWait: 10_000, timeout: 60_000 },
+            ),
+          completeDeletion: async (id) => (shouldStop() ? "failed" : this.service.completeDeletion(id, undefined, null)),
+        },
+        organizationId,
+      );
+      return skipped ? null : { deleted: result.deletedArtifactIds.length, kept: result.keptArtifactIds.length };
+    } catch (error) {
+      if (error instanceof ClaimRolledBack) {
+        return null;
+      }
+      throw error;
+    }
   }
 }
