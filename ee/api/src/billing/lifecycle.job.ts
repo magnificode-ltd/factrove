@@ -133,10 +133,11 @@ export class LifecycleJob {
     }
   }
 
-  private async releaseClaim(organizationId: string, kind: string, periodEndsAt: Date): Promise<void> {
+  // Deletes by the claim's own id, so a retry can never remove a claim made by another run.
+  private async releaseClaim(organizationId: string, claimId: string): Promise<void> {
     for (let attempt = 0; attempt < 3; attempt += 1) {
       try {
-        await this.prisma.billingNotice.deleteMany({ where: { organizationId, kind, periodEndsAt } });
+        await this.prisma.billingNotice.deleteMany({ where: { id: claimId, organizationId } });
         return;
       } catch {
         this.logger.warn("Releasing a notice claim for organization " + organizationId + " failed, attempt " + (attempt + 1) + ".");
@@ -243,8 +244,9 @@ export class LifecycleJob {
         summary.budgetExceeded = true;
         return;
       }
+      const claimId = (globalThis as { crypto: { randomUUID(): string } }).crypto.randomUUID();
       const claimed = await this.prisma.billingNotice.createMany({
-        data: [{ organizationId: org.id, kind: due.kind, periodEndsAt: due.periodEndsAt }],
+        data: [{ id: claimId, organizationId: org.id, kind: due.kind, periodEndsAt: due.periodEndsAt }],
         skipDuplicates: true,
       });
       if (claimed.count === 0) {
@@ -284,7 +286,7 @@ export class LifecycleJob {
         }
       }
       if (sent === 0) {
-        await this.releaseClaim(org.id, due.kind, due.periodEndsAt);
+        await this.releaseClaim(org.id, claimId);
         if (aborted) {
           summary.budgetExceeded = true;
           return;
