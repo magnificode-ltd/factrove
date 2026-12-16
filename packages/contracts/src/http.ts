@@ -1,6 +1,17 @@
 import { z } from "zod";
 import { ARTIFACT_NAME_MESSAGE, artifactNameValueSchema } from "./artifact-name.js";
 import {
+  billingRedirectResponseSchema,
+  billingSubscriptionResponseSchema,
+  changeSubscriptionRequestSchema,
+  changeSubscriptionResponseSchema,
+  checkoutConfigResponseSchema,
+  createCheckoutSessionRequestSchema,
+  offeredPlansResponseSchema,
+  planChangePreviewRequestSchema,
+  planChangePreviewResponseSchema
+} from "./billing.js";
+import {
   API_KEY_DEFAULT_EXPIRES_IN_SECONDS,
   API_KEY_EXPIRES_IN_30_DAYS,
   API_KEY_EXPIRES_IN_365_DAYS,
@@ -172,6 +183,7 @@ export type HttpOperation = {
   summary: string;
   description: string;
   security: HttpSecurity;
+  published?: boolean;
   pathParameters?: readonly PathParameter[];
   queryParameters?: readonly QueryParameter[];
   headerParameters?: readonly HeaderParameter[];
@@ -1460,6 +1472,226 @@ export const httpOperations: HttpOperation[] = [
       "404": { description: "The token is not a live invitation. Code `INVITATION_INVALID`.", schemaName: "ApiError" },
       "409": { description: "The user already belongs to an organization. Code `ORGANIZATION_EXISTS`. The invitation stays pending.", schemaName: "ApiError" },
       "429": { description: "Too many accept attempts for this client address and session. Code `RATE_LIMITED`. Includes Retry-After.", schemaName: "ApiError" }
+    }
+  },
+  {
+    operationId: "getBillingSubscription",
+    method: "get",
+    path: "/api/v1/billing/subscription",
+    tags: ["Billing"],
+    summary: "Return the current organization's subscription",
+    description:
+      "Session cookie only. An API key is rejected. Any member of the current organization can call it. The organization is the caller's membership, never a client-supplied id. `subscription` is null when the organization has none. `plan` and `interval` come from the server, not an enum. `status` is trialing, active, past_due, paused, or canceled. `currentPeriodEnd` is null when there is no period end. `cancelAtPeriodEnd` reports whether the current period ends with cancellation. `source` is provider or grant. A session with no organization is `403 ORGANIZATION_SETUP_REQUIRED`. This route is unpublished and is not part of the public OpenAPI reference.",
+    security: "session",
+    published: false,
+    responses: {
+      "200": {
+        description: "The current organization's subscription, or null.",
+        schema: billingSubscriptionResponseSchema,
+        schemaName: "BillingSubscriptionResponse"
+      },
+      "401": { description: "No session, or the caller sent an API key. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
+      "403": {
+        description: "Authenticated, with no organization membership, or the organization is suspended. Codes `ORGANIZATION_SETUP_REQUIRED` and `ACCESS_SUSPENDED`.",
+        schemaName: "ApiError"
+      },
+      "404": { description: "Billing is not configured on this server. Code `BILLING_NOT_CONFIGURED`.", schemaName: "ApiError" },
+      "409": {
+        description: "Authenticated, with several memberships and no active organization that matches one of them. Code `ORGANIZATION_SELECTION_REQUIRED`.",
+        schemaName: "ApiError"
+      }
+    }
+  },
+  {
+    operationId: "listOfferedPlans",
+    method: "get",
+    path: "/api/v1/billing/plans",
+    tags: ["Billing"],
+    summary: "List plans the server offers",
+    description:
+      "Session cookie only. An API key is rejected. Any member of the current organization can call it. Each plan has `key`, `interval`, `includedSeats`, `allowsExtraSeats`, `price`, and a nullable `extraSeatPrice`, in minor units. A session with no organization is `403 ORGANIZATION_SETUP_REQUIRED`. This route is unpublished and is not part of the public OpenAPI reference.",
+    security: "session",
+    published: false,
+    responses: {
+      "200": {
+        description: "Plans the server offers.",
+        schema: offeredPlansResponseSchema,
+        schemaName: "OfferedPlansResponse"
+      },
+      "401": { description: "No session, or the caller sent an API key. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
+      "403": {
+        description: "Authenticated, with no organization membership, or the organization is suspended. Codes `ORGANIZATION_SETUP_REQUIRED` and `ACCESS_SUSPENDED`.",
+        schemaName: "ApiError"
+      },
+      "404": { description: "Billing is not configured on this server. Code `BILLING_NOT_CONFIGURED`.", schemaName: "ApiError" },
+      "409": {
+        description: "Authenticated, with several memberships and no active organization that matches one of them. Code `ORGANIZATION_SELECTION_REQUIRED`.",
+        schemaName: "ApiError"
+      }
+    }
+  },
+  {
+    operationId: "getCheckoutConfig",
+    method: "get",
+    path: "/api/v1/billing/checkout-config",
+    tags: ["Billing"],
+    summary: "Return client-side checkout configuration",
+    description:
+      "Session cookie only. An API key is rejected. Any member of the current organization can call it. Returns `environment` and a public `clientToken` for the pay page, never a server secret. A session with no organization is `403 ORGANIZATION_SETUP_REQUIRED`. This route is unpublished and is not part of the public OpenAPI reference.",
+    security: "session",
+    published: false,
+    responses: {
+      "200": {
+        description: "Client-side checkout configuration.",
+        schema: checkoutConfigResponseSchema,
+        schemaName: "CheckoutConfigResponse"
+      },
+      "401": { description: "No session, or the caller sent an API key. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
+      "403": {
+        description: "Authenticated, with no organization membership, or the organization is suspended. Codes `ORGANIZATION_SETUP_REQUIRED` and `ACCESS_SUSPENDED`.",
+        schemaName: "ApiError"
+      },
+      "404": { description: "Billing is not configured on this server. Code `BILLING_NOT_CONFIGURED`.", schemaName: "ApiError" },
+      "409": {
+        description: "Authenticated, with several memberships and no active organization that matches one of them. Code `ORGANIZATION_SELECTION_REQUIRED`.",
+        schemaName: "ApiError"
+      }
+    }
+  },
+  {
+    operationId: "createCheckoutSession",
+    method: "post",
+    path: "/api/v1/billing/checkout-sessions",
+    tags: ["Billing"],
+    summary: "Create a checkout session",
+    description:
+      "Session cookie only. An API key is rejected. Only an owner of the current organization can call it. The body is `{ \"plan\", \"interval\", \"extraSeats\" }` and nothing else. `plan` is a server plan key. `extraSeats` is 0 to 1000. A checkout session returns a redirect URL and does not create a subscription yet. An organization that already has an active subscription is `409 SUBSCRIPTION_EXISTS`. Cookie writes require an allowed Origin. This route is unpublished and is not part of the public OpenAPI reference.",
+    security: "session",
+    published: false,
+    requestBody: {
+      contentType: "application/json",
+      required: true,
+      description: "The plan key, interval, and extraSeats for the checkout.",
+      schema: createCheckoutSessionRequestSchema,
+      schemaName: "CreateCheckoutSessionRequest"
+    },
+    responses: {
+      "201": {
+        description: "A redirect URL for the checkout session.",
+        schema: billingRedirectResponseSchema,
+        schemaName: "BillingRedirectResponse"
+      },
+      "400": { description: "Wrong JSON shape. Code `INVALID_REQUEST`.", schemaName: "ApiError" },
+      "401": { description: "No session, or the caller sent an API key. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
+      "403": {
+        description: "The caller is not an owner, has no organization, or the cookie origin is not allowed. Codes `FORBIDDEN` and `ORGANIZATION_SETUP_REQUIRED`.",
+        schemaName: "ApiError"
+      },
+      "404": { description: "Billing is not configured on this server. Code `BILLING_NOT_CONFIGURED`.", schemaName: "ApiError" },
+      "409": {
+        description: "The organization already has an active subscription, or several memberships have no active organization. Codes `SUBSCRIPTION_EXISTS` and `ORGANIZATION_SELECTION_REQUIRED`.",
+        schemaName: "ApiError"
+      }
+    }
+  },
+  {
+    operationId: "createPortalSession",
+    method: "post",
+    path: "/api/v1/billing/portal-sessions",
+    tags: ["Billing"],
+    summary: "Create a billing portal session",
+    description:
+      "Session cookie only. An API key is rejected. Only an owner of the current organization can call it. No body. Returns a redirect URL for the billing portal. An organization with no active subscription is `404 SUBSCRIPTION_NOT_FOUND`. Cookie writes require an allowed Origin. This route is unpublished and is not part of the public OpenAPI reference.",
+    security: "session",
+    published: false,
+    responses: {
+      "201": {
+        description: "A redirect URL for the billing portal.",
+        schema: billingRedirectResponseSchema,
+        schemaName: "BillingRedirectResponse"
+      },
+      "401": { description: "No session, or the caller sent an API key. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
+      "403": {
+        description: "The caller is not an owner, has no organization, or the cookie origin is not allowed. Codes `FORBIDDEN` and `ORGANIZATION_SETUP_REQUIRED`.",
+        schemaName: "ApiError"
+      },
+      "404": { description: "No active subscription, or billing is not configured. Codes `SUBSCRIPTION_NOT_FOUND` and `BILLING_NOT_CONFIGURED`.", schemaName: "ApiError" },
+      "409": {
+        description: "Several memberships and no active organization. Code `ORGANIZATION_SELECTION_REQUIRED`.",
+        schemaName: "ApiError"
+      }
+    }
+  },
+  {
+    operationId: "previewPlanChange",
+    method: "post",
+    path: "/api/v1/billing/plan-change-previews",
+    tags: ["Billing"],
+    summary: "Preview a subscription plan change",
+    description:
+      "Session cookie only. An API key is rejected. Only an owner of the current organization can call it. The body is `{ \"plan\", \"interval\", \"extraSeats\" }` and nothing else. Returns `amountDueNow` in minor units, `currency`, and `nextBilledAt`, which is null when there is no next billing date. This route does not write. Cookie writes require an allowed Origin. This route is unpublished and is not part of the public OpenAPI reference.",
+    security: "session",
+    published: false,
+    requestBody: {
+      contentType: "application/json",
+      required: true,
+      description: "The plan key, interval, and extraSeats to preview.",
+      schema: planChangePreviewRequestSchema,
+      schemaName: "PlanChangePreviewRequest"
+    },
+    responses: {
+      "200": {
+        description: "The previewed plan change.",
+        schema: planChangePreviewResponseSchema,
+        schemaName: "PlanChangePreviewResponse"
+      },
+      "400": { description: "Wrong JSON shape. Code `INVALID_REQUEST`.", schemaName: "ApiError" },
+      "401": { description: "No session, or the caller sent an API key. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
+      "403": {
+        description: "The caller is not an owner, has no organization, or the cookie origin is not allowed. Codes `FORBIDDEN` and `ORGANIZATION_SETUP_REQUIRED`.",
+        schemaName: "ApiError"
+      },
+      "404": { description: "No active subscription, or billing is not configured. Codes `SUBSCRIPTION_NOT_FOUND` and `BILLING_NOT_CONFIGURED`.", schemaName: "ApiError" },
+      "409": {
+        description: "Several memberships and no active organization. Code `ORGANIZATION_SELECTION_REQUIRED`.",
+        schemaName: "ApiError"
+      }
+    }
+  },
+  {
+    operationId: "changeSubscription",
+    method: "put",
+    path: "/api/v1/billing/subscription",
+    tags: ["Billing"],
+    summary: "Change the current organization's subscription",
+    description:
+      "Session cookie only. An API key is rejected. Only an owner of the current organization can call it. The body is `{ \"plan\", \"interval\", \"extraSeats\" }` and nothing else. Returns 202 with `status: pending`; a later server event updates the subscription row. Cookie writes require an allowed Origin. This route is unpublished and is not part of the public OpenAPI reference.",
+    security: "session",
+    published: false,
+    requestBody: {
+      contentType: "application/json",
+      required: true,
+      description: "The plan key, interval, and extraSeats to apply.",
+      schema: changeSubscriptionRequestSchema,
+      schemaName: "ChangeSubscriptionRequest"
+    },
+    responses: {
+      "202": {
+        description: "The change is pending.",
+        schema: changeSubscriptionResponseSchema,
+        schemaName: "ChangeSubscriptionResponse"
+      },
+      "400": { description: "Wrong JSON shape. Code `INVALID_REQUEST`.", schemaName: "ApiError" },
+      "401": { description: "No session, or the caller sent an API key. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
+      "403": {
+        description: "The caller is not an owner, has no organization, or the cookie origin is not allowed. Codes `FORBIDDEN` and `ORGANIZATION_SETUP_REQUIRED`.",
+        schemaName: "ApiError"
+      },
+      "404": { description: "No active subscription, or billing is not configured. Codes `SUBSCRIPTION_NOT_FOUND` and `BILLING_NOT_CONFIGURED`.", schemaName: "ApiError" },
+      "409": {
+        description: "Several memberships and no active organization. Code `ORGANIZATION_SELECTION_REQUIRED`.",
+        schemaName: "ApiError"
+      }
     }
   }
 ];
