@@ -549,6 +549,7 @@ describe("getSubscription", () => {
 
   it("maps a fetched subscription to a snapshot", async () => {
     const data = await signedSubscriptionData("subscription-created-team-yearly-3-seats.json");
+    data.updated_at = "2026-12-20T09:00:05.118Z";
     const { fetchImpl } = makeFetch([
       pricesRoute(),
       (call) =>
@@ -586,7 +587,7 @@ describe("getSubscription", () => {
     expect(snapshot?.occurredAt).toEqual(new Date("2026-12-20T08:30:00Z"));
   });
 
-  it("uses paused_at for a paused subscription", async () => {
+  it("uses updated_at for a paused subscription instead of paused_at", async () => {
     const data = await signedSubscriptionData("subscription-created-team-yearly-3-seats.json");
     data.status = "paused";
     data.paused_at = "2026-12-20T10:00:00Z";
@@ -602,7 +603,7 @@ describe("getSubscription", () => {
 
     const snapshot = await provider.getSubscription("sub_01hv7x2k9m3n4p5q6r7s8t9v0w");
 
-    expect(snapshot?.occurredAt).toEqual(new Date("2026-12-20T10:00:00Z"));
+    expect(snapshot?.occurredAt).toEqual(new Date("2026-12-21T10:00:00Z"));
   });
 
   it("gives the same occurredAt for repeated reads of an unchanged subscription", async () => {
@@ -626,7 +627,7 @@ describe("getSubscription", () => {
     expect(second?.occurredAt).toEqual(first?.occurredAt);
   });
 
-  it("falls back to the fetch time when updated_at is invalid", async () => {
+  it("fails when updated_at is invalid", async () => {
     const data = await signedSubscriptionData("subscription-created-team-yearly-3-seats.json");
     data.updated_at = "not-a-date";
     const { fetchImpl } = makeFetch([
@@ -638,13 +639,31 @@ describe("getSubscription", () => {
     ]);
     const provider = new PaddleProvider(CONFIG, fetchImpl, () => Date.parse("2027-01-15T09:00:00Z"));
 
-    const snapshot = await provider.getSubscription("sub_01hv7x2k9m3n4p5q6r7s8t9v0w");
+    await expect(provider.getSubscription("sub_01hv7x2k9m3n4p5q6r7s8t9v0w")).rejects.toThrow(
+      new PaddleApiError(200, "missing_revision"),
+    );
+  });
 
-    expect(snapshot?.occurredAt).toEqual(new Date("2027-01-15T09:00:00Z"));
+  it("fails when updated_at is missing", async () => {
+    const data = await signedSubscriptionData("subscription-created-team-yearly-3-seats.json");
+    delete data.updated_at;
+    const { fetchImpl } = makeFetch([
+      pricesRoute(),
+      (call) =>
+        call.method === "GET" && call.url.includes("/subscriptions/")
+          ? { status: 200, body: { data } }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl, () => Date.parse("2027-01-15T09:00:00Z"));
+
+    await expect(provider.getSubscription("sub_01hv7x2k9m3n4p5q6r7s8t9v0w")).rejects.toThrow(
+      new PaddleApiError(200, "missing_revision"),
+    );
   });
 
   it("returns null when the fetched subscription binding is invalid", async () => {
     const data = await signedSubscriptionData("subscription-created-team-yearly-3-seats.json");
+    data.updated_at = "2026-12-20T08:30:00Z";
     const customData = data.custom_data as Record<string, unknown>;
     customData.organizationId = "org_456";
     const { fetchImpl } = makeFetch([
@@ -664,8 +683,10 @@ describe("listSubscriptions", () => {
   it("pages through subscriptions using the last id and configured base URL", async () => {
     const first = await signedSubscriptionData("subscription-created-team-yearly-3-seats.json");
     first.id = "sub_1";
+    first.updated_at = "2026-12-20T08:30:00Z";
     const second = await signedSubscriptionData("subscription-created-team-yearly-3-seats.json");
     second.id = "sub_2";
+    second.updated_at = "2026-12-20T09:30:00Z";
     const { fetchImpl, calls } = makeFetch([
       pricesRoute(),
       (call) =>
@@ -717,8 +738,10 @@ describe("listSubscriptions", () => {
   it("skips subscriptions whose organization binding cannot be verified", async () => {
     const valid = await signedSubscriptionData("subscription-created-team-yearly-3-seats.json");
     valid.id = "sub_valid";
+    valid.updated_at = "2026-12-20T08:30:00Z";
     const invalid = await signedSubscriptionData("subscription-created-team-yearly-3-seats.json");
     invalid.id = "sub_invalid";
+    invalid.updated_at = "2026-12-20T08:31:00Z";
     (invalid.custom_data as Record<string, unknown>).organizationId = "org_456";
     const { fetchImpl } = makeFetch([
       pricesRoute(),
@@ -728,6 +751,36 @@ describe("listSubscriptions", () => {
               status: 200,
               body: {
                 data: [valid, invalid],
+                meta: { pagination: { has_more: false, next: null } },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl, () => Date.parse("2027-01-15T09:00:00Z"));
+
+    const snapshots = await provider.listSubscriptions();
+
+    expect(snapshots.map((snapshot) => snapshot.providerSubscriptionId)).toEqual(["sub_valid"]);
+  });
+
+  it("skips subscriptions whose revision time is missing or invalid", async () => {
+    const valid = await signedSubscriptionData("subscription-created-team-yearly-3-seats.json");
+    valid.id = "sub_valid";
+    valid.updated_at = "2026-12-20T08:30:00Z";
+    const missing = await signedSubscriptionData("subscription-created-team-yearly-3-seats.json");
+    missing.id = "sub_missing_revision";
+    delete missing.updated_at;
+    const invalid = await signedSubscriptionData("subscription-created-team-yearly-3-seats.json");
+    invalid.id = "sub_invalid_revision";
+    invalid.updated_at = "not-a-date";
+    const { fetchImpl } = makeFetch([
+      pricesRoute(),
+      (call) =>
+        call.url === "https://sandbox-api.paddle.com/subscriptions?per_page=200&order_by=id[ASC]"
+          ? {
+              status: 200,
+              body: {
+                data: [valid, missing, invalid],
                 meta: { pagination: { has_more: false, next: null } },
               },
             }

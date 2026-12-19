@@ -394,8 +394,10 @@ export class PaddleProvider implements BillingProvider {
       }
       throw error;
     }
-    const fetchedAt = new Date(this.clock());
-    const occurredAt = subscriptionRevisionTime(raw.data, fetchedAt);
+    const occurredAt = subscriptionRevisionTime(raw.data);
+    if (occurredAt === null) {
+      throw new PaddleApiError(200, "missing_revision");
+    }
     const result = await toSnapshot(
       raw.data,
       occurredAt,
@@ -418,8 +420,10 @@ export class PaddleProvider implements BillingProvider {
       const raw = await this.request("GET", url);
       const entities = Array.isArray(raw.data) ? raw.data : [];
       for (const entity of entities) {
-        const fetchedAt = new Date(this.clock());
-        const occurredAt = subscriptionRevisionTime(entity, fetchedAt);
+        const occurredAt = subscriptionRevisionTime(entity);
+        if (occurredAt === null) {
+          continue;
+        }
         const result = await toSnapshot(
           entity,
           occurredAt,

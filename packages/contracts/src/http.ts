@@ -1565,7 +1565,7 @@ export const httpOperations: HttpOperation[] = [
     tags: ["Billing"],
     summary: "Create a checkout session",
     description:
-      "Session cookie only. An API key is rejected. Only an owner of the current organization can call it. The body is `{ \"plan\", \"interval\", \"extraSeats\" }` and nothing else. `plan` is a server plan key. `extraSeats` is 0 to 1000. A checkout session returns a redirect URL and does not create a subscription yet. An organization that already has an active subscription is `409 SUBSCRIPTION_EXISTS`. Cookie writes require an allowed Origin. This route is unpublished and is not part of the public OpenAPI reference.",
+      "Session cookie only. An API key is rejected. Only an owner of the current organization can call it. The body is `{ \"plan\", \"interval\", \"extraSeats\" }` and nothing else. `plan` is a server plan key. `extraSeats` is 0 to 1000. A checkout session returns a redirect URL and does not create a subscription yet. An organization that already has a live provider subscription (active, trialing, past_due, or paused) is `409 SUBSCRIPTION_EXISTS`. Cookie writes require an allowed Origin. This route is unpublished and is not part of the public OpenAPI reference.",
     security: "session",
     published: false,
     requestBody: {
@@ -1589,7 +1589,7 @@ export const httpOperations: HttpOperation[] = [
       },
       "404": { description: "Billing is not configured on this server. Code `BILLING_NOT_CONFIGURED`.", schemaName: "ApiError" },
       "409": {
-        description: "The organization already has an active subscription, or several memberships have no active organization. Codes `SUBSCRIPTION_EXISTS` and `ORGANIZATION_SELECTION_REQUIRED`.",
+        description: "The organization already has a live provider subscription (active, trialing, past_due, or paused), or several memberships have no active organization. Codes `SUBSCRIPTION_EXISTS` and `ORGANIZATION_SELECTION_REQUIRED`.",
         schemaName: "ApiError"
       }
     }

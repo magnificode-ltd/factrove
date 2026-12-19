@@ -10,6 +10,7 @@ import { CLOCK, type Clock } from "./clock.js";
 import { BILLING_PROVIDER, type BillingProvider, type SubscriptionSnapshot } from "./provider/billing-provider.js";
 
 const UNPROCESSED_EVENT_AGE_MS = 60 * 60 * 1000;
+const LIVE_STATUSES: readonly string[] = ["active", "trialing", "past_due", "paused"];
 
 type ReconciliationResult = { checked: number; repaired: number; failed: number };
 
@@ -28,6 +29,7 @@ export class BillingReconciliation {
     if (this.provider === null) {
       return result;
     }
+    const handledProviderSubscriptionIds = new Set<string>();
     const rows = await this.prisma.subscription.findMany({
       where: { provider: { not: "grant" }, providerSubscriptionId: { not: null } },
       select: { organizationId: true, providerSubscriptionId: true },
@@ -38,6 +40,7 @@ export class BillingReconciliation {
       if (providerSubscriptionId === null) {
         continue;
       }
+      handledProviderSubscriptionIds.add(providerSubscriptionId);
       let snapshot: SubscriptionSnapshot | null;
       try {
         snapshot = await this.provider.getSubscription(providerSubscriptionId);
@@ -72,23 +75,71 @@ export class BillingReconciliation {
         result.failed += 1;
         snapshots = [];
       }
+      const grouped = new Map<string, SubscriptionSnapshot[]>();
       for (const snapshot of snapshots) {
+        const existing = grouped.get(snapshot.organizationId);
+        if (existing === undefined) {
+          grouped.set(snapshot.organizationId, [snapshot]);
+        } else {
+          existing.push(snapshot);
+        }
+      }
+      for (const [organizationId, organizationSnapshots] of grouped) {
+        const live = organizationSnapshots.filter((snapshot) => LIVE_STATUSES.includes(snapshot.status));
+        if (live.length > 1) {
+          await this.alerts.send("reconcile.ambiguous_subscriptions", organizationId, { organizationId });
+          result.failed += 1;
+          continue;
+        }
+        let chosen: SubscriptionSnapshot;
+        if (live.length === 1) {
+          chosen = live[0];
+        } else {
+          let latestCanceled: SubscriptionSnapshot | null = null;
+          for (const snapshot of organizationSnapshots) {
+            if (
+              snapshot.status === "canceled" &&
+              (latestCanceled === null || snapshot.occurredAt > latestCanceled.occurredAt)
+            ) {
+              latestCanceled = snapshot;
+            }
+          }
+          if (latestCanceled === null) {
+            continue;
+          }
+          chosen = latestCanceled;
+        }
         try {
           const row = await this.prisma.subscription.findUnique({
-            where: { organizationId: snapshot.organizationId },
-            select: { organizationId: true },
+            where: { organizationId },
+            select: { provider: true, status: true, providerSubscriptionId: true },
           });
-          if (row !== null) {
+          if (row === null) {
+            const organization = await this.prisma.organization.findUnique({
+              where: { id: organizationId },
+              select: { id: true },
+            });
+            if (organization === null) {
+              continue;
+            }
+          }
+          const chosenIsLive = LIVE_STATUSES.includes(chosen.status);
+          const refresh =
+            row !== null &&
+            row.provider === this.provider.name &&
+            row.providerSubscriptionId === chosen.providerSubscriptionId &&
+            !handledProviderSubscriptionIds.has(chosen.providerSubscriptionId);
+          const grantReplacement = row !== null && row.provider === "grant" && chosenIsLive;
+          const canceledReplacement =
+            row !== null &&
+            row.provider === this.provider.name &&
+            row.status === "canceled" &&
+            chosenIsLive &&
+            row.providerSubscriptionId !== chosen.providerSubscriptionId;
+          if (row !== null && !refresh && !grantReplacement && !canceledReplacement) {
             continue;
           }
-          const organization = await this.prisma.organization.findUnique({
-            where: { id: snapshot.organizationId },
-            select: { id: true },
-          });
-          if (organization === null) {
-            continue;
-          }
-          const outcome = await this.billing.applySnapshot(this.provider.name, snapshot);
+          const outcome = await this.billing.applySnapshot(this.provider.name, chosen);
           if (outcome === "applied") {
             result.repaired += 1;
           }

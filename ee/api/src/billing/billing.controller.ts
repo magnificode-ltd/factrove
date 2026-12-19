@@ -159,7 +159,12 @@ export class BillingController {
     if (
       row !== null &&
       row.provider !== "grant" &&
-      (row.status === "active" || row.status === "trialing" || row.status === "past_due")
+      (
+        row.status === "active" ||
+        row.status === "trialing" ||
+        row.status === "past_due" ||
+        row.status === "paused"
+      )
     ) {
       throw billingError(409, "SUBSCRIPTION_EXISTS", SUBSCRIPTION_EXISTS_MESSAGE);
     }

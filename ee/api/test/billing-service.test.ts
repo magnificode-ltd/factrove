@@ -5,10 +5,13 @@
 import "reflect-metadata";
 import { describe, expect, it } from "vitest";
 import { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
+import type { ActorService, ActorWithOrganization } from "@factrove/api/dist/auth/actor.service.js";
+import { BillingController } from "../src/billing/billing.controller.js";
 import type { BillingAlerts } from "../src/billing/alerts.js";
 import type { Clock } from "../src/billing/clock.js";
 import { BillingService } from "../src/billing/billing.service.js";
 import type { SubscriptionSnapshot, WebhookResult } from "../src/billing/provider/billing-provider.js";
+import type { BillingProvider } from "../src/billing/provider/billing-provider.js";
 
 type SubscriptionRow = {
   organizationId: string;
@@ -374,6 +377,27 @@ describe("BillingService.recordAndApply", () => {
     expect(sent).toHaveLength(0);
   });
 
+  it("replaces a canceled row with a new paused subscription", async () => {
+    const { prisma, sent, service } = makeService();
+    prisma.organizations.add("org_1");
+    prisma.subscriptions.set("org_1", {
+      ...snapshot({ providerSubscriptionId: "sub_old", status: "canceled" }),
+      provider: "paddle",
+      providerUpdatedAt: new Date("2026-01-01T00:00:00Z"),
+    });
+    const outcome = await service.recordAndApply(
+      "paddle",
+      { eventId: "evt_1", type: "subscription.created", payload: {} },
+      subscriptionResult(snapshot({ providerSubscriptionId: "sub_new", status: "paused" }), "subscription.created"),
+    );
+    expect(outcome).toBe("applied");
+    expect(prisma.subscriptions.get("org_1")).toMatchObject({
+      providerSubscriptionId: "sub_new",
+      status: "paused",
+    });
+    expect(sent).toHaveLength(0);
+  });
+
   it("keeps the stored period end when canceling the same subscription with a null period", async () => {
     const { prisma, sent, service } = makeService();
     prisma.organizations.add("org_1");
@@ -424,5 +448,66 @@ describe("BillingService.applySnapshot", () => {
     expect(sent).toEqual([
       { condition: "webhook.unknown_organization", subjectId: "org_missing", details: { organizationId: "org_missing" } },
     ]);
+  });
+});
+
+describe("BillingController.createCheckoutSession", () => {
+  function setup(row: { provider: string; status: string } | null) {
+    const checkoutRequests: unknown[] = [];
+    const actor = {
+      via: "session",
+      sessionId: "session_1",
+      organizationStatus: "ready",
+      apiKey: null,
+      membershipId: "member_1",
+      organization: { id: "org_1" },
+    } as unknown as ActorWithOrganization;
+    const actors = {
+      hasCredentialHeader: () => false,
+      requireOrganizationActor: async () => actor,
+    } as unknown as ActorService;
+    const prisma = {
+      subscription: {
+        findUnique: async () => row,
+      },
+      member: {
+        findUnique: async () => ({ role: "owner", user: { email: "owner@example.com" } }),
+      },
+      $queryRaw: async () => [{ members: 0, pending: 0 }],
+    } as unknown as PrismaService;
+    const provider = {
+      async createCheckoutSession(input: unknown) {
+        checkoutRequests.push(input);
+        return { url: "https://example.com/checkout" };
+      },
+    } as unknown as BillingProvider;
+    return { controller: new BillingController(actors, prisma, provider), checkoutRequests };
+  }
+
+  const request = {
+    headers: { "content-type": "application/json", "content-length": "47" },
+    body: { plan: "team", interval: "month", extraSeats: 0 },
+  };
+
+  it("refuses checkout when the existing provider subscription is paused", async () => {
+    const { controller, checkoutRequests } = setup({ provider: "paddle", status: "paused" });
+    await expect(controller.createCheckoutSession(request)).rejects.toMatchObject({
+      status: 409,
+      code: "SUBSCRIPTION_EXISTS",
+      message: "The organization already has an active subscription.",
+    });
+    expect(checkoutRequests).toEqual([]);
+  });
+
+  it("allows checkout to replace a canceled subscription", async () => {
+    const { controller, checkoutRequests } = setup({ provider: "paddle", status: "canceled" });
+    await expect(controller.createCheckoutSession(request)).resolves.toEqual({ url: "https://example.com/checkout" });
+    expect(checkoutRequests).toHaveLength(1);
+  });
+
+  it("allows checkout when the existing subscription is a grant", async () => {
+    const { controller, checkoutRequests } = setup({ provider: "grant", status: "active" });
+    await expect(controller.createCheckoutSession(request)).resolves.toEqual({ url: "https://example.com/checkout" });
+    expect(checkoutRequests).toHaveLength(1);
   });
 });

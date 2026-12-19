@@ -205,20 +205,15 @@ function parseDate(value: unknown): Date | null {
   return Number.isNaN(date.getTime()) ? null : date;
 }
 
-// Paddle entities carry their own revision time. Reconciliation uses it so repeated reads
-// of an unchanged subscription stay in place; paused subscriptions use the pause time so
-// the grace period starts when the subscription was paused. Webhooks keep the event time.
-export function subscriptionRevisionTime(subscription: unknown, fallback: Date): Date {
+// Paddle entities carry their own revision time. Reconciliation uses updated_at so
+// repeated reads stay ordered and later updates are never discarded. A missing or invalid
+// revision makes the snapshot unusable. Webhooks keep the event time.
+export function subscriptionRevisionTime(subscription: unknown): Date | null {
   const parsed = subscriptionSchema.safeParse(subscription);
   if (!parsed.success) {
-    return fallback;
+    return null;
   }
-  const sub = parsed.data;
-  const pausedAt = sub.status === "paused" ? parseDate(sub.paused_at) : null;
-  if (pausedAt !== null) {
-    return pausedAt;
-  }
-  return parseDate(sub.updated_at) ?? fallback;
+  return parseDate(parsed.data.updated_at);
 }
 
 export async function toSnapshot(

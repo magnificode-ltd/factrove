@@ -7,6 +7,7 @@ import {
   buildPriceCatalog,
   CatalogMismatch,
   parseEvent,
+  subscriptionRevisionTime,
   toSnapshot,
   type PriceCatalog,
 } from "../src/billing/provider/paddle/paddle.mapper.js";
@@ -184,5 +185,35 @@ describe("parseEvent", () => {
     expect(parseEvent(null)).toBeNull();
     expect(parseEvent({})).toBeNull();
     expect(parseEvent({ event_id: "evt_01", event_type: "x", occurred_at: "not-a-date", data: {} })).toBeNull();
+  });
+});
+
+describe("subscriptionRevisionTime", () => {
+  it("uses updated_at as the entity revision time", () => {
+    const data = structuredClone(fixture<Envelope>(CREATED).data);
+    data.updated_at = "2026-12-20T08:30:00Z";
+    expect(subscriptionRevisionTime(data)).toEqual(new Date("2026-12-20T08:30:00Z"));
+  });
+
+  it("uses updated_at for a paused subscription instead of paused_at", () => {
+    const data = structuredClone(fixture<Envelope>(CREATED).data);
+    data.status = "paused";
+    data.paused_at = "2026-12-20T10:00:00Z";
+    data.updated_at = "2026-12-21T10:00:00Z";
+    expect(subscriptionRevisionTime(data)).toEqual(new Date("2026-12-21T10:00:00Z"));
+  });
+
+  it("returns null when updated_at is missing", () => {
+    expect(subscriptionRevisionTime(fixture<Envelope>(CREATED).data)).toBeNull();
+  });
+
+  it("returns null when updated_at is invalid", () => {
+    const data = structuredClone(fixture<Envelope>(CREATED).data);
+    data.updated_at = "not-a-date";
+    expect(subscriptionRevisionTime(data)).toBeNull();
+  });
+
+  it("returns null for a payload that does not parse", () => {
+    expect(subscriptionRevisionTime({ id: "sub_01" })).toBeNull();
   });
 });

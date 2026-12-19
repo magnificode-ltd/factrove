@@ -26,6 +26,7 @@ type TransactionResult = { outcome: ApplyOutcome; alert?: AlertSpec };
 
 const UNMAPPED_REASONS = ["no_organization", "unknown_items", "invalid"] as const;
 const ACTIVE_STATUSES: readonly string[] = ["active", "trialing", "past_due"];
+const LIVE_STATUSES: readonly string[] = [...ACTIVE_STATUSES, "paused"];
 
 function isUniqueViolation(error: unknown): boolean {
   return error instanceof Error && (error as { code?: unknown }).code === "P2002";
@@ -129,7 +130,7 @@ export class BillingService {
           },
         };
       }
-      if (!(row.status === "canceled" && ACTIVE_STATUSES.includes(s.status))) {
+      if (!(row.status === "canceled" && LIVE_STATUSES.includes(s.status))) {
         return { outcome: "ignored_other_subscription" };
       }
     }
