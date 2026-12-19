@@ -1,5 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { verifyPaddleSignature } from "../src/billing/provider/paddle/paddle-signature.js";
+import {
+  signOrganizationBinding,
+  verifyOrganizationBinding,
+  verifyPaddleSignature,
+} from "../src/billing/provider/paddle/paddle-signature.js";
 
 const SECRET = "test-secret";
 const BODY = new TextEncoder().encode(JSON.stringify({ event_id: "evt_1", event_type: "subscription.updated" }));
@@ -100,5 +104,33 @@ describe("verifyPaddleSignature", () => {
   it("rejects a header longer than 1000 characters", async () => {
     const h1 = await sign(SECRET, NOW_TS, BODY);
     expect(await verifyPaddleSignature(BODY, header(NOW_TS, h1) + ";pad=" + "z".repeat(1000), SECRET, NOW_MS)).toBe(false);
+  });
+});
+
+describe("organization binding signatures", () => {
+  const ORGANIZATION_ID = "org_123";
+  const EXPECTED = "417ebbd426f1023bdbd7b54f9fe02cb16f2201c5192e1ad694327931f6fb1d2d";
+
+  it("signs organizationId as lowercase HMAC-SHA256 hex", async () => {
+    const signature = await signOrganizationBinding(SECRET, ORGANIZATION_ID);
+    expect(signature).toBe(EXPECTED);
+    expect(signature).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it("verifies a signature for the matching organization", async () => {
+    expect(await verifyOrganizationBinding(SECRET, ORGANIZATION_ID, EXPECTED)).toBe(true);
+  });
+
+  it("rejects a signature for another organization", async () => {
+    expect(await verifyOrganizationBinding(SECRET, "org_456", EXPECTED)).toBe(false);
+  });
+
+  it("rejects missing, malformed, uppercase, wrong-secret, and empty-secret bindings", async () => {
+    expect(await verifyOrganizationBinding(SECRET, ORGANIZATION_ID, undefined)).toBe(false);
+    expect(await verifyOrganizationBinding(SECRET, ORGANIZATION_ID, "not-hex")).toBe(false);
+    expect(await verifyOrganizationBinding(SECRET, ORGANIZATION_ID, EXPECTED.toUpperCase())).toBe(false);
+    expect(await verifyOrganizationBinding("wrong-secret", ORGANIZATION_ID, EXPECTED)).toBe(false);
+    expect(await verifyOrganizationBinding("", ORGANIZATION_ID, EXPECTED)).toBe(false);
+    expect(await signOrganizationBinding("", ORGANIZATION_ID)).toBe("");
   });
 });

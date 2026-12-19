@@ -46,6 +46,7 @@ export class BillingReconciliation {
         continue;
       }
       if (snapshot === null) {
+        // Covers a missing subscription and an unverifiable organization binding.
         await this.alerts.send("reconcile.subscription_missing", row.organizationId, { organizationId: row.organizationId });
         result.failed += 1;
         continue;
@@ -63,10 +64,74 @@ export class BillingReconciliation {
         result.failed += 1;
       }
     }
+    if (this.provider.listSubscriptions !== undefined) {
+      let snapshots: SubscriptionSnapshot[];
+      try {
+        snapshots = await this.provider.listSubscriptions();
+      } catch {
+        result.failed += 1;
+        snapshots = [];
+      }
+      for (const snapshot of snapshots) {
+        try {
+          const row = await this.prisma.subscription.findUnique({
+            where: { organizationId: snapshot.organizationId },
+            select: { organizationId: true },
+          });
+          if (row !== null) {
+            continue;
+          }
+          const organization = await this.prisma.organization.findUnique({
+            where: { id: snapshot.organizationId },
+            select: { id: true },
+          });
+          if (organization === null) {
+            continue;
+          }
+          const outcome = await this.billing.applySnapshot(this.provider.name, snapshot);
+          if (outcome === "applied") {
+            result.repaired += 1;
+          }
+        } catch {
+          result.failed += 1;
+        }
+      }
+    }
     if (result.failed > 0) {
       await this.alerts.send("reconcile.failed", "job", { count: result.failed });
     }
     return result;
+  }
+
+  async confirmForPurge(organizationId: string): Promise<boolean> {
+    const row = await this.prisma.subscription.findUnique({
+      where: { organizationId },
+      select: { provider: true, providerSubscriptionId: true },
+    });
+    if (row === null || row.provider === "grant") {
+      return true;
+    }
+    if (row.providerSubscriptionId === null) {
+      return true;
+    }
+    if (this.provider === null) {
+      return false;
+    }
+    let snapshot: SubscriptionSnapshot | null;
+    try {
+      snapshot = await this.provider.getSubscription(row.providerSubscriptionId);
+    } catch {
+      return false;
+    }
+    if (snapshot === null || snapshot.organizationId !== organizationId) {
+      return false;
+    }
+    try {
+      await this.billing.applySnapshot(this.provider.name, snapshot);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async checkUnprocessed(): Promise<number> {

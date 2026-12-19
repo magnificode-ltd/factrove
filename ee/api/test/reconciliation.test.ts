@@ -36,6 +36,7 @@ class FixedClock implements Clock {
 class FakePrisma {
   readonly subscriptions = new Map<string, SubscriptionRow>();
   readonly events: EventRow[] = [];
+  readonly organizations = new Set<string>();
 
   readonly subscription = {
     findMany: async ({
@@ -46,6 +47,13 @@ class FakePrisma {
       [...this.subscriptions.values()].filter(
         (row) => row.provider !== where.provider.not && row.providerSubscriptionId !== null,
       ),
+    findUnique: async ({ where }: { where: { organizationId: string } }): Promise<SubscriptionRow | null> =>
+      this.subscriptions.get(where.organizationId) ?? null,
+  };
+
+  readonly organization = {
+    findUnique: async ({ where }: { where: { id: string } }): Promise<{ id: string } | null> =>
+      this.organizations.has(where.id) ? { id: where.id } : null,
   };
 
   readonly billingEvent = {
@@ -75,6 +83,15 @@ class FakeBilling {
         status: snapshot.status,
         providerUpdatedAt: snapshot.occurredAt,
       });
+    } else {
+      this.prisma.subscriptions.set(snapshot.organizationId, {
+        organizationId: snapshot.organizationId,
+        provider,
+        providerSubscriptionId: snapshot.providerSubscriptionId,
+        plan: snapshot.plan,
+        status: snapshot.status,
+        providerUpdatedAt: snapshot.occurredAt,
+      });
     }
     return this.outcomes.get(snapshot.organizationId) ?? "applied";
   }
@@ -87,6 +104,7 @@ class FakeBilling {
 class FakeProvider {
   readonly name = "paddle";
   readonly replies = new Map<string, SubscriptionSnapshot | Error | null>();
+  readonly listReplies: SubscriptionSnapshot[] = [];
 
   async getSubscription(providerSubscriptionId: string): Promise<SubscriptionSnapshot | null> {
     const reply = this.replies.get(providerSubscriptionId);
@@ -94,6 +112,10 @@ class FakeProvider {
       throw reply;
     }
     return reply ?? null;
+  }
+
+  async listSubscriptions(): Promise<SubscriptionSnapshot[]> {
+    return this.listReplies;
   }
 }
 
@@ -248,6 +270,122 @@ describe("BillingReconciliation.reconcileAll", () => {
 
     expect(result).toEqual({ checked: 0, repaired: 0, failed: 0 });
     expect(billing.calls).toEqual([]);
+  });
+
+  it("restores a provider subscription whose local row is absent", async () => {
+    const provider = new FakeProvider();
+    const { prisma, billing, sent, reconciliation } = makeReconciliation(provider);
+    prisma.organizations.add("org_2");
+    provider.listReplies.push(
+      snapshot({ organizationId: "org_2", providerSubscriptionId: "sub_2", status: "active" }),
+    );
+
+    const result = await reconciliation.reconcileAll();
+
+    expect(result).toEqual({ checked: 0, repaired: 1, failed: 0 });
+    expect(billing.calls).toHaveLength(1);
+    expect(billing.calls[0].provider).toBe("paddle");
+    expect(billing.calls[0].snapshot.providerSubscriptionId).toBe("sub_2");
+    expect(prisma.subscriptions.get("org_2")).toMatchObject({
+      status: "active",
+      providerSubscriptionId: "sub_2",
+    });
+    expect(sent).toEqual([]);
+  });
+
+  it("does not touch an existing row through the provider list pass", async () => {
+    const provider = new FakeProvider();
+    const { prisma, billing, reconciliation } = makeReconciliation(provider);
+    prisma.subscriptions.set("org_1", subscriptionRow("org_1", "sub_row"));
+    provider.replies.set(
+      "sub_row",
+      snapshot({ organizationId: "org_1", providerSubscriptionId: "sub_row", status: "active" }),
+    );
+    provider.listReplies.push(
+      snapshot({ organizationId: "org_1", providerSubscriptionId: "sub_list", status: "canceled" }),
+    );
+
+    const result = await reconciliation.reconcileAll();
+
+    expect(result).toEqual({ checked: 1, repaired: 1, failed: 0 });
+    expect(billing.calls.map((call) => call.snapshot.providerSubscriptionId)).toEqual(["sub_row"]);
+    expect(prisma.subscriptions.get("org_1")?.providerSubscriptionId).toBe("sub_row");
+  });
+});
+
+
+describe("BillingReconciliation.confirmForPurge", () => {
+  it("returns true with no row or a grant subscription", async () => {
+    const provider = new FakeProvider();
+    const { prisma, billing, reconciliation } = makeReconciliation(provider);
+    prisma.subscriptions.set("org_grant", subscriptionRow("org_grant", "sub_grant"));
+    prisma.subscriptions.get("org_grant")!.provider = "grant";
+
+    expect(await reconciliation.confirmForPurge("org_missing")).toBe(true);
+    expect(await reconciliation.confirmForPurge("org_grant")).toBe(true);
+    expect(billing.calls).toEqual([]);
+  });
+
+  it("returns false when the provider throws", async () => {
+    const provider = new FakeProvider();
+    const { prisma, billing, reconciliation } = makeReconciliation(provider);
+    prisma.subscriptions.set("org_1", subscriptionRow("org_1"));
+    provider.replies.set("sub_1", new Error("provider unavailable"));
+
+    expect(await reconciliation.confirmForPurge("org_1")).toBe(false);
+    expect(billing.calls).toEqual([]);
+  });
+
+  it("returns false when the subscription is missing at the provider", async () => {
+    const provider = new FakeProvider();
+    const { prisma, billing, reconciliation } = makeReconciliation(provider);
+    prisma.subscriptions.set("org_1", subscriptionRow("org_1"));
+    provider.replies.set("sub_1", null);
+
+    expect(await reconciliation.confirmForPurge("org_1")).toBe(false);
+    expect(billing.calls).toEqual([]);
+  });
+
+  it("returns false when the provider snapshot belongs to another organization", async () => {
+    const provider = new FakeProvider();
+    const { prisma, billing, reconciliation } = makeReconciliation(provider);
+    prisma.subscriptions.set("org_1", subscriptionRow("org_1"));
+    provider.replies.set("sub_1", snapshot({ organizationId: "org_2" }));
+
+    expect(await reconciliation.confirmForPurge("org_1")).toBe(false);
+    expect(billing.calls).toEqual([]);
+  });
+
+  it("returns false when no provider is configured for a provider subscription", async () => {
+    const { prisma, billing, reconciliation } = makeReconciliation(null);
+    prisma.subscriptions.set("org_1", subscriptionRow("org_1"));
+
+    expect(await reconciliation.confirmForPurge("org_1")).toBe(false);
+    expect(billing.calls).toEqual([]);
+  });
+
+  it("applies a confirmed snapshot and returns true", async () => {
+    const provider = new FakeProvider();
+    const { prisma, billing, reconciliation } = makeReconciliation(provider);
+    prisma.subscriptions.set("org_1", subscriptionRow("org_1", "sub_1"));
+    provider.replies.set("sub_1", snapshot({ organizationId: "org_1", providerSubscriptionId: "sub_1", status: "active", extraSeats: 2 }));
+
+    expect(await reconciliation.confirmForPurge("org_1")).toBe(true);
+    expect(billing.calls).toHaveLength(1);
+    expect(billing.calls[0]).toMatchObject({ provider: "paddle" });
+    expect(prisma.subscriptions.get("org_1")).toMatchObject({ status: "active", providerSubscriptionId: "sub_1" });
+  });
+
+  it("returns false when applying the confirmed snapshot throws", async () => {
+    const provider = new FakeProvider();
+    const { prisma, billing, reconciliation } = makeReconciliation(provider);
+    prisma.subscriptions.set("org_1", subscriptionRow("org_1"));
+    provider.replies.set("sub_1", snapshot({ organizationId: "org_1" }));
+    billing.applySnapshot = async () => {
+      throw new Error("apply failed");
+    };
+
+    expect(await reconciliation.confirmForPurge("org_1")).toBe(false);
   });
 });
 

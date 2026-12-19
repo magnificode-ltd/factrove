@@ -17,6 +17,7 @@ export type ApplyOutcome =
   | "ignored_no_organization"
   | "ignored_unknown_items"
   | "ignored_invalid"
+  | "ignored_other_subscription"
   | "second_subscription"
   | "unknown_organization";
 
@@ -116,25 +117,35 @@ export class BillingService {
       row &&
       row.provider === provider &&
       row.providerSubscriptionId !== null &&
-      row.providerSubscriptionId !== s.providerSubscriptionId &&
-      ACTIVE_STATUSES.includes(row.status) &&
-      s.status !== "canceled"
+      row.providerSubscriptionId !== s.providerSubscriptionId
     ) {
-      return {
-        outcome: "second_subscription",
-        alert: {
-          condition: "subscription.second_active",
-          subjectId: s.organizationId,
-          details: { organizationId: s.organizationId },
-        },
-      };
+      if (ACTIVE_STATUSES.includes(row.status)) {
+        return {
+          outcome: "second_subscription",
+          alert: {
+            condition: "subscription.second_active",
+            subjectId: s.organizationId,
+            details: { organizationId: s.organizationId },
+          },
+        };
+      }
+      if (!(row.status === "canceled" && ACTIVE_STATUSES.includes(s.status))) {
+        return { outcome: "ignored_other_subscription" };
+      }
     }
+    const currentPeriodEnd =
+      row &&
+      row.provider === provider &&
+      row.providerSubscriptionId === s.providerSubscriptionId &&
+      s.currentPeriodEnd === null
+        ? row.currentPeriodEnd
+        : s.currentPeriodEnd;
     const data = {
       plan: s.plan,
       interval: s.interval,
       status: s.status,
       extraSeats: s.extraSeats,
-      currentPeriodEnd: s.currentPeriodEnd,
+      currentPeriodEnd,
       cancelAtPeriodEnd: s.cancelAtPeriodEnd,
       provider,
       providerCustomerId: s.providerCustomerId,

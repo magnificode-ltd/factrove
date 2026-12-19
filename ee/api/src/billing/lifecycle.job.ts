@@ -27,6 +27,7 @@ export type LifecycleSummary = {
   noticesSent: number;
   noticeFailures: number;
   purgeCandidates: number;
+  purgeDeferred: number;
   purged: number;
   artifactsDeleted: number;
   artifactsKept: number;
@@ -84,6 +85,7 @@ export class LifecycleJob {
       noticesSent: 0,
       noticeFailures: 0,
       purgeCandidates: 0,
+      purgeDeferred: 0,
       purged: 0,
       artifactsDeleted: 0,
       artifactsKept: 0,
@@ -385,6 +387,13 @@ export class LifecycleJob {
     for (const id of batch) {
       if (this.overBudget(summary)) {
         return;
+      }
+      const ok = await this.reconciliation.confirmForPurge(id);
+      if (!ok) {
+        summary.purgeDeferred += 1;
+        this.logger.log("Purge deferred for organization " + id + ": provider reconciliation was not confirmed.");
+        await this.alerts.send("purge.reconcile_unconfirmed", id, { organizationId: id });
+        continue;
       }
       // Runs inside the organization lock, right before the content is claimed, with fresh rows.
       const recheck: Recheck = async (db) => {

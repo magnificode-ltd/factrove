@@ -46,8 +46,11 @@ export interface BillingProvider {
   changePlan(i: { providerSubscriptionId: string; plan: PlanKey; interval: Interval; extraSeats: number }): Promise<void>;
   createPortalSession(i: { providerCustomerId: string; providerSubscriptionId: string }): Promise<{ url: string }>;
   parseWebhook(rawBody: Uint8Array, headers: Record<string, string | string[] | undefined>): Promise<WebhookResult>;
-  // Null when the provider says the subscription does not exist; used by reconciliation.
+  // Null when the subscription does not exist or its organization binding cannot be verified;
+  // reconciliation treats null as a failed check and leaves the stored row unchanged.
   getSubscription(providerSubscriptionId: string): Promise<SubscriptionSnapshot | null>;
+  // Lists verifiable subscription snapshots so reconciliation can restore missing local rows.
+  listSubscriptions?(): Promise<SubscriptionSnapshot[]>;
   // The catalog the adapter matched at startup; prices are not in code.
   listOfferedPrices(): Promise<OfferedPrice[]>;
   clientConfig(): { environment: "sandbox" | "production"; clientToken: string };

@@ -1,0 +1,785 @@
+import "reflect-metadata";
+import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { type INestApplication } from "@nestjs/common";
+import { Test } from "@nestjs/testing";
+import { PrismaClient } from "@prisma/client";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { AppModule } from "@factrove/api/dist/app.module.js";
+import { configureHttpApp } from "@factrove/api/dist/configure-http-app.js";
+import { API_CONFIG, type ApiConfig } from "@factrove/api/dist/services/api-config.js";
+import { BLOB_STORE, type BlobStore } from "@factrove/api/dist/storage/blob-store.js";
+import { billingApiOptions } from "../src/billing/billing.module.js";
+import { CLOCK } from "../src/billing/clock.js";
+import {
+  BILLING_PROVIDER,
+  WebhookRejected,
+  type BillingProvider,
+  type OfferedPrice,
+  type PlanChangePreview,
+  type SubscriptionSnapshot,
+  type WebhookResult,
+} from "../src/billing/provider/billing-provider.js";
+import { verifyPaddleSignature } from "../src/billing/provider/paddle/paddle-signature.js";
+import {
+  createFirstOrganization,
+  signUp,
+  TEST_AUTH_SECRET,
+} from "../../../apps/api/test/auth-session.js";
+import {
+  createIsolatedDatabase,
+  dropIsolatedDatabase,
+  type IsolatedDatabase,
+} from "../../../apps/api/test/isolated-database.js";
+
+const execFileAsync = promisify(execFile);
+const apiRoot = fileURLToPath(new URL("../../../apps/api/", import.meta.url));
+
+const config: ApiConfig = {
+  host: "127.0.0.1",
+  port: 3001,
+  webOrigin: "http://localhost:3000",
+  apiPublicOrigin: "http://localhost:3001",
+  publicBaseUrl: "http://localhost:3000",
+  authSecret: TEST_AUTH_SECRET,
+  authCookieDomain: null,
+  trustedProxies: ["127.0.0.1"],
+  shareTokenKey: null,
+  turnstileSecret: null,
+  mcpEnabled: false,
+  apiKeyRateLimitPerMinute: 100_000,
+  emailTransport: "log",
+  emailFromAddress: "library@example.com",
+  emailFromName: "Factrove",
+  emailLogoUrl: null,
+  brevoApiKey: null,
+  smtp: null,
+  emailLogFullLinks: true,
+};
+
+class FixedClock {
+  constructor(public current: Date) {}
+
+  now(): Date {
+    return this.current;
+  }
+}
+
+const clock = new FixedClock(new Date("2027-06-01T00:00:00Z"));
+
+const store: BlobStore = {
+  async put() {},
+  async get() {
+    throw new Error("unused");
+  },
+  async delete() {},
+};
+
+const WEBHOOK_SECRET = "test-webhook-secret";
+const SUBSCRIPTION_ROUTE = "GET /api/v1/billing/subscription";
+const CHANGE_SUBSCRIPTION_ROUTE = "PUT /api/v1/billing/subscription";
+const CHECKOUT_ROUTE = "POST /api/v1/billing/checkout-sessions";
+const PORTAL_ROUTE = "POST /api/v1/billing/portal-sessions";
+const PREVIEW_ROUTE = "POST /api/v1/billing/plan-change-previews";
+const WEBHOOK_ROUTE = "POST /api/v1/billing/webhooks/paddle";
+const MEMBER_ROUTES = [
+  SUBSCRIPTION_ROUTE,
+  "GET /api/v1/billing/plans",
+  "GET /api/v1/billing/checkout-config",
+];
+const OWNER_ROUTES = [
+  CHECKOUT_ROUTE,
+  PORTAL_ROUTE,
+  PREVIEW_ROUTE,
+  CHANGE_SUBSCRIPTION_ROUTE,
+];
+
+type CheckoutSessionInput = Parameters<BillingProvider["createCheckoutSession"]>[0];
+type PreviewPlanChangeInput = Parameters<BillingProvider["previewPlanChange"]>[0];
+type ChangePlanInput = Parameters<BillingProvider["changePlan"]>[0];
+type PortalSessionInput = Parameters<BillingProvider["createPortalSession"]>[0];
+
+type PaddleSubscriptionEvent = {
+  event_id: string;
+  event_type: string;
+  occurred_at: string;
+  data: {
+    id: string;
+    status: "trialing" | "active" | "past_due" | "paused" | "canceled";
+    customer_id: string;
+    billing_cycle: { interval: "month" | "year"; frequency: number };
+    current_billing_period?: { ends_at?: string };
+    scheduled_change?: { action?: string } | null;
+    custom_data?: { organizationId?: unknown } | null;
+    items: Array<{ quantity: number; price: { custom_data?: { plan?: unknown; item?: unknown } } }>;
+  };
+};
+
+type SubscriptionSeed = {
+  plan: "standard" | "team";
+  interval: "month" | "year";
+  status?: "trialing" | "active" | "past_due" | "paused" | "canceled";
+  extraSeats?: number;
+  provider?: string;
+  providerSubscriptionId?: string | null;
+  providerCustomerId?: string | null;
+  currentPeriodEnd?: Date | null;
+  cancelAtPeriodEnd?: boolean;
+  providerUpdatedAt?: Date;
+};
+
+type SubscriptionView = {
+  subscription: {
+    plan: string;
+    interval: string;
+    status: string;
+    extraSeats: number;
+    currentPeriodEnd: string | null;
+    cancelAtPeriodEnd: boolean;
+    source: "provider" | "grant";
+  } | null;
+};
+
+function headerValue(
+  headers: Record<string, string | string[] | undefined>,
+  name: string,
+): string | undefined {
+  for (const [key, value] of Object.entries(headers)) {
+    if (key.toLowerCase() === name.toLowerCase()) {
+      return Array.isArray(value) ? value[0] : value;
+    }
+  }
+  return undefined;
+}
+
+class FakeProvider implements BillingProvider {
+  readonly name = "paddle";
+  readonly checkoutRequests: CheckoutSessionInput[] = [];
+  readonly previewRequests: PreviewPlanChangeInput[] = [];
+  readonly changePlanRequests: ChangePlanInput[] = [];
+  readonly portalRequests: PortalSessionInput[] = [];
+
+  reset(): void {
+    this.checkoutRequests.length = 0;
+    this.previewRequests.length = 0;
+    this.changePlanRequests.length = 0;
+    this.portalRequests.length = 0;
+  }
+
+  async createCheckoutSession(input: CheckoutSessionInput): Promise<{ url: string }> {
+    this.checkoutRequests.push(input);
+    return { url: "https://example.com/checkout" };
+  }
+
+  async previewPlanChange(input: PreviewPlanChangeInput): Promise<PlanChangePreview> {
+    this.previewRequests.push(input);
+    return { amountDueNow: 0, currency: "USD", nextBilledAt: null };
+  }
+
+  async changePlan(input: ChangePlanInput): Promise<void> {
+    this.changePlanRequests.push(input);
+  }
+
+  async createPortalSession(input: PortalSessionInput): Promise<{ url: string }> {
+    this.portalRequests.push(input);
+    return { url: "https://example.com/portal" };
+  }
+
+  async parseWebhook(
+    rawBody: Uint8Array,
+    headers: Record<string, string | string[] | undefined>,
+  ): Promise<WebhookResult> {
+    const signature = headerValue(headers, "paddle-signature");
+    if (!await verifyPaddleSignature(rawBody, signature, WEBHOOK_SECRET, clock.now().getTime())) {
+      throw new WebhookRejected();
+    }
+    let event: PaddleSubscriptionEvent;
+    try {
+      event = JSON.parse(new TextDecoder().decode(rawBody)) as PaddleSubscriptionEvent;
+    } catch {
+      throw new WebhookRejected();
+    }
+    if (event.event_type !== "subscription.updated") {
+      throw new WebhookRejected();
+    }
+    const organizationId = event.data.custom_data?.organizationId;
+    if (typeof organizationId !== "string" || organizationId.length === 0) {
+      throw new WebhookRejected();
+    }
+    const baseItem = event.data.items.find((item) => item.price.custom_data?.item === "base");
+    const plan = baseItem?.price.custom_data?.plan;
+    if (baseItem === undefined || (plan !== "team" && plan !== "standard")) {
+      throw new WebhookRejected();
+    }
+    const interval = event.data.billing_cycle.interval;
+    if (event.data.billing_cycle.frequency !== 1 || (interval !== "month" && interval !== "year")) {
+      throw new WebhookRejected();
+    }
+    const endsAt = event.data.current_billing_period?.ends_at;
+    const extraSeats = event.data.items.reduce((total, item) => {
+      return item.price.custom_data?.item === "seat" ? total + item.quantity : total;
+    }, 0);
+    return {
+      kind: "subscription",
+      eventId: event.event_id,
+      type: event.event_type,
+      snapshot: {
+        providerSubscriptionId: event.data.id,
+        providerCustomerId: event.data.customer_id,
+        organizationId,
+        plan,
+        interval,
+        status: event.data.status,
+        currentPeriodEnd: endsAt === undefined ? null : new Date(endsAt),
+        cancelAtPeriodEnd: event.data.scheduled_change?.action === "cancel",
+        extraSeats,
+        occurredAt: new Date(event.occurred_at),
+      },
+    };
+  }
+
+  async getSubscription(): Promise<SubscriptionSnapshot | null> {
+    return null;
+  }
+
+  async listSubscriptions(): Promise<SubscriptionSnapshot[]> {
+    return [];
+  }
+
+  async listOfferedPrices(): Promise<OfferedPrice[]> {
+    return [];
+  }
+
+  clientConfig(): { environment: "sandbox" | "production"; clientToken: string } {
+    return { environment: "sandbox", clientToken: "test-client-token" };
+  }
+}
+
+const provider = new FakeProvider();
+const previousDatabaseUrl = process.env.DATABASE_URL;
+let isolated: IsolatedDatabase | undefined;
+let prisma: PrismaClient;
+let app: INestApplication;
+let baseUrl = "";
+let providerlessApp: INestApplication;
+let providerlessBaseUrl = "";
+
+async function bootCloudApp(
+  billingProvider: BillingProvider | null,
+): Promise<{ app: INestApplication; baseUrl: string }> {
+  const moduleRef = await Test.createTestingModule({ imports: [AppModule.register(billingApiOptions)] })
+    .overrideProvider(API_CONFIG)
+    .useValue(config)
+    .overrideProvider(BLOB_STORE)
+    .useValue(store)
+    .overrideProvider(CLOCK)
+    .useValue(clock)
+    .overrideProvider(BILLING_PROVIDER)
+    .useValue(billingProvider)
+    .compile();
+  const application = moduleRef.createNestApplication({ logger: false, bodyParser: false });
+  configureHttpApp(application);
+  await application.init();
+  await application.listen(0, "127.0.0.1");
+  return { app: application, baseUrl: await application.getUrl() };
+}
+
+async function request(
+  requestBaseUrl: string,
+  route: string,
+  cookie?: string,
+  extraHeaders?: Record<string, string>,
+  body: string | Uint8Array = "{}",
+): Promise<Response> {
+  const [method, path] = route.split(" ");
+  const headers: Record<string, string> = { origin: config.webOrigin, ...extraHeaders };
+  if (cookie) {
+    headers.cookie = cookie;
+  }
+  if (method !== "GET" && method !== "HEAD") {
+    headers["content-type"] = "application/json";
+  }
+  return fetch(`${requestBaseUrl}${path}`, {
+    method,
+    headers,
+    body: method !== "GET" && method !== "HEAD" ? (typeof body === "string" ? body : Uint8Array.from(body)) : undefined,
+  });
+}
+
+async function expectApiError(
+  response: Response,
+  status: number,
+  code: string,
+  message: string,
+): Promise<void> {
+  expect(response.status).toBe(status);
+  const body = await response.json() as { error?: { code?: string; message?: string } };
+  expect(body.error).toEqual({ code, message });
+}
+
+async function createOwnerOrganization(
+  authBaseUrl: string,
+  label: string,
+): Promise<{ organizationId: string; cookie: string; email: string }> {
+  const email = `${label}-${randomUUID()}@example.com`;
+  const owner = await signUp(authBaseUrl, {
+    email,
+    password: "billing-http-test-password-1",
+    name: `${label} owner`,
+  });
+  const organization = await createFirstOrganization(
+    authBaseUrl,
+    owner.cookie,
+    `${label} organization`,
+  );
+  return { organizationId: organization.id, cookie: owner.cookie, email };
+}
+
+async function addMember(organizationId: string, role: "owner" | "member" = "member"): Promise<void> {
+  const userId = randomUUID();
+  await prisma.user.create({
+    data: {
+      id: userId,
+      name: "Billing Test User",
+      email: `member-${userId}@example.com`,
+    },
+  });
+  await prisma.member.create({
+    data: {
+      id: randomUUID(),
+      organizationId,
+      userId,
+      role,
+      createdAt: clock.current,
+    },
+  });
+}
+
+async function seedSubscription(organizationId: string, input: SubscriptionSeed): Promise<void> {
+  const providerSubscriptionId = input.providerSubscriptionId === undefined
+    ? `sub_${randomUUID()}`
+    : input.providerSubscriptionId;
+  const providerCustomerId = input.providerCustomerId === undefined
+    ? `customer_${randomUUID()}`
+    : input.providerCustomerId;
+  await prisma.subscription.create({
+    data: {
+      id: randomUUID(),
+      organizationId,
+      plan: input.plan,
+      interval: input.interval,
+      status: input.status ?? "active",
+      extraSeats: input.extraSeats ?? 0,
+      currentPeriodEnd: input.currentPeriodEnd ?? null,
+      cancelAtPeriodEnd: input.cancelAtPeriodEnd ?? false,
+      provider: input.provider ?? "paddle",
+      providerCustomerId,
+      providerSubscriptionId,
+      providerUpdatedAt: input.providerUpdatedAt ?? clock.current,
+    },
+  });
+}
+
+async function seedFixtureOrganization(): Promise<void> {
+  await prisma.organization.create({
+    data: {
+      id: "org_123",
+      name: "Fixture Organization",
+      slug: "fixture-organization",
+      createdAt: clock.current,
+    },
+  });
+  await addMember("org_123", "owner");
+}
+
+async function getSubscriptionView(apiBaseUrl: string, cookie: string): Promise<SubscriptionView> {
+  const response = await request(apiBaseUrl, SUBSCRIPTION_ROUTE, cookie);
+  expect(response.status).toBe(200);
+  return await response.json() as SubscriptionView;
+}
+
+async function signWebhook(secret: string, ts: string, body: Uint8Array): Promise<string> {
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const tsBytes = new TextEncoder().encode(ts);
+  const payload = new Uint8Array(tsBytes.length + 1 + body.length);
+  payload.set(tsBytes, 0);
+  payload.set([0x3a], tsBytes.length);
+  payload.set(body, tsBytes.length + 1);
+  const signature = new Uint8Array(await crypto.subtle.sign("HMAC", key, payload));
+  return Array.from(signature, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+beforeAll(async () => {
+  isolated = await createIsolatedDatabase();
+  process.env.DATABASE_URL = isolated.databaseUrl;
+  await execFileAsync("pnpm", ["exec", "prisma", "migrate", "deploy"], {
+    cwd: apiRoot,
+    env: { ...process.env, DATABASE_URL: isolated.databaseUrl },
+  });
+  prisma = new PrismaClient({ datasources: { db: { url: isolated.databaseUrl } } });
+  await prisma.$connect();
+  const primary = await bootCloudApp(provider);
+  app = primary.app;
+  baseUrl = primary.baseUrl;
+  const providerless = await bootCloudApp(null);
+  providerlessApp = providerless.app;
+  providerlessBaseUrl = providerless.baseUrl;
+});
+
+afterAll(async () => {
+  await app?.close();
+  await providerlessApp?.close();
+  await prisma?.$disconnect();
+  if (isolated !== undefined) await dropIsolatedDatabase(isolated);
+  if (previousDatabaseUrl === undefined) {
+    delete process.env.DATABASE_URL;
+  } else {
+    process.env.DATABASE_URL = previousDatabaseUrl;
+  }
+});
+
+describe("billing HTTP", () => {
+  beforeEach(() => {
+    provider.reset();
+  });
+
+  it("refuses cookie-authenticated POST and PUT writes from a foreign Origin and accepts the web origin", async () => {
+    const owner = await createOwnerOrganization(baseUrl, "origin");
+    const checkoutBody = JSON.stringify({ plan: "team", interval: "month", extraSeats: 1 });
+
+    const foreignPost = await request(
+      baseUrl,
+      CHECKOUT_ROUTE,
+      owner.cookie,
+      { origin: "https://evil.example" },
+      checkoutBody,
+    );
+    await expectApiError(foreignPost, 403, "FORBIDDEN", "This request origin is not allowed.");
+
+    const allowedPost = await request(
+      baseUrl,
+      CHECKOUT_ROUTE,
+      owner.cookie,
+      { origin: config.webOrigin },
+      checkoutBody,
+    );
+    expect(allowedPost.status).toBe(201);
+    expect(await allowedPost.json()).toEqual({ url: "https://example.com/checkout" });
+    expect(provider.checkoutRequests).toEqual([
+      {
+        organizationId: owner.organizationId,
+        email: owner.email,
+        plan: "team",
+        interval: "month",
+        extraSeats: 1,
+      },
+    ]);
+
+    await seedSubscription(owner.organizationId, {
+      plan: "standard",
+      interval: "month",
+      providerSubscriptionId: "sub_origin",
+      providerCustomerId: "customer_origin",
+    });
+    const changeBody = JSON.stringify({ plan: "team", interval: "year", extraSeats: 0 });
+    const foreignPut = await request(
+      baseUrl,
+      CHANGE_SUBSCRIPTION_ROUTE,
+      owner.cookie,
+      { origin: "https://evil.example" },
+      changeBody,
+    );
+    await expectApiError(foreignPut, 403, "FORBIDDEN", "This request origin is not allowed.");
+    expect(provider.changePlanRequests).toEqual([]);
+
+    const allowedPut = await request(
+      baseUrl,
+      CHANGE_SUBSCRIPTION_ROUTE,
+      owner.cookie,
+      { origin: config.webOrigin },
+      changeBody,
+    );
+    expect(allowedPut.status).toBe(202);
+    expect(await allowedPut.json()).toEqual({ status: "pending" });
+    expect(provider.changePlanRequests).toEqual([
+      { providerSubscriptionId: "sub_origin", plan: "team", interval: "year", extraSeats: 0 },
+    ]);
+  });
+
+  it("scopes subscription reads and changes to the caller's organization", async () => {
+    const ownerA = await createOwnerOrganization(baseUrl, "tenant-a");
+    const ownerB = await createOwnerOrganization(baseUrl, "tenant-b");
+    await seedSubscription(ownerA.organizationId, {
+      plan: "standard",
+      interval: "month",
+      extraSeats: 0,
+      providerSubscriptionId: "sub_a",
+      providerCustomerId: "customer_a",
+    });
+    await seedSubscription(ownerB.organizationId, {
+      plan: "team",
+      interval: "year",
+      extraSeats: 2,
+      providerSubscriptionId: "sub_b",
+      providerCustomerId: "customer_b",
+    });
+
+    const subscriptionA = await getSubscriptionView(baseUrl, ownerA.cookie);
+    expect(subscriptionA.subscription).toMatchObject({
+      plan: "standard",
+      interval: "month",
+      status: "active",
+      extraSeats: 0,
+      cancelAtPeriodEnd: false,
+      source: "provider",
+    });
+    const subscriptionB = await getSubscriptionView(baseUrl, ownerB.cookie);
+    expect(subscriptionB.subscription).toMatchObject({
+      plan: "team",
+      interval: "year",
+      status: "active",
+      extraSeats: 2,
+      cancelAtPeriodEnd: false,
+      source: "provider",
+    });
+
+    const rowABefore = await prisma.subscription.findUnique({ where: { organizationId: ownerA.organizationId } });
+    const rowBBefore = await prisma.subscription.findUnique({ where: { organizationId: ownerB.organizationId } });
+    expect(rowABefore?.providerSubscriptionId).toBe("sub_a");
+    expect(rowBBefore?.providerSubscriptionId).toBe("sub_b");
+
+    const change = await request(
+      baseUrl,
+      CHANGE_SUBSCRIPTION_ROUTE,
+      ownerA.cookie,
+      undefined,
+      JSON.stringify({ plan: "team", interval: "year", extraSeats: 0 }),
+    );
+    expect(change.status).toBe(202);
+    expect(await change.json()).toEqual({ status: "pending" });
+    expect(provider.changePlanRequests).toEqual([
+      { providerSubscriptionId: "sub_a", plan: "team", interval: "year", extraSeats: 0 },
+    ]);
+    expect(await prisma.subscription.findUnique({ where: { organizationId: ownerA.organizationId } })).toEqual(rowABefore);
+    expect(await prisma.subscription.findUnique({ where: { organizationId: ownerB.organizationId } })).toEqual(rowBBefore);
+  });
+
+  it("answers BILLING_NOT_CONFIGURED across billing routes and the webhook without a provider", async () => {
+    const owner = await createOwnerOrganization(providerlessBaseUrl, "providerless");
+    const writeBody = JSON.stringify({ plan: "team", interval: "year", extraSeats: 0 });
+    for (const route of [...MEMBER_ROUTES, ...OWNER_ROUTES]) {
+      const response = await request(
+        providerlessBaseUrl,
+        route,
+        owner.cookie,
+        undefined,
+        writeBody,
+      );
+      await expectApiError(response, 404, "BILLING_NOT_CONFIGURED", "Billing is not configured.");
+    }
+
+    const webhook = await request(
+      providerlessBaseUrl,
+      WEBHOOK_ROUTE,
+      undefined,
+      { "paddle-signature": "invalid" },
+      "{}",
+    );
+    await expectApiError(webhook, 404, "BILLING_NOT_CONFIGURED", "Billing is not configured.");
+  });
+
+  it("refuses checkout and subscription changes whose plan and extra seats fall below seats in use", async () => {
+    const checkoutOwner = await createOwnerOrganization(baseUrl, "seat-checkout");
+    await addMember(checkoutOwner.organizationId);
+    const checkout = await request(
+      baseUrl,
+      CHECKOUT_ROUTE,
+      checkoutOwner.cookie,
+      undefined,
+      JSON.stringify({ plan: "standard", interval: "month", extraSeats: 0 }),
+    );
+    await expectApiError(
+      checkout,
+      409,
+      "LIMIT_REACHED",
+      "This change does not include enough seats for the organization.",
+    );
+    expect(provider.checkoutRequests).toEqual([]);
+
+    const changeOwner = await createOwnerOrganization(baseUrl, "seat-change");
+    await seedSubscription(changeOwner.organizationId, {
+      plan: "team",
+      interval: "year",
+      extraSeats: 0,
+      providerSubscriptionId: "sub_seat",
+      providerCustomerId: "customer_seat",
+    });
+    await addMember(changeOwner.organizationId);
+    const change = await request(
+      baseUrl,
+      CHANGE_SUBSCRIPTION_ROUTE,
+      changeOwner.cookie,
+      undefined,
+      JSON.stringify({ plan: "standard", interval: "month", extraSeats: 0 }),
+    );
+    await expectApiError(
+      change,
+      409,
+      "LIMIT_REACHED",
+      "This change does not include enough seats for the organization.",
+    );
+    expect(provider.changePlanRequests).toEqual([]);
+  });
+
+  it("applies grant subscription rules to reads and provider-only routes", async () => {
+    const owner = await createOwnerOrganization(baseUrl, "grant");
+    await seedSubscription(owner.organizationId, {
+      plan: "team",
+      interval: "year",
+      status: "active",
+      extraSeats: 4,
+      provider: "grant",
+      providerSubscriptionId: null,
+      providerCustomerId: null,
+      currentPeriodEnd: new Date("2027-12-13T00:00:00Z"),
+      cancelAtPeriodEnd: true,
+    });
+
+    const subscription = await getSubscriptionView(baseUrl, owner.cookie);
+    expect(subscription.subscription).toMatchObject({
+      plan: "team",
+      interval: "year",
+      status: "active",
+      extraSeats: 4,
+      currentPeriodEnd: "2027-12-13T00:00:00.000Z",
+      cancelAtPeriodEnd: true,
+      source: "grant",
+    });
+
+    const changeBody = JSON.stringify({ plan: "team", interval: "year", extraSeats: 0 });
+    const change = await request(
+      baseUrl,
+      CHANGE_SUBSCRIPTION_ROUTE,
+      owner.cookie,
+      undefined,
+      changeBody,
+    );
+    await expectApiError(change, 404, "SUBSCRIPTION_NOT_FOUND", "No active subscription was found.");
+
+    const portal = await request(baseUrl, PORTAL_ROUTE, owner.cookie);
+    await expectApiError(portal, 404, "SUBSCRIPTION_NOT_FOUND", "No active subscription was found.");
+
+    const preview = await request(baseUrl, PREVIEW_ROUTE, owner.cookie, undefined, changeBody);
+    await expectApiError(preview, 404, "SUBSCRIPTION_NOT_FOUND", "No active subscription was found.");
+
+    expect(provider.changePlanRequests).toEqual([]);
+    expect(provider.portalRequests).toEqual([]);
+    expect(provider.previewRequests).toEqual([]);
+  });
+
+  it("verifies webhook signatures over raw bytes, applies subscriptions, rejects tampering, and deduplicates redelivery", async () => {
+    await seedFixtureOrganization();
+    const fixturePath = fileURLToPath(
+      new URL("./fixtures/paddle/subscription-updated-seats-3-to-5.json", import.meta.url),
+    );
+    const rawBody = new Uint8Array(readFileSync(fixturePath));
+    const fixture = JSON.parse(new TextDecoder().decode(rawBody)) as PaddleSubscriptionEvent;
+    const ts = String(Math.floor(clock.now().getTime() / 1000));
+    const signature = await signWebhook(WEBHOOK_SECRET, ts, rawBody);
+    const header = `ts=${ts};h1=${signature}`;
+
+    const applied = await request(
+      baseUrl,
+      WEBHOOK_ROUTE,
+      undefined,
+      { "paddle-signature": header },
+      rawBody,
+    );
+    expect(applied.status).toBe(200);
+    expect(await applied.json()).toEqual({});
+
+    const events = await prisma.billingEvent.findMany({
+      where: { provider: "paddle", providerEventId: fixture.event_id },
+    });
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({
+      provider: "paddle",
+      providerEventId: fixture.event_id,
+      type: "subscription.updated",
+    });
+    expect(events[0]?.processedAt).not.toBeNull();
+    expect(events[0]?.payload).toMatchObject({
+      event_id: fixture.event_id,
+      event_type: fixture.event_type,
+    });
+
+    const subscriptionAfterValid = await prisma.subscription.findUnique({
+      where: { organizationId: "org_123" },
+    });
+    expect(subscriptionAfterValid?.provider).toBe("paddle");
+    expect(subscriptionAfterValid?.providerSubscriptionId).toBe(fixture.data.id);
+    expect(subscriptionAfterValid?.providerCustomerId).toBe(fixture.data.customer_id);
+    expect(subscriptionAfterValid?.plan).toBe("team");
+    expect(subscriptionAfterValid?.interval).toBe("year");
+    expect(subscriptionAfterValid?.status).toBe("active");
+    expect(subscriptionAfterValid?.extraSeats).toBe(5);
+    expect(subscriptionAfterValid?.cancelAtPeriodEnd).toBe(false);
+    expect(subscriptionAfterValid?.providerUpdatedAt).toEqual(new Date(fixture.occurred_at));
+    const endsAt = fixture.data.current_billing_period?.ends_at;
+    expect(subscriptionAfterValid?.currentPeriodEnd).toEqual(
+      endsAt === undefined ? null : new Date(endsAt),
+    );
+
+    const tamperedText = new TextDecoder().decode(rawBody).replace('"team"', '"tean"');
+    const tamperedBody = new TextEncoder().encode(tamperedText);
+    expect(tamperedBody.length).toBe(rawBody.length);
+    let changedBytes = 0;
+    for (let index = 0; index < rawBody.length; index += 1) {
+      if (rawBody[index] !== tamperedBody[index]) changedBytes += 1;
+    }
+    expect(changedBytes).toBe(1);
+    const tampered = await request(
+      baseUrl,
+      WEBHOOK_ROUTE,
+      undefined,
+      { "paddle-signature": header },
+      tamperedBody,
+    );
+    await expectApiError(tampered, 401, "UNAUTHENTICATED", "Webhook rejected.");
+    expect(await prisma.billingEvent.count({ where: { provider: "paddle" } })).toBe(1);
+    expect(await prisma.subscription.findUnique({ where: { organizationId: "org_123" } })).toEqual(subscriptionAfterValid);
+
+    const wrongSignature = await signWebhook("wrong-test-webhook-secret", ts, rawBody);
+    const wrong = await request(
+      baseUrl,
+      WEBHOOK_ROUTE,
+      undefined,
+      { "paddle-signature": `ts=${ts};h1=${wrongSignature}` },
+      rawBody,
+    );
+    await expectApiError(wrong, 401, "UNAUTHENTICATED", "Webhook rejected.");
+    expect(await prisma.billingEvent.count({ where: { provider: "paddle" } })).toBe(1);
+    expect(await prisma.subscription.findUnique({ where: { organizationId: "org_123" } })).toEqual(subscriptionAfterValid);
+
+    const duplicate = await request(
+      baseUrl,
+      WEBHOOK_ROUTE,
+      undefined,
+      { "paddle-signature": header },
+      rawBody,
+    );
+    expect(duplicate.status).toBe(200);
+    expect(await duplicate.json()).toEqual({});
+    expect(await prisma.billingEvent.count({ where: { provider: "paddle" } })).toBe(1);
+    expect(await prisma.subscription.findUnique({ where: { organizationId: "org_123" } })).toEqual(subscriptionAfterValid);
+  });
+});

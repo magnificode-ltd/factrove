@@ -22,9 +22,9 @@ function catalog(): PriceCatalog {
   return buildPriceCatalog(fixture<PriceList>("price-list.json").data, OFFERED);
 }
 
-function snapshotFrom(name: string, cat: PriceCatalog): SubscriptionSnapshot {
+async function snapshotFrom(name: string, cat: PriceCatalog): Promise<SubscriptionSnapshot> {
   const env = fixture<Envelope>(name);
-  const result = toSnapshot(env.data, new Date(env.occurred_at), cat);
+  const result = await toSnapshot(env.data, new Date(env.occurred_at), cat);
   if (!result.ok) {
     throw new Error("expected a snapshot, got reason: " + result.reason);
   }
@@ -70,8 +70,8 @@ describe("buildPriceCatalog", () => {
 });
 
 describe("toSnapshot", () => {
-  it("maps a created team yearly subscription with three seats", () => {
-    const snapshot = snapshotFrom(CREATED, catalog());
+  it("maps a created team yearly subscription with three seats", async () => {
+    const snapshot = await snapshotFrom(CREATED, catalog());
     expect(snapshot).toEqual({
       providerSubscriptionId: "sub_01hv7x2k9m3n4p5q6r7s8t9v0w",
       providerCustomerId: "ctm_01hv7wzq1a2b3c4d5e6f7g8h9j",
@@ -86,61 +86,87 @@ describe("toSnapshot", () => {
     });
   });
 
-  it("maps raised seats from 3 to 5", () => {
-    const snapshot = snapshotFrom("subscription-updated-seats-3-to-5.json", catalog());
+  it("maps raised seats from 3 to 5", async () => {
+    const snapshot = await snapshotFrom("subscription-updated-seats-3-to-5.json", catalog());
     expect(snapshot.extraSeats).toBe(5);
     expect(snapshot.plan).toBe("team");
   });
 
-  it("maps a downgrade to standard with no seat item", () => {
-    const snapshot = snapshotFrom("subscription-updated-team-to-standard.json", catalog());
+  it("maps a downgrade to standard with no seat item", async () => {
+    const snapshot = await snapshotFrom("subscription-updated-team-to-standard.json", catalog());
     expect(snapshot.plan).toBe("standard");
     expect(snapshot.interval).toBe("month");
     expect(snapshot.extraSeats).toBe(0);
   });
 
-  it("maps a canceled subscription", () => {
-    const snapshot = snapshotFrom("subscription-canceled.json", catalog());
+  it("maps a canceled subscription", async () => {
+    const snapshot = await snapshotFrom("subscription-canceled.json", catalog());
     expect(snapshot.status).toBe("canceled");
   });
 
-  it("maps a scheduled cancel", () => {
-    const snapshot = snapshotFrom("subscription-updated-scheduled-cancel.json", catalog());
+  it("maps a scheduled cancel", async () => {
+    const snapshot = await snapshotFrom("subscription-updated-scheduled-cancel.json", catalog());
     expect(snapshot.status).toBe("active");
     expect(snapshot.cancelAtPeriodEnd).toBe(true);
   });
 
-  it("reports no_organization when custom_data has no organizationId", () => {
+  it("reports no_organization when custom_data has no organizationId", async () => {
     const env = fixture<Envelope>("subscription-created-no-org.json");
-    expect(toSnapshot(env.data, new Date(env.occurred_at), catalog())).toEqual({ ok: false, reason: "no_organization" });
+    expect(await toSnapshot(env.data, new Date(env.occurred_at), catalog())).toEqual({ ok: false, reason: "no_organization" });
   });
 
-  it("reports unknown_items when there are two base items", () => {
+  it("reports unknown_items when there are two base items", async () => {
     const env = fixture<Envelope>(CREATED);
     const data = structuredClone(env.data) as { items: unknown[] };
     data.items.push({
       quantity: 1,
       price: { id: "pri_01hvstandard_month_base", unit_price: { amount: "1000", currency_code: "USD" }, custom_data: { plan: "standard", item: "base" } },
     });
-    expect(toSnapshot(data, new Date(env.occurred_at), catalog())).toEqual({ ok: false, reason: "unknown_items" });
+    expect(await toSnapshot(data, new Date(env.occurred_at), catalog())).toEqual({ ok: false, reason: "unknown_items" });
   });
 
-  it("reports unknown_items when a seat item has no base item", () => {
+  it("reports unknown_items when a seat item has no base item", async () => {
     const env = fixture<Envelope>(CREATED);
     const data = structuredClone(env.data) as { items: unknown[] };
     data.items = data.items.filter((item) => (item as { price: { custom_data: { item: string } } }).price.custom_data.item !== "base");
-    expect(toSnapshot(data, new Date(env.occurred_at), catalog())).toEqual({ ok: false, reason: "unknown_items" });
+    expect(await toSnapshot(data, new Date(env.occurred_at), catalog())).toEqual({ ok: false, reason: "unknown_items" });
   });
 
-  it("reports invalid when the billing cycle frequency is not 1", () => {
+  it("reports invalid when the billing cycle frequency is not 1", async () => {
     const env = fixture<Envelope>(CREATED);
     const data = structuredClone(env.data) as { billing_cycle: { frequency: number } };
     data.billing_cycle.frequency = 3;
-    expect(toSnapshot(data, new Date(env.occurred_at), catalog())).toEqual({ ok: false, reason: "invalid" });
+    expect(await toSnapshot(data, new Date(env.occurred_at), catalog())).toEqual({ ok: false, reason: "invalid" });
   });
 
-  it("reports invalid for a payload that does not parse", () => {
-    expect(toSnapshot({ id: "sub_01" }, new Date(), catalog())).toEqual({ ok: false, reason: "invalid" });
+  it("reports invalid for a payload that does not parse", async () => {
+    expect(await toSnapshot({ id: "sub_01" }, new Date(), catalog())).toEqual({ ok: false, reason: "invalid" });
+  });
+});
+
+describe("toSnapshot binding verification", () => {
+  it("accepts custom_data when the optional verifier succeeds", async () => {
+    const env = fixture<Envelope>(CREATED);
+    const data = structuredClone(env.data) as { custom_data: Record<string, unknown> };
+    data.custom_data.organizationSig = "valid";
+    const result = await toSnapshot(
+      data,
+      new Date(env.occurred_at),
+      catalog(),
+      (organizationId, organizationSig) =>
+        organizationId === "org_123" && organizationSig === "valid",
+    );
+    expect(result.ok).toBe(true);
+  });
+
+  it("reports invalid when the optional verifier rejects", async () => {
+    const env = fixture<Envelope>(CREATED);
+    const data = structuredClone(env.data) as { custom_data: Record<string, unknown> };
+    data.custom_data.organizationSig = "wrong";
+    expect(await toSnapshot(data, new Date(env.occurred_at), catalog(), () => false)).toEqual({
+      ok: false,
+      reason: "invalid",
+    });
   });
 });
 

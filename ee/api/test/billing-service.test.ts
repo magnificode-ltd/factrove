@@ -305,7 +305,7 @@ describe("BillingService.recordAndApply", () => {
     ]);
   });
 
-  it("does not trigger the second-subscription guard for a canceled snapshot", async () => {
+  it("ignores a canceled snapshot for a different subscription without changing the active row", async () => {
     const { prisma, sent, service } = makeService();
     prisma.organizations.add("org_1");
     prisma.subscriptions.set("org_1", {
@@ -319,8 +319,81 @@ describe("BillingService.recordAndApply", () => {
       { eventId: "evt_1", type: "subscription.canceled", payload: {} },
       subscriptionResult(snapshot({ providerSubscriptionId: "sub_new", status: "canceled" }), "subscription.canceled"),
     );
+    expect(outcome).toBe("second_subscription");
+    expect(prisma.subscriptions.get("org_1")).toMatchObject({
+      providerSubscriptionId: "sub_old",
+      status: "active",
+    });
+    expect(prisma.events.get("paddle|evt_1")?.processedAt).toBeNull();
+    expect(sent).toEqual([
+      { condition: "subscription.second_active", subjectId: "org_1", details: { organizationId: "org_1" } },
+    ]);
+  });
+
+  it("ignores another subscription when the existing row is not active", async () => {
+    const { prisma, sent, service } = makeService();
+    prisma.organizations.add("org_1");
+    prisma.subscriptions.set("org_1", {
+      ...snapshot({ providerSubscriptionId: "sub_old" }),
+      provider: "paddle",
+      status: "paused",
+      providerUpdatedAt: new Date("2026-01-01T00:00:00Z"),
+    });
+    const outcome = await service.recordAndApply(
+      "paddle",
+      { eventId: "evt_1", type: "subscription.canceled", payload: {} },
+      subscriptionResult(snapshot({ providerSubscriptionId: "sub_new", status: "canceled" }), "subscription.canceled"),
+    );
+    expect(outcome).toBe("ignored_other_subscription");
+    expect(prisma.subscriptions.get("org_1")).toMatchObject({
+      providerSubscriptionId: "sub_old",
+      status: "paused",
+    });
+    expect(prisma.events.get("paddle|evt_1")?.processedAt).toBeNull();
+    expect(sent).toHaveLength(0);
+  });
+
+  it("replaces a canceled row with a new active subscription", async () => {
+    const { prisma, sent, service } = makeService();
+    prisma.organizations.add("org_1");
+    prisma.subscriptions.set("org_1", {
+      ...snapshot({ providerSubscriptionId: "sub_old", status: "canceled" }),
+      provider: "paddle",
+      providerUpdatedAt: new Date("2026-01-01T00:00:00Z"),
+    });
+    const outcome = await service.recordAndApply(
+      "paddle",
+      { eventId: "evt_1", type: "subscription.created", payload: {} },
+      subscriptionResult(snapshot({ providerSubscriptionId: "sub_new", status: "active" }), "subscription.created"),
+    );
     expect(outcome).toBe("applied");
-    expect(prisma.subscriptions.get("org_1")?.status).toBe("canceled");
+    expect(prisma.subscriptions.get("org_1")).toMatchObject({
+      providerSubscriptionId: "sub_new",
+      status: "active",
+    });
+    expect(sent).toHaveLength(0);
+  });
+
+  it("keeps the stored period end when canceling the same subscription with a null period", async () => {
+    const { prisma, sent, service } = makeService();
+    prisma.organizations.add("org_1");
+    prisma.subscriptions.set("org_1", {
+      ...snapshot({ providerSubscriptionId: "sub_1" }),
+      provider: "paddle",
+      status: "active",
+      providerUpdatedAt: new Date("2026-01-01T00:00:00Z"),
+    });
+    const outcome = await service.recordAndApply(
+      "paddle",
+      { eventId: "evt_1", type: "subscription.canceled", payload: {} },
+      subscriptionResult(snapshot({ providerSubscriptionId: "sub_1", status: "canceled", currentPeriodEnd: null }), "subscription.canceled"),
+    );
+    expect(outcome).toBe("applied");
+    expect(prisma.subscriptions.get("org_1")).toMatchObject({
+      providerSubscriptionId: "sub_1",
+      status: "canceled",
+      currentPeriodEnd: new Date("2026-02-01T00:00:00Z"),
+    });
     expect(sent).toHaveLength(0);
   });
 });

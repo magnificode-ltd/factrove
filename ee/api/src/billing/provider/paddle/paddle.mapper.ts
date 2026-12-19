@@ -45,6 +45,8 @@ export const subscriptionSchema = z.object({
     .nullable(),
   scheduled_change: z.object({ action: z.string(), effective_at: z.string() }).nullable(),
   custom_data: z.record(z.string(), z.unknown()).nullable(),
+  updated_at: z.string().nullable().optional().catch(null),
+  paused_at: z.string().nullable().optional().catch(null),
   items: z.array(
     z.object({
       quantity: z.number().int().min(0),
@@ -186,15 +188,45 @@ export type SnapshotResult =
   | { ok: true; snapshot: SubscriptionSnapshot }
   | { ok: false; reason: "no_organization" | "unknown_items" | "invalid" };
 
+export type OrganizationBindingVerifier = (
+  organizationId: string,
+  organizationSig: unknown,
+) => boolean | Promise<boolean>;
+
 // Maps a subscription payload (webhook data or GET /subscriptions/{id}) to a snapshot.
 // The plan comes from the base item's price custom_data, as the design doc says; the catalog
 // is only a cross-check when the price id is known. Returns a reason instead of throwing:
 // the caller stores and alerts on failures, and the reason carries no payload contents.
-export function toSnapshot(
+function parseDate(value: unknown): Date | null {
+  if (typeof value !== "string" || value.length === 0) {
+    return null;
+  }
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
+// Paddle entities carry their own revision time. Reconciliation uses it so repeated reads
+// of an unchanged subscription stay in place; paused subscriptions use the pause time so
+// the grace period starts when the subscription was paused. Webhooks keep the event time.
+export function subscriptionRevisionTime(subscription: unknown, fallback: Date): Date {
+  const parsed = subscriptionSchema.safeParse(subscription);
+  if (!parsed.success) {
+    return fallback;
+  }
+  const sub = parsed.data;
+  const pausedAt = sub.status === "paused" ? parseDate(sub.paused_at) : null;
+  if (pausedAt !== null) {
+    return pausedAt;
+  }
+  return parseDate(sub.updated_at) ?? fallback;
+}
+
+export async function toSnapshot(
   subscription: unknown,
   occurredAt: Date,
   catalog: PriceCatalog,
-): SnapshotResult {
+  verifyBinding?: OrganizationBindingVerifier,
+): Promise<SnapshotResult> {
   const parsed = subscriptionSchema.safeParse(subscription);
   if (!parsed.success) {
     return { ok: false, reason: "invalid" };
@@ -204,6 +236,20 @@ export function toSnapshot(
   const organizationId = sub.custom_data?.organizationId;
   if (typeof organizationId !== "string" || organizationId.length < 1 || organizationId.length > 100) {
     return { ok: false, reason: "no_organization" };
+  }
+  if (verifyBinding !== undefined) {
+    const organizationSig = sub.custom_data?.organizationSig;
+    let verified = false;
+    if (typeof organizationSig === "string") {
+      try {
+        verified = await verifyBinding(organizationId, organizationSig);
+      } catch {
+        verified = false;
+      }
+    }
+    if (!verified) {
+      return { ok: false, reason: "invalid" };
+    }
   }
   if (sub.billing_cycle.frequency !== 1) {
     return { ok: false, reason: "invalid" };

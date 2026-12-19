@@ -17,10 +17,15 @@ import {
   buildPriceCatalog,
   CatalogMismatch,
   parseEvent,
+  subscriptionRevisionTime,
   toSnapshot,
   type PriceCatalog,
 } from "./paddle.mapper.js";
-import { verifyPaddleSignature } from "./paddle-signature.js";
+import {
+  signOrganizationBinding,
+  verifyOrganizationBinding,
+  verifyPaddleSignature,
+} from "./paddle-signature.js";
 
 export type PaddleConfig = {
   environment: "sandbox" | "production";
@@ -41,6 +46,7 @@ export type PaddleFetch = (
 ) => Promise<{ ok: boolean; status: number; json(): Promise<unknown> }>;
 
 const REQUEST_TIMEOUT_MS = 10_000;
+const MAX_SUBSCRIPTION_LIST_PAGES = 500;
 const BASE_URLS: Record<PaddleConfig["environment"], string> = {
   sandbox: "https://sandbox-api.paddle.com",
   production: "https://api.paddle.com",
@@ -94,6 +100,17 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 function stringField(record: Record<string, unknown> | null, name: string): string | null {
   const value = record?.[name];
   return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+function subscriptionPortalUrl(url: string | null, subscriptionId: string): string | null {
+  if (url === null) {
+    return null;
+  }
+  try {
+    return new URL(url).searchParams.get("subscription_id") === subscriptionId ? url : null;
+  } catch {
+    return null;
+  }
 }
 
 // Paddle wraps single-entity responses in "data"; list responses too. Unwrap once,
@@ -230,10 +247,11 @@ export class PaddleProvider implements BillingProvider {
   }): Promise<{ url: string }> {
     const items = await this.buildItems(i.plan, i.interval, i.extraSeats);
     const customerId = await this.findOrCreateCustomer(i.email);
+    const organizationSig = await signOrganizationBinding(this.config.webhookSecret, i.organizationId);
     const raw = await this.request("POST", this.baseUrl + "/transactions", {
       items,
       customer_id: customerId,
-      custom_data: { organizationId: i.organizationId },
+      custom_data: { organizationId: i.organizationId, organizationSig },
     });
     const url = stringField(asRecord(asRecord(raw.data)?.checkout), "url");
     if (url === null) {
@@ -338,9 +356,24 @@ export class PaddleProvider implements BillingProvider {
     );
     const urls = asRecord(unwrapData(raw).urls);
     const subscriptions = Array.isArray(urls?.subscriptions) ? urls.subscriptions : [];
-    const url =
-      stringField(asRecord(subscriptions[0]), "update_subscription_payment_method") ??
-      stringField(asRecord(urls?.general), "overview");
+    const hasSubscriptionIds = subscriptions.some(
+      (entry) => stringField(asRecord(entry), "id") !== null,
+    );
+    let subscription: Record<string, unknown> | null = null;
+    if (hasSubscriptionIds) {
+      subscription =
+        subscriptions
+          .map((entry) => asRecord(entry))
+          .find((entry) => stringField(entry, "id") === i.providerSubscriptionId) ?? null;
+    } else if (subscriptions.length === 1) {
+      subscription = asRecord(subscriptions[0]);
+    }
+    const paymentMethodUrl = stringField(subscription, "update_subscription_payment_method");
+    const cancelUrl = stringField(subscription, "cancel_subscription");
+    const url = hasSubscriptionIds
+      ? paymentMethodUrl ?? cancelUrl
+      : subscriptionPortalUrl(paymentMethodUrl, i.providerSubscriptionId) ??
+        subscriptionPortalUrl(cancelUrl, i.providerSubscriptionId);
     if (url === null) {
       throw new PaddleApiError(200, "missing_portal_url");
     }
@@ -361,8 +394,55 @@ export class PaddleProvider implements BillingProvider {
       }
       throw error;
     }
-    const result = toSnapshot(raw.data, new Date(this.clock()), catalog);
+    const fetchedAt = new Date(this.clock());
+    const occurredAt = subscriptionRevisionTime(raw.data, fetchedAt);
+    const result = await toSnapshot(
+      raw.data,
+      occurredAt,
+      catalog,
+      (organizationId, organizationSig) =>
+        verifyOrganizationBinding(this.config.webhookSecret, organizationId, organizationSig),
+    );
     return result.ok ? result.snapshot : null;
+  }
+
+  async listSubscriptions(): Promise<SubscriptionSnapshot[]> {
+    const catalog = await this.ensureCatalog();
+    const snapshots: SubscriptionSnapshot[] = [];
+    let after: string | null = null;
+    for (let page = 0; page < MAX_SUBSCRIPTION_LIST_PAGES; page += 1) {
+      const url =
+        this.baseUrl +
+        "/subscriptions?per_page=200&order_by=id[ASC]" +
+        (after === null ? "" : `&after=${encodeURIComponent(after)}`);
+      const raw = await this.request("GET", url);
+      const entities = Array.isArray(raw.data) ? raw.data : [];
+      for (const entity of entities) {
+        const fetchedAt = new Date(this.clock());
+        const occurredAt = subscriptionRevisionTime(entity, fetchedAt);
+        const result = await toSnapshot(
+          entity,
+          occurredAt,
+          catalog,
+          (organizationId, organizationSig) =>
+            verifyOrganizationBinding(this.config.webhookSecret, organizationId, organizationSig),
+        );
+        if (result.ok) {
+          snapshots.push(result.snapshot);
+        }
+      }
+      const pagination = asRecord(asRecord(raw.meta)?.pagination);
+      if (pagination?.has_more !== true) {
+        break;
+      }
+      const last = entities.length > 0 ? asRecord(entities[entities.length - 1]) : null;
+      const lastId = stringField(last, "id");
+      if (lastId === null) {
+        break;
+      }
+      after = lastId;
+    }
+    return snapshots;
   }
 
   async listOfferedPrices(): Promise<OfferedPrice[]> {
@@ -432,7 +512,13 @@ export class PaddleProvider implements BillingProvider {
     if (!event.event_type.startsWith("subscription.")) {
       return { kind: "ignored", eventId: event.event_id, type: event.event_type };
     }
-    const result = toSnapshot(event.data, event.occurred_at, await this.ensureCatalog());
+    const result = await toSnapshot(
+      event.data,
+      event.occurred_at,
+      await this.ensureCatalog(),
+      (organizationId, organizationSig) =>
+        verifyOrganizationBinding(this.config.webhookSecret, organizationId, organizationSig),
+    );
     if (!result.ok) {
       return { kind: "ignored", eventId: event.event_id, type: event.event_type, reason: result.reason };
     }
