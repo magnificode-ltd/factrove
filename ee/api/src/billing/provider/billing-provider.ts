@@ -1,0 +1,63 @@
+// The billing provider interface from the design doc, adjusted for this repo:
+// raw webhook bodies stay Uint8Array (no node: Buffer), headers keep the shape
+// Node's HTTP layer produces, and reconciliation and startup catalog checks get
+// their own methods. Core never sees this file.
+import type { PlanKey } from "../plans.js";
+
+export const BILLING_PROVIDER = Symbol("BILLING_PROVIDER");
+
+export type Interval = "month" | "year";
+export type SubStatus = "trialing" | "active" | "past_due" | "paused" | "canceled";
+
+export interface SubscriptionSnapshot {
+  providerSubscriptionId: string;
+  providerCustomerId: string;
+  organizationId: string; // from the subscription's custom_data
+  plan: PlanKey;
+  interval: Interval;
+  status: SubStatus;
+  currentPeriodEnd: Date | null;
+  cancelAtPeriodEnd: boolean;
+  extraSeats: number; // the seat item's quantity; 0 when there is none
+  occurredAt: Date;
+}
+
+export interface PlanChangePreview {
+  amountDueNow: number; // minor units, tax included; map from immediate_transaction
+  currency: string;
+  nextBilledAt: Date | null;
+}
+
+export type WebhookResult =
+  | { kind: "subscription"; eventId: string; type: string; snapshot: SubscriptionSnapshot }
+  | { kind: "ignored"; eventId: string; type: string; reason?: "no_organization" | "unknown_items" | "invalid" };
+
+export interface OfferedPrice {
+  plan: PlanKey;
+  interval: Interval;
+  price: { amount: number; currency: string };
+  extraSeatPrice: { amount: number; currency: string } | null;
+}
+
+export interface BillingProvider {
+  readonly name: string; // 'paddle'
+  createCheckoutSession(i: { organizationId: string; email: string; plan: PlanKey; interval: Interval; extraSeats: number }): Promise<{ url: string }>;
+  previewPlanChange(i: { providerSubscriptionId: string; plan: PlanKey; interval: Interval; extraSeats: number }): Promise<PlanChangePreview>;
+  changePlan(i: { providerSubscriptionId: string; plan: PlanKey; interval: Interval; extraSeats: number }): Promise<void>;
+  createPortalSession(i: { providerCustomerId: string; providerSubscriptionId: string }): Promise<{ url: string }>;
+  parseWebhook(rawBody: Uint8Array, headers: Record<string, string | string[] | undefined>): Promise<WebhookResult>;
+  // Null when the provider says the subscription does not exist; used by reconciliation.
+  getSubscription(providerSubscriptionId: string): Promise<SubscriptionSnapshot | null>;
+  // The catalog the adapter matched at startup; prices are not in code.
+  listOfferedPrices(): Promise<OfferedPrice[]>;
+  clientConfig(): { environment: "sandbox" | "production"; clientToken: string };
+}
+
+// Thrown for any webhook signature or format failure. The message stays generic:
+// it reaches the caller, and details would only help an attacker.
+export class WebhookRejected extends Error {
+  constructor() {
+    super("Webhook rejected");
+    this.name = "WebhookRejected";
+  }
+}

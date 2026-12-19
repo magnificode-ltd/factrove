@@ -1,0 +1,159 @@
+// The only writer of the subscription row from provider events. One transaction
+// per webhook: record billing_event, apply or skip the snapshot, mark processed.
+// Alerts carry ids and counts only, never payload contents.
+
+import { Inject, Injectable } from "@nestjs/common";
+import type { Prisma } from "@prisma/client";
+import { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
+import { BillingAlerts, type AlertDetails } from "./alerts.js";
+import { CLOCK, type Clock } from "./clock.js";
+import { lockOrganization } from "./purge-port.js";
+import type { SubscriptionSnapshot, WebhookResult } from "./provider/billing-provider.js";
+
+export type ApplyOutcome =
+  | "applied"
+  | "duplicate"
+  | "stale"
+  | "ignored_no_organization"
+  | "ignored_unknown_items"
+  | "ignored_invalid"
+  | "second_subscription"
+  | "unknown_organization";
+
+type AlertSpec = { condition: string; subjectId: string; details: AlertDetails };
+type TransactionResult = { outcome: ApplyOutcome; alert?: AlertSpec };
+
+const UNMAPPED_REASONS = ["no_organization", "unknown_items", "invalid"] as const;
+const ACTIVE_STATUSES: readonly string[] = ["active", "trialing", "past_due"];
+
+function isUniqueViolation(error: unknown): boolean {
+  return error instanceof Error && (error as { code?: unknown }).code === "P2002";
+}
+
+@Injectable()
+export class BillingService {
+  constructor(
+    @Inject(PrismaService) private readonly prisma: PrismaService,
+    @Inject(CLOCK) private readonly clock: Clock,
+    @Inject(BillingAlerts) private readonly alerts: BillingAlerts,
+  ) {}
+
+  // Records the event and applies its snapshot in one transaction. A duplicate
+  // (provider, providerEventId) changes nothing. Alerts fire only after commit.
+  async recordAndApply(
+    provider: string,
+    event: { eventId: string; type: string; payload: unknown },
+    result: WebhookResult,
+  ): Promise<ApplyOutcome> {
+    const settled = await this.prisma.$transaction(async (tx): Promise<TransactionResult> => {
+      try {
+        await tx.billingEvent.create({
+          data: {
+            provider,
+            providerEventId: event.eventId,
+            type: event.type,
+            payload: event.payload as Prisma.InputJsonValue,
+          },
+        });
+      } catch (error) {
+        if (isUniqueViolation(error)) return { outcome: "duplicate" satisfies ApplyOutcome };
+        throw error;
+      }
+      if (result.kind === "ignored") {
+        await this.markProcessed(tx, provider, event.eventId);
+        const reason = result.reason ?? "invalid";
+        const alert =
+          result.type.startsWith("subscription.") &&
+          (UNMAPPED_REASONS as readonly string[]).includes(reason)
+            ? { condition: "webhook.unmapped", subjectId: event.eventId, details: {} }
+            : undefined;
+        return { outcome: ("ignored_" + reason) as ApplyOutcome, alert };
+      }
+      const settled = await this.applySnapshotIn(tx, provider, result.snapshot);
+      if (settled.outcome === "applied" || settled.outcome === "stale") {
+        await this.markProcessed(tx, provider, event.eventId);
+      }
+      return settled;
+    });
+    if (settled.alert) {
+      await this.alerts.send(settled.alert.condition, settled.alert.subjectId, settled.alert.details);
+    }
+    return settled.outcome;
+  }
+
+  // Same rules as recordAndApply without the billing_event insert; used by reconciliation.
+  async applySnapshot(provider: string, snapshot: SubscriptionSnapshot): Promise<ApplyOutcome> {
+    const settled = await this.prisma.$transaction((tx) => this.applySnapshotIn(tx, provider, snapshot));
+    if (settled.alert) {
+      await this.alerts.send(settled.alert.condition, settled.alert.subjectId, settled.alert.details);
+    }
+    return settled.outcome;
+  }
+
+  private async applySnapshotIn(
+    tx: Prisma.TransactionClient,
+    provider: string,
+    s: SubscriptionSnapshot,
+  ): Promise<TransactionResult> {
+    // Same lock the purge takes, so a subscription change and a purge never interleave.
+    await lockOrganization(tx, s.organizationId);
+    const organization = await tx.organization.findUnique({ where: { id: s.organizationId }, select: { id: true } });
+    if (!organization) {
+      return {
+        outcome: "unknown_organization",
+        alert: {
+          condition: "webhook.unknown_organization",
+          subjectId: s.organizationId,
+          details: { organizationId: s.organizationId },
+        },
+      };
+    }
+    const row = await tx.subscription.findUnique({ where: { organizationId: s.organizationId } });
+    if (row && row.provider === provider && s.occurredAt <= row.providerUpdatedAt) {
+      return { outcome: "stale" };
+    }
+    if (
+      row &&
+      row.provider === provider &&
+      row.providerSubscriptionId !== null &&
+      row.providerSubscriptionId !== s.providerSubscriptionId &&
+      ACTIVE_STATUSES.includes(row.status) &&
+      s.status !== "canceled"
+    ) {
+      return {
+        outcome: "second_subscription",
+        alert: {
+          condition: "subscription.second_active",
+          subjectId: s.organizationId,
+          details: { organizationId: s.organizationId },
+        },
+      };
+    }
+    const data = {
+      plan: s.plan,
+      interval: s.interval,
+      status: s.status,
+      extraSeats: s.extraSeats,
+      currentPeriodEnd: s.currentPeriodEnd,
+      cancelAtPeriodEnd: s.cancelAtPeriodEnd,
+      provider,
+      providerCustomerId: s.providerCustomerId,
+      providerSubscriptionId: s.providerSubscriptionId,
+      providerUpdatedAt: s.occurredAt,
+      deletesAt: null,
+    };
+    await tx.subscription.upsert({
+      where: { organizationId: s.organizationId },
+      create: { organizationId: s.organizationId, ...data },
+      update: data,
+    });
+    return { outcome: "applied" };
+  }
+
+  private async markProcessed(tx: Prisma.TransactionClient, provider: string, providerEventId: string): Promise<void> {
+    await tx.billingEvent.update({
+      where: { provider_providerEventId: { provider, providerEventId } },
+      data: { processedAt: this.clock.now() },
+    });
+  }
+}

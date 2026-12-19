@@ -1,0 +1,287 @@
+// Unit tests for BillingReconciliation with in-memory fakes for Prisma,
+// the provider, BillingService, alerts, and the clock.
+
+import "reflect-metadata";
+import { describe, expect, it } from "vitest";
+import { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
+import type { BillingAlerts } from "../src/billing/alerts.js";
+import type { ApplyOutcome, BillingService } from "../src/billing/billing.service.js";
+import type { Clock } from "../src/billing/clock.js";
+import { BillingReconciliation } from "../src/billing/reconciliation.js";
+import type { BillingProvider, SubscriptionSnapshot } from "../src/billing/provider/billing-provider.js";
+
+type SubscriptionRow = {
+  organizationId: string;
+  provider: string;
+  providerSubscriptionId: string | null;
+  plan: string;
+  status: string;
+  providerUpdatedAt: Date;
+};
+
+type EventRow = {
+  provider: string;
+  providerEventId: string;
+  receivedAt: Date;
+  processedAt: Date | null;
+};
+
+class FixedClock implements Clock {
+  current = new Date("2026-01-16T02:00:00Z");
+  now(): Date {
+    return this.current;
+  }
+}
+
+class FakePrisma {
+  readonly subscriptions = new Map<string, SubscriptionRow>();
+  readonly events: EventRow[] = [];
+
+  readonly subscription = {
+    findMany: async ({
+      where,
+    }: {
+      where: { provider: { not: string }; providerSubscriptionId: { not: null } };
+    }): Promise<SubscriptionRow[]> =>
+      [...this.subscriptions.values()].filter(
+        (row) => row.provider !== where.provider.not && row.providerSubscriptionId !== null,
+      ),
+  };
+
+  readonly billingEvent = {
+    count: async ({ where }: { where: { processedAt: null; receivedAt: { lt: Date } } }): Promise<number> =>
+      this.events.filter((event) => event.processedAt === null && event.receivedAt < where.receivedAt.lt).length,
+  };
+
+  asService(): PrismaService {
+    return this as unknown as PrismaService;
+  }
+}
+
+class FakeBilling {
+  readonly calls: Array<{ provider: string; snapshot: SubscriptionSnapshot }> = [];
+  readonly outcomes = new Map<string, ApplyOutcome>();
+
+  constructor(private readonly prisma: FakePrisma) {}
+
+  async applySnapshot(provider: string, snapshot: SubscriptionSnapshot): Promise<ApplyOutcome> {
+    this.calls.push({ provider, snapshot });
+    const row = this.prisma.subscriptions.get(snapshot.organizationId);
+    if (row !== undefined) {
+      Object.assign(row, {
+        provider,
+        providerSubscriptionId: snapshot.providerSubscriptionId,
+        plan: snapshot.plan,
+        status: snapshot.status,
+        providerUpdatedAt: snapshot.occurredAt,
+      });
+    }
+    return this.outcomes.get(snapshot.organizationId) ?? "applied";
+  }
+
+  asService(): BillingService {
+    return this as unknown as BillingService;
+  }
+}
+
+class FakeProvider {
+  readonly name = "paddle";
+  readonly replies = new Map<string, SubscriptionSnapshot | Error | null>();
+
+  async getSubscription(providerSubscriptionId: string): Promise<SubscriptionSnapshot | null> {
+    const reply = this.replies.get(providerSubscriptionId);
+    if (reply instanceof Error) {
+      throw reply;
+    }
+    return reply ?? null;
+  }
+}
+
+type SentAlert = { condition: string; subjectId: string; details: Record<string, unknown> };
+
+function makeReconciliation(provider: FakeProvider | null) {
+  const prisma = new FakePrisma();
+  const billing = new FakeBilling(prisma);
+  const sent: SentAlert[] = [];
+  const alerts = {
+    async send(condition: string, subjectId: string, details: Record<string, unknown> = {}) {
+      sent.push({ condition, subjectId, details });
+      return true;
+    },
+  } as unknown as BillingAlerts;
+  const reconciliation = new BillingReconciliation(
+    prisma.asService(),
+    provider as unknown as BillingProvider | null,
+    billing.asService(),
+    alerts,
+    new FixedClock(),
+  );
+  return { prisma, billing, sent, reconciliation };
+}
+
+function snapshot(over: Partial<SubscriptionSnapshot> = {}): SubscriptionSnapshot {
+  return {
+    providerSubscriptionId: "sub_1",
+    providerCustomerId: "ct_1",
+    organizationId: "org_1",
+    plan: "team",
+    interval: "month",
+    status: "active",
+    currentPeriodEnd: new Date("2026-02-01T00:00:00Z"),
+    cancelAtPeriodEnd: false,
+    extraSeats: 0,
+    occurredAt: new Date("2026-01-15T00:00:00Z"),
+    ...over,
+  };
+}
+
+function subscriptionRow(organizationId: string, providerSubscriptionId: string | null = "sub_1"): SubscriptionRow {
+  return {
+    organizationId,
+    provider: "paddle",
+    providerSubscriptionId,
+    plan: "team",
+    status: "past_due",
+    providerUpdatedAt: new Date("2026-01-01T00:00:00Z"),
+  };
+}
+
+describe("BillingReconciliation.reconcileAll", () => {
+  it("repairs a changed row through BillingService", async () => {
+    const provider = new FakeProvider();
+    const { prisma, billing, sent, reconciliation } = makeReconciliation(provider);
+    prisma.subscriptions.set("org_1", subscriptionRow("org_1"));
+    provider.replies.set("sub_1", snapshot({ status: "active", extraSeats: 2 }));
+
+    const result = await reconciliation.reconcileAll();
+
+    expect(result).toEqual({ checked: 1, repaired: 1, failed: 0 });
+    expect(billing.calls).toHaveLength(1);
+    expect(billing.calls[0].provider).toBe("paddle");
+    expect(prisma.subscriptions.get("org_1")).toMatchObject({
+      status: "active",
+      providerSubscriptionId: "sub_1",
+      providerUpdatedAt: snapshot().occurredAt,
+    });
+    expect(sent).toEqual([]);
+  });
+
+  it("skips and alerts when the provider organization differs", async () => {
+    const provider = new FakeProvider();
+    const { prisma, billing, sent, reconciliation } = makeReconciliation(provider);
+    prisma.subscriptions.set("org_1", subscriptionRow("org_1"));
+    provider.replies.set("sub_1", snapshot({ organizationId: "org_2" }));
+
+    const result = await reconciliation.reconcileAll();
+
+    expect(result).toEqual({ checked: 1, repaired: 0, failed: 0 });
+    expect(billing.calls).toEqual([]);
+    expect(sent).toEqual([
+      {
+        condition: "reconcile.organization_mismatch",
+        subjectId: "org_1",
+        details: { organizationId: "org_1" },
+      },
+    ]);
+  });
+
+  it("alerts and counts a missing subscription without changing the row", async () => {
+    const provider = new FakeProvider();
+    const { prisma, billing, sent, reconciliation } = makeReconciliation(provider);
+    prisma.subscriptions.set("org_1", subscriptionRow("org_1"));
+    provider.replies.set("sub_1", null);
+
+    const result = await reconciliation.reconcileAll();
+
+    expect(result).toEqual({ checked: 1, repaired: 0, failed: 1 });
+    expect(billing.calls).toEqual([]);
+    expect(prisma.subscriptions.get("org_1")).toMatchObject({ status: "past_due" });
+    expect(sent).toEqual([
+      {
+        condition: "reconcile.subscription_missing",
+        subjectId: "org_1",
+        details: { organizationId: "org_1" },
+      },
+      { condition: "reconcile.failed", subjectId: "job", details: { count: 1 } },
+    ]);
+  });
+
+  it("continues after one provider error and alerts once with the failed count", async () => {
+    const provider = new FakeProvider();
+    const { prisma, billing, sent, reconciliation } = makeReconciliation(provider);
+    prisma.subscriptions.set("org_1", subscriptionRow("org_1", "sub_1"));
+    prisma.subscriptions.set("org_2", subscriptionRow("org_2", "sub_2"));
+    provider.replies.set("sub_1", new Error("provider unavailable"));
+    provider.replies.set("sub_2", snapshot({ organizationId: "org_2", providerSubscriptionId: "sub_2", status: "active" }));
+
+    const result = await reconciliation.reconcileAll();
+
+    expect(result).toEqual({ checked: 2, repaired: 1, failed: 1 });
+    expect(billing.calls).toHaveLength(1);
+    expect(billing.calls[0].provider).toBe("paddle");
+    expect(prisma.subscriptions.get("org_2")?.status).toBe("active");
+    expect(sent).toEqual([
+      { condition: "reconcile.failed", subjectId: "job", details: { count: 1 } },
+    ]);
+  });
+
+  it("is a no-op when no provider is configured", async () => {
+    const { prisma, billing, sent, reconciliation } = makeReconciliation(null);
+    prisma.subscriptions.set("org_1", subscriptionRow("org_1"));
+
+    const result = await reconciliation.reconcileAll();
+
+    expect(result).toEqual({ checked: 0, repaired: 0, failed: 0 });
+    expect(billing.calls).toEqual([]);
+    expect(sent).toEqual([]);
+  });
+
+  it("ignores grant subscriptions and rows without a provider subscription id", async () => {
+    const provider = new FakeProvider();
+    const { prisma, billing, reconciliation } = makeReconciliation(provider);
+    prisma.subscriptions.set("org_grant", subscriptionRow("org_grant", "sub_grant"));
+    prisma.subscriptions.get("org_grant")!.provider = "grant";
+    prisma.subscriptions.set("org_none", subscriptionRow("org_none", null));
+    provider.replies.set("sub_grant", snapshot({ organizationId: "org_grant", providerSubscriptionId: "sub_grant" }));
+
+    const result = await reconciliation.reconcileAll();
+
+    expect(result).toEqual({ checked: 0, repaired: 0, failed: 0 });
+    expect(billing.calls).toEqual([]);
+  });
+});
+
+describe("BillingReconciliation.checkUnprocessed", () => {
+  it("alerts with the count of unprocessed events older than one hour", async () => {
+    const { prisma, sent, reconciliation } = makeReconciliation(null);
+    const old = new Date("2026-01-15T23:00:00Z");
+    const boundary = new Date("2026-01-16T01:00:00Z");
+    const recent = new Date("2026-01-16T01:30:00Z");
+    prisma.events.push(
+      { provider: "paddle", providerEventId: "evt_old", receivedAt: old, processedAt: null },
+      { provider: "paddle", providerEventId: "evt_done", receivedAt: old, processedAt: new Date("2026-01-16T00:00:00Z") },
+      { provider: "paddle", providerEventId: "evt_boundary", receivedAt: boundary, processedAt: null },
+      { provider: "paddle", providerEventId: "evt_recent", receivedAt: recent, processedAt: null },
+    );
+
+    const count = await reconciliation.checkUnprocessed();
+
+    expect(count).toBe(1);
+    expect(sent).toEqual([
+      { condition: "billing.unprocessed_events", subjectId: "job", details: { count: 1 } },
+    ]);
+  });
+
+  it("returns zero and sends no alert when there are no stale unprocessed events", async () => {
+    const { prisma, sent, reconciliation } = makeReconciliation(null);
+    prisma.events.push({
+      provider: "paddle",
+      providerEventId: "evt_recent",
+      receivedAt: new Date("2026-01-16T01:30:00Z"),
+      processedAt: null,
+    });
+
+    expect(await reconciliation.checkUnprocessed()).toBe(0);
+    expect(sent).toEqual([]);
+  });
+});

@@ -1,0 +1,446 @@
+// The Paddle HTTP adapter: the only place that talks to the Paddle API. It owns the
+// price catalog, checkout, plan changes and webhook parsing, and never touches the
+// database. Payload shapes follow .ref/paddle/ and the billing design doc. Nothing
+// here logs or echoes API keys, raw bodies or error details.
+import type { PlanKey } from "../../plans.js";
+import { OFFERED, plans } from "../../plans.js";
+import type {
+  BillingProvider,
+  Interval,
+  OfferedPrice,
+  PlanChangePreview,
+  SubscriptionSnapshot,
+  WebhookResult,
+} from "../billing-provider.js";
+import { WebhookRejected } from "../billing-provider.js";
+import {
+  buildPriceCatalog,
+  CatalogMismatch,
+  parseEvent,
+  toSnapshot,
+  type PriceCatalog,
+} from "./paddle.mapper.js";
+import { verifyPaddleSignature } from "./paddle-signature.js";
+
+export type PaddleConfig = {
+  environment: "sandbox" | "production";
+  apiKey: string;
+  webhookSecret: string;
+  clientToken: string;
+};
+
+// The minimal fetch surface the adapter uses; web and node runtimes both provide it.
+export type PaddleFetch = (
+  input: string,
+  init?: {
+    method?: string;
+    headers?: Record<string, string>;
+    body?: string;
+    signal?: AbortSignal;
+  },
+) => Promise<{ ok: boolean; status: number; json(): Promise<unknown> }>;
+
+const REQUEST_TIMEOUT_MS = 10_000;
+const BASE_URLS: Record<PaddleConfig["environment"], string> = {
+  sandbox: "https://sandbox-api.paddle.com",
+  production: "https://api.paddle.com",
+};
+
+// Null when PADDLE_ENVIRONMENT is empty: billing is disabled and no provider is built.
+// Throws with a clear message (never containing a secret value) when the environment
+// is set but invalid, or a required key is missing.
+export function readPaddleConfig(env: Record<string, string | undefined>): PaddleConfig | null {
+  const environment = (env.PADDLE_ENVIRONMENT ?? "").trim();
+  if (environment === "") {
+    return null;
+  }
+  if (environment !== "sandbox" && environment !== "production") {
+    throw new Error("PADDLE_ENVIRONMENT must be 'sandbox' or 'production'");
+  }
+  const apiKey = (env.PADDLE_API_KEY ?? "").trim();
+  const webhookSecret = (env.PADDLE_WEBHOOK_SECRET ?? "").trim();
+  const clientToken = (env.PADDLE_CLIENT_TOKEN ?? "").trim();
+  if (apiKey === "") {
+    throw new Error("PADDLE_API_KEY is required when PADDLE_ENVIRONMENT is set");
+  }
+  if (webhookSecret === "") {
+    throw new Error("PADDLE_WEBHOOK_SECRET is required when PADDLE_ENVIRONMENT is set");
+  }
+  if (clientToken === "") {
+    throw new Error("PADDLE_CLIENT_TOKEN is required when PADDLE_ENVIRONMENT is set");
+  }
+  return { environment, apiKey, webhookSecret, clientToken };
+}
+
+// Thrown for any non-2xx Paddle response. It carries the status and the error code
+// only: the response body can name customers or echo request contents, and the key
+// must never appear, so neither reaches the message.
+export class PaddleApiError extends Error {
+  constructor(
+    readonly status: number,
+    readonly code: string,
+  ) {
+    super(`Paddle API request failed (status ${status}, code ${code})`);
+    this.name = "PaddleApiError";
+  }
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function stringField(record: Record<string, unknown> | null, name: string): string | null {
+  const value = record?.[name];
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+// Paddle wraps single-entity responses in "data"; list responses too. Unwrap once,
+// defensively, so a bare payload also works.
+function unwrapData(raw: Record<string, unknown>): Record<string, unknown> {
+  return asRecord(raw.data) ?? raw;
+}
+
+// Plain class, not a Nest provider: the billing module builds it in a useFactory with
+// the Paddle config, so its constructor takes values, not injection tokens.
+export class PaddleProvider implements BillingProvider {
+  readonly name = "paddle";
+
+  private readonly baseUrl: string;
+  private catalog: PriceCatalog | null = null;
+  private catalogLoad: Promise<PriceCatalog> | null = null;
+
+  constructor(
+    private readonly config: PaddleConfig,
+    private readonly fetchImpl: PaddleFetch = fetch,
+    private readonly clock: () => number = Date.now,
+  ) {
+    this.baseUrl = BASE_URLS[config.environment];
+  }
+
+  // Loads the full active price list (following pagination) and matches it against the
+  // offered plans. Throws CatalogMismatch when an offered plan lacks a price. The result
+  // is kept for later calls; concurrent callers share one in-flight load.
+  async loadCatalog(): Promise<PriceCatalog> {
+    if (this.catalogLoad === null) {
+      this.catalogLoad = this.fetchCatalog().catch((error: unknown) => {
+        this.catalogLoad = null;
+        throw error;
+      });
+    }
+    return this.catalogLoad;
+  }
+
+  private async ensureCatalog(): Promise<PriceCatalog> {
+    return this.catalog ?? (await this.loadCatalog());
+  }
+
+  private async fetchCatalog(): Promise<PriceCatalog> {
+    const prices: unknown[] = [];
+    let url: string | null = this.baseUrl + "/prices?status=active&per_page=200";
+    while (url !== null) {
+      const page = asRecord(
+        await this.request("GET", url),
+      );
+      if (Array.isArray(page?.data)) {
+        prices.push(...page.data);
+      }
+      const pagination = asRecord(asRecord(page?.meta)?.pagination);
+      const next = stringField(pagination, "next");
+      url = pagination?.has_more === true && next !== null ? next : null;
+    }
+    this.catalog = buildPriceCatalog(prices, OFFERED);
+    return this.catalog;
+  }
+
+  private async request(method: string, url: string, body?: unknown): Promise<Record<string, unknown>> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    let response: { ok: boolean; status: number; json(): Promise<unknown> };
+    try {
+      response = await this.fetchImpl(url, {
+        method,
+        headers: {
+          Authorization: `Bearer ${this.config.apiKey}`,
+          "Content-Type": "application/json",
+        },
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+    if (!response.ok) {
+      throw await this.toApiError(response);
+    }
+    return asRecord(await response.json()) ?? {};
+  }
+
+  // Reads only the error code from a failure body; detail fields can quote request
+  // contents, so they are dropped. A non-JSON body still yields the status.
+  private async toApiError(response: {
+    status: number;
+    json(): Promise<unknown>;
+  }): Promise<PaddleApiError> {
+    let code = "unknown";
+    try {
+      const parsed = asRecord(await response.json());
+      const errorCode = stringField(asRecord(parsed?.error), "code");
+      if (errorCode !== null) {
+        code = errorCode;
+      }
+    } catch {
+      // Keep the default code; the status is all we can report.
+    }
+    return new PaddleApiError(response.status, code);
+  }
+
+  // The complete item list for a plan change or checkout: the base price at quantity 1,
+  // plus the seat price when extra seats are requested and the plan allows them.
+  private async buildItems(
+    plan: PlanKey,
+    interval: Interval,
+    extraSeats: number,
+  ): Promise<{ price_id: string; quantity: number }[]> {
+    const catalog = await this.ensureCatalog();
+    const base = catalog.base.get(`${plan}:${interval}`);
+    if (base === undefined) {
+      throw new CatalogMismatch([`${plan}:${interval}:base`]);
+    }
+    const items: { price_id: string; quantity: number }[] = [
+      { price_id: base.id, quantity: 1 },
+    ];
+    if (extraSeats > 0 && plans[plan].extraSeats) {
+      const seat = catalog.seat.get(`${plan}:${interval}`);
+      if (seat === undefined) {
+        throw new CatalogMismatch([`${plan}:${interval}:seat`]);
+      }
+      items.push({ price_id: seat.id, quantity: extraSeats });
+    }
+    return items;
+  }
+
+  async createCheckoutSession(i: {
+    organizationId: string;
+    email: string;
+    plan: PlanKey;
+    interval: Interval;
+    extraSeats: number;
+  }): Promise<{ url: string }> {
+    const items = await this.buildItems(i.plan, i.interval, i.extraSeats);
+    const customerId = await this.findOrCreateCustomer(i.email);
+    const raw = await this.request("POST", this.baseUrl + "/transactions", {
+      items,
+      customer_id: customerId,
+      custom_data: { organizationId: i.organizationId },
+    });
+    const url = stringField(asRecord(asRecord(raw.data)?.checkout), "url");
+    if (url === null) {
+      throw new PaddleApiError(200, "missing_checkout_url");
+    }
+    return { url };
+  }
+
+  private async findOrCreateCustomer(email: string): Promise<string> {
+    const existing = await this.customerIdByEmail(email);
+    if (existing !== null) {
+      return existing;
+    }
+    try {
+      const created = await this.request("POST", this.baseUrl + "/customers", { email });
+      const id = stringField(asRecord(created.data), "id");
+      if (id === null) {
+        throw new PaddleApiError(200, "missing_customer_id");
+      }
+      return id;
+    } catch (error) {
+      if (
+        error instanceof PaddleApiError &&
+        error.status === 409 &&
+        error.code === "customer_already_exists"
+      ) {
+        const raced = await this.customerIdByEmail(email);
+        if (raced !== null) {
+          return raced;
+        }
+      }
+      throw error;
+    }
+  }
+
+  private async customerIdByEmail(email: string): Promise<string | null> {
+    const page = asRecord(
+      await this.request("GET", this.baseUrl + "/customers?email=" + encodeURIComponent(email)),
+    );
+    const first = Array.isArray(page?.data) ? asRecord(page.data[0]) : null;
+    return stringField(first, "id");
+  }
+
+  async previewPlanChange(i: {
+    providerSubscriptionId: string;
+    plan: PlanKey;
+    interval: Interval;
+    extraSeats: number;
+  }): Promise<PlanChangePreview> {
+    const items = await this.buildItems(i.plan, i.interval, i.extraSeats);
+    const raw = await this.request(
+      "PATCH",
+      `${this.baseUrl}/subscriptions/${encodeURIComponent(i.providerSubscriptionId)}/preview`,
+      { items, proration_billing_mode: "prorated_immediately" },
+    );
+    const data = unwrapData(raw);
+    const immediate = asRecord(data.immediate_transaction);
+    const next = asRecord(data.next_transaction);
+    const immediateTotals = asRecord(asRecord(immediate?.details)?.totals);
+    const grandTotal = stringField(immediateTotals, "grand_total");
+    const amountDueNow =
+      grandTotal !== null && /^\d+$/.test(grandTotal) ? Number.parseInt(grandTotal, 10) : 0;
+    const currency =
+      stringField(immediateTotals, "currency_code") ??
+      stringField(asRecord(asRecord(next?.details)?.totals), "currency_code") ??
+      stringField(data, "currency_code");
+    if (currency === null) {
+      throw new PaddleApiError(200, "missing_currency");
+    }
+    const startsAt =
+      stringField(asRecord(asRecord(next)?.billing_period), "starts_at") ??
+      stringField(data, "next_billed_at");
+    return {
+      amountDueNow,
+      currency,
+      nextBilledAt: startsAt === null ? null : new Date(startsAt),
+    };
+  }
+
+  async changePlan(i: {
+    providerSubscriptionId: string;
+    plan: PlanKey;
+    interval: Interval;
+    extraSeats: number;
+  }): Promise<void> {
+    const items = await this.buildItems(i.plan, i.interval, i.extraSeats);
+    await this.request(
+      "PATCH",
+      `${this.baseUrl}/subscriptions/${encodeURIComponent(i.providerSubscriptionId)}`,
+      { items, proration_billing_mode: "prorated_immediately" },
+    );
+  }
+
+  async createPortalSession(i: {
+    providerCustomerId: string;
+    providerSubscriptionId: string;
+  }): Promise<{ url: string }> {
+    const raw = await this.request(
+      "POST",
+      `${this.baseUrl}/customers/${encodeURIComponent(i.providerCustomerId)}/portal-sessions`,
+      { subscription_ids: [i.providerSubscriptionId] },
+    );
+    const urls = asRecord(unwrapData(raw).urls);
+    const subscriptions = Array.isArray(urls?.subscriptions) ? urls.subscriptions : [];
+    const url =
+      stringField(asRecord(subscriptions[0]), "update_subscription_payment_method") ??
+      stringField(asRecord(urls?.general), "overview");
+    if (url === null) {
+      throw new PaddleApiError(200, "missing_portal_url");
+    }
+    return { url };
+  }
+
+  async getSubscription(providerSubscriptionId: string): Promise<SubscriptionSnapshot | null> {
+    const catalog = await this.ensureCatalog();
+    let raw: Record<string, unknown>;
+    try {
+      raw = await this.request(
+        "GET",
+        `${this.baseUrl}/subscriptions/${encodeURIComponent(providerSubscriptionId)}`,
+      );
+    } catch (error) {
+      if (error instanceof PaddleApiError && error.status === 404) {
+        return null;
+      }
+      throw error;
+    }
+    const result = toSnapshot(raw.data, new Date(this.clock()), catalog);
+    return result.ok ? result.snapshot : null;
+  }
+
+  async listOfferedPrices(): Promise<OfferedPrice[]> {
+    const catalog = await this.ensureCatalog();
+    const offered: OfferedPrice[] = [];
+    for (const plan of OFFERED) {
+      for (const interval of ["month", "year"] as const) {
+        const base = catalog.base.get(`${plan}:${interval}`);
+        if (base === undefined) {
+          continue;
+        }
+        const seat = catalog.seat.get(`${plan}:${interval}`);
+        offered.push({
+          plan,
+          interval,
+          price: {
+            amount: Number.parseInt(base.unit_price.amount, 10),
+            currency: base.unit_price.currency_code,
+          },
+          extraSeatPrice:
+            seat === undefined
+              ? null
+              : {
+                  amount: Number.parseInt(seat.unit_price.amount, 10),
+                  currency: seat.unit_price.currency_code,
+                },
+        });
+      }
+    }
+    return offered;
+  }
+
+  clientConfig(): { environment: "sandbox" | "production"; clientToken: string } {
+    return { environment: this.config.environment, clientToken: this.config.clientToken };
+  }
+
+  async parseWebhook(
+    rawBody: Uint8Array,
+    headers: Record<string, string | string[] | undefined>,
+  ): Promise<WebhookResult> {
+    let signature: string | undefined;
+    for (const [key, value] of Object.entries(headers)) {
+      if (key.toLowerCase() === "paddle-signature") {
+        signature = Array.isArray(value) ? value[0] : value;
+        break;
+      }
+    }
+    const verified = await verifyPaddleSignature(
+      rawBody,
+      signature,
+      this.config.webhookSecret,
+      this.clock(),
+    );
+    if (!verified) {
+      throw new WebhookRejected();
+    }
+    let json: unknown;
+    try {
+      json = JSON.parse(new TextDecoder().decode(rawBody));
+    } catch {
+      throw new WebhookRejected();
+    }
+    const event = parseEvent(json);
+    if (event === null) {
+      throw new WebhookRejected();
+    }
+    if (!event.event_type.startsWith("subscription.")) {
+      return { kind: "ignored", eventId: event.event_id, type: event.event_type };
+    }
+    const result = toSnapshot(event.data, event.occurred_at, await this.ensureCatalog());
+    if (!result.ok) {
+      return { kind: "ignored", eventId: event.event_id, type: event.event_type, reason: result.reason };
+    }
+    return {
+      kind: "subscription",
+      eventId: event.event_id,
+      type: event.event_type,
+      snapshot: result.snapshot,
+    };
+  }
+}

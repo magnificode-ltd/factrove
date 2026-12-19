@@ -1,0 +1,310 @@
+import { Controller, Get, HttpCode, Inject, Post, Put, Req } from "@nestjs/common";
+import {
+  billingRedirectResponseSchema,
+  billingSubscriptionResponseSchema,
+  changeSubscriptionRequestSchema,
+  changeSubscriptionResponseSchema,
+  checkoutConfigResponseSchema,
+  createCheckoutSessionRequestSchema,
+  offeredPlansResponseSchema,
+  planChangePreviewRequestSchema,
+  planChangePreviewResponseSchema,
+} from "@factrove/contracts";
+import { jsonBody } from "@factrove/api/dist/controllers/json-body.js";
+import { ActorService, type ActorWithOrganization } from "@factrove/api/dist/auth/actor.service.js";
+import { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
+import { ApiErrorException, type ApiErrorCode } from "@factrove/api/dist/services/api-error.js";
+import { BILLING_PROVIDER, type BillingProvider } from "./provider/billing-provider.js";
+import { countSeatsInUse } from "./plan-entitlements.js";
+import { isPlanKey, plans, type PlanKey } from "./plans.js";
+
+type JsonRequest = {
+  headers: Record<string, string | string[] | undefined>;
+  body?: unknown;
+};
+
+type ChangeRequest = {
+  plan: PlanKey;
+  interval: "month" | "year";
+  extraSeats: number;
+};
+
+type ProviderSubscription = {
+  providerSubscriptionId: string;
+  providerCustomerId: string | null;
+};
+
+type BillingErrorCode =
+  | ApiErrorCode
+  | "BILLING_NOT_CONFIGURED"
+  | "SUBSCRIPTION_EXISTS"
+  | "SUBSCRIPTION_NOT_FOUND"
+  | "PROVIDER_ERROR";
+
+const INVALID_REQUEST_MESSAGE = "The request body is invalid.";
+const SESSION_MESSAGE = "Billing requires a browser session.";
+const OWNER_MESSAGE = "Only an owner can manage billing.";
+const NOT_CONFIGURED_MESSAGE = "Billing is not configured.";
+const SUBSCRIPTION_EXISTS_MESSAGE = "The organization already has an active subscription.";
+const SUBSCRIPTION_NOT_FOUND_MESSAGE = "No active subscription was found.";
+const SEATS_FULL_MESSAGE = "This change does not include enough seats for the organization.";
+const PROVIDER_ERROR_MESSAGE = "Billing provider request failed. Try again.";
+
+function billingError(status: number, code: BillingErrorCode, message: string): ApiErrorException {
+  return new ApiErrorException(status, code as ApiErrorCode, message);
+}
+
+function invalidRequest(): ApiErrorException {
+  return new ApiErrorException(400, "INVALID_REQUEST", INVALID_REQUEST_MESSAGE);
+}
+
+function providerError(): ApiErrorException {
+  return billingError(502, "PROVIDER_ERROR", PROVIDER_ERROR_MESSAGE);
+}
+
+function checkedChange(plan: string, interval: "month" | "year", extraSeats: number): ChangeRequest {
+  if (!isPlanKey(plan)) {
+    throw invalidRequest();
+  }
+  if (plan === "standard" && extraSeats !== 0) {
+    throw invalidRequest();
+  }
+  return { plan, interval, extraSeats };
+}
+
+@Controller()
+export class BillingController {
+  constructor(
+    @Inject(ActorService) private readonly actors: ActorService,
+    @Inject(PrismaService) private readonly prisma: PrismaService,
+    @Inject(BILLING_PROVIDER) private readonly provider: BillingProvider | null,
+  ) {}
+
+  @Get("billing/subscription")
+  async getSubscription(@Req() request: JsonRequest): Promise<unknown> {
+    const actor = await this.requireMemberSession(request);
+    this.configuredProvider();
+    const row = await this.prisma.subscription.findUnique({
+      where: { organizationId: actor.organization.id },
+      select: {
+        plan: true,
+        interval: true,
+        status: true,
+        extraSeats: true,
+        currentPeriodEnd: true,
+        cancelAtPeriodEnd: true,
+        provider: true,
+      },
+    });
+    return billingSubscriptionResponseSchema.parse({
+      subscription: row === null
+        ? null
+        : {
+            plan: row.plan,
+            interval: row.interval,
+            status: row.status,
+            extraSeats: row.extraSeats,
+            currentPeriodEnd: row.currentPeriodEnd === null ? null : row.currentPeriodEnd.toISOString(),
+            cancelAtPeriodEnd: row.cancelAtPeriodEnd,
+            source: row.provider === "grant" ? "grant" : "provider",
+          },
+    });
+  }
+
+  @Get("billing/plans")
+  async listPlans(@Req() request: JsonRequest): Promise<unknown> {
+    await this.requireMemberSession(request);
+    const provider = this.configuredProvider();
+    try {
+      const prices = await provider.listOfferedPrices();
+      const offered = prices.map((price) => ({
+        key: price.plan,
+        interval: price.interval,
+        includedSeats: plans[price.plan].includedSeats,
+        allowsExtraSeats: plans[price.plan].extraSeats,
+        price: price.price,
+        extraSeatPrice: price.extraSeatPrice,
+      }));
+      return offeredPlansResponseSchema.parse({ plans: offered });
+    } catch {
+      throw providerError();
+    }
+  }
+
+  @Get("billing/checkout-config")
+  async getCheckoutConfig(@Req() request: JsonRequest): Promise<unknown> {
+    await this.requireMemberSession(request);
+    const provider = this.configuredProvider();
+    try {
+      return checkoutConfigResponseSchema.parse(provider.clientConfig());
+    } catch {
+      throw providerError();
+    }
+  }
+
+  @Post("billing/checkout-sessions")
+  @HttpCode(201)
+  async createCheckoutSession(@Req() request: JsonRequest): Promise<unknown> {
+    const owner = await this.requireOwnerSession(request);
+    const provider = this.configuredProvider();
+    const parsed = createCheckoutSessionRequestSchema.safeParse(jsonBody(request));
+    if (!parsed.success) {
+      throw invalidRequest();
+    }
+    const change = checkedChange(parsed.data.plan, parsed.data.interval, parsed.data.extraSeats);
+    const row = await this.prisma.subscription.findUnique({
+      where: { organizationId: owner.actor.organization.id },
+      select: { provider: true, status: true },
+    });
+    if (
+      row !== null &&
+      row.provider !== "grant" &&
+      (row.status === "active" || row.status === "trialing" || row.status === "past_due")
+    ) {
+      throw billingError(409, "SUBSCRIPTION_EXISTS", SUBSCRIPTION_EXISTS_MESSAGE);
+    }
+    await this.assertSeatCapacity(owner.actor.organization.id, change.plan, change.extraSeats);
+    try {
+      const result = await provider.createCheckoutSession({
+        organizationId: owner.actor.organization.id,
+        email: owner.email,
+        plan: change.plan,
+        interval: change.interval,
+        extraSeats: change.extraSeats,
+      });
+      return billingRedirectResponseSchema.parse(result);
+    } catch {
+      throw providerError();
+    }
+  }
+
+  @Post("billing/portal-sessions")
+  @HttpCode(201)
+  async createPortalSession(@Req() request: JsonRequest): Promise<unknown> {
+    const actor = await this.requireOwnerSession(request);
+    const provider = this.configuredProvider();
+    const subscription = await this.requireProviderSubscription(actor.actor.organization.id, true);
+    try {
+      const result = await provider.createPortalSession({
+        providerCustomerId: subscription.providerCustomerId as string,
+        providerSubscriptionId: subscription.providerSubscriptionId,
+      });
+      return billingRedirectResponseSchema.parse(result);
+    } catch {
+      throw providerError();
+    }
+  }
+
+  @Post("billing/plan-change-previews")
+  @HttpCode(200)
+  async previewPlanChange(@Req() request: JsonRequest): Promise<unknown> {
+    const owner = await this.requireOwnerSession(request);
+    const provider = this.configuredProvider();
+    const parsed = planChangePreviewRequestSchema.safeParse(jsonBody(request));
+    if (!parsed.success) {
+      throw invalidRequest();
+    }
+    const change = checkedChange(parsed.data.plan, parsed.data.interval, parsed.data.extraSeats);
+    const subscription = await this.requireProviderSubscription(owner.actor.organization.id, false);
+    await this.assertSeatCapacity(owner.actor.organization.id, change.plan, change.extraSeats);
+    try {
+      const preview = await provider.previewPlanChange({
+        providerSubscriptionId: subscription.providerSubscriptionId,
+        plan: change.plan,
+        interval: change.interval,
+        extraSeats: change.extraSeats,
+      });
+      return planChangePreviewResponseSchema.parse({
+        amountDueNow: preview.amountDueNow,
+        currency: preview.currency,
+        nextBilledAt: preview.nextBilledAt === null ? null : preview.nextBilledAt.toISOString(),
+      });
+    } catch {
+      throw providerError();
+    }
+  }
+
+  @Put("billing/subscription")
+  @HttpCode(202)
+  async changeSubscription(@Req() request: JsonRequest): Promise<unknown> {
+    const owner = await this.requireOwnerSession(request);
+    const provider = this.configuredProvider();
+    const parsed = changeSubscriptionRequestSchema.safeParse(jsonBody(request));
+    if (!parsed.success) {
+      throw invalidRequest();
+    }
+    const change = checkedChange(parsed.data.plan, parsed.data.interval, parsed.data.extraSeats);
+    const subscription = await this.requireProviderSubscription(owner.actor.organization.id, false);
+    await this.assertSeatCapacity(owner.actor.organization.id, change.plan, change.extraSeats);
+    try {
+      await provider.changePlan({
+        providerSubscriptionId: subscription.providerSubscriptionId,
+        plan: change.plan,
+        interval: change.interval,
+        extraSeats: change.extraSeats,
+      });
+      return changeSubscriptionResponseSchema.parse({ status: "pending" });
+    } catch {
+      throw providerError();
+    }
+  }
+
+  private configuredProvider(): BillingProvider {
+    if (this.provider === null) {
+      throw billingError(404, "BILLING_NOT_CONFIGURED", NOT_CONFIGURED_MESSAGE);
+    }
+    return this.provider;
+  }
+
+  private async requireMemberSession(request: JsonRequest): Promise<ActorWithOrganization> {
+    if (this.actors.hasCredentialHeader(request)) {
+      throw new ApiErrorException(401, "UNAUTHENTICATED", SESSION_MESSAGE);
+    }
+    const actor = await this.actors.requireOrganizationActor(request);
+    if (actor.via !== "session" || actor.sessionId === null) {
+      throw new ApiErrorException(401, "UNAUTHENTICATED", SESSION_MESSAGE);
+    }
+    return actor;
+  }
+
+  private async requireOwnerSession(request: JsonRequest): Promise<{ actor: ActorWithOrganization; email: string }> {
+    const actor = await this.requireMemberSession(request);
+    const membership = actor.membershipId === null
+      ? null
+      : await this.prisma.member.findUnique({
+          where: { id: actor.membershipId },
+          select: { role: true, user: { select: { email: true } } },
+        });
+    if (membership === null || membership.role !== "owner") {
+      throw new ApiErrorException(403, "FORBIDDEN", OWNER_MESSAGE);
+    }
+    return { actor, email: membership.user.email };
+  }
+
+  private async requireProviderSubscription(organizationId: string, requireCustomer: boolean): Promise<ProviderSubscription> {
+    const row = await this.prisma.subscription.findUnique({
+      where: { organizationId },
+      select: { provider: true, providerCustomerId: true, providerSubscriptionId: true },
+    });
+    if (
+      row === null ||
+      row.provider === "grant" ||
+      row.providerSubscriptionId === null ||
+      (requireCustomer && row.providerCustomerId === null)
+    ) {
+      throw billingError(404, "SUBSCRIPTION_NOT_FOUND", SUBSCRIPTION_NOT_FOUND_MESSAGE);
+    }
+    return {
+      providerSubscriptionId: row.providerSubscriptionId,
+      providerCustomerId: row.providerCustomerId,
+    };
+  }
+
+  private async assertSeatCapacity(organizationId: string, plan: PlanKey, extraSeats: number): Promise<void> {
+    const seats = plans[plan].includedSeats + extraSeats;
+    const used = await countSeatsInUse(this.prisma, organizationId);
+    if (seats < used.members + used.pending) {
+      throw new ApiErrorException(409, "LIMIT_REACHED", SEATS_FULL_MESSAGE);
+    }
+  }
+}

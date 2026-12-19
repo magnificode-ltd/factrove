@@ -35,6 +35,16 @@ The `api` target in the root `Dockerfile` copies `ee/api` into the deployed API 
 - `src/billing/lifecycle.job.ts`: the daily job. A database advisory lock lets one instance run at a time. It sends each due notice to every owner of the organization and records it in `billing_notice`, so a rerun sends nothing twice. It purges organizations whose access ended and whose deletion date has passed, deleting each stored object and then its row through core. A purge never touches an organization with a current subscription or grant row, and an organization with no row that predates the grant run marker is alerted, not purged. When the marker is missing the job purges nothing and alerts. A purge re-reads the organization under a per-organization database lock (`lockOrganization` in `src/billing/purge-port.ts`) right before it claims the content, and skips it when access came back; any writer that restores access must take the same lock first. A row with a stored deletion date earlier than the grace period, or a canceled row with no paid-period end, is alerted and skipped. A run stops starting new work after 20 minutes, so it never keeps working after its lock could have lapsed; the database pool needs at least two connections. The job stays off while the mail transport is the log transport, which delivers nothing. If only some owners of an organization receive a notice, the notice stays recorded and the job alerts with the count that missed it. Processed `billing_event` rows older than 90 days are deleted.
 - `src/scripts/grant-existing-orgs.ts`: `node dist/scripts/grant-existing-orgs.js --dry-run` prints counts only. Without the flag it gives each organization without a subscription row a free access row and writes the grant run marker in the same transaction. Once the marker exists a rerun changes nothing, so organizations created later are not granted.
 
+## Subscription routes
+
+The subscription routes are unpublished and absent from the public OpenAPI reference. They are enabled by `PADDLE_ENVIRONMENT`, `PADDLE_API_KEY`, `PADDLE_WEBHOOK_SECRET`, and `PADDLE_CLIENT_TOKEN`; when `PADDLE_ENVIRONMENT` is empty, they answer `404 BILLING_NOT_CONFIGURED`.
+
+- `GET /api/v1/billing/subscription`, `GET /api/v1/billing/plans`, and `GET /api/v1/billing/checkout-config`: signed-in session, any member.
+- `POST /api/v1/billing/checkout-sessions`, `POST /api/v1/billing/portal-sessions`, `POST /api/v1/billing/plan-change-previews`, and `PUT /api/v1/billing/subscription`: signed-in session, owner only.
+- `POST /api/v1/billing/webhooks/paddle`: signature-authenticated, with the raw request body.
+
+The daily lifecycle job reconciles subscription rows with the provider and alerts when billing events remain unprocessed for over an hour.
+
 ## Settings
 
 `ee/api/.env.example` lists every setting, all empty:
@@ -43,6 +53,10 @@ The `api` target in the root `Dockerfile` copies `ee/api` into the deployed API 
 - `BILLING_JOB_ENABLED`: set to `true` to run the daily lifecycle job. It is off otherwise.
 - `BILLING_PURGE_LIVE`: set to `true` to let the job delete the content of organizations whose access ended. Otherwise it is a dry run that only logs and alerts counts.
 - `BILLING_PURGE_MAX_ORGS`: the most organizations one run may purge (1 to 1000, default 5). A run that finds more sends an alert.
+- `PADDLE_ENVIRONMENT`: `sandbox` or `production`. When it is empty, subscription routes answer `404 BILLING_NOT_CONFIGURED`.
+- `PADDLE_API_KEY`: the Paddle API key. Required when `PADDLE_ENVIRONMENT` is set.
+- `PADDLE_WEBHOOK_SECRET`: the Paddle webhook signing secret. Required when `PADDLE_ENVIRONMENT` is set.
+- `PADDLE_CLIENT_TOKEN`: the Paddle client token. Required when `PADDLE_ENVIRONMENT` is set.
 
 ## Tests
 
