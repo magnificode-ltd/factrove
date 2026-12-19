@@ -850,7 +850,12 @@ describe("parseWebhook", () => {
   }
 
   it("accepts a valid signature and maps a subscription event", async () => {
-    const body = await signedEventBody("subscription-created-team-yearly-3-seats.json");
+    const body = await signedEventBody(
+      "subscription-created-team-yearly-3-seats.json",
+      (data) => {
+        data.updated_at = "2026-12-20T08:30:00Z";
+      },
+    );
     const ts = String(NOW_MS / 1000);
     const h1 = await sign(CONFIG.webhookSecret, ts, body);
 
@@ -868,6 +873,46 @@ describe("parseWebhook", () => {
       interval: "year",
       extraSeats: 3,
     });
+    expect(result.snapshot.occurredAt).toEqual(new Date("2026-12-20T08:30:00Z"));
+  });
+
+  it("ignores a subscription event with a missing updated_at", async () => {
+    const body = await signedEventBody("subscription-created-team-yearly-3-seats.json");
+    const ts = String(NOW_MS / 1000);
+    const h1 = await sign(CONFIG.webhookSecret, ts, body);
+
+    const result = await providerWithCatalog().parseWebhook(body, {
+      "paddle-signature": header(ts, h1),
+    });
+
+    expect(result).toMatchObject({
+      kind: "ignored",
+      eventId: "evt_01jf8k2m3n4p5q6r7s8t9v0w1",
+      type: "subscription.created",
+      reason: "invalid",
+    });
+  });
+
+  it("ignores a subscription event with an invalid updated_at", async () => {
+    const body = await signedEventBody(
+      "subscription-created-team-yearly-3-seats.json",
+      (data) => {
+        data.updated_at = "not-a-date";
+      },
+    );
+    const ts = String(NOW_MS / 1000);
+    const h1 = await sign(CONFIG.webhookSecret, ts, body);
+
+    const result = await providerWithCatalog().parseWebhook(body, {
+      "paddle-signature": header(ts, h1),
+    });
+
+    expect(result).toMatchObject({
+      kind: "ignored",
+      eventId: "evt_01jf8k2m3n4p5q6r7s8t9v0w1",
+      type: "subscription.created",
+      reason: "invalid",
+    });
   });
 
   it("rejects a bad signature", async () => {
@@ -881,10 +926,9 @@ describe("parseWebhook", () => {
   });
 
   it("ignores a valid subscription event without an organization", async () => {
-    const raw = readFileSync(
-      fileURLToPath(new URL("./fixtures/paddle/subscription-created-no-org.json", import.meta.url)),
-    );
-    const body = new Uint8Array(raw);
+    const event = fixture<Envelope>("subscription-created-no-org.json");
+    event.data.updated_at = "2027-01-15T08:30:00Z";
+    const body = new TextEncoder().encode(JSON.stringify(event));
     const ts = String(NOW_MS / 1000);
     const h1 = await sign(CONFIG.webhookSecret, ts, body);
 
@@ -904,6 +948,7 @@ describe("parseWebhook", () => {
     const body = await signedEventBody(
       "subscription-created-team-yearly-3-seats.json",
       (data) => {
+        data.updated_at = "2026-12-20T08:30:00Z";
         (data.custom_data as Record<string, unknown>).organizationId = "org_456";
       },
     );
@@ -923,10 +968,9 @@ describe("parseWebhook", () => {
   });
 
   it("ignores a subscription event with a missing organization signature", async () => {
-    const raw = readFileSync(
-      fileURLToPath(new URL("./fixtures/paddle/subscription-created-team-yearly-3-seats.json", import.meta.url)),
-    );
-    const body = new Uint8Array(raw);
+    const event = fixture<Envelope>("subscription-created-team-yearly-3-seats.json");
+    event.data.updated_at = "2026-12-20T08:30:00Z";
+    const body = new TextEncoder().encode(JSON.stringify(event));
     const ts = String(NOW_MS / 1000);
     const h1 = await sign(CONFIG.webhookSecret, ts, body);
 

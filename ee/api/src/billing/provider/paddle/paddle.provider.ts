@@ -516,9 +516,13 @@ export class PaddleProvider implements BillingProvider {
     if (!event.event_type.startsWith("subscription.")) {
       return { kind: "ignored", eventId: event.event_id, type: event.event_type };
     }
+    const occurredAt = subscriptionRevisionTime(event.data);
+    if (occurredAt === null) {
+      return { kind: "ignored", eventId: event.event_id, type: event.event_type, reason: "invalid" };
+    }
     const result = await toSnapshot(
       event.data,
-      event.occurred_at,
+      occurredAt,
       await this.ensureCatalog(),
       (organizationId, organizationSig) =>
         verifyOrganizationBinding(this.config.webhookSecret, organizationId, organizationSig),

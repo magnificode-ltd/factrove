@@ -111,7 +111,12 @@ export class BillingService {
       };
     }
     const row = await tx.subscription.findUnique({ where: { organizationId: s.organizationId } });
-    if (row && row.provider === provider && s.occurredAt <= row.providerUpdatedAt) {
+    if (
+      row &&
+      row.provider === provider &&
+      (row.providerSubscriptionId === null || row.providerSubscriptionId === s.providerSubscriptionId) &&
+      s.occurredAt <= row.providerUpdatedAt
+    ) {
       return { outcome: "stale" };
     }
     if (

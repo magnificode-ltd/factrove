@@ -205,9 +205,9 @@ function parseDate(value: unknown): Date | null {
   return Number.isNaN(date.getTime()) ? null : date;
 }
 
-// Paddle entities carry their own revision time. Reconciliation uses updated_at so
-// repeated reads stay ordered and later updates are never discarded. A missing or invalid
-// revision makes the snapshot unusable. Webhooks keep the event time.
+// Paddle entities carry their own revision time. Webhooks and reconciliation both use
+// updated_at so repeated reads stay ordered and later updates are never discarded. A
+// missing or invalid revision makes the snapshot unusable.
 export function subscriptionRevisionTime(subscription: unknown): Date | null {
   const parsed = subscriptionSchema.safeParse(subscription);
   if (!parsed.success) {

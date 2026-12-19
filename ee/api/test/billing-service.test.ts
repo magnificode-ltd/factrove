@@ -377,6 +377,31 @@ describe("BillingService.recordAndApply", () => {
     expect(sent).toHaveLength(0);
   });
 
+  it("replaces a canceled row with a live subscription whose timestamp is older", async () => {
+    const { prisma, sent, service } = makeService();
+    prisma.organizations.add("org_1");
+    prisma.subscriptions.set("org_1", {
+      ...snapshot({ providerSubscriptionId: "sub_old", status: "canceled" }),
+      provider: "paddle",
+      providerUpdatedAt: new Date("2026-01-20T00:00:00Z"),
+    });
+    const outcome = await service.recordAndApply(
+      "paddle",
+      { eventId: "evt_1", type: "subscription.created", payload: {} },
+      subscriptionResult(
+        snapshot({ providerSubscriptionId: "sub_new", status: "active", occurredAt: new Date("2026-01-15T00:00:00Z") }),
+        "subscription.created",
+      ),
+    );
+    expect(outcome).toBe("applied");
+    expect(prisma.subscriptions.get("org_1")).toMatchObject({
+      providerSubscriptionId: "sub_new",
+      status: "active",
+      providerUpdatedAt: new Date("2026-01-15T00:00:00Z"),
+    });
+    expect(sent).toHaveLength(0);
+  });
+
   it("replaces a canceled row with a new paused subscription", async () => {
     const { prisma, sent, service } = makeService();
     prisma.organizations.add("org_1");
