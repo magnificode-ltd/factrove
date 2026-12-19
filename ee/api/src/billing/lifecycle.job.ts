@@ -8,6 +8,7 @@ import type { Prisma } from "@prisma/client";
 import { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
 import { EMAIL_SENDER, type EmailSender } from "@factrove/api/dist/mail/email-sender.js";
 import { BillingAlerts } from "./alerts.js";
+import { BillingReconciliation } from "./reconciliation.js";
 import { CLOCK, type Clock } from "./clock.js";
 import { LIFECYCLE_CONFIG, type LifecycleConfig } from "./lifecycle-config.js";
 import { buildNotice, latestDueNotice, scheduledNotices } from "./notices.js";
@@ -30,6 +31,10 @@ export type LifecycleSummary = {
   artifactsDeleted: number;
   artifactsKept: number;
   eventsDeleted: number;
+  reconciliationChecked: number;
+  reconciliationRepaired: number;
+  reconciliationFailed: number;
+  unprocessedEvents: number;
 };
 
 export const ORGANIZATION_SELECT = {
@@ -69,6 +74,7 @@ export class LifecycleJob {
     @Inject(BillingAlerts) private readonly alerts: BillingAlerts,
     @Inject(ORG_PURGE) private readonly orgPurge: OrgPurge,
     @Inject(LIFECYCLE_CONFIG) private readonly config: LifecycleConfig,
+    @Inject(BillingReconciliation) private readonly reconciliation: BillingReconciliation,
   ) {}
 
   async run(): Promise<LifecycleSummary> {
@@ -82,6 +88,10 @@ export class LifecycleJob {
       artifactsDeleted: 0,
       artifactsKept: 0,
       eventsDeleted: 0,
+      reconciliationChecked: 0,
+      reconciliationRepaired: 0,
+      reconciliationFailed: 0,
+      unprocessedEvents: 0,
     };
     await this.prisma.$transaction(
       async (tx) => {
@@ -94,6 +104,7 @@ export class LifecycleJob {
         this.lockPid = session?.pid ?? -1;
         this.deadline = Date.now() + this.config.runBudgetMs;
         await this.step("notices", () => this.sendNotices(summary), summary);
+        await this.step("reconcile", () => this.reconcile(summary), summary);
         await this.step("purge", () => this.purgeExpired(summary), summary);
         await this.step("retention", () => this.deleteOldEvents(summary), summary);
       },
@@ -315,6 +326,14 @@ export class LifecycleJob {
         return;
       }
     }
+  }
+
+  private async reconcile(summary: LifecycleSummary): Promise<void> {
+    const result = await this.reconciliation.reconcileAll();
+    summary.reconciliationChecked = result.checked;
+    summary.reconciliationRepaired = result.repaired;
+    summary.reconciliationFailed = result.failed;
+    summary.unprocessedEvents = await this.reconciliation.checkUnprocessed();
   }
 
   private async purgeExpired(summary: LifecycleSummary): Promise<void> {
