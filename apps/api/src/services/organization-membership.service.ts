@@ -31,6 +31,7 @@ import { ActorService, type ActorWithOrganization, type HeaderSource } from "../
 import { OrganizationsRepository, type InvitationRecord } from "../database/repositories/organizations.repository.js";
 import { PrismaService } from "../database/index.js";
 import { InviteMailer } from "../mail/invite-mailer.js";
+import { ENTITLEMENTS, type Entitlements } from "../entitlements/entitlements.js";
 import { API_CONFIG, type ApiConfig } from "./api-config.js";
 import { ApiErrorException } from "./api-error.js";
 import { InvitationRateLimiter } from "./invitation-rate-limit.js";
@@ -68,6 +69,7 @@ export class OrganizationMembershipService {
     @Inject(OrganizationsRepository) private readonly organizations: OrganizationsRepository,
     @Inject(InviteMailer) private readonly mailer: InviteMailer,
     @Inject(API_CONFIG) private readonly config: ApiConfig,
+    @Inject(ENTITLEMENTS) private readonly entitlements: Entitlements,
   ) {}
 
   async list(request: HeaderSource, query: { limit?: string; cursor?: string }): Promise<InvitationList> {
@@ -141,8 +143,9 @@ export class OrganizationMembershipService {
     this.rates.chargeSend(actor.user.id, actor.organization.id, email);
     const token = createInvitationToken();
     const queued = await this.writeInvitation(() => this.prisma.$transaction(async (tx) => {
-      await this.lockOwner(tx, actor);
+      await this.lockUserSession(tx, actor);
       await this.lockSend(tx, actor.organization.id);
+      await this.assertOwner(tx, actor);
       await expireStalePendingInvitations(tx, { organizationId: actor.organization.id });
       if (await this.organizations.emailHasMembership(tx, actor.organization.id, email)) {
         throw new ApiErrorException(409, "ALREADY_MEMBER", ALREADY_MEMBER_MESSAGE);
@@ -151,6 +154,7 @@ export class OrganizationMembershipService {
         throw new ApiErrorException(409, "INVITATION_PENDING", PENDING_MESSAGE);
       }
       await this.rejectCooldown(tx, actor.organization.id, email);
+      await this.entitlements.assert(actor.organization.id, "members.invite", tx);
       const invitation = await this.organizations.insertInvitation(tx, {
         id: randomUUID(),
         organizationId: actor.organization.id,
@@ -177,8 +181,9 @@ export class OrganizationMembershipService {
     const token = createInvitationToken();
     this.rates.chargeSend(actor.user.id, actor.organization.id, normalizeInvitationEmail(existing.email));
     const queued = await this.writeInvitation(() => this.prisma.$transaction(async (tx) => {
-      await this.lockOwner(tx, actor);
+      await this.lockUserSession(tx, actor);
       await this.lockSend(tx, actor.organization.id);
+      await this.assertOwner(tx, actor);
       await expireStalePendingInvitations(tx, { organizationId: actor.organization.id });
       const row = await this.organizations.lockInvitation(tx, id, actor.organization.id);
       if (!row) {
@@ -190,6 +195,7 @@ export class OrganizationMembershipService {
       if (row.status !== "pending" && row.status !== "expired") {
         throw new ApiErrorException(404, "INVITATION_NOT_FOUND", NOT_FOUND_MESSAGE);
       }
+      await this.entitlements.assert(actor.organization.id, "members.invite", tx, { invitationId: row.id });
       const email = normalizeInvitationEmail(row.email);
       await this.rejectCooldown(tx, actor.organization.id, email);
       if (await this.organizations.pendingId(tx, actor.organization.id, email, row.id)) {
@@ -291,6 +297,8 @@ export class OrganizationMembershipService {
       if (await this.organizations.membershipCount(tx, actor.user.id) > 0) {
         throw new ApiErrorException(409, "ORGANIZATION_EXISTS", EXISTS_MESSAGE);
       }
+      await this.actors.ensureOrganizationAccessById(row.organizationId, tx);
+      await this.entitlements.assert(row.organizationId, "members.invite", tx, { invitationId: row.id });
       const organization = await this.organizations.organizationIdentity(tx, row.organizationId);
       if (!organization) {
         throw new ApiErrorException(404, "INVITATION_INVALID", INVALID_MESSAGE);
@@ -342,9 +350,12 @@ export class OrganizationMembershipService {
     return { ...actor, sessionId: actor.sessionId };
   }
 
-  // The organization row is the shared resource for every owner. Holding it
-  // from the cooldown check through the invitation write stops a second owner
-  // from sending again after the first owner inserts and revokes.
+  // Lock order for a send: the acting user, then the organization, then the
+  // acting membership. Removal uses that same order, and a transfer also locks
+  // the recipient user before the organization. Membership before the
+  // organization can deadlock that transfer. Holding the organization from the
+  // cooldown check through the invitation write stops a second owner from
+  // sending again after the first owner inserts and revokes.
   private async lockSend(tx: Prisma.TransactionClient, organizationId: string): Promise<void> {
     const locked = await this.organizations.lockOrganization(tx, organizationId);
     if (!locked) {
@@ -352,15 +363,24 @@ export class OrganizationMembershipService {
     }
   }
 
-  private async lockOwner(tx: Prisma.TransactionClient, actor: OwnerActor): Promise<void> {
+  private async lockUserSession(tx: Prisma.TransactionClient, actor: OwnerActor): Promise<void> {
     const user = await this.organizations.lockUser(tx, actor.user.id);
     if (!user || !(await this.organizations.sessionIsCurrent(tx, actor.sessionId, actor.user.id))) {
       throw new ApiErrorException(401, "UNAUTHENTICATED", "Sign in to continue.");
     }
+  }
+
+  private async assertOwner(tx: Prisma.TransactionClient, actor: OwnerActor): Promise<void> {
     const role = await this.organizations.membershipRole(tx, actor.user.id, actor.organization.id);
     if (role !== "owner") {
       throw new ApiErrorException(403, "FORBIDDEN", OWNER_MESSAGE);
     }
+  }
+
+  // Reads that do not lock the organization: the acting user, then that membership.
+  private async lockOwner(tx: Prisma.TransactionClient, actor: OwnerActor): Promise<void> {
+    await this.lockUserSession(tx, actor);
+    await this.assertOwner(tx, actor);
   }
 
   private async rejectCooldown(tx: Prisma.TransactionClient, organizationId: string, email: string): Promise<void> {

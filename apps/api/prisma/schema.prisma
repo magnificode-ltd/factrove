@@ -1,4 +1,3 @@
-
 generator client {
   provider = "prisma-client-js"
 }
@@ -77,17 +76,20 @@ model Verification {
 }
 
 model Organization {
-  id          String       @id
-  name        String
-  slug        String
-  logo        String?
-  createdAt   DateTime
-  metadata    String?
-  members     Member[]
-  invitations Invitation[]
-  artifacts   Artifact[]
-  folders     Folder[]
-  apiKeys     Apikey[]
+  id             String               @id
+  name           String
+  slug           String
+  logo           String?
+  createdAt      DateTime
+  metadata       String?
+  members        Member[]
+  invitations    Invitation[]
+  artifacts      Artifact[]
+  folders        Folder[]
+  apiKeys        Apikey[]
+  subscription   Subscription?
+  billingNotices BillingNotice[]
+  memberRemovals MemberRemovalAudit[]
 
   @@unique([slug])
   @@map("organization")
@@ -148,38 +150,43 @@ enum ArtifactType {
 }
 
 model Artifact {
-  id                String       @id @db.Uuid
-  creatorUserId     String       @map("creator_user_id")
-  creator           User         @relation(fields: [creatorUserId], references: [id], onDelete: Restrict)
-  organizationId    String       @map("organization_id")
-  organization      Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
-  accessType        AccessType   @default(private) @map("access_type")
+  id                String                  @id @db.Uuid
+  creatorUserId     String                  @map("creator_user_id")
+  creator           User                    @relation(fields: [creatorUserId], references: [id], onDelete: Restrict)
+  organizationId    String                  @map("organization_id")
+  organization      Organization            @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  accessType        AccessType              @default(private) @map("access_type")
   // Artifact kind. general when a create request omits type.
-  type              ArtifactType @default(general) @map("type")
+  type              ArtifactType            @default(general) @map("type")
   // Human-readable library name. Null when the artifact has no name.
-  name              String?      @db.VarChar(120)
+  name              String?                 @db.VarChar(120)
   // text/html or text/markdown. The database CHECK is artifact_mime_type_check.
-  mimeType          String       @map("mime_type")
-  sizeBytes         Int          @map("size_bytes")
+  mimeType          String                  @map("mime_type")
+  sizeBytes         Int                     @map("size_bytes")
   // Current object. Readers use mimeType, not this key, to choose the format.
   // New writes use `{id}/{contentId}.html` or `{id}/{contentId}.md`. Older rows keep `{id}.html`.
-  objectKey         String       @map("object_key")
+  objectKey         String                  @map("object_key")
   // Increments when a replace commits. A replace updates the row only when this value is unchanged.
-  contentRevision   Int          @default(0) @map("content_revision")
-  createdAt         DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
-  updatedAt         DateTime     @updatedAt @map("updated_at") @db.Timestamptz(3)
-  uploadedAt        DateTime?    @map("uploaded_at") @db.Timestamptz(3)
+  contentRevision   Int                     @default(0) @map("content_revision")
+  createdAt         DateTime                @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt         DateTime                @updatedAt @map("updated_at") @db.Timestamptz(3)
+  uploadedAt        DateTime?               @map("uploaded_at") @db.Timestamptz(3)
   // Library folder. Null is the root of the artifact's organization. Metadata only:
   // moving an artifact changes this column and does not change object_key.
-  folderId          String?      @map("folder_id") @db.Uuid
-  folder            Folder?      @relation(fields: [folderId], references: [id], onDelete: Restrict)
+  folderId          String?                 @map("folder_id") @db.Uuid
+  folder            Folder?                 @relation(fields: [folderId], references: [id], onDelete: Restrict)
   // AES-256-GCM ciphertext for a public link. The hash is the lookup key.
   // A check requires both columns to be null or both to be set. Never log the token.
-  shareToken        String?      @map("share_token")
-  shareTokenHash    String?      @unique @map("share_token_hash")
+  shareToken        String?                 @map("share_token")
+  shareTokenHash    String?                 @unique @map("share_token_hash")
   // Optional Argon2id PHC string for the active share. Never the plaintext password.
   // A check requires a share token hash whenever this is set.
-  sharePasswordHash String?      @map("share_password_hash")
+  sharePasswordHash String?                 @map("share_password_hash")
+  // Final. The same write makes the row private and clears its share.
+  // Nothing clears the token. The row stays until the object and the row are deleted.
+  deletionClaim     String?                 @map("deletion_claim")
+  deletionClaimedAt DateTime?               @map("deletion_claimed_at") @db.Timestamptz(3)
+  deletionAudits    ArtifactDeletionAudit[]
 
   @@index([creatorUserId, createdAt(sort: Desc), id(sort: Desc)], map: "artifact_creator_created_id_idx")
   @@index([organizationId, accessType, createdAt(sort: Desc), id(sort: Desc)], map: "artifact_org_access_created_id_idx")
@@ -241,4 +248,121 @@ model Apikey {
   @@index([referenceId])
   @@index([key])
   @@map("apikey")
+}
+
+// Access records for an organization. apps/api does not read or write these tables.
+// Timestamps use timestamptz(3), the same as artifact.
+
+enum BillingInterval {
+  month
+  year
+
+  @@map("billing_interval")
+}
+
+enum SubscriptionStatus {
+  trialing
+  active
+  past_due
+  paused
+  canceled
+
+  @@map("subscription_status")
+}
+
+model Subscription {
+  id                     String             @id @default(cuid())
+  organizationId         String             @unique @map("organization_id")
+  organization           Organization       @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  plan                   String
+  interval               BillingInterval
+  status                 SubscriptionStatus
+  extraSeats             Int                @default(0) @map("extra_seats")
+  currentPeriodEnd       DateTime?          @map("current_period_end") @db.Timestamptz(3)
+  cancelAtPeriodEnd      Boolean            @default(false) @map("cancel_at_period_end")
+  provider               String
+  providerCustomerId     String?            @map("provider_customer_id")
+  providerSubscriptionId String?            @map("provider_subscription_id")
+  providerUpdatedAt      DateTime           @map("provider_updated_at") @db.Timestamptz(3)
+  deletesAt              DateTime?          @map("deletes_at") @db.Timestamptz(3)
+  createdAt              DateTime           @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt              DateTime           @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@unique([provider, providerSubscriptionId])
+  @@map("subscription")
+}
+
+model BillingEvent {
+  id              String    @id @default(cuid())
+  provider        String
+  providerEventId String    @map("provider_event_id")
+  type            String
+  payload         Json
+  receivedAt      DateTime  @default(now()) @map("received_at") @db.Timestamptz(3)
+  processedAt     DateTime? @map("processed_at") @db.Timestamptz(3)
+
+  @@unique([provider, providerEventId])
+  @@map("billing_event")
+}
+
+model BillingNotice {
+  id             String       @id @default(cuid())
+  organizationId String       @map("organization_id")
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  kind           String
+  periodEndsAt   DateTime     @map("period_ends_at") @db.Timestamptz(3)
+  sentAt         DateTime     @default(now()) @map("sent_at") @db.Timestamptz(3)
+
+  @@unique([organizationId, kind, periodEndsAt])
+  @@map("billing_notice")
+}
+
+// A marker row. apps/api does not read this table.
+
+model BillingGrantRun {
+  id    String   @id @default(cuid())
+  ranAt DateTime @map("ran_at") @db.Timestamptz(3)
+
+  @@map("billing_grant_run")
+}
+
+// Written in the same transaction that removes a member. The member row is
+// deleted there, so this table keeps the ids. A later update records which
+// of the chosen artifacts were actually deleted.
+
+model MemberRemovalAudit {
+  id                 String       @id @db.Uuid
+  organizationId     String       @map("organization_id")
+  organization       Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  actorUserId        String       @map("actor_user_id")
+  actorMemberId      String       @map("actor_member_id")
+  removedUserId      String       @map("removed_user_id")
+  removedMemberId    String       @map("removed_member_id")
+  action             String
+  recipientUserId    String?      @map("recipient_user_id")
+  recipientMemberId  String?      @map("recipient_member_id")
+  privateArtifacts   String?      @map("private_artifacts")
+  artifactIds        String[]     @map("artifact_ids")
+  deletedArtifactIds String[]     @default([]) @map("deleted_artifact_ids")
+  artifactCount      Int          @map("artifact_count")
+  createdAt          DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  artifactDeletions ArtifactDeletionAudit[]
+
+  @@index([organizationId, removedMemberId], map: "member_removal_audit_org_removed_idx")
+  @@map("member_removal_audit")
+}
+
+// One row for each removal that chose a claimed artifact. Finishing the
+// artifact appends its id to deleted_artifact_ids on every linked audit.
+// Deleting the artifact removes these links. An audit row is kept.
+
+model ArtifactDeletionAudit {
+  artifactId String             @map("artifact_id") @db.Uuid
+  artifact   Artifact           @relation(fields: [artifactId], references: [id], onDelete: Cascade)
+  auditId    String             @map("audit_id") @db.Uuid
+  audit      MemberRemovalAudit @relation(fields: [auditId], references: [id], onDelete: Restrict)
+
+  @@id([artifactId, auditId])
+  @@map("artifact_deletion_audit")
 }

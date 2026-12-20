@@ -11,14 +11,22 @@ allowBuilds:
   prisma: true
   sharp: true
 overrides:
-  '@prisma/client': 6.19.0
-  prisma: 6.19.0
+  '@prisma/client': 6.19.3
+  prisma: 6.19.3
   express: 5.3.0
   body-parser: 2.4.0
   multer: 2.5.0
   qs: '>=6.16.1'
   zod: 4.6.7
   dompurify: 3.5.1
+  cross-spawn: 7.1.2
+  'router>path-to-regexp': 8.4.2
+  'vitest>tinypool': 2.1.2
+  '@prisma/config>deepmerge-ts': 8.0.2
+  fast-uri: 3.1.9
+  '@hono/node-server': 2.1.11
+  hono: 4.13.23
+  'minimatch@>=7.0.0 <11.0.8': '>=11.0.8'
 minimumReleaseAgeExclude:
   - nodemailer@10.2.1
   - posthog-js@1.457.11

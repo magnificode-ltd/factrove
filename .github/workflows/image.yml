@@ -38,7 +38,12 @@ env:
     type=sha,format=long,prefix=sha-
     type=sha,format=short,prefix=sha-
     type=raw,value=latest,enable=${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
-  IMAGE_LABELS: |
+  # The API image carries ee/ (under ee/LICENSE); the web image does not.
+  API_IMAGE_LABELS: |
+    org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+    org.opencontainers.image.revision=${{ github.sha }}
+    org.opencontainers.image.licenses=AGPL-3.0-or-later AND LicenseRef-Factrove-EE
+  WEB_IMAGE_LABELS: |
     org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
     org.opencontainers.image.revision=${{ github.sha }}
     org.opencontainers.image.licenses=AGPL-3.0-or-later
@@ -81,7 +86,7 @@ jobs:
           images: ${{ env.API_IMAGE }}
           flavor: ${{ env.IMAGE_FLAVOR }}
           tags: ${{ env.IMAGE_TAGS }}
-          labels: ${{ env.IMAGE_LABELS }}
+          labels: ${{ env.API_IMAGE_LABELS }}
 
       - name: Build and push the API image by digest
         id: build
@@ -173,7 +178,7 @@ jobs:
           images: ${{ env.WEB_IMAGE }}
           flavor: ${{ env.IMAGE_FLAVOR }}
           tags: ${{ env.IMAGE_TAGS }}
-          labels: ${{ env.IMAGE_LABELS }}
+          labels: ${{ env.WEB_IMAGE_LABELS }}
 
       - name: Build and push the web image by digest
         id: build
@@ -262,7 +267,7 @@ jobs:
           images: ${{ env.API_IMAGE }}
           flavor: ${{ env.IMAGE_FLAVOR }}
           tags: ${{ env.IMAGE_TAGS }}
-          labels: ${{ env.IMAGE_LABELS }}
+          labels: ${{ env.API_IMAGE_LABELS }}
 
       - name: Create and push the API manifest
         working-directory: ${{ runner.temp }}/digests
@@ -396,7 +401,7 @@ jobs:
           images: ${{ env.WEB_IMAGE }}
           flavor: ${{ env.IMAGE_FLAVOR }}
           tags: ${{ env.IMAGE_TAGS }}
-          labels: ${{ env.IMAGE_LABELS }}
+          labels: ${{ env.WEB_IMAGE_LABELS }}
 
       - name: Create and push the web manifest
         working-directory: ${{ runner.temp }}/digests

@@ -1,7 +1,16 @@
+import {
+  API_KEY_DEFAULT_EXPIRES_IN_SECONDS,
+  API_KEY_EXPIRES_IN_30_DAYS,
+  API_KEY_EXPIRES_IN_365_DAYS,
+  API_KEY_EXPIRES_IN_90_DAYS,
+  API_KEY_EXPIRES_IN_CHOICES,
+} from "@factrove/contracts";
 import type { PrismaClient } from "@prisma/client";
 import { APIError } from "better-auth/api";
 
 export const API_KEY_NOT_FOUND_MESSAGE = "API Key not found";
+export const API_KEY_EXPIRES_IN_MESSAGE =
+  `expiresIn must be ${API_KEY_EXPIRES_IN_30_DAYS} (30 days), ${API_KEY_EXPIRES_IN_90_DAYS} (90 days), ${API_KEY_EXPIRES_IN_365_DAYS} (365 days), or null.`;
 const API_KEY_MEMBERSHIP_MESSAGE = "API key management requires one membership in this organization.";
 
 type JsonRecord = Record<string, unknown>;
@@ -65,7 +74,32 @@ function scopedCreateBody(body: unknown, userId: string, memberId: string, organ
   delete next.userId;
   next.organizationId = organizationId;
   next.metadata = { createdByUserId: userId, createdByMemberId: memberId };
+  const expiresIn = apiKeyExpiresIn(next);
+  next.expiresIn = expiresIn;
   return next;
+}
+
+// Omitted means 90 days. null means no expiry. Other values are rejected
+// before the plugin stores a key.
+export function apiKeyExpiresIn(body: unknown): number | null {
+  const record = isRecord(body) ? body : {};
+  if (!Object.prototype.hasOwnProperty.call(record, "expiresIn")) {
+    return API_KEY_DEFAULT_EXPIRES_IN_SECONDS;
+  }
+  const value = record.expiresIn;
+  if (value === null) {
+    return null;
+  }
+  if (typeof value === "number" && isExpiresInChoice(value)) {
+    return value;
+  }
+  throw new APIError("BAD_REQUEST", {
+    message: API_KEY_EXPIRES_IN_MESSAGE,
+  });
+}
+
+function isExpiresInChoice(value: number): value is (typeof API_KEY_EXPIRES_IN_CHOICES)[number] {
+  return (API_KEY_EXPIRES_IN_CHOICES as readonly number[]).includes(value);
 }
 
 async function membershipIdForApiKey(

@@ -11,7 +11,7 @@ keywords:
 
 This page runs Factrove on a machine you control. The published CLI talks to your API. [Factrove Cloud](/cloud/quickstart) is the hosted service and does not use these steps.
 
-You need Docker Engine with Compose v2, and Node.js at least 24.7 and below 25 for the CLI. You do not need Node on the host to start the published images. The API image already pins Node.js 24.16.0.
+You need Docker Engine with Docker Compose 2.24 or newer, and Node.js at least 24.7 and below 25 for the CLI. `docker-compose.published.yml` uses `build: !reset null`. You do not need Node on the host to start the published images. The API image already pins Node.js 24.16.0.
 
 ## Install the CLI
 
@@ -80,7 +80,9 @@ Build the API and web images from this checkout instead with `docker compose --e
 
 ## Create the first user and an API key
 
-The Compose stack does not seed a user. Open `http://localhost:3000/signup` and create an account with a name, an email, and a password of 8 to 128 characters. Sign-up also signs you in. The library then asks you to name an organization at `http://localhost:3000/onboarding`. You become the owner of that organization. An invitation link opens `http://localhost:3000/invites/accept` instead, and joining that organization skips naming a new one. Owners invite people from `http://localhost:3000/account/members`. Until an organization exists, the library, the viewer, API key pages, and the members page return there, and the API rejects product routes with `403 ORGANIZATION_SETUP_REQUIRED`.
+The Compose stack does not seed a user. The CLI does not create accounts or keys. Open `http://localhost:3000/signup` and create an account with a name, an email, and a password of 8 to 128 characters. Sign-up also signs you in. The library then asks you to name an organization at `http://localhost:3000/onboarding`. You become the owner of that organization. An invitation link opens `http://localhost:3000/invites/accept` instead, and joining that organization skips naming a new one. Owners invite people, and remove a member, from `http://localhost:3000/account/members`. Until an organization exists, the library, the viewer, API key pages, and the members page return there, and the API rejects product routes with `403 ORGANIZATION_SETUP_REQUIRED`.
+
+On a server without a browser, create that first account, name the organization, and create the API key with the curl flow in [Create an API key from a session](/api-reference/overview#create-an-api-key-from-a-session).
 
 <Warning>
 Signup stays open. Email and password sign-up is enabled, and `requireEmailVerification` stays false, so a new account can sign in before the address is confirmed. This install has no switch that closes signup or accepts only invitations. Anyone who can open `/signup` can create an account, name an organization, create API keys, and upload. The first signup owns that organization. Whoever controls the host and the server secrets administers the server. Before you publish the app, limit who can reach it. [HTTPS and a reverse proxy](/self-host/deploy#https-and-a-reverse-proxy) lists the controls that exist today.
@@ -88,11 +90,11 @@ Signup stays open. Email and password sign-up is enabled, and `requireEmailVerif
 
 Creating the account sends one verification email, which also welcomes the person. Sign-in is not blocked. Forgot password is at `/forgot-password` and uses that same mail setup. With `EMAIL_TRANSPORT` unset or `log`, the API writes that message to its log and does not send it. On this Compose stack, put `smtp` or `brevo` in `.env.docker` and recreate the API. A from-source API reads `apps/api/.env` instead. [Invite email](/self-host/deploy#invite-email) has both setups.
 
-Create a key at `http://localhost:3000/account/api-keys`. The key belongs to the organization you just named. Any member of that organization can see and revoke it. The secret is shown once. The CLI does not create accounts or keys. A copyable session request, for an API you run, is in [API overview](/api-reference/overview#create-an-api-key-from-a-session). An upgrade that applies the organization-owned key migration is covered in [Upgrade](/self-host/deploy#upgrade).
+Create a key at `http://localhost:3000/account/api-keys`. The key belongs to the organization you just named. Any member of that organization can see and revoke it. A new key expires in 90 days unless you choose 30 days, 365 days, or no expiry. The secret is shown once. Requests that send the key are limited to 600 per minute on each API process unless `API_KEY_RATE_LIMIT_PER_MINUTE` is set. Past that limit the response is `429` with `Retry-After`. An upgrade that applies the organization-owned key migration is covered in [Upgrade](/self-host/deploy#upgrade).
 
 ## Point a CLI profile at this server
 
-Save the key and this API origin on a profile. `--api-key` prompts when you omit it, so the key stays out of shell history.
+Save the key and this API origin on a profile. On a terminal, `--api-key` prompts when you omit it, so the key stays out of shell history. When stdin is not a terminal, `factrove configure` does not prompt. Pass `--api-key` for a headless shell, a script, or an agent.
 
 ```bash
 factrove configure --api-url http://localhost:3001
@@ -101,6 +103,10 @@ factrove configure --api-url http://localhost:3001
 `npx factrove configure --api-url http://localhost:3001` is the same step without a global install. After `npm i -g factrove`, `ftrv configure --api-url http://localhost:3001` is the same command.
 
 `factrove configure` writes `~/.factrove/credentials` and `~/.factrove/config` mode 0600. It stores the origin as `api_url` and does not print the key. Later commands on that profile use `http://localhost:3001`. If the API is on another origin, pass that origin instead. It should match `API_PUBLIC_ORIGIN`.
+
+<Warning>
+A `FACTROVE_API_KEY` environment variable outranks the key saved on the profile. The next command can return `UNAUTHENTICATED` right after configure when that variable is set. Unset `FACTROVE_API_KEY`, or pass `--profile` for the profile you just saved. An explicit `--profile` uses that profile's key.
+</Warning>
 
 <Info>
 The built-in origin is `https://api.factrove.app`. That is Factrove Cloud. This server needs `--api-url` or a saved profile URL. If you also use Factrove Cloud, give this profile its own name so the two origins stay apart.

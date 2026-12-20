@@ -31,6 +31,7 @@ const config: ApiConfig = {
   shareTokenKey: null,
   turnstileSecret: null,
   mcpEnabled: false,
+  apiKeyRateLimitPerMinute: 100_000,
   emailTransport: "log",
   emailFromAddress: "support@example.com",
   emailFromName: "Factrove",
@@ -101,6 +102,7 @@ describe("organization guard", () => {
       { method: "DELETE", path: `/api/v1/artifacts/${artifactId}` },
       { method: "POST", path: `/api/v1/artifacts/${artifactId}/share`, body: "{}", contentType: "application/json" },
       { method: "GET", path: "/api/v1/context" },
+      { method: "GET", path: "/api/v1/entitlements" },
     ];
     for (const route of routes) {
       const response = await fetch(`${baseUrl}${route.path}`, {
@@ -239,7 +241,7 @@ async function createApp(appConfig: ApiConfig): Promise<INestApplication> {
       objects.delete(objectKey);
     },
   };
-  const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
+  const moduleRef = await Test.createTestingModule({ imports: [AppModule.register()] })
     .overrideProvider(API_CONFIG)
     .useValue(appConfig)
     .overrideProvider(BLOB_STORE)

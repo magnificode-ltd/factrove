@@ -3,14 +3,16 @@
 import { useRef } from "react";
 import { MoreHorizontal } from "lucide-react";
 import { DropdownMenu } from "radix-ui";
-import type { ArtifactDto, ArtifactType, ContextEnvelope } from "@factrove/contracts";
+import type { ArtifactDto, ArtifactType, ContextEnvelope, StoredFormat } from "@factrove/contracts";
 import { ArtifactActions, type ArtifactActionHandle } from "@/components/artifact-actions";
 import { copyToClipboard } from "@/components/copy-button";
 import { DocsLink } from "@/components/docs-link";
 import { OrgShareControl, type OrgShareHandle } from "@/components/org-share-control";
 import { SourceCodeLink } from "@/components/source-code-link";
 import { Button } from "@/components/ui/button";
+import { artifactStoredFormat, isEmbeddableContentUrl } from "@/format";
 import { cn } from "@/lib/utils";
+import { downloadStoredFile, viewStoredSource } from "@/viewer/stored-content-actions";
 
 const menuItemClass =
   "flex h-8 min-w-0 cursor-pointer items-center rounded-md px-2.5 text-sm text-ink outline-none data-highlighted:bg-lilac";
@@ -19,6 +21,10 @@ export function ViewerMenu({
   artifactId,
   name = null,
   artifactType,
+  contentUrl,
+  filename,
+  mimeType,
+  storedFormat,
   owner = false,
   organization = null,
   showOrgShare = false,
@@ -31,6 +37,10 @@ export function ViewerMenu({
   artifactId?: string;
   name?: string | null;
   artifactType?: ArtifactType;
+  contentUrl?: string;
+  filename?: string;
+  mimeType?: string;
+  storedFormat?: StoredFormat;
   owner?: boolean;
   organization?: ContextEnvelope["organization"] | null;
   showOrgShare?: boolean;
@@ -45,6 +55,8 @@ export function ViewerMenu({
   const orgRef = useRef<OrgShareHandle>(null);
   const canManage = owner && Boolean(artifactId) && onRenamed !== undefined && onDeleted !== undefined;
   const canShareOrg = showOrgShare && organization !== null && Boolean(artifactId) && onShared !== undefined;
+  const canOpenStored = Boolean(artifactId && contentUrl && isEmbeddableContentUrl(contentUrl));
+  const storedKind = canOpenStored ? artifactStoredFormat({ storedFormat, mimeType }) : null;
 
   function openFromMenu(run: (trigger: HTMLButtonElement | null) => void) {
     const trigger = menuRef.current;
@@ -99,6 +111,24 @@ export function ViewerMenu({
               >
                 Copy ID
               </DropdownMenu.Item>
+            ) : null}
+            {canOpenStored && storedKind && contentUrl && artifactId ? (
+              <>
+                <DropdownMenu.Item
+                  className={menuItemClass}
+                  data-testid="viewer-view-raw"
+                  onSelect={() => viewStoredSource(contentUrl, storedKind)}
+                >
+                  View raw
+                </DropdownMenu.Item>
+                <DropdownMenu.Item
+                  className={menuItemClass}
+                  data-testid="viewer-download"
+                  onSelect={() => downloadStoredFile(contentUrl, storedKind, filename ?? "", artifactId)}
+                >
+                  Download
+                </DropdownMenu.Item>
+              </>
             ) : null}
             {canShareOrg && organization ? (
               <DropdownMenu.Item

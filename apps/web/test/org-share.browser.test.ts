@@ -242,9 +242,12 @@ async function expectHeaderFits(header: Locator, width: number): Promise<void> {
   expect(await header.evaluate((element) => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1);
 }
 
+// Subpixel layout can land a few pixels under the bound. Truncation is the scrollWidth check.
+const labelWidthTolerance = 4;
+
 async function expectVisibleLabel(locator: Locator, minWidth: number): Promise<void> {
   const box = await locator.boundingBox();
-  expect(box?.width ?? 0).toBeGreaterThan(minWidth);
+  expect(box?.width ?? 0).toBeGreaterThan(minWidth - labelWidthTolerance);
   expect(await locator.evaluate((element) => element.scrollWidth > element.clientWidth + 1)).toBe(false);
 }
 

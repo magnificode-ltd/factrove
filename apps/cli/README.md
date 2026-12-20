@@ -2,7 +2,7 @@
 
 Share HTML artifacts with humans. Reuse artifact context for future agents.
 
-Command-line client for [Factrove](https://github.com/magnificode-ltd/factrove). `factrove` and `ftrv` are the same program. The CLI uploads an HTML file, lists artifacts, prints content, and manages public links. An upload can set `--type tech_spec`. The default type is `general`. `tech_spec` is for specs, design docs, and plans a coding agent should read as context. `general` usually should not be fetched for that. `list` prints the type and can filter with `--type`. A coding agent should use `list --type tech_spec`. `update <id> --type <type>` changes the type of an existing artifact. It talks to an HTTP API. It does not open a database or object storage itself.
+Command-line client for [Factrove](https://github.com/magnificode-ltd/factrove). `factrove` and `ftrv` are the same program. The CLI uploads HTML and Markdown files, lists artifacts, prints content, and manages public links. Markdown uploads need factrove 0.1.2 or later. An upload can set `--type tech_spec`. The default type is `general`. `tech_spec` is for specs, design docs, and plans a coding agent should read as context. `general` usually should not be fetched for that. `list` prints the type and can filter with `--type`. A coding agent should use `list --type tech_spec`. `update <id> --type <type>` changes the type of an existing artifact. It talks to an HTTP API. It does not open a database or object storage itself.
 
 ## Install
 
@@ -12,6 +12,7 @@ Node.js must be at least 24.7.0 and below 25.
 npm i -g factrove
 factrove configure
 factrove upload ./file.html
+factrove upload ./file.md
 ```
 
 `ftrv` runs the same program. `factrove --version` and `factrove -v` print the version of this package. Without a global install, use `npx factrove`.
@@ -34,7 +35,7 @@ factrove configure --api-url http://localhost:3001
 factrove upload ./plan.html
 ```
 
-Create the key in the web app at `/account/api-keys`. The secret is shown once. Omit `--api-key` so the key stays out of shell history. The success line prints the API origin only. A URL with a username, a password, or a credential query parameter is rejected and is not saved.
+Create the key in the web app at `/account/api-keys`. A new key expires in 90 days unless you choose 30 days, 365 days, or no expiry. The secret is shown once. A request past the per-key limit is `429` with `Retry-After`. The default is 600 requests per minute. On a terminal, omit `--api-key` so the command prompts and the key stays out of shell history. When stdin is not a terminal, `factrove configure` does not prompt. Pass `--api-key` for a headless shell, a script, or an agent. The success line prints the API origin only. A URL with a username, a password, or a credential query parameter is rejected and is not saved.
 
 Commands and config precedence are in the [CLI guide](https://docs.factrove.app/guides/cli). From a checkout of this repository, `pnpm factrove` runs the CLI in that checkout. See [CONTRIBUTING.md](https://github.com/magnificode-ltd/factrove/blob/main/CONTRIBUTING.md).
 

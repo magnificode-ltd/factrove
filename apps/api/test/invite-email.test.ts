@@ -1,7 +1,7 @@
 import "reflect-metadata";
 import { spawn } from "node:child_process";
 import { createRequire } from "node:module";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import type { PrismaClient } from "@prisma/client";
 import { Logger } from "@nestjs/common";
 import { Test } from "@nestjs/testing";
@@ -1050,7 +1050,7 @@ describe("invite mailer", () => {
 
 describe("API module", () => {
   it("constructs the log sender without a provider key", async () => {
-    const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
+    const moduleRef = await Test.createTestingModule({ imports: [AppModule.register()] })
       .overrideProvider(API_CONFIG)
       .useValue(apiConfig({}))
       .overrideProvider(PrismaService)
@@ -1144,7 +1144,7 @@ describe("sign-up invite", () => {
 
   it("stays up when invite failure logging throws", async () => {
     const require = createRequire(import.meta.url);
-    const vitestEntry = require.resolve("vitest/vitest.mjs");
+    const vitestEntry = fileURLToPath(new URL("vitest.mjs", pathToFileURL(require.resolve("vitest/package.json"))));
     const apiRoot = fileURLToPath(new URL("..", import.meta.url));
     const env = { ...process.env };
     for (const key of Object.keys(env)) {
@@ -1222,6 +1222,7 @@ function apiConfig(overrides: Partial<ApiConfig>): ApiConfig {
     shareTokenKey: null,
     turnstileSecret: null,
     mcpEnabled: false,
+    apiKeyRateLimitPerMinute: 100_000,
     emailTransport: "log",
     emailFromAddress: "library@example.com",
     emailFromName: "Factrove",

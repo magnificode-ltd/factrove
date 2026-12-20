@@ -24,7 +24,7 @@ Factrove is licensed under the GNU Affero General Public License v3.0 or later. 
 
 For the Compose stack:
 
-- Docker Engine and the Compose plugin. The command is `docker compose` (Compose v2). The files use health checks, `service_completed_successfully`, and required `${VAR:?}` substitution.
+- Docker Engine and Docker Compose 2.24 or newer. The command is `docker compose`. `docker-compose.published.yml` uses `build: !reset null`. The files also use health checks, `service_completed_successfully`, and required `${VAR:?}` substitution.
 - A clone of this repository, for the Compose files and `infra/garage.toml`. Starting the published images does not build them.
 - Enough disk for the PostgreSQL and Garage volumes. A from-source build needs more.
 
@@ -69,7 +69,7 @@ Each image has five tags:
 | `sha-` and the 7-character short SHA | That same commit |
 | `latest` | The newest publish from the default branch |
 
-A manual run from another branch publishes that commit's SHA tags, with and without the `sha-` prefix, and leaves `latest` where it is. Each image carries `org.opencontainers.image.source`, `org.opencontainers.image.revision` (the full commit SHA), and `org.opencontainers.image.licenses=AGPL-3.0-or-later`.
+A manual run from another branch publishes that commit's SHA tags, with and without the `sha-` prefix, and leaves `latest` where it is. Each image carries `org.opencontainers.image.source`, `org.opencontainers.image.revision` (the full commit SHA), and `org.opencontainers.image.licenses`. The API image sets it to `AGPL-3.0-or-later AND LicenseRef-Factrove-EE` because it contains `ee/`. The web image sets `AGPL-3.0-or-later`.
 
 Pull an image:
 
@@ -122,7 +122,7 @@ Compose reads `.env.docker` only when you pass `--env-file .env.docker`. A varia
 | `S3_SECRET_ACCESS_KEY` | yes with bundled Garage | Garage secret key, passed to the API as `AWS_SECRET_ACCESS_KEY` |
 | `S3_BUCKET` | no | Bucket name. Default `factrove`. Garage creates it on startup |
 | `S3_REGION` | no | Region string. Default `us-east-1`, which matches `s3_region` in `infra/garage.toml` |
-| `WEB_ORIGIN` | no | Browser origin of the web app. Default `http://localhost:3000` |
+| `WEB_ORIGIN` | no | Browser origin of the web app. Default `http://localhost:3000`. The web process reads it when a page is rendered and uses it for absolute Open Graph and Twitter image URLs (`/og.png`) |
 | `API_PUBLIC_ORIGIN` | no | Origin the API writes into absolute API URLs, and the Better Auth base URL. Default `http://localhost:3001` |
 | `PUBLIC_BASE_URL` | set it whenever the web origin is not `http://localhost:3000` | Origin for viewer URLs and public share links. An empty value becomes `http://localhost:3000`. It does not follow `WEB_ORIGIN` |
 | `BROWSER_API_URL` | no | Origin the browser uses to call the API. Default `http://localhost:3001`. Read when a page is rendered |
@@ -133,6 +133,7 @@ Compose reads `.env.docker` only when you pass `--env-file .env.docker`. A varia
 | `TURNSTILE_SITE_KEY` | no | Public Turnstile site key for the signup form. Unset, empty, or invalid shows no widget. Read when `/signup` is rendered |
 | `TURNSTILE_SECRET_KEY` | no | Turnstile secret. Unset or empty skips the signup check. When set, a missing or rejected token is `400` `CAPTCHA_FAILED`, and a Siteverify failure is `503` `CAPTCHA_UNAVAILABLE` |
 | `FACTROVE_MCP_ENABLED` | no | Set to `true` to serve MCP at `/mcp`. Unset or any other value leaves that path as `404`. See the [MCP server guide](/guides/mcp) |
+| `API_KEY_RATE_LIMIT_PER_MINUTE` | no | Requests one API key can make per minute on each API process. Unset uses 600. An integer from 1 to 100000. `/api/v1` and `/mcp` share it. A browser session is not counted. Past the limit the response is `429` with `Retry-After` |
 | `WEB_PORT` | no | Host port published on `127.0.0.1` for the web app. Default `3000` |
 | `API_PORT` | no | Host port published on `127.0.0.1` for the API. Default `3001` |
 | `FACTROVE_IMAGE_TAG` | no | Tag for the published API and web images when you pass `-f docker-compose.published.yml`. Default `latest`. A full SHA, a 7-character SHA, `sha-` plus either SHA, or `latest`. `docker-compose.yml` alone ignores it |
@@ -158,6 +159,10 @@ Compose reads `.env.docker` only when you pass `--env-file .env.docker`. A varia
 | `MARKDOWN_RENDER_WORKER_MEMORY_MB` | no | Render worker old generation. Default `256`, clamped to 64–512 |
 | `MARKDOWN_RENDER_CONCURRENCY` | no | Render workers at once. Default `2`, clamped to 1–4 |
 | `MARKDOWN_RENDER_QUEUE` | no | Renders that may wait. Default `2`, clamped to 0–8. A full queue is `503 RENDER_UNAVAILABLE` |
+| `HTML_VIEWER_REWRITE_TIMEOUT_MS` | no | Viewer HTML rewrite time. Default `2000`, clamped to 250–60000. The worker is terminated |
+| `HTML_VIEWER_REWRITE_WORKER_MEMORY_MB` | no | Viewer HTML rewrite worker old generation. Default `128`, clamped to 64–512 |
+| `HTML_VIEWER_REWRITE_CONCURRENCY` | no | Viewer HTML rewrites at once. Default `2`, clamped to 1–4 |
+| `HTML_VIEWER_REWRITE_QUEUE` | no | Viewer HTML rewrites that may wait. Default `2`, clamped to 0–8. A full queue is `503 RENDER_UNAVAILABLE` |
 
 `PUBLIC_BASE_URL`, `WEB_ORIGIN`, `API_PUBLIC_ORIGIN`, and `BROWSER_API_URL` are absolute `http` or `https` origins. No userinfo, path, query, or hash. A trailing slash is dropped. Setting `PUBLIC_BASE_URL` does not start a server or publish the app.
 
@@ -282,7 +287,7 @@ Before a reverse proxy or a wider port bind lets other people reach this install
 - Put a proxy allowlist, or basic auth, in front of the web app and the API.
 - Turnstile (`TURNSTILE_SITE_KEY` and `TURNSTILE_SECRET_KEY`) challenges bots on `/signup`. A person who can open the page can still create an account.
 
-An owner invites someone into an existing organization from `/account/members`. That invitation leaves `/signup` open.
+An owner invites someone into an existing organization from `/account/members`, and removes a member from that same page. That invitation leaves `/signup` open.
 </Warning>
 
 Route the web origin to the web port and the API origin to the API port:
@@ -302,7 +307,7 @@ BROWSER_API_URL=https://api.example.com
 AUTH_COOKIE_DOMAIN=example.com
 ```
 
-`BROWSER_API_URL` and `API_PUBLIC_ORIGIN` are the origin the browser uses for the API. `WEB_ORIGIN` and `PUBLIC_BASE_URL` are the origin the browser uses for the library, the viewer, and share links. `INTERNAL_API_URL` stays `http://api:3001` so the Next.js server reaches the API on the Compose network.
+`BROWSER_API_URL` and `API_PUBLIC_ORIGIN` are the origin the browser uses for the API. `WEB_ORIGIN` and `PUBLIC_BASE_URL` are the origin the browser uses for the library, the viewer, and share links. Link-preview images use `WEB_ORIGIN` plus `/og.png`. `INTERNAL_API_URL` stays `http://api:3001` so the Next.js server reaches the API on the Compose network.
 
 Use the narrowest parent that still covers all three hosts as `AUTH_COOKIE_DOMAIN`. For `library.factrove.example.com` and `api.factrove.example.com`, that parent is `factrove.example.com`. The browser sends the session cookie to every subdomain of the value. On an `https` API origin the cookie is named `__Secure-better-auth.session_token`. On `http` it is `better-auth.session_token`.
 
@@ -316,7 +321,7 @@ Set `TRUSTED_PROXIES` to that address (or a CIDR that contains it). Leave `TRUST
 
 To publish a port beyond loopback, change the mapping in `docker-compose.yml` from `127.0.0.1:${API_PORT:-3001}:3001` to a wider bind. Keep TLS in front of any interface that is not loopback. Signup stays open on any interface that can reach `/signup`. Limit who can connect before you widen the bind. The controls are in the warning at the start of this section.
 
-Do not log the `access` or `ticket` query on content URLs. `access` is the signed-in viewer grant. `ticket` is the grant for a password-protected public link. The viewer loads HTML from `API_PUBLIC_ORIGIN` in an iframe with `sandbox="allow-scripts"` and without `allow-same-origin`. There is no separate content hostname. `frame-ancestors` allows `PUBLIC_BASE_URL` and `WEB_ORIGIN`, so those origins must be the ones that frame the API response.
+Do not log the `access` or `ticket` query on content URLs. `access` is the signed-in viewer grant. `ticket` is the grant for a password-protected public link. The viewer loads HTML from `API_PUBLIC_ORIGIN` in an iframe with `sandbox="allow-scripts allow-popups"` and without `allow-popups-to-escape-sandbox`, `allow-same-origin`, or `allow-top-navigation`. The iframe adds `presentation=viewer` so links follow the viewer rules. A download without that query keeps `sandbox allow-scripts` and does not allow popups. There is no separate content hostname. `frame-ancestors` allows `PUBLIC_BASE_URL` and `WEB_ORIGIN`, so those origins must be the ones that frame the API response.
 
 Recreate the containers after origin changes. `up -d` also starts `migrate` and runs `prisma migrate deploy` again, which exits once the database is already current:
 
@@ -377,7 +382,7 @@ npm i -g factrove
 factrove configure --api-url http://localhost:3001
 ```
 
-`npx factrove configure --api-url http://localhost:3001` skips the global install. The built-in origin is `https://api.factrove.app`, which is Factrove Cloud, so this install needs `--api-url` or a saved profile URL. `--endpoint-url` is the same option. `--api-key` prompts when you omit it, so the key stays out of shell history. Create the key in the web app at `/account/api-keys` after you sign up and name the organization. The key belongs to that organization. The secret is shown once. The same session call is in [API overview](/api-reference/overview#create-an-api-key-from-a-session). An upgrade that deletes existing keys is in [Upgrade](#upgrade).
+`npx factrove configure --api-url http://localhost:3001` skips the global install. The built-in origin is `https://api.factrove.app`, which is Factrove Cloud, so this install needs `--api-url` or a saved profile URL. `--endpoint-url` is the same option. On a terminal, `--api-key` prompts when you omit it, so the key stays out of shell history. When stdin is not a terminal, `factrove configure` does not prompt. Pass `--api-key` for a headless shell, a script, or an agent. Create the key in the web app at `/account/api-keys` after you sign up and name the organization. The key belongs to that organization. A new key expires in 90 days unless you choose 30 days, 365 days, or no expiry. The secret is shown once. Requests that send the key are limited per key. Unset, that is 600 per minute on each API process (`API_KEY_RATE_LIMIT_PER_MINUTE`). Past the limit the response is `429` with `Retry-After`. The same session call is in [API overview](/api-reference/overview#create-an-api-key-from-a-session). An upgrade that deletes existing keys is in [Upgrade](#upgrade).
 
 From a checkout, the same command is `pnpm factrove`. Node.js 24.16.0 and pnpm 11.25.0 match the pins in this repository.
 
@@ -577,7 +582,7 @@ Edit `apps/api/.env`. The API loads that file on startup and keeps variables tha
 | --- | --- |
 | `DATABASE_URL` | PostgreSQL URL. The example is `postgresql://factrove:factrove@127.0.0.1:5432/factrove` |
 | `HOST` / `PORT` | API bind. Default `127.0.0.1` and `3001`. Use `0.0.0.0` when a proxy on another machine must connect |
-| `WEB_ORIGIN`, `API_PUBLIC_ORIGIN`, `PUBLIC_BASE_URL` | Same origin shape as the Compose stack. An empty `PUBLIC_BASE_URL` uses `WEB_ORIGIN`. The Compose file substitutes `http://localhost:3000` instead |
+| `WEB_ORIGIN`, `API_PUBLIC_ORIGIN`, `PUBLIC_BASE_URL` | Same origin shape as the Compose stack. An empty `PUBLIC_BASE_URL` uses `WEB_ORIGIN`. The Compose file substitutes `http://localhost:3000` instead. The web process reads `WEB_ORIGIN` when rendering a page and uses it for absolute Open Graph and Twitter image URLs |
 | `NEXT_PUBLIC_API_URL` | Origin baked into the web client at `pnpm build`. Default `http://localhost:3001` |
 | `BROWSER_API_URL` | Optional runtime override of the browser API origin. The web process reads it when rendering a page |
 | `SOURCE_CODE_URL` | Optional URL for the Source code link. Default `https://github.com/magnificode-ltd/factrove`. The web process reads it when rendering a page |
@@ -587,10 +592,11 @@ Edit `apps/api/.env`. The API loads that file on startup and keeps variables tha
 | `TURNSTILE_SITE_KEY` | Optional public Turnstile site key. The web process reads it when rendering `/signup`. Unset, empty, or invalid shows no widget and sends no token. `pnpm dev` does not copy it from `apps/api/.env` |
 | `TURNSTILE_SECRET_KEY` | Optional Turnstile secret. The API reads it. Unset or empty skips the check. When set, signup requires a valid token. The API does not log the secret |
 | `FACTROVE_MCP_ENABLED` | Optional. `true` serves MCP at `/mcp`. Unset or any other value leaves that path as `404`. See the [MCP server guide](/guides/mcp) |
+| `API_KEY_RATE_LIMIT_PER_MINUTE` | Optional. Requests one API key can make per minute on each API process. Unset uses 600. An integer from 1 to 100000. `/api/v1` and `/mcp` share it. A browser session is not counted. Past the limit the response is `429` with `Retry-After` |
 | `INTERNAL_API_URL` | Optional origin the Next.js server uses to reach the API. Unset, it follows the browser origin |
 | `BETTER_AUTH_SECRET` | Required, at least 32 characters. The example value is a local placeholder |
 | `SHARE_TOKEN_KEY`, `AUTH_COOKIE_DOMAIN`, `TRUSTED_PROXIES` | Same as the Compose table. Leave the cookie domain unset on localhost |
-| `EMAIL_TRANSPORT`, `EMAIL_FROM_ADDRESS`, `EMAIL_FROM_NAME`, `EMAIL_LOGO_URL` | Auth email (the sign-up verification, the password reset, and an organization invitation). Unset transport is `log`. `EMAIL_FROM_ADDRESS` is required for `smtp` and `brevo`. Unset with `log` uses `no-reply@localhost`. The from name defaults to `Factrove`. An empty logo URL uses the text wordmark. `WEB_ORIGIN` is the start of every link in those messages, including the footer |
+| `EMAIL_TRANSPORT`, `EMAIL_FROM_ADDRESS`, `EMAIL_FROM_NAME`, `EMAIL_LOGO_URL` | Auth email (the sign-up verification, the password reset, an organization invitation, and the messages sent when a member is removed). Unset transport is `log`. `EMAIL_FROM_ADDRESS` is required for `smtp` and `brevo`. Unset with `log` uses `no-reply@localhost`. The from name defaults to `Factrove`. An empty logo URL uses the text wordmark. `WEB_ORIGIN` is the start of every link in those messages, including the footer. `EMAIL_FROM_ADDRESS` is also the support address returned when a member removal cannot delete every artifact |
 | `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_REQUIRE_TLS`, `SMTP_USER`, `SMTP_PASSWORD` | Required for `EMAIL_TRANSPORT=smtp`, except the user, password, and `SMTP_REQUIRE_TLS`. User and password are both set or both empty. Unset `SMTP_REQUIRE_TLS` requires STARTTLS when `SMTP_SECURE` is `false` |
 | `BREVO_API_KEY` | Required for `EMAIL_TRANSPORT=brevo`. Ignored otherwise |
 | `S3_BUCKET`, `S3_REGION` | Required. The API does not create an AWS bucket |
@@ -600,10 +606,11 @@ Edit `apps/api/.env`. The API loads that file on startup and keeps variables tha
 | `AWS_PROFILE` | Used by the AWS SDK default chain when both keys are unset |
 | `MARKDOWN_CONVERSION_CONCURRENCY`, `MARKDOWN_CONVERSION_QUEUE` | Same clamps as the Compose table |
 | `MARKDOWN_RENDER_TIMEOUT_MS`, `MARKDOWN_RENDER_MAX_OUTPUT_BYTES`, `MARKDOWN_RENDER_WORKER_MEMORY_MB`, `MARKDOWN_RENDER_CONCURRENCY`, `MARKDOWN_RENDER_QUEUE` | Same clamps as the Compose table. Separate from HTML-to-Markdown conversion |
+| `HTML_VIEWER_REWRITE_TIMEOUT_MS`, `HTML_VIEWER_REWRITE_WORKER_MEMORY_MB`, `HTML_VIEWER_REWRITE_CONCURRENCY`, `HTML_VIEWER_REWRITE_QUEUE` | Same clamps as the Compose table. `presentation=viewer` only. A document nested deeper than 100, or with more than 100,000 elements, is `422 CONTENT_TOO_COMPLEX` |
 
 `BASE_URL` is read by `pnpm db:seed` and by auth schema generation. The API process uses `API_PUBLIC_ORIGIN` instead.
 
-`pnpm dev` does not copy `BROWSER_API_URL`, `INTERNAL_API_URL`, `SOURCE_CODE_URL`, `DOCS_BASE_URL`, `POSTHOG_KEY`, `POSTHOG_HOST`, or `TURNSTILE_SITE_KEY` out of `apps/api/.env`. For a production web process, export them in the environment. Set `NEXT_PUBLIC_API_URL` before the build when you are not using `BROWSER_API_URL`. `SOURCE_CODE_URL`, `DOCS_BASE_URL`, `POSTHOG_KEY`, `POSTHOG_HOST`, and `TURNSTILE_SITE_KEY` are read when a page renders, including under `next start`. `TURNSTILE_SECRET_KEY` stays on the API process. The API loads it from `apps/api/.env`.
+`pnpm dev` copies `WEB_ORIGIN` from `apps/api/.env` when the process value is blank, so link-preview image URLs use the same public app origin as the API. It does not copy `BROWSER_API_URL`, `INTERNAL_API_URL`, `SOURCE_CODE_URL`, `DOCS_BASE_URL`, `POSTHOG_KEY`, `POSTHOG_HOST`, or `TURNSTILE_SITE_KEY` out of `apps/api/.env`. For a production web process, export them in the environment. Set `NEXT_PUBLIC_API_URL` before the build when you are not using `BROWSER_API_URL`. `SOURCE_CODE_URL`, `DOCS_BASE_URL`, `POSTHOG_KEY`, `POSTHOG_HOST`, and `TURNSTILE_SITE_KEY` are read when a page renders, including under `next start`. `TURNSTILE_SECRET_KEY` stays on the API process. The API loads it from `apps/api/.env`.
 
 `POSTHOG_KEY` turns on web analytics. Leave it unset and the browser does not load `posthog-js`. Set it when a server you run should send analytics. With a key, state stays in memory, cookies stay unset, and there is no banner. The app records the page and route changes only. It does not request feature flags and it does not call the decide endpoint. Query strings, hashes, artifact ids, and share tokens are removed from captured URLs. Page titles, artifact content, names, passwords, Factrove API keys, and email addresses are not sent. Each event still carries the public PostHog project key. Do Not Track skips the library. PostHog drops the events unless the project has cookieless mode turned on. Details are in [Configuration](/self-host/configuration#analytics).
 
@@ -640,7 +647,9 @@ Set `WEB_ORIGIN` to the public URL of the web app before you send mail. Confirma
 
 Sign-up does not wait for the provider. The API sends at most four auth emails at once and keeps at most 100 more waiting. A sign-up past that limit still creates the account. The log says `Verification email skipped for <address>. The send queue is full.` and that message is not sent. A password reset past the limit logs `Password reset email skipped for <address>. The send queue is full.` On shutdown the API waits up to 10 seconds for queued and in-flight auth email, then logs `Auth email shutdown left N send(s) unfinished:` followed by those addresses. `pnpm dev` force-stops the API after 15 seconds, and the Compose API service sets `stop_grace_period: 15s`, so that drain can finish.
 
-The signup wording lives in `apps/api/src/mail/verification-email.ts`. The organization invitation wording lives in `apps/api/src/mail/organization-invite-email.ts`. The shared shell is `apps/api/src/mail/branded-email.ts`. Edit those files, then rebuild the API, to change the wording, colors, or layout. `EMAIL_LOGO_URL`, when set to an absolute `http` or `https` URL, replaces the text wordmark with that image. Leave it unset to keep the wordmark.
+Removing a member sends mail through the same `EMAIL_TRANSPORT` after the removal is stored. The removed member gets one message. A transfer also sends one message to the person who received the artifacts. A send failure does not undo the removal. If some artifacts could not be deleted, the API response names `EMAIL_FROM_ADDRESS` as the support contact.
+
+The signup wording lives in `apps/api/src/mail/verification-email.ts`. The organization invitation wording lives in `apps/api/src/mail/organization-invite-email.ts`. Member removal wording lives in `apps/api/src/mail/member-removal-email.ts`. The shared shell is `apps/api/src/mail/branded-email.ts`. Edit those files, then rebuild the API, to change the wording, colors, or layout. `EMAIL_LOGO_URL`, when set to an absolute `http` or `https` URL, replaces the text wordmark with that image. Leave it unset to keep the wordmark.
 
 This install needs Node.js 24 (`>=24.7.0 <25`; 24.16.0 is pinned). A ready API answers `GET /api/v1/health`.
 

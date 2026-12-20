@@ -18,6 +18,8 @@ export type ArtifactRecord = {
   shareToken: string | null;
   shareTokenHash: string | null;
   sharePasswordHash: string | null;
+  // Set while a deletion is unfinished. Library, content, and public reads omit it.
+  deletionClaim: string | null;
 };
 
 export type CreateArtifactInput = {
@@ -32,6 +34,13 @@ export type CreateArtifactInput = {
   folderId?: string | null;
   objectKey?: string;
   uploadedAt?: Date | null;
+  // Product uploads set this. The insert then locks the user, the organization,
+  // that membership id, and, for an API key, that key. A different membership
+  // for the same user does not pass.
+  membership?: {
+    memberId: string;
+    apiKeyId: string | null;
+  };
 };
 
 export type UpdateArtifactInput = {

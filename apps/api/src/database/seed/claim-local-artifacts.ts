@@ -77,7 +77,7 @@ export async function claimLocalArtifacts(prisma: PrismaClient, email: string): 
     }
 
     const updated = await tx.artifact.updateMany({
-      where: { creatorUserId: localUserFixture.id },
+      where: { creatorUserId: localUserFixture.id, deletionClaim: null },
       data: { creatorUserId: user.id, organizationId },
     });
     for (const row of pending) {

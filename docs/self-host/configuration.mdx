@@ -44,7 +44,7 @@ API_PUBLIC_ORIGIN=http://localhost:3001
 BROWSER_API_URL=http://localhost:3001
 ```
 
-`WEB_ORIGIN` is the browser origin of the web app. `PUBLIC_BASE_URL` is the origin of viewer URLs and public share links. `API_PUBLIC_ORIGIN` and `BROWSER_API_URL` are the origin the browser uses for the API. Point the CLI at that API origin.
+`WEB_ORIGIN` is the browser origin of the web app. The web app also uses it for absolute Open Graph and Twitter image URLs. The image is `/og.png` on that origin. `PUBLIC_BASE_URL` is the origin of viewer URLs and public share links. `API_PUBLIC_ORIGIN` and `BROWSER_API_URL` are the origin the browser uses for the API. Point the CLI at that API origin.
 
 On the Compose stack, `PUBLIC_BASE_URL` defaults to `http://localhost:3000` when the variable is empty. It does not follow `WEB_ORIGIN`. With `WEB_ORIGIN` on another port and `PUBLIC_BASE_URL` empty, viewer and share links still use port 3000. Set `PUBLIC_BASE_URL` whenever the web origin is not `http://localhost:3000`.
 
@@ -115,6 +115,17 @@ Cloudflare publishes test keys that work on any host. Site key `1x00000000000000
 | Variable | Required | Role |
 | --- | --- | --- |
 | `FACTROVE_MCP_ENABLED` | no | Set to `true` to serve Streamable HTTP MCP at `/mcp`. Unset or any other value keeps it off |
+| `FACTROVE_EE` | no | For Factrove Cloud. Runs the `ee` code in the image under `ee/LICENSE`. Leave it unset when you self-host |
+
+## API key requests
+
+Requests that authenticate with an API key share one limit on each API process. `/api/v1` and `/mcp` use the same bucket. `/api/v1` counts one per HTTP request. `/mcp` counts one as soon as the key is accepted, and one more for each further message in a JSON-RPC array. Those extra messages are not charged when the bucket cannot cover them; that response is `429` with code `RATE_LIMITED` and `Retry-After`. A batch with more messages than the per-minute limit is `400` with code `INVALID_REQUEST` and no `Retry-After`. A browser session is not counted. The count is in memory and is not shared across processes. Each of those requests writes one log line with the key id, the stored prefix, the organization id, the route pattern or each MCP message's known tool or method name (`other` otherwise), the status code, and the duration. A product route is the matched pattern, such as `PUT /api/v1/artifacts/:id/content`, not the request path. The line does not include the Authorization header or the body. A transport error on `/mcp` is logged as a fixed category and does not include request headers or the body.
+
+A new key expires in 90 days unless the create request sets `expiresIn` to 30 days, 90 days, 365 days, or `null`. A key that already exists keeps its expiry. An expired key is `401`.
+
+| Variable | Required | Role |
+| --- | --- | --- |
+| `API_KEY_RATE_LIMIT_PER_MINUTE` | no | Requests one API key can make per minute. Unset uses 600. An integer from 1 to 100000 |
 
 ## Secrets required by Compose
 

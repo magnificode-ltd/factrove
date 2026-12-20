@@ -6,6 +6,7 @@ export type PublicShareModel =
   | { status: "ready"; artifact: PublicArtifact }
   | { status: "locked"; expired: boolean }
   | { status: "missing"; message: string }
+  | { status: "suspended"; message: string }
   | { status: "unavailable"; message: string };
 
 export type UnlockResult =
@@ -46,6 +47,9 @@ export async function loadPublicArtifact(
     if (error instanceof FactroveApiError && error.status === 429) {
       return { status: "unavailable", message: "Too many requests. Try again later." };
     }
+    if (error instanceof FactroveApiError && error.status === 403 && error.code === "ACCESS_SUSPENDED") {
+      return { status: "suspended", message: error.message.trim() || "This link isn't available right now." };
+    }
     return { status: "unavailable", message: unavailableMessage(error) };
   }
 }
@@ -67,8 +71,11 @@ export async function unlockPublicArtifact(
       // Retry-After is exposed on public CORS so the browser can read this countdown.
       return { status: "throttled", message: throttledUnlockMessage(error.retryAfterSeconds), retryAfterSeconds: error.retryAfterSeconds };
     }
-    if (error instanceof FactroveApiError && error.status === 503) {
+    if (error instanceof FactroveApiError && error.status === 503 && error.code === "UNLOCK_UNAVAILABLE") {
       return { status: "busy", message: BUSY_RETRYING_MESSAGE, retryAfterSeconds: error.retryAfterSeconds ?? 1 };
+    }
+    if (error instanceof FactroveApiError && error.status === 503 && error.code === "ACCESS_CHECK_UNAVAILABLE") {
+      return { status: "unavailable", message: "Organization access could not be checked. Try again." };
     }
     if (error instanceof FactroveApiError && error.status === 404) {
       return { status: "missing", message: MISSING_MESSAGE };

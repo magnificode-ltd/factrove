@@ -3,11 +3,13 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { toast } from "sonner";
 import { FactroveApiError } from "@factrove/api-client";
-import type { OrganizationMemberList } from "@factrove/contracts";
+import type { OrganizationMember, OrganizationMemberList } from "@factrove/contracts";
 import { createWebClient } from "@/api/client";
+import { suspendedRedirectPath } from "@/organization/access";
 import { authPageHref } from "@/auth/return-path";
 import { AppBar } from "@/components/chrome";
 import { AuthField } from "@/components/auth-field";
+import { RemoveMemberDialog } from "@/components/remove-member-dialog";
 import { SignOutButton } from "@/components/sign-out-button";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -43,7 +45,7 @@ function expiryLabel(iso: string): string {
   return `${formatted} UTC`;
 }
 
-function redirectFor(error: FactroveApiError): boolean {
+async function redirectFor(error: FactroveApiError): Promise<boolean> {
   if (error.status === 401) {
     window.location.assign(loginHref);
     return true;
@@ -51,6 +53,13 @@ function redirectFor(error: FactroveApiError): boolean {
   if (error.status === 403 && error.code === "ORGANIZATION_SETUP_REQUIRED") {
     window.location.assign("/onboarding");
     return true;
+  }
+  if (error.status === 403 && error.code === "ACCESS_SUSPENDED") {
+    const path = await suspendedRedirectPath(createWebClient(), window.location.pathname);
+    if (path) {
+      window.location.assign(path);
+      return true;
+    }
   }
   return false;
 }
@@ -61,6 +70,7 @@ export default function MembersPage() {
   const [loaded, setLoaded] = useState(false);
   const [pending, setPending] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [removing, setRemoving] = useState<OrganizationMember | null>(null);
 
   async function load(cursor: string | null, append: boolean) {
     try {
@@ -76,7 +86,7 @@ export default function MembersPage() {
       });
       setError(null);
     } catch (caught) {
-      if (caught instanceof FactroveApiError && redirectFor(caught)) {
+      if (caught instanceof FactroveApiError && await redirectFor(caught)) {
         return;
       }
       setError(caught instanceof FactroveApiError ? caught.message : "Members could not be loaded.");
@@ -101,7 +111,7 @@ export default function MembersPage() {
       toast.success("Invitation sent");
       await load(null, false);
     } catch (caught) {
-      if (caught instanceof FactroveApiError && redirectFor(caught)) {
+      if (caught instanceof FactroveApiError && await redirectFor(caught)) {
         return;
       }
       setError(caught instanceof FactroveApiError ? caught.message : "The invitation could not be sent.");
@@ -118,7 +128,7 @@ export default function MembersPage() {
       toast.success("Invitation sent again");
       await load(null, false);
     } catch (caught) {
-      if (caught instanceof FactroveApiError && redirectFor(caught)) {
+      if (caught instanceof FactroveApiError && await redirectFor(caught)) {
         return;
       }
       setError(caught instanceof FactroveApiError ? caught.message : "The invitation could not be sent again.");
@@ -135,7 +145,7 @@ export default function MembersPage() {
       toast.success("Invitation revoked");
       await load(null, false);
     } catch (caught) {
-      if (caught instanceof FactroveApiError && redirectFor(caught)) {
+      if (caught instanceof FactroveApiError && await redirectFor(caught)) {
         return;
       }
       setError(caught instanceof FactroveApiError ? caught.message : "The invitation could not be revoked.");
@@ -204,7 +214,19 @@ export default function MembersPage() {
                         {member.id === page.caller.id ? <span className="ml-2 text-sm text-muted-foreground">You</span> : null}
                         <span className="mt-0.5 block text-sm text-muted-foreground">{member.email}</span>
                       </span>
-                      <span className="text-sm font-medium text-ink">{roleLabel(member.role)}</span>
+                      <span className="flex items-center gap-3">
+                        <span className="text-sm font-medium text-ink">{roleLabel(member.role)}</span>
+                        {owner && member.role !== "owner" && member.id !== page.caller.id ? (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            className="h-10 bg-white"
+                            onClick={() => setRemoving(member)}
+                          >
+                            Remove
+                          </Button>
+                        ) : null}
+                      </span>
                     </li>
                   ))}
                 </ul>
@@ -271,6 +293,17 @@ export default function MembersPage() {
           </div>
         </div>
       </main>
+      {owner && page && removing ? (
+        <RemoveMemberDialog
+          member={removing}
+          callerId={page.caller.id}
+          onClose={() => setRemoving(null)}
+          onRemoved={() => {
+            toast.success(`Removed ${removing.name}`);
+            void load(null, false);
+          }}
+        />
+      ) : null}
     </div>
   );
 }

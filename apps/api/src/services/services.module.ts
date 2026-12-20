@@ -7,6 +7,7 @@ import { ShareTicketLedger } from "../sharing/share-grant.js";
 import { StorageModule } from "../storage/index.js";
 import { ArtifactsService } from "./artifacts.service.js";
 import { FoldersService } from "./folders.service.js";
+import { MemberRemovalService } from "./member-removal.service.js";
 import { OrganizationMembershipService } from "./organization-membership.service.js";
 
 @Module({
@@ -27,7 +28,8 @@ import { OrganizationMembershipService } from "./organization-membership.service
     ArtifactsService,
     FoldersService,
     OrganizationMembershipService,
+    MemberRemovalService,
   ],
-  exports: [ArtifactsService, FoldersService, OrganizationMembershipService, PublicViewLimiter, PasswordAttemptLimiter, ShareTicketLedger],
+  exports: [ArtifactsService, FoldersService, OrganizationMembershipService, MemberRemovalService, PublicViewLimiter, PasswordAttemptLimiter, ShareTicketLedger],
 })
 export class ServicesModule {}

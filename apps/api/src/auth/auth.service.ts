@@ -1,5 +1,7 @@
 import { Inject, Injectable, type OnModuleInit } from "@nestjs/common";
+import { entitlementsSchema } from "@factrove/contracts";
 import { PrismaService } from "../database/index.js";
+import { ENTITLEMENTS, type Entitlements } from "../entitlements/entitlements.js";
 import { InviteMailer } from "../mail/invite-mailer.js";
 import { API_CONFIG, type ApiConfig } from "../services/api-config.js";
 import { browserOrigins } from "../sharing/public-origin.js";
@@ -13,6 +15,7 @@ export class AuthService implements OnModuleInit {
     @Inject(PrismaService) private readonly prisma: PrismaService,
     @Inject(API_CONFIG) private readonly config: ApiConfig,
     @Inject(InviteMailer) private readonly invites: InviteMailer,
+    @Inject(ENTITLEMENTS) private readonly entitlements: Entitlements,
   ) {}
 
   onModuleInit(): void {
@@ -31,6 +34,8 @@ export class AuthService implements OnModuleInit {
       sendPasswordResetEmail: (message) => this.invites.sendPasswordReset(message),
       sendVerificationEmail: (message) => this.invites.sendVerification(message),
       turnstileSecret: this.config.turnstileSecret,
+      organizationAccess: async (organizationId) =>
+        entitlementsSchema.parse(await this.entitlements.get(organizationId)).status,
     });
   }
 

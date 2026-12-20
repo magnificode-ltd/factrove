@@ -55,7 +55,19 @@ export const apiErrorCatalog = [
     status: 403,
     code: "FORBIDDEN",
     description:
-      "A cookie-authenticated write used an Origin or Referer that is not WEB_ORIGIN or PUBLIC_BASE_URL, or the caller is not an owner of the current organization for an invitation management route."
+      "A cookie-authenticated write used an Origin or Referer that is not WEB_ORIGIN or PUBLIC_BASE_URL, the caller is not an owner of the current organization for an invitation or member-removal route, the caller tried to remove themselves, or the target member is an owner."
+  },
+  {
+    status: 403,
+    code: "ACCESS_SUSPENDED",
+    description:
+      "Access to this organization is suspended. The message is Access to this organization is suspended."
+  },
+  {
+    status: 403,
+    code: "LIMIT_REACHED",
+    description:
+      "The organization reached a limit. The message names that limit. The members limit is named members."
   },
   {
     status: 404,
@@ -97,7 +109,7 @@ export const apiErrorCatalog = [
     status: 413,
     code: "FILE_TOO_LARGE",
     description:
-      "The upload is larger than the 10 MiB limit. A JSON body larger than 102,400 bytes uses the same code with message The request is too large."
+      "The upload is larger than the 10 MiB limit. A JSON body larger than 102,400 bytes uses the same code with message The request is too large. A raw body larger than 1,048,576 bytes uses that same message."
   },
   {
     status: 413,
@@ -107,7 +119,8 @@ export const apiErrorCatalog = [
   {
     status: 415,
     code: "UNSUPPORTED_FILE_TYPE",
-    description: "The upload is not a .html, .htm, .md, or .markdown file."
+    description:
+      "The upload is not a .html, .htm, .md, or .markdown file. A path that keeps the raw body also uses this code when Content-Encoding is not identity."
   },
   {
     status: 422,
@@ -118,12 +131,18 @@ export const apiErrorCatalog = [
     status: 429,
     code: "RATE_LIMITED",
     description:
-      "Too many public views from one client address, too many password attempts, or too many invitation sends, previews, or accepts. Password-attempt and invitation 429 responses include Retry-After. Public-view 429 responses do not. Invitation send and resend limits are 10 per minute for the owner, 10 per minute for the organization, and 3 per hour for one organization and email, plus a 60 second cooldown stored on the invitation. Preview is 30 per minute per client address. Accept is 10 per minute per client address and session. Those counters live in each API process."
+      "Too many public views from one client address, too many password attempts, too many invitation sends, previews, or accepts, or too many requests for one API key. Password-attempt, invitation, and API-key 429 responses include Retry-After. Public-view 429 responses do not. Invitation send and resend limits are 10 per minute for the owner, 10 per minute for the organization, and 3 per hour for one organization and email, plus a 60 second cooldown stored on the invitation. Preview is 30 per minute per client address. Accept is 10 per minute per client address and session. An API key allows API_KEY_RATE_LIMIT_PER_MINUTE calls per minute, 600 when that variable is unset, on each API process. /mcp counts one call when the key is accepted and one more for each further JSON-RPC message. Those extra messages are not charged when the bucket cannot cover them, and that response is 429 with Retry-After. A batch with more messages than the per-minute limit is 400 INVALID_REQUEST and has no Retry-After. Browser sessions are not counted. Those counters live in each API process."
   },
   {
     status: 500,
     code: "INTERNAL_ERROR",
     description: "An unexpected persistence or service failure."
+  },
+  {
+    status: 503,
+    code: "ACCESS_CHECK_UNAVAILABLE",
+    description:
+      "Organization access could not be checked. Try again."
   },
   {
     status: 503,
@@ -192,6 +211,18 @@ export const apiErrorCatalog = [
     code: "EMAIL_UNAVAILABLE",
     description:
       "The invitation was stored, and the email could not be queued. Resend to try again. Retry-After is set. The provider error is not included."
+  },
+  {
+    status: 404,
+    code: "MEMBER_NOT_FOUND",
+    description:
+      "No member with that id belongs to the caller's organization. An id from another organization uses the same response. The response does not say whether the id exists elsewhere."
+  },
+  {
+    status: 409,
+    code: "MEMBER_CHANGED",
+    description:
+      "The member or the chosen recipient changed before the removal could commit. A second removal of the same member, or a recipient who was already removed from this organization, uses this code. Refresh and try again."
   }
 ] as const;
 

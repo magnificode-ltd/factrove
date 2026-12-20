@@ -19,6 +19,7 @@ import {
 } from "../mail/password-reset-link.js";
 import { logWithoutThrowing } from "../mail/safe-log.js";
 import { factroveApiKey } from "./api-key-plugin.js";
+import { logAuthEvent } from "./auth-log.js";
 import { scopeOrganizationApiKeyRequest } from "./api-key-scope.js";
 import { CLIENT_IP_HEADER, normalizeClientIp } from "./client-ip.js";
 import { enforceSignupTurnstile } from "./turnstile.js";
@@ -61,6 +62,8 @@ export type CreateAuthInput = {
   // Unset skips the signup check. Sign-in and password reset never use it.
   turnstileSecret?: string | null;
   turnstileFetch?: typeof fetch;
+  // Unset skips the check. Called before an organization API key is created.
+  organizationAccess?: (organizationId: string) => Promise<"active" | "suspended">;
 };
 
 export type FactroveAuth = {
@@ -83,6 +86,9 @@ export function createAuth(input: CreateAuthInput): FactroveAuth {
     baseURL: input.baseURL,
     secret: input.secret,
     trustedOrigins: input.trustedOrigins,
+    logger: {
+      log: logAuthEvent,
+    },
     database: input.database ?? prismaAdapter(input.prisma, {
       provider: "postgresql",
     }),
@@ -277,6 +283,23 @@ export function createAuth(input: CreateAuthInput): FactroveAuth {
             message: ORGANIZATION_SELECTION_REQUIRED_MESSAGE,
             code: "ORGANIZATION_SELECTION_REQUIRED",
           });
+        }
+        if (ctx.path?.endsWith("/api-key/create") && input.organizationAccess) {
+          let status: "active" | "suspended";
+          try {
+            status = await input.organizationAccess(resolved.organization.id);
+          } catch {
+            throw new APIError("SERVICE_UNAVAILABLE", {
+              message: "Organization access could not be checked. Try again.",
+              code: "ACCESS_CHECK_UNAVAILABLE",
+            });
+          }
+          if (status === "suspended") {
+            throw new APIError("FORBIDDEN", {
+              message: "Access to this organization is suspended.",
+              code: "ACCESS_SUSPENDED",
+            });
+          }
         }
         const scoped = await scopeOrganizationApiKeyRequest(ctx, {
           prisma: input.prisma,
