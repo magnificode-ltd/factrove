@@ -6,9 +6,10 @@ import { Inject, Injectable } from "@nestjs/common";
 import type { Prisma } from "@prisma/client";
 import { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
 import { BillingAlerts, type AlertDetails } from "./alerts.js";
+import { attributeSnapshot } from "./checkout-intents.js";
 import { CLOCK, type Clock } from "./clock.js";
 import { lockOrganization } from "./purge-port.js";
-import type { SubscriptionSnapshot, WebhookResult } from "./provider/billing-provider.js";
+import { BILLING_PROVIDER, type BillingProvider, type SubscriptionSnapshot, type WebhookResult } from "./provider/billing-provider.js";
 
 export type ApplyOutcome =
   | "applied"
@@ -38,6 +39,7 @@ export class BillingService {
     @Inject(PrismaService) private readonly prisma: PrismaService,
     @Inject(CLOCK) private readonly clock: Clock,
     @Inject(BillingAlerts) private readonly alerts: BillingAlerts,
+    @Inject(BILLING_PROVIDER) private readonly provider: BillingProvider | null = null,
   ) {}
 
   // Records the event and applies its snapshot in one transaction. A duplicate
@@ -72,8 +74,15 @@ export class BillingService {
         return { outcome: ("ignored_" + reason) as ApplyOutcome, alert };
       }
       const settled = await this.applySnapshotIn(tx, provider, result.snapshot);
-      if (settled.outcome === "applied" || settled.outcome === "stale") {
+      if (
+        settled.outcome === "applied" ||
+        settled.outcome === "stale" ||
+        settled.outcome === "ignored_no_organization"
+      ) {
         await this.markProcessed(tx, provider, event.eventId);
+      }
+      if (settled.outcome === "ignored_no_organization" && settled.alert === undefined) {
+        settled.alert = { condition: "webhook.unmapped", subjectId: event.eventId, details: {} };
       }
       return settled;
     });
@@ -97,20 +106,30 @@ export class BillingService {
     provider: string,
     s: SubscriptionSnapshot,
   ): Promise<TransactionResult> {
+    let organizationId: string;
+    if (s.organizationId === null) {
+      const attribution = await attributeSnapshot(tx, provider, s, this.provider);
+      if (attribution.organizationId === null) {
+        return { outcome: "ignored_no_organization", alert: attribution.alert };
+      }
+      organizationId = attribution.organizationId;
+    } else {
+      organizationId = s.organizationId;
+    }
     // Same lock the purge takes, so a subscription change and a purge never interleave.
-    await lockOrganization(tx, s.organizationId);
-    const organization = await tx.organization.findUnique({ where: { id: s.organizationId }, select: { id: true } });
+    await lockOrganization(tx, organizationId);
+    const organization = await tx.organization.findUnique({ where: { id: organizationId }, select: { id: true } });
     if (!organization) {
       return {
         outcome: "unknown_organization",
         alert: {
           condition: "webhook.unknown_organization",
-          subjectId: s.organizationId,
-          details: { organizationId: s.organizationId },
+          subjectId: organizationId,
+          details: { organizationId },
         },
       };
     }
-    const row = await tx.subscription.findUnique({ where: { organizationId: s.organizationId } });
+    const row = await tx.subscription.findUnique({ where: { organizationId } });
     if (
       row &&
       row.provider === provider &&
@@ -130,8 +149,8 @@ export class BillingService {
           outcome: "second_subscription",
           alert: {
             condition: "subscription.second_active",
-            subjectId: s.organizationId,
-            details: { organizationId: s.organizationId },
+            subjectId: organizationId,
+            details: { organizationId },
           },
         };
       }
@@ -160,8 +179,8 @@ export class BillingService {
       deletesAt: null,
     };
     await tx.subscription.upsert({
-      where: { organizationId: s.organizationId },
-      create: { organizationId: s.organizationId, ...data },
+      where: { organizationId },
+      create: { organizationId, ...data },
       update: data,
     });
     return { outcome: "applied" };

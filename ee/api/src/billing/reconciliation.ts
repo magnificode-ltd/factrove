@@ -5,6 +5,7 @@
 import { Inject, Injectable } from "@nestjs/common";
 import { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
 import { BillingAlerts } from "./alerts.js";
+import { attributeSnapshot, type SnapshotAttribution } from "./checkout-intents.js";
 import { BillingService } from "./billing.service.js";
 import { CLOCK, type Clock } from "./clock.js";
 import { BILLING_PROVIDER, type BillingProvider, type SubscriptionSnapshot } from "./provider/billing-provider.js";
@@ -49,17 +50,29 @@ export class BillingReconciliation {
         continue;
       }
       if (snapshot === null) {
-        // Covers a missing subscription and an unverifiable organization binding.
         await this.alerts.send("reconcile.subscription_missing", row.organizationId, { organizationId: row.organizationId });
         result.failed += 1;
         continue;
       }
-      if (snapshot.organizationId !== row.organizationId) {
+      let attribution: SnapshotAttribution;
+      try {
+        attribution = await this.resolveSnapshot(this.provider, snapshot);
+      } catch {
+        result.failed += 1;
+        continue;
+      }
+      if (attribution.organizationId === null) {
+        continue;
+      }
+      if (attribution.organizationId !== row.organizationId) {
         await this.alerts.send("reconcile.organization_mismatch", row.organizationId, { organizationId: row.organizationId });
         continue;
       }
       try {
-        const outcome = await this.billing.applySnapshot(this.provider.name, snapshot);
+        const resolved = snapshot.organizationId === attribution.organizationId
+          ? snapshot
+          : { ...snapshot, organizationId: attribution.organizationId };
+        const outcome = await this.billing.applySnapshot(this.provider.name, resolved);
         if (outcome === "applied") {
           result.repaired += 1;
         }
@@ -77,11 +90,24 @@ export class BillingReconciliation {
       }
       const grouped = new Map<string, SubscriptionSnapshot[]>();
       for (const snapshot of snapshots) {
-        const existing = grouped.get(snapshot.organizationId);
+        let attribution: SnapshotAttribution;
+        try {
+          attribution = await this.resolveSnapshot(this.provider, snapshot);
+        } catch {
+          result.failed += 1;
+          continue;
+        }
+        if (attribution.organizationId === null) {
+          continue;
+        }
+        const resolved = snapshot.organizationId === attribution.organizationId
+          ? snapshot
+          : { ...snapshot, organizationId: attribution.organizationId };
+        const existing = grouped.get(attribution.organizationId);
         if (existing === undefined) {
-          grouped.set(snapshot.organizationId, [snapshot]);
+          grouped.set(attribution.organizationId, [resolved]);
         } else {
-          existing.push(snapshot);
+          existing.push(resolved);
         }
       }
       for (const [organizationId, organizationSnapshots] of grouped) {
@@ -174,15 +200,41 @@ export class BillingReconciliation {
     } catch {
       return false;
     }
-    if (snapshot === null || snapshot.organizationId !== organizationId) {
+    if (snapshot === null) {
+      return false;
+    }
+    let attribution: SnapshotAttribution;
+    try {
+      attribution = await this.resolveSnapshot(this.provider, snapshot);
+    } catch {
+      return false;
+    }
+    if (attribution.organizationId === null || attribution.organizationId !== organizationId) {
       return false;
     }
     try {
-      await this.billing.applySnapshot(this.provider.name, snapshot);
+      const resolved = snapshot.organizationId === attribution.organizationId
+        ? snapshot
+        : { ...snapshot, organizationId: attribution.organizationId };
+      await this.billing.applySnapshot(this.provider.name, resolved);
       return true;
     } catch {
       return false;
     }
+  }
+
+  private async resolveSnapshot(
+    provider: BillingProvider,
+    snapshot: SubscriptionSnapshot,
+  ): Promise<SnapshotAttribution> {
+    if (snapshot.organizationId !== null) {
+      return { organizationId: snapshot.organizationId };
+    }
+    const attribution = await attributeSnapshot(this.prisma, provider.name, snapshot, provider);
+    if (attribution.alert !== undefined) {
+      await this.alerts.send(attribution.alert.condition, attribution.alert.subjectId, attribution.alert.details);
+    }
+    return attribution;
   }
 
   async checkUnprocessed(): Promise<number> {

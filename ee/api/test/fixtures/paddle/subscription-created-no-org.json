@@ -5,6 +5,7 @@
   "notification_id": "ntf_01hv01jf8k2m3n4p5q6r7s8t9v0w6",
   "data": {
     "id": "sub_01hv7x2k9m3n4p5q6r7s8t9v0w",
+    "transaction_id": "txn_01hv7wptq8987qeep44cyrewp9",
     "status": "active",
     "customer_id": "ctm_01hv7wzq1a2b3c4d5e6f7g8h9j",
     "billing_cycle": {

@@ -12,7 +12,8 @@ export type SubStatus = "trialing" | "active" | "past_due" | "paused" | "cancele
 export interface SubscriptionSnapshot {
   providerSubscriptionId: string;
   providerCustomerId: string;
-  organizationId: string; // from the subscription's custom_data
+  organizationId: string | null; // null until checkout intent attribution
+  originTransactionId?: string | null;
   plan: PlanKey;
   interval: Interval;
   status: SubStatus;
@@ -39,17 +40,26 @@ export interface OfferedPrice {
   extraSeatPrice: { amount: number; currency: string } | null;
 }
 
+export interface CheckoutTransaction {
+  status: string;
+  url: string | null;
+  providerSubscriptionId: string | null;
+}
+
 export interface BillingProvider {
   readonly name: string; // 'paddle'
-  createCheckoutSession(i: { organizationId: string; email: string; plan: PlanKey; interval: Interval; extraSeats: number }): Promise<{ url: string }>;
+  createCheckoutSession(i: { organizationId: string; email: string; plan: PlanKey; interval: Interval; extraSeats: number }): Promise<{ url: string; providerTransactionId: string; providerCustomerId: string | null }>;
   previewPlanChange(i: { providerSubscriptionId: string; plan: PlanKey; interval: Interval; extraSeats: number }): Promise<PlanChangePreview>;
   changePlan(i: { providerSubscriptionId: string; plan: PlanKey; interval: Interval; extraSeats: number }): Promise<void>;
   createPortalSession(i: { providerCustomerId: string; providerSubscriptionId: string }): Promise<{ url: string }>;
   parseWebhook(rawBody: Uint8Array, headers: Record<string, string | string[] | undefined>): Promise<WebhookResult>;
-  // Null when the subscription does not exist or its organization binding cannot be verified;
-  // reconciliation treats null as a failed check and leaves the stored row unchanged.
+  // Null when the subscription does not exist; reconciliation treats null as a failed check.
   getSubscription(providerSubscriptionId: string): Promise<SubscriptionSnapshot | null>;
-  // Lists verifiable subscription snapshots so reconciliation can restore missing local rows.
+  // Null when the checkout transaction does not exist.
+  getCheckoutTransaction(providerTransactionId: string): Promise<CheckoutTransaction | null>;
+  // All transaction ids for a subscription, following pagination; throws when the list is incomplete.
+  listSubscriptionTransactionIds(providerSubscriptionId: string): Promise<string[]>;
+  // Lists subscription snapshots so reconciliation can restore missing local rows.
   listSubscriptions?(): Promise<SubscriptionSnapshot[]>;
   // The catalog the adapter matched at startup; prices are not in code.
   listOfferedPrices(): Promise<OfferedPrice[]>;

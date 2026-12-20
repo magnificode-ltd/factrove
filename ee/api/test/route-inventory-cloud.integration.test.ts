@@ -80,8 +80,16 @@ const store: BlobStore = {
 class FakeProvider implements BillingProvider {
   readonly name = "paddle";
 
-  async createCheckoutSession(): Promise<{ url: string }> {
-    return { url: "https://example.com/checkout" };
+  async createCheckoutSession(): Promise<{
+    url: string;
+    providerTransactionId: string;
+    providerCustomerId: string | null;
+  }> {
+    return {
+      url: "https://example.com/checkout",
+      providerTransactionId: "txn_1",
+      providerCustomerId: "ctm_1",
+    };
   }
 
   async previewPlanChange(): Promise<PlanChangePreview> {
@@ -100,6 +108,14 @@ class FakeProvider implements BillingProvider {
 
   async getSubscription(): Promise<SubscriptionSnapshot | null> {
     return null;
+  }
+
+  async getCheckoutTransaction(): Promise<null> {
+    return null;
+  }
+
+  async listSubscriptionTransactionIds(): Promise<string[]> {
+    return [];
   }
 
   async listSubscriptions(): Promise<SubscriptionSnapshot[]> {

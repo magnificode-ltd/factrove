@@ -1,0 +1,35 @@
+-- Owner-authorized checkout intents map a provider transaction to an organization.
+-- apps/api does not read or write them.
+
+-- AlterTable
+ALTER TABLE "subscription" ADD COLUMN "paused_at" TIMESTAMPTZ(3);
+
+-- CreateTable
+CREATE TABLE "billing_checkout_intent" (
+    "id" TEXT NOT NULL,
+    "organization_id" TEXT NOT NULL,
+    "provider" TEXT NOT NULL,
+    "provider_transaction_id" TEXT NOT NULL,
+    "provider_customer_id" TEXT,
+    "provider_subscription_id" TEXT,
+    "plan" TEXT NOT NULL,
+    "interval" "billing_interval" NOT NULL,
+    "extra_seats" INTEGER NOT NULL DEFAULT 0,
+    "status" TEXT NOT NULL DEFAULT 'open',
+    "created_at" TIMESTAMPTZ(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    "updated_at" TIMESTAMPTZ(3) NOT NULL,
+
+    CONSTRAINT "billing_checkout_intent_pkey" PRIMARY KEY ("id")
+);
+
+-- CreateIndex
+CREATE INDEX "billing_checkout_intent_organization_id_status_idx" ON "billing_checkout_intent"("organization_id", "status");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "billing_checkout_intent_provider_provider_transaction_id_key" ON "billing_checkout_intent"("provider", "provider_transaction_id");
+
+-- CreateIndex
+CREATE UNIQUE INDEX "billing_checkout_intent_provider_provider_subscription_id_key" ON "billing_checkout_intent"("provider", "provider_subscription_id");
+
+-- AddForeignKey
+ALTER TABLE "billing_checkout_intent" ADD CONSTRAINT "billing_checkout_intent_organization_id_fkey" FOREIGN KEY ("organization_id") REFERENCES "organization"("id") ON DELETE CASCADE ON UPDATE CASCADE;

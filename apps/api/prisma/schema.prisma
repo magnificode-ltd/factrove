@@ -86,8 +86,9 @@ model Organization {
   artifacts      Artifact[]
   apiKeys        Apikey[]
   subscription   Subscription?
-  billingNotices BillingNotice[]
-  memberRemovals MemberRemovalAudit[]
+  billingNotices         BillingNotice[]
+  billingCheckoutIntents BillingCheckoutIntent[]
+  memberRemovals         MemberRemovalAudit[]
 
   @@unique([slug])
   @@map("organization")
@@ -254,11 +255,33 @@ model Subscription {
   providerSubscriptionId String?            @map("provider_subscription_id")
   providerUpdatedAt      DateTime           @map("provider_updated_at") @db.Timestamptz(3)
   deletesAt              DateTime?          @map("deletes_at") @db.Timestamptz(3)
+  pausedAt               DateTime?          @map("paused_at") @db.Timestamptz(3)
   createdAt              DateTime           @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt              DateTime           @updatedAt @map("updated_at") @db.Timestamptz(3)
 
   @@unique([provider, providerSubscriptionId])
   @@map("subscription")
+}
+
+model BillingCheckoutIntent {
+  id                     String           @id @default(cuid())
+  organizationId         String           @map("organization_id")
+  organization           Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  provider               String
+  providerTransactionId  String           @map("provider_transaction_id")
+  providerCustomerId     String?          @map("provider_customer_id")
+  providerSubscriptionId String?          @map("provider_subscription_id")
+  plan                   String
+  interval               BillingInterval
+  extraSeats             Int              @default(0) @map("extra_seats")
+  status                 String           @default("open")
+  createdAt              DateTime         @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt              DateTime         @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@unique([provider, providerTransactionId])
+  @@unique([provider, providerSubscriptionId])
+  @@index([organizationId, status])
+  @@map("billing_checkout_intent")
 }
 
 model BillingEvent {

@@ -186,12 +186,7 @@ export function buildPriceCatalog(prices: unknown[], offered: readonly PlanKey[]
 
 export type SnapshotResult =
   | { ok: true; snapshot: SubscriptionSnapshot }
-  | { ok: false; reason: "no_organization" | "unknown_items" | "invalid" };
-
-export type OrganizationBindingVerifier = (
-  organizationId: string,
-  organizationSig: unknown,
-) => boolean | Promise<boolean>;
+  | { ok: false; reason: "unknown_items" | "invalid" };
 
 // Maps a subscription payload (webhook data or GET /subscriptions/{id}) to a snapshot.
 // The plan comes from the base item's price custom_data, as the design doc says; the catalog
@@ -220,7 +215,7 @@ export async function toSnapshot(
   subscription: unknown,
   occurredAt: Date,
   catalog: PriceCatalog,
-  verifyBinding?: OrganizationBindingVerifier,
+  originTransactionId: string | null = null,
 ): Promise<SnapshotResult> {
   const parsed = subscriptionSchema.safeParse(subscription);
   if (!parsed.success) {
@@ -228,24 +223,6 @@ export async function toSnapshot(
   }
   const sub = parsed.data;
 
-  const organizationId = sub.custom_data?.organizationId;
-  if (typeof organizationId !== "string" || organizationId.length < 1 || organizationId.length > 100) {
-    return { ok: false, reason: "no_organization" };
-  }
-  if (verifyBinding !== undefined) {
-    const organizationSig = sub.custom_data?.organizationSig;
-    let verified = false;
-    if (typeof organizationSig === "string") {
-      try {
-        verified = await verifyBinding(organizationId, organizationSig);
-      } catch {
-        verified = false;
-      }
-    }
-    if (!verified) {
-      return { ok: false, reason: "invalid" };
-    }
-  }
   if (sub.billing_cycle.frequency !== 1) {
     return { ok: false, reason: "invalid" };
   }
@@ -288,7 +265,8 @@ export async function toSnapshot(
     snapshot: {
       providerSubscriptionId: sub.id,
       providerCustomerId: sub.customer_id,
-      organizationId,
+      organizationId: null,
+      originTransactionId,
       plan,
       interval,
       status: sub.status,

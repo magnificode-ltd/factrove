@@ -23,9 +23,15 @@ function catalog(): PriceCatalog {
   return buildPriceCatalog(fixture<PriceList>("price-list.json").data, OFFERED);
 }
 
+function originTransactionId(env: Envelope): string | null {
+  return env.event_type === "subscription.created" && typeof env.data.transaction_id === "string"
+    ? env.data.transaction_id
+    : null;
+}
+
 async function snapshotFrom(name: string, cat: PriceCatalog): Promise<SubscriptionSnapshot> {
   const env = fixture<Envelope>(name);
-  const result = await toSnapshot(env.data, new Date(env.occurred_at), cat);
+  const result = await toSnapshot(env.data, new Date(env.occurred_at), cat, originTransactionId(env));
   if (!result.ok) {
     throw new Error("expected a snapshot, got reason: " + result.reason);
   }
@@ -76,7 +82,8 @@ describe("toSnapshot", () => {
     expect(snapshot).toEqual({
       providerSubscriptionId: "sub_01hv7x2k9m3n4p5q6r7s8t9v0w",
       providerCustomerId: "ctm_01hv7wzq1a2b3c4d5e6f7g8h9j",
-      organizationId: "org_123",
+      organizationId: null,
+      originTransactionId: "txn_01hv7wptq8987qeep44cyrewp9",
       plan: "team",
       interval: "year",
       status: "active",
@@ -111,9 +118,24 @@ describe("toSnapshot", () => {
     expect(snapshot.cancelAtPeriodEnd).toBe(true);
   });
 
-  it("reports no_organization when custom_data has no organizationId", async () => {
+  it("maps custom_data without an organizationId as unattributed", async () => {
     const env = fixture<Envelope>("subscription-created-no-org.json");
-    expect(await toSnapshot(env.data, new Date(env.occurred_at), catalog())).toEqual({ ok: false, reason: "no_organization" });
+    const result = await toSnapshot(env.data, new Date(env.occurred_at), catalog(), originTransactionId(env));
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.snapshot.organizationId).toBeNull();
+    expect(result.snapshot.originTransactionId).toBe("txn_01hv7wptq8987qeep44cyrewp9");
+  });
+
+  it("ignores custom_data organizationId and keeps originTransactionId null without an event transaction", async () => {
+    const env = fixture<Envelope>(CREATED);
+    const data = structuredClone(env.data) as { custom_data: Record<string, unknown> };
+    data.custom_data.organizationId = "org_456";
+    const result = await toSnapshot(data, new Date(env.occurred_at), catalog());
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.snapshot.organizationId).toBeNull();
+    expect(result.snapshot.originTransactionId).toBeNull();
   });
 
   it("reports unknown_items when there are two base items", async () => {
@@ -145,29 +167,22 @@ describe("toSnapshot", () => {
   });
 });
 
-describe("toSnapshot binding verification", () => {
-  it("accepts custom_data when the optional verifier succeeds", async () => {
+describe("toSnapshot origin transaction", () => {
+  it("records the origin transaction id when supplied", async () => {
     const env = fixture<Envelope>(CREATED);
-    const data = structuredClone(env.data) as { custom_data: Record<string, unknown> };
-    data.custom_data.organizationSig = "valid";
-    const result = await toSnapshot(
-      data,
-      new Date(env.occurred_at),
-      catalog(),
-      (organizationId, organizationSig) =>
-        organizationId === "org_123" && organizationSig === "valid",
-    );
+    const result = await toSnapshot(env.data, new Date(env.occurred_at), catalog(), "txn_origin");
     expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.snapshot.originTransactionId).toBe("txn_origin");
+    expect(result.snapshot.organizationId).toBeNull();
   });
 
-  it("reports invalid when the optional verifier rejects", async () => {
+  it("records null when no origin transaction is supplied", async () => {
     const env = fixture<Envelope>(CREATED);
-    const data = structuredClone(env.data) as { custom_data: Record<string, unknown> };
-    data.custom_data.organizationSig = "wrong";
-    expect(await toSnapshot(data, new Date(env.occurred_at), catalog(), () => false)).toEqual({
-      ok: false,
-      reason: "invalid",
-    });
+    const result = await toSnapshot(env.data, new Date(env.occurred_at), catalog());
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.snapshot.originTransactionId).toBeNull();
   });
 });
 

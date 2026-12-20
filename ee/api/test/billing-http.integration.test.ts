@@ -108,6 +108,7 @@ type PaddleSubscriptionEvent = {
   occurred_at: string;
   data: {
     id: string;
+    transaction_id?: string | null;
     status: "trialing" | "active" | "past_due" | "paused" | "canceled";
     customer_id: string;
     billing_cycle: { interval: "month" | "year"; frequency: number };
@@ -161,17 +162,27 @@ class FakeProvider implements BillingProvider {
   readonly previewRequests: PreviewPlanChangeInput[] = [];
   readonly changePlanRequests: ChangePlanInput[] = [];
   readonly portalRequests: PortalSessionInput[] = [];
+  readonly transactionIdsBySubscription = new Map<string, string[]>();
 
   reset(): void {
     this.checkoutRequests.length = 0;
     this.previewRequests.length = 0;
     this.changePlanRequests.length = 0;
     this.portalRequests.length = 0;
+    this.transactionIdsBySubscription.clear();
   }
 
-  async createCheckoutSession(input: CheckoutSessionInput): Promise<{ url: string }> {
+  async createCheckoutSession(input: CheckoutSessionInput): Promise<{
+    url: string;
+    providerTransactionId: string;
+    providerCustomerId: string | null;
+  }> {
     this.checkoutRequests.push(input);
-    return { url: "https://example.com/checkout" };
+    return {
+      url: "https://example.com/checkout",
+      providerTransactionId: `txn_${randomUUID()}`,
+      providerCustomerId: `ctm_${randomUUID()}`,
+    };
   }
 
   async previewPlanChange(input: PreviewPlanChangeInput): Promise<PlanChangePreview> {
@@ -202,11 +213,7 @@ class FakeProvider implements BillingProvider {
     } catch {
       throw new WebhookRejected();
     }
-    if (event.event_type !== "subscription.updated") {
-      throw new WebhookRejected();
-    }
-    const organizationId = event.data.custom_data?.organizationId;
-    if (typeof organizationId !== "string" || organizationId.length === 0) {
+    if (event.event_type !== "subscription.updated" && event.event_type !== "subscription.created") {
       throw new WebhookRejected();
     }
     const baseItem = event.data.items.find((item) => item.price.custom_data?.item === "base");
@@ -229,7 +236,11 @@ class FakeProvider implements BillingProvider {
       snapshot: {
         providerSubscriptionId: event.data.id,
         providerCustomerId: event.data.customer_id,
-        organizationId,
+        organizationId: null,
+        originTransactionId:
+          event.event_type === "subscription.created" && typeof event.data.transaction_id === "string"
+            ? event.data.transaction_id
+            : null,
         plan,
         interval,
         status: event.data.status,
@@ -243,6 +254,14 @@ class FakeProvider implements BillingProvider {
 
   async getSubscription(): Promise<SubscriptionSnapshot | null> {
     return null;
+  }
+
+  async getCheckoutTransaction(): Promise<null> {
+    return null;
+  }
+
+  async listSubscriptionTransactionIds(providerSubscriptionId: string): Promise<string[]> {
+    return this.transactionIdsBySubscription.get(providerSubscriptionId) ?? [];
   }
 
   async listSubscriptions(): Promise<SubscriptionSnapshot[]> {
@@ -379,6 +398,34 @@ async function seedSubscription(organizationId: string, input: SubscriptionSeed)
       providerCustomerId,
       providerSubscriptionId,
       providerUpdatedAt: input.providerUpdatedAt ?? clock.current,
+    },
+  });
+}
+
+type IntentSeed = {
+  organizationId: string;
+  providerSubscriptionId?: string | null;
+  providerTransactionId?: string;
+  providerCustomerId?: string | null;
+  plan: "standard" | "team";
+  interval: "month" | "year";
+  extraSeats?: number;
+  status?: string;
+};
+
+async function seedIntent(input: IntentSeed): Promise<void> {
+  await prisma.billingCheckoutIntent.create({
+    data: {
+      id: randomUUID(),
+      organizationId: input.organizationId,
+      provider: "paddle",
+      providerTransactionId: input.providerTransactionId ?? `txn_${randomUUID()}`,
+      providerCustomerId: input.providerCustomerId ?? null,
+      providerSubscriptionId: input.providerSubscriptionId ?? null,
+      plan: input.plan,
+      interval: input.interval,
+      extraSeats: input.extraSeats ?? 0,
+      status: input.status ?? "completed",
     },
   });
 }
@@ -693,6 +740,15 @@ describe("billing HTTP", () => {
     );
     const rawBody = new Uint8Array(readFileSync(fixturePath));
     const fixture = JSON.parse(new TextDecoder().decode(rawBody)) as PaddleSubscriptionEvent;
+    await seedIntent({
+      organizationId: "org_123",
+      providerSubscriptionId: fixture.data.id,
+      providerCustomerId: fixture.data.customer_id,
+      plan: "team",
+      interval: "year",
+      extraSeats: 3,
+      status: "open",
+    });
     const ts = String(Math.floor(clock.now().getTime() / 1000));
     const signature = await signWebhook(WEBHOOK_SECRET, ts, rawBody);
     const header = `ts=${ts};h1=${signature}`;
@@ -738,6 +794,12 @@ describe("billing HTTP", () => {
     expect(subscriptionAfterValid?.currentPeriodEnd).toEqual(
       endsAt === undefined ? null : new Date(endsAt),
     );
+    const intent = await prisma.billingCheckoutIntent.findUnique({
+      where: { provider_providerSubscriptionId: { provider: "paddle", providerSubscriptionId: fixture.data.id } },
+    });
+    expect(intent?.organizationId).toBe("org_123");
+    expect(intent?.providerSubscriptionId).toBe(fixture.data.id);
+    expect(intent?.status).toBe("completed");
 
     const tamperedText = new TextDecoder().decode(rawBody).replace('"team"', '"tean"');
     const tamperedBody = new TextEncoder().encode(tamperedText);
@@ -781,5 +843,63 @@ describe("billing HTTP", () => {
     expect(await duplicate.json()).toEqual({});
     expect(await prisma.billingEvent.count({ where: { provider: "paddle" } })).toBe(1);
     expect(await prisma.subscription.findUnique({ where: { organizationId: "org_123" } })).toEqual(subscriptionAfterValid);
+  });
+
+  it("does not trust custom_data organizationId without a stored checkout intent", async () => {
+    const fixturePath = fileURLToPath(
+      new URL("./fixtures/paddle/subscription-updated-seats-3-to-5.json", import.meta.url),
+    );
+    const fixture = JSON.parse(readFileSync(fixturePath, "utf8")) as PaddleSubscriptionEvent;
+    fixture.event_id = `evt_${randomUUID()}`;
+    fixture.data.id = `sub_${randomUUID()}`;
+    fixture.data.customer_id = `ctm_${randomUUID()}`;
+    fixture.data.custom_data = { organizationId: "org_forged" };
+    const rawBody = new TextEncoder().encode(JSON.stringify(fixture));
+    const ts = String(Math.floor(clock.now().getTime() / 1000));
+    const signature = await signWebhook(WEBHOOK_SECRET, ts, rawBody);
+
+    const response = await request(
+      baseUrl,
+      WEBHOOK_ROUTE,
+      undefined,
+      { "paddle-signature": `ts=${ts};h1=${signature}` },
+      rawBody,
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({});
+    expect(
+      await prisma.subscription.findUnique({ where: { organizationId: "org_forged" } }),
+    ).toBeNull();
+    const event = await prisma.billingEvent.findUnique({
+      where: { provider_providerEventId: { provider: "paddle", providerEventId: fixture.event_id } },
+    });
+    expect(event?.processedAt).not.toBeNull();
+  });
+
+  it("stores a checkout intent before returning the checkout url", async () => {
+    const owner = await createOwnerOrganization(baseUrl, "checkout-intent");
+    const checkout = await request(
+      baseUrl,
+      CHECKOUT_ROUTE,
+      owner.cookie,
+      undefined,
+      JSON.stringify({ plan: "team", interval: "month", extraSeats: 0 }),
+    );
+    expect(checkout.status).toBe(201);
+    expect(await checkout.json()).toEqual({ url: "https://example.com/checkout" });
+    const intent = await prisma.billingCheckoutIntent.findFirst({
+      where: { organizationId: owner.organizationId },
+    });
+    expect(intent).toMatchObject({
+      organizationId: owner.organizationId,
+      provider: "paddle",
+      providerSubscriptionId: null,
+      plan: "team",
+      interval: "month",
+      extraSeats: 0,
+      status: "open",
+    });
+    expect(intent?.providerTransactionId).toMatch(/^txn_/);
+    expect(intent?.providerCustomerId).toMatch(/^ctm_/);
   });
 });

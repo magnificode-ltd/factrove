@@ -26,6 +26,19 @@ type EventRow = {
   processedAt: Date | null;
 };
 
+type IntentRow = {
+  id: string;
+  organizationId: string;
+  provider: string;
+  providerTransactionId: string;
+  providerCustomerId: string | null;
+  providerSubscriptionId: string | null;
+  plan: string;
+  interval: string;
+  extraSeats: number;
+  status: string;
+};
+
 class FixedClock implements Clock {
   current = new Date("2026-01-16T02:00:00Z");
   now(): Date {
@@ -36,7 +49,47 @@ class FixedClock implements Clock {
 class FakePrisma {
   readonly subscriptions = new Map<string, SubscriptionRow>();
   readonly events: EventRow[] = [];
+  readonly intents = new Map<string, IntentRow>();
   readonly organizations = new Set<string>();
+
+  readonly billingCheckoutIntent = {
+    findUnique: async ({
+      where,
+    }: {
+      where: {
+        id?: string;
+        provider_providerTransactionId?: { provider: string; providerTransactionId: string };
+        provider_providerSubscriptionId?: { provider: string; providerSubscriptionId: string };
+      };
+    }) => {
+      if (where.id !== undefined) {
+        return this.intents.get(where.id) ?? null;
+      }
+      for (const intent of this.intents.values()) {
+        if (
+          where.provider_providerTransactionId !== undefined &&
+          intent.provider === where.provider_providerTransactionId.provider &&
+          intent.providerTransactionId === where.provider_providerTransactionId.providerTransactionId
+        ) {
+          return intent;
+        }
+        if (
+          where.provider_providerSubscriptionId !== undefined &&
+          intent.provider === where.provider_providerSubscriptionId.provider &&
+          intent.providerSubscriptionId === where.provider_providerSubscriptionId.providerSubscriptionId
+        ) {
+          return intent;
+        }
+      }
+      return null;
+    },
+    update: async ({ where, data }: { where: { id: string }; data: Partial<IntentRow> }) => {
+      const intent = this.intents.get(where.id);
+      if (!intent) throw new Error("not found");
+      Object.assign(intent, data);
+      return intent;
+    },
+  };
 
   readonly subscription = {
     findMany: async ({
@@ -47,8 +100,29 @@ class FakePrisma {
       [...this.subscriptions.values()].filter(
         (row) => row.provider !== where.provider.not && row.providerSubscriptionId !== null,
       ),
-    findUnique: async ({ where }: { where: { organizationId: string } }): Promise<SubscriptionRow | null> =>
-      this.subscriptions.get(where.organizationId) ?? null,
+    findUnique: async ({
+      where,
+    }: {
+      where: {
+        organizationId?: string;
+        provider_providerSubscriptionId?: { provider: string; providerSubscriptionId: string };
+      };
+    }): Promise<SubscriptionRow | null> => {
+      if (where.organizationId !== undefined) {
+        return this.subscriptions.get(where.organizationId) ?? null;
+      }
+      if (where.provider_providerSubscriptionId !== undefined) {
+        for (const row of this.subscriptions.values()) {
+          if (
+            row.provider === where.provider_providerSubscriptionId.provider &&
+            row.providerSubscriptionId === where.provider_providerSubscriptionId.providerSubscriptionId
+          ) {
+            return row;
+          }
+        }
+      }
+      return null;
+    },
   };
 
   readonly organization = {
@@ -105,6 +179,7 @@ class FakeProvider {
   readonly name = "paddle";
   readonly replies = new Map<string, SubscriptionSnapshot | Error | null>();
   readonly listReplies: SubscriptionSnapshot[] = [];
+  readonly transactionIdsBySubscription = new Map<string, string[]>();
 
   async getSubscription(providerSubscriptionId: string): Promise<SubscriptionSnapshot | null> {
     const reply = this.replies.get(providerSubscriptionId);
@@ -116,6 +191,14 @@ class FakeProvider {
 
   async listSubscriptions(): Promise<SubscriptionSnapshot[]> {
     return this.listReplies;
+  }
+
+  async listSubscriptionTransactionIds(providerSubscriptionId: string): Promise<string[]> {
+    return this.transactionIdsBySubscription.get(providerSubscriptionId) ?? [];
+  }
+
+  async getCheckoutTransaction(): Promise<null> {
+    return null;
   }
 }
 
@@ -145,7 +228,8 @@ function snapshot(over: Partial<SubscriptionSnapshot> = {}): SubscriptionSnapsho
   return {
     providerSubscriptionId: "sub_1",
     providerCustomerId: "ct_1",
-    organizationId: "org_1",
+    organizationId: null,
+    originTransactionId: null,
     plan: "team",
     interval: "month",
     status: "active",
@@ -155,6 +239,24 @@ function snapshot(over: Partial<SubscriptionSnapshot> = {}): SubscriptionSnapsho
     occurredAt: new Date("2026-01-15T00:00:00Z"),
     ...over,
   };
+}
+
+function seedIntent(prisma: FakePrisma, over: Partial<IntentRow> = {}): IntentRow {
+  const intent: IntentRow = {
+    id: "intent_1",
+    organizationId: "org_1",
+    provider: "paddle",
+    providerTransactionId: "txn_1",
+    providerCustomerId: "ct_1",
+    providerSubscriptionId: null,
+    plan: "team",
+    interval: "month",
+    extraSeats: 0,
+    status: "completed",
+    ...over,
+  };
+  prisma.intents.set(intent.id, intent);
+  return intent;
 }
 
 function subscriptionRow(organizationId: string, providerSubscriptionId: string | null = "sub_1"): SubscriptionRow {
@@ -192,7 +294,8 @@ describe("BillingReconciliation.reconcileAll", () => {
     const provider = new FakeProvider();
     const { prisma, billing, sent, reconciliation } = makeReconciliation(provider);
     prisma.subscriptions.set("org_1", subscriptionRow("org_1"));
-    provider.replies.set("sub_1", snapshot({ organizationId: "org_2" }));
+    seedIntent(prisma, { organizationId: "org_2", providerSubscriptionId: "sub_1" });
+    provider.replies.set("sub_1", snapshot({ providerSubscriptionId: "sub_1" }));
 
     const result = await reconciliation.reconcileAll();
 
@@ -234,7 +337,8 @@ describe("BillingReconciliation.reconcileAll", () => {
     prisma.subscriptions.set("org_1", subscriptionRow("org_1", "sub_1"));
     prisma.subscriptions.set("org_2", subscriptionRow("org_2", "sub_2"));
     provider.replies.set("sub_1", new Error("provider unavailable"));
-    provider.replies.set("sub_2", snapshot({ organizationId: "org_2", providerSubscriptionId: "sub_2", status: "active" }));
+    seedIntent(prisma, { organizationId: "org_2", providerSubscriptionId: "sub_2" });
+    provider.replies.set("sub_2", snapshot({ providerSubscriptionId: "sub_2", status: "active" }));
 
     const result = await reconciliation.reconcileAll();
 
@@ -276,8 +380,9 @@ describe("BillingReconciliation.reconcileAll", () => {
     const provider = new FakeProvider();
     const { prisma, billing, sent, reconciliation } = makeReconciliation(provider);
     prisma.organizations.add("org_2");
+    seedIntent(prisma, { organizationId: "org_2", providerSubscriptionId: "sub_2" });
     provider.listReplies.push(
-      snapshot({ organizationId: "org_2", providerSubscriptionId: "sub_2", status: "active" }),
+      snapshot({ providerSubscriptionId: "sub_2", status: "active" }),
     );
 
     const result = await reconciliation.reconcileAll();
@@ -299,10 +404,10 @@ describe("BillingReconciliation.reconcileAll", () => {
     prisma.subscriptions.set("org_1", subscriptionRow("org_1", "sub_row"));
     provider.replies.set(
       "sub_row",
-      snapshot({ organizationId: "org_1", providerSubscriptionId: "sub_row", status: "active" }),
+      snapshot({ providerSubscriptionId: "sub_row", status: "active" }),
     );
     provider.listReplies.push(
-      snapshot({ organizationId: "org_1", providerSubscriptionId: "sub_list", status: "canceled" }),
+      snapshot({ providerSubscriptionId: "sub_list", status: "canceled" }),
     );
 
     const result = await reconciliation.reconcileAll();
@@ -315,15 +420,15 @@ describe("BillingReconciliation.reconcileAll", () => {
     const provider = new FakeProvider();
     const { prisma, billing, sent, reconciliation } = makeReconciliation(provider);
     prisma.organizations.add("org_2");
+    seedIntent(prisma, { id: "intent_old", organizationId: "org_2", providerSubscriptionId: "sub_old" });
+    seedIntent(prisma, { id: "intent_new", organizationId: "org_2", providerSubscriptionId: "sub_new" });
     provider.listReplies.push(
       snapshot({
-        organizationId: "org_2",
         providerSubscriptionId: "sub_old",
         status: "canceled",
         occurredAt: new Date("2026-01-10T00:00:00Z"),
       }),
       snapshot({
-        organizationId: "org_2",
         providerSubscriptionId: "sub_new",
         status: "active",
         occurredAt: new Date("2026-01-15T00:00:00Z"),
@@ -354,8 +459,9 @@ describe("BillingReconciliation.reconcileAll", () => {
       status: "active",
       providerUpdatedAt: new Date("2026-01-01T00:00:00Z"),
     });
+    seedIntent(prisma, { organizationId: "org_1", providerSubscriptionId: "sub_paid" });
     provider.listReplies.push(
-      snapshot({ organizationId: "org_1", providerSubscriptionId: "sub_paid", status: "active" }),
+      snapshot({ providerSubscriptionId: "sub_paid", status: "active" }),
     );
 
     const result = await reconciliation.reconcileAll();
@@ -383,8 +489,9 @@ describe("BillingReconciliation.reconcileAll", () => {
       status: "canceled",
       providerUpdatedAt: new Date("2026-01-01T00:00:00Z"),
     });
+    seedIntent(prisma, { organizationId: "org_1", providerSubscriptionId: "sub_new" });
     provider.listReplies.push(
-      snapshot({ organizationId: "org_1", providerSubscriptionId: "sub_new", status: "active" }),
+      snapshot({ providerSubscriptionId: "sub_new", status: "active" }),
     );
 
     const result = await reconciliation.reconcileAll();
@@ -404,9 +511,11 @@ describe("BillingReconciliation.reconcileAll", () => {
     const provider = new FakeProvider();
     const { prisma, billing, sent, reconciliation } = makeReconciliation(provider);
     prisma.organizations.add("org_2");
+    seedIntent(prisma, { id: "intent_a", organizationId: "org_2", providerSubscriptionId: "sub_a" });
+    seedIntent(prisma, { id: "intent_b", organizationId: "org_2", providerSubscriptionId: "sub_b" });
     provider.listReplies.push(
-      snapshot({ organizationId: "org_2", providerSubscriptionId: "sub_a", status: "active" }),
-      snapshot({ organizationId: "org_2", providerSubscriptionId: "sub_b", status: "trialing" }),
+      snapshot({ providerSubscriptionId: "sub_a", status: "active" }),
+      snapshot({ providerSubscriptionId: "sub_b", status: "trialing" }),
     );
 
     const result = await reconciliation.reconcileAll();
@@ -425,6 +534,88 @@ describe("BillingReconciliation.reconcileAll", () => {
   });
 });
 
+
+describe("BillingReconciliation intent attribution", () => {
+  it("attributes a listed subscription through a transaction intent and binds it", async () => {
+    const provider = new FakeProvider();
+    const { prisma, billing, sent, reconciliation } = makeReconciliation(provider);
+    prisma.organizations.add("org_2");
+    seedIntent(prisma, { organizationId: "org_2", status: "open" });
+    provider.transactionIdsBySubscription.set("sub_2", ["txn_1"]);
+    provider.listReplies.push(snapshot({ providerSubscriptionId: "sub_2", status: "active" }));
+
+    const result = await reconciliation.reconcileAll();
+
+    expect(result).toEqual({ checked: 0, repaired: 1, failed: 0 });
+    expect(billing.calls[0].snapshot.organizationId).toBe("org_2");
+    expect(prisma.intents.get("intent_1")).toMatchObject({
+      providerSubscriptionId: "sub_2",
+      status: "completed",
+    });
+    expect(sent).toEqual([]);
+  });
+
+  it("attributes a row snapshot by origin transaction without listing transactions", async () => {
+    const provider = new FakeProvider();
+    const { prisma, billing, sent, reconciliation } = makeReconciliation(provider);
+    prisma.subscriptions.set("org_1", subscriptionRow("org_1"));
+    seedIntent(prisma);
+    provider.replies.set(
+      "sub_1",
+      snapshot({ originTransactionId: "txn_1", status: "active" }),
+    );
+
+    const result = await reconciliation.reconcileAll();
+
+    expect(result).toEqual({ checked: 1, repaired: 1, failed: 0 });
+    expect(billing.calls).toHaveLength(1);
+    expect(prisma.intents.get("intent_1")?.providerSubscriptionId).toBe("sub_1");
+    expect(prisma.subscriptions.get("org_1")?.status).toBe("active");
+    expect(sent).toEqual([]);
+  });
+
+  it("alerts and ignores a transaction intent whose details differ", async () => {
+    const provider = new FakeProvider();
+    const { prisma, billing, sent, reconciliation } = makeReconciliation(provider);
+    prisma.subscriptions.set("org_1", subscriptionRow("org_1"));
+    seedIntent(prisma, { extraSeats: 3, status: "open" });
+    provider.transactionIdsBySubscription.set("sub_1", ["txn_1"]);
+    provider.replies.set("sub_1", snapshot({ status: "active", extraSeats: 0 }));
+
+    const result = await reconciliation.reconcileAll();
+
+    expect(result).toEqual({ checked: 1, repaired: 0, failed: 0 });
+    expect(billing.calls).toEqual([]);
+    expect(prisma.subscriptions.get("org_1")?.status).toBe("past_due");
+    expect(prisma.intents.get("intent_1")).toMatchObject({
+      providerSubscriptionId: null,
+      status: "open",
+    });
+    expect(sent).toEqual([
+      {
+        condition: "subscription.checkout_intent_mismatch",
+        subjectId: "sub_1",
+        details: { organizationId: "org_1" },
+      },
+    ]);
+  });
+
+  it("does not attribute an intent already bound to a different subscription", async () => {
+    const provider = new FakeProvider();
+    const { prisma, billing, sent, reconciliation } = makeReconciliation(provider);
+    prisma.subscriptions.set("org_1", subscriptionRow("org_1"));
+    seedIntent(prisma, { providerSubscriptionId: "sub_other", status: "completed" });
+    provider.transactionIdsBySubscription.set("sub_1", ["txn_1"]);
+    provider.replies.set("sub_1", snapshot({ status: "active" }));
+
+    const result = await reconciliation.reconcileAll();
+
+    expect(result).toEqual({ checked: 1, repaired: 0, failed: 0 });
+    expect(billing.calls).toEqual([]);
+    expect(prisma.subscriptions.get("org_1")?.status).toBe("past_due");
+    expect(sent).toEqual([]);
+  });
+});
 
 describe("BillingReconciliation.confirmForPurge", () => {
   it("returns true with no row or a grant subscription", async () => {
@@ -462,7 +653,8 @@ describe("BillingReconciliation.confirmForPurge", () => {
     const provider = new FakeProvider();
     const { prisma, billing, reconciliation } = makeReconciliation(provider);
     prisma.subscriptions.set("org_1", subscriptionRow("org_1"));
-    provider.replies.set("sub_1", snapshot({ organizationId: "org_2" }));
+    seedIntent(prisma, { organizationId: "org_2", providerSubscriptionId: "sub_1" });
+    provider.replies.set("sub_1", snapshot({ providerSubscriptionId: "sub_1" }));
 
     expect(await reconciliation.confirmForPurge("org_1")).toBe(false);
     expect(billing.calls).toEqual([]);
@@ -476,11 +668,31 @@ describe("BillingReconciliation.confirmForPurge", () => {
     expect(billing.calls).toEqual([]);
   });
 
+  it("alerts and returns false when the transaction intent does not match", async () => {
+    const provider = new FakeProvider();
+    const { prisma, billing, sent, reconciliation } = makeReconciliation(provider);
+    prisma.subscriptions.set("org_1", subscriptionRow("org_1", "sub_1"));
+    seedIntent(prisma, { extraSeats: 3 });
+    provider.transactionIdsBySubscription.set("sub_1", ["txn_1"]);
+    provider.replies.set("sub_1", snapshot({ providerSubscriptionId: "sub_1", status: "active" }));
+
+    expect(await reconciliation.confirmForPurge("org_1")).toBe(false);
+    expect(billing.calls).toEqual([]);
+    expect(sent).toEqual([
+      {
+        condition: "subscription.checkout_intent_mismatch",
+        subjectId: "sub_1",
+        details: { organizationId: "org_1" },
+      },
+    ]);
+  });
+
   it("applies a confirmed snapshot and returns true", async () => {
     const provider = new FakeProvider();
     const { prisma, billing, reconciliation } = makeReconciliation(provider);
     prisma.subscriptions.set("org_1", subscriptionRow("org_1", "sub_1"));
-    provider.replies.set("sub_1", snapshot({ organizationId: "org_1", providerSubscriptionId: "sub_1", status: "active", extraSeats: 2 }));
+    seedIntent(prisma, { organizationId: "org_1", providerSubscriptionId: "sub_1" });
+    provider.replies.set("sub_1", snapshot({ providerSubscriptionId: "sub_1", status: "active", extraSeats: 2 }));
 
     expect(await reconciliation.confirmForPurge("org_1")).toBe(true);
     expect(billing.calls).toHaveLength(1);
@@ -492,7 +704,7 @@ describe("BillingReconciliation.confirmForPurge", () => {
     const provider = new FakeProvider();
     const { prisma, billing, reconciliation } = makeReconciliation(provider);
     prisma.subscriptions.set("org_1", subscriptionRow("org_1"));
-    provider.replies.set("sub_1", snapshot({ organizationId: "org_1" }));
+    provider.replies.set("sub_1", snapshot({ providerSubscriptionId: "sub_1" }));
     billing.applySnapshot = async () => {
       throw new Error("apply failed");
     };

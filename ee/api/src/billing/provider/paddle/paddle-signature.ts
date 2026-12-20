@@ -6,9 +6,7 @@
 const MAX_HEADER_LENGTH = 1000;
 const TS_PATTERN = /^\d+$/;
 const H1_PATTERN = /^[0-9a-fA-F]{64}$/;
-const ORGANIZATION_SIG_PATTERN = /^[0-9a-f]{64}$/;
 const COLON = 0x3a;
-const ORGANIZATION_BINDING_PREFIX = "factrove-org:";
 
 export async function verifyPaddleSignature(
   rawBody: Uint8Array,
@@ -43,35 +41,11 @@ export async function verifyPaddleSignature(
   return h1Values.some((h1) => H1_PATTERN.test(h1) && constantTimeEquals(expected, hexToBytes(h1)));
 }
 
-// Lowercase hex HMAC-SHA256(secret, "factrove-org:" + organizationId).
-export async function signOrganizationBinding(secret: string, organizationId: string): Promise<string> {
-  if (secret.length === 0) return "";
-  const payload = new TextEncoder().encode(ORGANIZATION_BINDING_PREFIX + organizationId);
-  return bytesToHex(await hmacSha256(secret, payload));
-}
-
-export async function verifyOrganizationBinding(
-  secret: string,
-  organizationId: string,
-  signature: unknown,
-): Promise<boolean> {
-  if (secret.length === 0 || typeof signature !== "string" || !ORGANIZATION_SIG_PATTERN.test(signature)) {
-    return false;
-  }
-  const payload = new TextEncoder().encode(ORGANIZATION_BINDING_PREFIX + organizationId);
-  const expected = await hmacSha256(secret, payload);
-  return constantTimeEquals(expected, hexToBytes(signature));
-}
-
 async function hmacSha256(secret: string, payload: Uint8Array): Promise<Uint8Array> {
   const data = new Uint8Array(payload.length);
   data.set(payload);
   const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   return new Uint8Array(await crypto.subtle.sign("HMAC", key, data));
-}
-
-function bytesToHex(bytes: Uint8Array): string {
-  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 function hexToBytes(hex: string): Uint8Array {

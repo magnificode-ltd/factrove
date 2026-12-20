@@ -21,11 +21,7 @@ import {
   toSnapshot,
   type PriceCatalog,
 } from "./paddle.mapper.js";
-import {
-  signOrganizationBinding,
-  verifyOrganizationBinding,
-  verifyPaddleSignature,
-} from "./paddle-signature.js";
+import { verifyPaddleSignature } from "./paddle-signature.js";
 
 export type PaddleConfig = {
   environment: "sandbox" | "production";
@@ -47,6 +43,7 @@ export type PaddleFetch = (
 
 const REQUEST_TIMEOUT_MS = 10_000;
 const MAX_SUBSCRIPTION_LIST_PAGES = 500;
+const MAX_TRANSACTION_LIST_PAGES = 500;
 const BASE_URLS: Record<PaddleConfig["environment"], string> = {
   sandbox: "https://sandbox-api.paddle.com",
   production: "https://api.paddle.com",
@@ -244,20 +241,25 @@ export class PaddleProvider implements BillingProvider {
     plan: PlanKey;
     interval: Interval;
     extraSeats: number;
-  }): Promise<{ url: string }> {
+  }): Promise<{ url: string; providerTransactionId: string; providerCustomerId: string | null }> {
     const items = await this.buildItems(i.plan, i.interval, i.extraSeats);
     const customerId = await this.findOrCreateCustomer(i.email);
-    const organizationSig = await signOrganizationBinding(this.config.webhookSecret, i.organizationId);
     const raw = await this.request("POST", this.baseUrl + "/transactions", {
       items,
       customer_id: customerId,
-      custom_data: { organizationId: i.organizationId, organizationSig },
+      // Reference only: stored checkout intents decide attribution, never custom_data.
+      custom_data: { organizationId: i.organizationId },
     });
-    const url = stringField(asRecord(asRecord(raw.data)?.checkout), "url");
+    const data = asRecord(raw.data);
+    const providerTransactionId = stringField(data, "id");
+    if (providerTransactionId === null) {
+      throw new PaddleApiError(200, "missing_transaction_id");
+    }
+    const url = stringField(asRecord(data?.checkout), "url");
     if (url === null) {
       throw new PaddleApiError(200, "missing_checkout_url");
     }
-    return { url };
+    return { url, providerTransactionId, providerCustomerId: customerId };
   }
 
   private async findOrCreateCustomer(email: string): Promise<string> {
@@ -398,14 +400,63 @@ export class PaddleProvider implements BillingProvider {
     if (occurredAt === null) {
       throw new PaddleApiError(200, "missing_revision");
     }
-    const result = await toSnapshot(
-      raw.data,
-      occurredAt,
-      catalog,
-      (organizationId, organizationSig) =>
-        verifyOrganizationBinding(this.config.webhookSecret, organizationId, organizationSig),
-    );
+    const result = await toSnapshot(raw.data, occurredAt, catalog);
     return result.ok ? result.snapshot : null;
+  }
+
+  async getCheckoutTransaction(
+    providerTransactionId: string,
+  ): Promise<{ status: string; url: string | null; providerSubscriptionId: string | null } | null> {
+    let raw: Record<string, unknown>;
+    try {
+      raw = await this.request(
+        "GET",
+        `${this.baseUrl}/transactions/${encodeURIComponent(providerTransactionId)}`,
+      );
+    } catch (error) {
+      if (error instanceof PaddleApiError && error.status === 404) {
+        return null;
+      }
+      throw error;
+    }
+    const transaction = unwrapData(raw);
+    const status = stringField(transaction, "status");
+    if (status === null) {
+      throw new PaddleApiError(200, "missing_transaction_status");
+    }
+    return {
+      status,
+      url: stringField(asRecord(transaction.checkout), "url"),
+      providerSubscriptionId: stringField(transaction, "subscription_id"),
+    };
+  }
+
+  async listSubscriptionTransactionIds(providerSubscriptionId: string): Promise<string[]> {
+    const ids: string[] = [];
+    let url =
+      this.baseUrl +
+      "/transactions?subscription_id=" + encodeURIComponent(providerSubscriptionId) + "&per_page=30";
+    for (let page = 0; page < MAX_TRANSACTION_LIST_PAGES; page += 1) {
+      const raw = await this.request("GET", url);
+      const entities = Array.isArray(raw.data) ? raw.data : [];
+      for (const entity of entities) {
+        const id = stringField(asRecord(entity), "id");
+        if (id === null) {
+          throw new PaddleApiError(200, "missing_transaction_id");
+        }
+        ids.push(id);
+      }
+      const pagination = asRecord(asRecord(raw.meta)?.pagination);
+      if (pagination?.has_more !== true) {
+        return ids;
+      }
+      const next = stringField(pagination, "next");
+      if (next === null) {
+        throw new PaddleApiError(200, "incomplete_transaction_list");
+      }
+      url = next;
+    }
+    throw new PaddleApiError(200, "incomplete_transaction_list");
   }
 
   async listSubscriptions(): Promise<SubscriptionSnapshot[]> {
@@ -424,13 +475,7 @@ export class PaddleProvider implements BillingProvider {
         if (occurredAt === null) {
           continue;
         }
-        const result = await toSnapshot(
-          entity,
-          occurredAt,
-          catalog,
-          (organizationId, organizationSig) =>
-            verifyOrganizationBinding(this.config.webhookSecret, organizationId, organizationSig),
-        );
+        const result = await toSnapshot(entity, occurredAt, catalog);
         if (result.ok) {
           snapshots.push(result.snapshot);
         }
@@ -520,12 +565,15 @@ export class PaddleProvider implements BillingProvider {
     if (occurredAt === null) {
       return { kind: "ignored", eventId: event.event_id, type: event.event_type, reason: "invalid" };
     }
+    const originTransactionId =
+      event.event_type === "subscription.created"
+        ? stringField(asRecord(event.data), "transaction_id")
+        : null;
     const result = await toSnapshot(
       event.data,
       occurredAt,
       await this.ensureCatalog(),
-      (organizationId, organizationSig) =>
-        verifyOrganizationBinding(this.config.webhookSecret, organizationId, organizationSig),
+      originTransactionId,
     );
     if (!result.ok) {
       return { kind: "ignored", eventId: event.event_id, type: event.event_type, reason: result.reason };

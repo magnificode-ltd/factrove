@@ -177,7 +177,19 @@ export class BillingController {
         interval: change.interval,
         extraSeats: change.extraSeats,
       });
-      return billingRedirectResponseSchema.parse(result);
+      await this.prisma.billingCheckoutIntent.create({
+        data: {
+          organizationId: owner.actor.organization.id,
+          provider: provider.name,
+          providerTransactionId: result.providerTransactionId,
+          providerCustomerId: result.providerCustomerId,
+          plan: change.plan,
+          interval: change.interval,
+          extraSeats: change.extraSeats,
+          status: "open",
+        },
+      });
+      return billingRedirectResponseSchema.parse({ url: result.url });
     } catch {
       throw providerError();
     }

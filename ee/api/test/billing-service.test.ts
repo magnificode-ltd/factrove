@@ -37,6 +37,19 @@ type EventRow = {
   processedAt: Date | null;
 };
 
+type IntentRow = {
+  id: string;
+  organizationId: string;
+  provider: string;
+  providerTransactionId: string;
+  providerCustomerId: string | null;
+  providerSubscriptionId: string | null;
+  plan: string;
+  interval: string;
+  extraSeats: number;
+  status: string;
+};
+
 class FixedClock implements Clock {
   current = new Date("2026-01-16T00:00:00Z");
   now(): Date {
@@ -47,6 +60,7 @@ class FixedClock implements Clock {
 class FakePrisma {
   readonly subscriptions = new Map<string, SubscriptionRow>();
   readonly events = new Map<string, EventRow>();
+  readonly intents = new Map<string, IntentRow>();
   readonly organizations = new Set<string>();
   now = new Date("2026-01-16T00:00:00Z");
 
@@ -86,9 +100,75 @@ class FakePrisma {
       this.organizations.has(where.id) ? { id: where.id } : null,
   };
 
+  readonly billingCheckoutIntent = {
+    create: async ({ data }: { data: Omit<IntentRow, "id"> & { id?: string } }) => {
+      const id = data.id ?? `intent_${this.intents.size + 1}`;
+      const row = { ...data, id } as IntentRow;
+      this.intents.set(id, row);
+      return row;
+    },
+    findUnique: async ({
+      where,
+    }: {
+      where: {
+        id?: string;
+        provider_providerTransactionId?: { provider: string; providerTransactionId: string };
+        provider_providerSubscriptionId?: { provider: string; providerSubscriptionId: string };
+      };
+    }) => {
+      if (where.id !== undefined) {
+        return this.intents.get(where.id) ?? null;
+      }
+      for (const intent of this.intents.values()) {
+        if (
+          where.provider_providerTransactionId !== undefined &&
+          intent.provider === where.provider_providerTransactionId.provider &&
+          intent.providerTransactionId === where.provider_providerTransactionId.providerTransactionId
+        ) {
+          return intent;
+        }
+        if (
+          where.provider_providerSubscriptionId !== undefined &&
+          intent.provider === where.provider_providerSubscriptionId.provider &&
+          intent.providerSubscriptionId === where.provider_providerSubscriptionId.providerSubscriptionId
+        ) {
+          return intent;
+        }
+      }
+      return null;
+    },
+    update: async ({ where, data }: { where: { id: string }; data: Partial<IntentRow> }) => {
+      const intent = this.intents.get(where.id);
+      if (!intent) throw new Error("not found");
+      Object.assign(intent, data);
+      return intent;
+    },
+  };
+
   readonly subscription = {
-    findUnique: async ({ where }: { where: { organizationId: string } }) =>
-      this.subscriptions.get(where.organizationId) ?? null,
+    findUnique: async ({
+      where,
+    }: {
+      where: {
+        organizationId?: string;
+        provider_providerSubscriptionId?: { provider: string; providerSubscriptionId: string };
+      };
+    }) => {
+      if (where.organizationId !== undefined) {
+        return this.subscriptions.get(where.organizationId) ?? null;
+      }
+      if (where.provider_providerSubscriptionId !== undefined) {
+        for (const subscription of this.subscriptions.values()) {
+          if (
+            subscription.provider === where.provider_providerSubscriptionId.provider &&
+            subscription.providerSubscriptionId === where.provider_providerSubscriptionId.providerSubscriptionId
+          ) {
+            return subscription;
+          }
+        }
+      }
+      return null;
+    },
     upsert: async ({
       where,
       create,
@@ -124,18 +204,41 @@ class FakePrisma {
 
 type SentAlert = { condition: string; subjectId: string; details: Record<string, unknown> };
 
+class FakeProvider {
+  readonly name = "paddle";
+  readonly transactionIdsBySubscription = new Map<string, string[]>();
+
+  async listSubscriptionTransactionIds(providerSubscriptionId: string): Promise<string[]> {
+    const ids = this.transactionIdsBySubscription.get(providerSubscriptionId);
+    if (ids === undefined) {
+      throw new Error("provider unavailable");
+    }
+    return ids;
+  }
+
+  async getCheckoutTransaction(): Promise<null> {
+    return null;
+  }
+}
+
 function makeService() {
   const prisma = new FakePrisma();
   const clock = new FixedClock();
   const sent: SentAlert[] = [];
+  const provider = new FakeProvider();
   const alerts = {
     async send(condition: string, subjectId: string, details: Record<string, unknown> = {}) {
       sent.push({ condition, subjectId, details });
       return true;
     },
   } as unknown as BillingAlerts;
-  const service = new BillingService(prisma.asService(), clock, alerts);
-  return { prisma, clock, sent, service };
+  const service = new BillingService(
+    prisma.asService(),
+    clock,
+    alerts,
+    provider as unknown as BillingProvider,
+  );
+  return { prisma, clock, sent, service, provider };
 }
 
 function snapshot(over: Partial<SubscriptionSnapshot> = {}): SubscriptionSnapshot {
@@ -156,6 +259,24 @@ function snapshot(over: Partial<SubscriptionSnapshot> = {}): SubscriptionSnapsho
 
 function subscriptionResult(s: SubscriptionSnapshot, type = "subscription.updated"): WebhookResult {
   return { kind: "subscription", eventId: "evt_1", type, snapshot: s };
+}
+
+function seedIntent(prisma: FakePrisma, over: Partial<IntentRow> = {}): IntentRow {
+  const intent: IntentRow = {
+    id: "intent_1",
+    organizationId: "org_1",
+    provider: "paddle",
+    providerTransactionId: "txn_1",
+    providerCustomerId: "ct_1",
+    providerSubscriptionId: null,
+    plan: "team",
+    interval: "month",
+    extraSeats: 0,
+    status: "open",
+    ...over,
+  };
+  prisma.intents.set(intent.id, intent);
+  return intent;
 }
 
 describe("BillingService.recordAndApply", () => {
@@ -476,9 +597,160 @@ describe("BillingService.applySnapshot", () => {
   });
 });
 
+describe("BillingService checkout intent attribution", () => {
+  const unattributed = (over: Partial<SubscriptionSnapshot> = {}) =>
+    snapshot({ organizationId: null, originTransactionId: null, ...over });
+
+  it("attributes and completes an intent bound by subscription id", async () => {
+    const { prisma, sent, service } = makeService();
+    prisma.organizations.add("org_1");
+    seedIntent(prisma, { providerSubscriptionId: "sub_1", status: "open" });
+    const outcome = await service.applySnapshot("paddle", unattributed());
+
+    expect(outcome).toBe("applied");
+    expect(sent).toEqual([]);
+    expect(prisma.subscriptions.get("org_1")?.providerSubscriptionId).toBe("sub_1");
+    expect(prisma.intents.get("intent_1")).toMatchObject({
+      providerSubscriptionId: "sub_1",
+      status: "completed",
+    });
+  });
+
+  it("attributes by origin transaction, verifies intent details, and binds the intent", async () => {
+    const { prisma, sent, service } = makeService();
+    prisma.organizations.add("org_1");
+    seedIntent(prisma);
+    const outcome = await service.applySnapshot(
+      "paddle",
+      unattributed({ originTransactionId: "txn_1" }),
+    );
+
+    expect(outcome).toBe("applied");
+    expect(sent).toEqual([]);
+    expect(prisma.intents.get("intent_1")).toMatchObject({
+      providerSubscriptionId: "sub_1",
+      status: "completed",
+    });
+  });
+
+  it("looks up subscription transactions when the snapshot has no origin transaction", async () => {
+    const { prisma, sent, service, provider } = makeService();
+    prisma.organizations.add("org_1");
+    seedIntent(prisma);
+    provider.transactionIdsBySubscription.set("sub_1", ["txn_other", "txn_1"]);
+    const outcome = await service.applySnapshot("paddle", unattributed());
+
+    expect(outcome).toBe("applied");
+    expect(sent).toEqual([]);
+    expect(prisma.intents.get("intent_1")?.providerSubscriptionId).toBe("sub_1");
+  });
+
+  it("alerts and ignores a transaction intent whose details differ", async () => {
+    const { prisma, sent, service } = makeService();
+    prisma.organizations.add("org_1");
+    seedIntent(prisma, { extraSeats: 3 });
+    const result = await service.recordAndApply(
+      "paddle",
+      { eventId: "evt_1", type: "subscription.created", payload: {} },
+      subscriptionResult(unattributed({ originTransactionId: "txn_1", extraSeats: 0 }), "subscription.created"),
+    );
+
+    expect(result).toBe("ignored_no_organization");
+    expect(prisma.subscriptions.size).toBe(0);
+    expect(prisma.events.get("paddle|evt_1")?.processedAt).not.toBeNull();
+    expect(prisma.intents.get("intent_1")).toMatchObject({
+      providerSubscriptionId: null,
+      status: "open",
+    });
+    expect(sent).toEqual([
+      {
+        condition: "subscription.checkout_intent_mismatch",
+        subjectId: "sub_1",
+        details: { organizationId: "org_1" },
+      },
+    ]);
+  });
+
+  it("alerts and ignores when the intent customer differs", async () => {
+    const { prisma, sent, service } = makeService();
+    prisma.organizations.add("org_1");
+    seedIntent(prisma);
+    const outcome = await service.applySnapshot(
+      "paddle",
+      unattributed({ originTransactionId: "txn_1", providerCustomerId: "ct_other" }),
+    );
+
+    expect(outcome).toBe("ignored_no_organization");
+    expect(prisma.subscriptions.size).toBe(0);
+    expect(sent).toEqual([
+      {
+        condition: "subscription.checkout_intent_mismatch",
+        subjectId: "sub_1",
+        details: { organizationId: "org_1" },
+      },
+    ]);
+  });
+
+  it("does not attribute an intent already bound to a different subscription", async () => {
+    const { prisma, sent, service } = makeService();
+    prisma.organizations.add("org_1");
+    seedIntent(prisma, { providerSubscriptionId: "sub_other", status: "completed" });
+    const outcome = await service.recordAndApply(
+      "paddle",
+      { eventId: "evt_1", type: "subscription.created", payload: {} },
+      subscriptionResult(unattributed({ originTransactionId: "txn_1" }), "subscription.created"),
+    );
+
+    expect(outcome).toBe("ignored_no_organization");
+    expect(prisma.subscriptions.size).toBe(0);
+    expect(prisma.intents.get("intent_1")?.providerSubscriptionId).toBe("sub_other");
+    expect(sent).toEqual([
+      { condition: "webhook.unmapped", subjectId: "evt_1", details: {} },
+    ]);
+  });
+
+  it("ignores an unattributed snapshot with no intent and alerts the webhook unmapped condition", async () => {
+    const { prisma, sent, service } = makeService();
+    prisma.organizations.add("org_1");
+    const outcome = await service.recordAndApply(
+      "paddle",
+      { eventId: "evt_1", type: "subscription.created", payload: {} },
+      subscriptionResult(unattributed({ originTransactionId: "txn_missing" }), "subscription.created"),
+    );
+
+    expect(outcome).toBe("ignored_no_organization");
+    expect(prisma.subscriptions.size).toBe(0);
+    expect(prisma.intents.size).toBe(0);
+    expect(prisma.events.get("paddle|evt_1")?.processedAt).not.toBeNull();
+    expect(sent).toEqual([
+      { condition: "webhook.unmapped", subjectId: "evt_1", details: {} },
+    ]);
+  });
+
+  it("falls back to the stored subscription row for legacy rows without an intent", async () => {
+    const { prisma, sent, service, provider } = makeService();
+    prisma.organizations.add("org_1");
+    provider.transactionIdsBySubscription.set("sub_1", []);
+    prisma.subscriptions.set("org_1", {
+      ...snapshot({ organizationId: "org_1" }),
+      provider: "paddle",
+      providerUpdatedAt: new Date("2026-01-01T00:00:00Z"),
+    });
+    const outcome = await service.applySnapshot("paddle", unattributed({ status: "past_due" }));
+
+    expect(outcome).toBe("applied");
+    expect(sent).toEqual([]);
+    expect(prisma.subscriptions.get("org_1")?.status).toBe("past_due");
+  });
+});
+
 describe("BillingController.createCheckoutSession", () => {
-  function setup(row: { provider: string; status: string } | null) {
+  function setup(
+    row: { provider: string; status: string } | null,
+    options: { failIntent?: boolean } = {},
+  ) {
     const checkoutRequests: unknown[] = [];
+    const intentRequests: unknown[] = [];
     const actor = {
       via: "session",
       sessionId: "session_1",
@@ -495,18 +767,36 @@ describe("BillingController.createCheckoutSession", () => {
       subscription: {
         findUnique: async () => row,
       },
+      billingCheckoutIntent: {
+        create: async ({ data }: { data: unknown }) => {
+          intentRequests.push(data);
+          if (options.failIntent === true) {
+            throw new Error("intent store failed");
+          }
+          return data;
+        },
+      },
       member: {
         findUnique: async () => ({ role: "owner", user: { email: "owner@example.com" } }),
       },
       $queryRaw: async () => [{ members: 0, pending: 0 }],
     } as unknown as PrismaService;
     const provider = {
+      name: "paddle",
       async createCheckoutSession(input: unknown) {
         checkoutRequests.push(input);
-        return { url: "https://example.com/checkout" };
+        return {
+          url: "https://example.com/checkout",
+          providerTransactionId: "txn_checkout",
+          providerCustomerId: "ctm_checkout",
+        };
       },
     } as unknown as BillingProvider;
-    return { controller: new BillingController(actors, prisma, provider), checkoutRequests };
+    return {
+      controller: new BillingController(actors, prisma, provider),
+      checkoutRequests,
+      intentRequests,
+    };
   }
 
   const request = {
@@ -515,24 +805,49 @@ describe("BillingController.createCheckoutSession", () => {
   };
 
   it("refuses checkout when the existing provider subscription is paused", async () => {
-    const { controller, checkoutRequests } = setup({ provider: "paddle", status: "paused" });
+    const { controller, checkoutRequests, intentRequests } = setup({ provider: "paddle", status: "paused" });
     await expect(controller.createCheckoutSession(request)).rejects.toMatchObject({
       status: 409,
       code: "SUBSCRIPTION_EXISTS",
       message: "The organization already has an active subscription.",
     });
     expect(checkoutRequests).toEqual([]);
+    expect(intentRequests).toEqual([]);
   });
 
-  it("allows checkout to replace a canceled subscription", async () => {
-    const { controller, checkoutRequests } = setup({ provider: "paddle", status: "canceled" });
+  it("allows checkout to replace a canceled subscription and stores the intent first", async () => {
+    const { controller, checkoutRequests, intentRequests } = setup({ provider: "paddle", status: "canceled" });
     await expect(controller.createCheckoutSession(request)).resolves.toEqual({ url: "https://example.com/checkout" });
     expect(checkoutRequests).toHaveLength(1);
+    expect(intentRequests).toEqual([
+      {
+        organizationId: "org_1",
+        provider: "paddle",
+        providerTransactionId: "txn_checkout",
+        providerCustomerId: "ctm_checkout",
+        plan: "team",
+        interval: "month",
+        extraSeats: 0,
+        status: "open",
+      },
+    ]);
   });
 
   it("allows checkout when the existing subscription is a grant", async () => {
-    const { controller, checkoutRequests } = setup({ provider: "grant", status: "active" });
+    const { controller, checkoutRequests, intentRequests } = setup({ provider: "grant", status: "active" });
     await expect(controller.createCheckoutSession(request)).resolves.toEqual({ url: "https://example.com/checkout" });
     expect(checkoutRequests).toHaveLength(1);
+    expect(intentRequests).toHaveLength(1);
+  });
+
+  it("returns a provider error without a url when storing the intent fails", async () => {
+    const { controller, checkoutRequests, intentRequests } = setup(null, { failIntent: true });
+    await expect(controller.createCheckoutSession(request)).rejects.toMatchObject({
+      status: 502,
+      code: "PROVIDER_ERROR",
+      message: "Billing provider request failed. Try again.",
+    });
+    expect(checkoutRequests).toHaveLength(1);
+    expect(intentRequests).toHaveLength(1);
   });
 });
