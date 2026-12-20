@@ -3341,7 +3341,10 @@ describe("BillingService durable webhook processing", () => {
       endIso: verifiedEnd.toISOString(),
     });
     expect(event?.processedAt).toBeNull();
-    expect(event?.attempts).toBe(0);
+    expect(event?.lockedUntil).toBeNull();
+    expect(event?.failedAt).toBeNull();
+    expect(event?.attempts).toBe(1);
+    expect(event?.nextAttemptAt?.getTime()).toBe(clock.now().getTime() + 30_000);
     expect(scanCalls).toHaveLength(1);
 
     clock.current = event?.nextAttemptAt ?? clock.current;
@@ -3415,6 +3418,92 @@ describe("BillingService durable webhook processing", () => {
     expect(event.failedAt).toBeNull();
     expect(event.verificationState).toBeNull();
     expect(prisma.subscriptions.get("org_1")?.verifiedPaidThrough).toEqual(verifiedEnd);
+  });
+
+  it("backs off and dead-letters subsequent attribution failures without rescanning", async () => {
+    const { prisma, clock, service, provider } = makeService();
+    prisma.organizations.add("org_1");
+    prisma.subscriptions.set("org_1", {
+      ...snapshot({ status: "active" }),
+      provider: "paddle",
+      providerUpdatedAt: new Date("2026-01-01T00:00:00Z"),
+    });
+    seedIntent(prisma);
+    provider.transactionIdsBySubscription.set("sub_1", ["txn_1"]);
+    let attributionAttempt = 0;
+    provider.getTransactionDetails = async () => {
+      attributionAttempt += 1;
+      if (attributionAttempt % 2 === 0) throw new Error("provider unavailable");
+      return transactionDetails({
+        status: "paid",
+        providerSubscriptionId: null,
+      });
+    };
+    const verifiedEnd = new Date("2026-02-15T00:00:00Z");
+    const scanCalls = installScanLastPaidPeriodEnd(provider, () => ({
+      status: "complete",
+      end: verifiedEnd,
+    }));
+    const canceled = snapshot({
+      organizationId: null,
+      status: "canceled",
+      currentPeriodEnd: null,
+      occurredAt: new Date("2026-01-17T00:00:00Z"),
+    });
+    provider.storedEventResults.set(
+      "evt_scan_attribution_dead_letter",
+      subscriptionResult(canceled, "subscription.canceled"),
+    );
+    await service.enqueueEvent("paddle", {
+      eventId: "evt_scan_attribution_dead_letter",
+      type: "subscription.canceled",
+      payload: storedWebhookPayload(
+        "evt_scan_attribution_dead_letter",
+        "subscription.canceled",
+      ),
+    });
+
+    await service.processPendingEvents();
+    const event = prisma.events.get("paddle|evt_scan_attribution_dead_letter")!;
+    const savedScan = {
+      scanComplete: true,
+      endIso: verifiedEnd.toISOString(),
+    };
+    expect(scanCalls).toHaveLength(1);
+    expect(event.attempts).toBe(1);
+    expect(event.lockedUntil).toBeNull();
+    expect(event.processedAt).toBeNull();
+    expect(event.failedAt).toBeNull();
+    expect(event.nextAttemptAt?.getTime()).toBe(clock.now().getTime() + 30_000);
+    expect(event.verificationState).toEqual(savedScan);
+
+    await service.processPendingEvents();
+    expect(event.attempts).toBe(1);
+    expect(scanCalls).toHaveLength(1);
+
+    for (let attempt = 2; attempt <= 12; attempt += 1) {
+      clock.current = event.nextAttemptAt ?? clock.current;
+      await service.processPendingEvents();
+      expect(scanCalls).toHaveLength(1);
+      expect(event.verificationState).toEqual(savedScan);
+      expect(event.attempts).toBe(attempt);
+      expect(event.processedAt).toBeNull();
+      expect(event.lockedUntil).toBeNull();
+      if (attempt < 12) {
+        expect(event.failedAt).toBeNull();
+        const delay = Math.min(30_000 * 2 ** (attempt - 1), 3_600_000);
+        expect(event.nextAttemptAt?.getTime()).toBe(clock.now().getTime() + delay);
+        expect(event.nextAttemptAt?.getTime()).toBeGreaterThan(clock.now().getTime());
+      } else {
+        expect(event.failedAt).toEqual(clock.now());
+        expect(event.nextAttemptAt).toBeNull();
+      }
+    }
+
+    await service.processPendingEvents();
+    expect(scanCalls).toHaveLength(1);
+    expect(event.failedAt).not.toBeNull();
+    expect(event.verificationState).toEqual(savedScan);
   });
 
   it("confirms a subscription replacement before opening the settle transaction", async () => {

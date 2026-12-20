@@ -597,13 +597,30 @@ export class BillingService {
         if (verification.status === "verified") {
           const verifiedEnd = verification.end;
           if (result.snapshot.organizationId === null) {
-            if (Date.now() >= verifyDeadline - EVENT_SETTLE_SAFETY_MARGIN_MS) {
-              await this.persistCompletedScanResultAndDefer(
+            const deferCompletedScanAttribution = async (): Promise<void> => {
+              if (
+                completedScanThisAttempt &&
+                Date.now() >= verifyDeadline - EVENT_SETTLE_SAFETY_MARGIN_MS
+              ) {
+                await this.persistCompletedScanResultAndDefer(
+                  event.id,
+                  claim,
+                  verifiedEnd,
+                  this.clock.now(),
+                );
+                return;
+              }
+              await this.releaseClaim(
                 event.id,
-                claim,
-                verifiedEnd,
+                event.provider,
+                event.providerEventId,
+                claim.lockedUntil,
+                claim.attempts,
                 this.clock.now(),
               );
+            };
+            if (Date.now() >= verifyDeadline - EVENT_SETTLE_SAFETY_MARGIN_MS) {
+              await deferCompletedScanAttribution();
               return outcome;
             }
             if (completedScanThisAttempt) {
@@ -619,22 +636,12 @@ export class BillingService {
                 verifyDeadline,
               );
             } catch {
-              await this.persistCompletedScanResultAndDefer(
-                event.id,
-                claim,
-                verifiedEnd,
-                this.clock.now(),
-              );
+              await deferCompletedScanAttribution();
               return outcome;
             }
             if (fullAttribution.organizationId === null) {
               if (fullAttribution.retry) {
-                await this.persistCompletedScanResultAndDefer(
-                  event.id,
-                  claim,
-                  verifiedEnd,
-                  this.clock.now(),
-                );
+                await deferCompletedScanAttribution();
                 return outcome;
               }
               if (fullAttribution.alert) {

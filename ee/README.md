@@ -40,7 +40,7 @@ The `api` target in the root `Dockerfile` copies `ee/api` into the deployed API 
 The subscription routes are unpublished and absent from the public OpenAPI reference. They are enabled by `PADDLE_ENVIRONMENT`, `PADDLE_API_KEY`, `PADDLE_WEBHOOK_SECRET`, and `PADDLE_CLIENT_TOKEN`; when `PADDLE_ENVIRONMENT` is empty, they answer `404 BILLING_NOT_CONFIGURED`.
 
 - `GET /api/v1/billing/subscription`, `GET /api/v1/billing/plans`, and `GET /api/v1/billing/checkout-config`: signed-in session, any member.
-- `POST /api/v1/billing/checkout-sessions`, `POST /api/v1/billing/portal-sessions`, `POST /api/v1/billing/plan-change-previews`, and `PUT /api/v1/billing/subscription`: signed-in session, owner only.
+- `POST /api/v1/billing/checkout-sessions`, `POST /api/v1/billing/portal-sessions`, `POST /api/v1/billing/plan-change-previews`, `PUT /api/v1/billing/subscription`, and `DELETE /api/v1/billing/checkout-sessions`: signed-in session, owner only.
 - `POST /api/v1/billing/webhooks/paddle`: signature-authenticated, with the raw request body.
 
 The daily lifecycle job reconciles subscription rows with the provider and alerts when billing events remain unprocessed for over an hour.
