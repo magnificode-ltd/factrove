@@ -597,19 +597,17 @@ export class BillingService {
         if (verification.status === "verified") {
           const verifiedEnd = verification.end;
           if (result.snapshot.organizationId === null) {
-            if (completedScanThisAttempt) {
-              await this.persistCompletedScanResult(event.id, claim, verifiedEnd);
-            }
             if (Date.now() >= verifyDeadline - EVENT_SETTLE_SAFETY_MARGIN_MS) {
-              await this.releaseClaim(
+              await this.persistCompletedScanResultAndDefer(
                 event.id,
-                event.provider,
-                event.providerEventId,
-                claim.lockedUntil,
-                claim.attempts,
+                claim,
+                verifiedEnd,
                 this.clock.now(),
               );
               return outcome;
+            }
+            if (completedScanThisAttempt) {
+              await this.persistCompletedScanResult(event.id, claim, verifiedEnd);
             }
             let fullAttribution: SnapshotAttribution;
             try {
@@ -621,24 +619,20 @@ export class BillingService {
                 verifyDeadline,
               );
             } catch {
-              await this.releaseClaim(
+              await this.persistCompletedScanResultAndDefer(
                 event.id,
-                event.provider,
-                event.providerEventId,
-                claim.lockedUntil,
-                claim.attempts,
+                claim,
+                verifiedEnd,
                 this.clock.now(),
               );
               return outcome;
             }
             if (fullAttribution.organizationId === null) {
               if (fullAttribution.retry) {
-                await this.releaseClaim(
+                await this.persistCompletedScanResultAndDefer(
                   event.id,
-                  event.provider,
-                  event.providerEventId,
-                  claim.lockedUntil,
-                  claim.attempts,
+                  claim,
+                  verifiedEnd,
                   this.clock.now(),
                 );
                 return outcome;
@@ -871,6 +865,33 @@ export class BillingService {
           scanComplete: true,
           endIso: end.toISOString(),
         } as Prisma.InputJsonValue,
+      },
+    });
+    if (updated.count !== 1) throw new ClaimLostError();
+  }
+
+  private async persistCompletedScanResultAndDefer(
+    eventId: string,
+    claim: EventClaim,
+    end: Date,
+    now: Date,
+  ): Promise<void> {
+    const updated = await this.prisma.billingEvent.updateMany({
+      where: {
+        id: eventId,
+        processedAt: null,
+        failedAt: null,
+        lockedUntil: claim.lockedUntil,
+        attempts: claim.attempts,
+      },
+      data: {
+        verificationState: {
+          scanComplete: true,
+          endIso: end.toISOString(),
+        } as Prisma.InputJsonValue,
+        lockedUntil: null,
+        nextAttemptAt: now,
+        attempts: Math.max(0, claim.attempts - 1),
       },
     });
     if (updated.count !== 1) throw new ClaimLostError();

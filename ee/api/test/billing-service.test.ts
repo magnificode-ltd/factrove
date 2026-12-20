@@ -3341,7 +3341,7 @@ describe("BillingService durable webhook processing", () => {
       endIso: verifiedEnd.toISOString(),
     });
     expect(event?.processedAt).toBeNull();
-    expect(event?.attempts).toBe(1);
+    expect(event?.attempts).toBe(0);
     expect(scanCalls).toHaveLength(1);
 
     clock.current = event?.nextAttemptAt ?? clock.current;
@@ -3350,6 +3350,70 @@ describe("BillingService durable webhook processing", () => {
     expect(scanCalls).toHaveLength(1);
     expect(event?.processedAt).toEqual(clock.now());
     expect(event?.verificationState).toBeNull();
+    expect(prisma.subscriptions.get("org_1")?.verifiedPaidThrough).toEqual(verifiedEnd);
+  });
+
+  it("defers attribution from attempt 12 without dead-lettering a completed scan", async () => {
+    const { prisma, clock, service, provider } = makeService();
+    prisma.organizations.add("org_1");
+    prisma.subscriptions.set("org_1", {
+      ...snapshot({ status: "active" }),
+      provider: "paddle",
+      providerUpdatedAt: new Date("2026-01-01T00:00:00Z"),
+    });
+    provider.transactionIdsBySubscription.set("sub_1", []);
+    const verifiedEnd = new Date("2026-02-15T00:00:00Z");
+    const startedAt = clock.now().getTime();
+    const nowSpy = vi.spyOn(Date, "now");
+    nowSpy.mockReturnValue(startedAt);
+    const scanCalls = installScanLastPaidPeriodEnd(provider, () => {
+      nowSpy.mockReturnValue(startedAt + 57_000);
+      return {
+        status: "complete",
+        end: verifiedEnd,
+      };
+    });
+    const canceled = snapshot({
+      organizationId: null,
+      status: "canceled",
+      currentPeriodEnd: null,
+      occurredAt: new Date("2026-01-17T00:00:00Z"),
+    });
+    provider.storedEventResults.set(
+      "evt_completed_scan_attempt_12",
+      subscriptionResult(canceled, "subscription.canceled"),
+    );
+    await service.enqueueEvent("paddle", {
+      eventId: "evt_completed_scan_attempt_12",
+      type: "subscription.canceled",
+      payload: storedWebhookPayload("evt_completed_scan_attempt_12", "subscription.canceled"),
+    });
+    const event = prisma.events.get("paddle|evt_completed_scan_attempt_12")!;
+    event.attempts = 11;
+    try {
+      await service.processPendingEvents();
+    } finally {
+      nowSpy.mockRestore();
+    }
+
+    expect(scanCalls).toHaveLength(1);
+    expect(event.failedAt).toBeNull();
+    expect(event.processedAt).toBeNull();
+    expect(event.attempts).toBe(11);
+    expect(event.lockedUntil).toBeNull();
+    expect(event.nextAttemptAt).toEqual(clock.now());
+    expect(event.verificationState).toEqual({
+      scanComplete: true,
+      endIso: verifiedEnd.toISOString(),
+    });
+
+    clock.current = event.nextAttemptAt ?? clock.now();
+    await service.processPendingEvents();
+
+    expect(scanCalls).toHaveLength(1);
+    expect(event.processedAt).toEqual(clock.now());
+    expect(event.failedAt).toBeNull();
+    expect(event.verificationState).toBeNull();
     expect(prisma.subscriptions.get("org_1")?.verifiedPaidThrough).toEqual(verifiedEnd);
   });
 

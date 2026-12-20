@@ -102,4 +102,3 @@ describe("verifyPaddleSignature", () => {
     expect(await verifyPaddleSignature(BODY, header(NOW_TS, h1) + ";pad=" + "z".repeat(1000), SECRET, NOW_MS)).toBe(false);
   });
 });
-
