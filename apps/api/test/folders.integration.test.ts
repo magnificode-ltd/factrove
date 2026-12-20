@@ -20,7 +20,7 @@ import { PrismaService } from "../src/database/prisma.service.js";
 import { localOrganizationFixture, seedLocalIdentities } from "../src/database/seed/seed-local-identities.js";
 import { API_CONFIG, type ApiConfig } from "../src/services/api-config.js";
 import { BLOB_STORE, BlobNotFoundError, type BlobStore } from "../src/storage/blob-store.js";
-import { signUpInOrganization, TEST_AUTH_SECRET, type SignedInUser } from "./auth-session.js";
+import { addOwnedOrganization, signUpInOrganization, TEST_AUTH_SECRET, type SignedInUser } from "./auth-session.js";
 import { createIsolatedDatabase, dropIsolatedDatabase, type IsolatedDatabase } from "./isolated-database.js";
 
 const execFileAsync = promisify(execFile);
@@ -386,6 +386,60 @@ describe("artifact folders", () => {
     const publicBody = await published.json() as { artifact: Record<string, unknown> };
     expect(publicBody.artifact.folderId).toBeUndefined();
     expect((await prisma.artifact.findUniqueOrThrow({ where: { id: artifact.id } })).folderId).toBe(folder.id);
+  });
+
+  it("clears a folder when a session share moves the artifact to another organization", async () => {
+    const orgB = "org-folder-share-b";
+    const folder = await createdFolder(owner, { name: "Leaving" });
+    const artifact = await uploaded(owner, { folderId: folder.id });
+    const stored = await prisma.artifact.findUniqueOrThrow({ where: { id: artifact.id } });
+    await addOwnedOrganization(prisma, owner.userId, orgB);
+    await prisma.session.updateMany({
+      where: { userId: owner.userId },
+      data: { activeOrganizationId: orgB },
+    });
+    try {
+      const shared = await fetch(`${baseUrl}/api/v1/artifacts/${artifact.id}`, {
+        method: "PATCH",
+        headers: {
+          cookie: owner.cookie,
+          origin: "http://localhost:3000",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ accessType: "org_shared", organizationId: orgB }),
+      });
+      expect(shared.status).toBe(200);
+      const body = artifactEnvelopeSchema.parse(await shared.json());
+      expect(body.artifact.organizationId).toBe(orgB);
+      expect(body.artifact.accessType).toBe("org_shared");
+      expect(body.artifact.folderId).toBeNull();
+      const after = await prisma.artifact.findUniqueOrThrow({ where: { id: artifact.id } });
+      expect(after.folderId).toBeNull();
+      expect(after.objectKey).toBe(stored.objectKey);
+      expect(store.objects.has(stored.objectKey)).toBe(true);
+
+      const unfile = await moveArtifact(owner, artifact.id, null);
+      expect(unfile.status).toBe(404);
+      const removed = await deleteFolder(owner, folder.id);
+      expect(removed.status).toBe(204);
+      expect(await prisma.folder.count({ where: { id: folder.id } })).toBe(0);
+    } finally {
+      await prisma.session.updateMany({
+        where: { userId: owner.userId },
+        data: { activeOrganizationId: null },
+      });
+      await prisma.artifact.deleteMany({ where: { organizationId: orgB } });
+      await prisma.member.deleteMany({ where: { organizationId: orgB } });
+      await prisma.organization.deleteMany({ where: { id: orgB } });
+    }
+  });
+
+  it("lists a folder when the folder query uses a different UUID letter case", async () => {
+    const folder = await createdFolder(owner, { name: "Case" });
+    const artifact = await uploaded(owner, { folderId: folder.id });
+    const listed = await listArtifacts(owner, "mine", folder.id.toUpperCase());
+    expect(listed.items.map((item) => item.id)).toEqual([artifact.id]);
+    expect(listed.items[0]?.folderId).toBe(folder.id);
   });
 });
 

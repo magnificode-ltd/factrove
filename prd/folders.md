@@ -31,7 +31,9 @@ An artifact's folder is chosen by the creator and stays in the artifact's organi
 
 `GET /api/v1/artifacts` accepts optional `folder`. Omitted, the list is the same flat list as before. `folder=root` keeps artifacts whose visible folder is null. `folder=<id>` keeps artifacts whose visible folder is that id. An unreadable or missing id is `404 FOLDER_NOT_FOUND`. `type` still filters independently.
 
-The creator always receives the stored `folderId`. Another caller who can read the artifact receives null when they cannot read that folder. An `org_shared` artifact left in the creator's private folder stays there. Other members see it at the organization root. The owner sees it in the folder. `PATCH` from `private` to `org_shared` does not move it. Replace, rename, type change, and public share create or revoke do not change `folderId`. Replace rejects a `folderId` field. Public artifact and share responses have no folder field. See [sharing.md](sharing.md).
+The creator always receives the stored `folderId`. Another caller who can read the artifact receives null when they cannot read that folder. An `org_shared` artifact left in the creator's private folder stays there when that folder is in the artifact's organization. Other members see it at the organization root. The owner sees it in the folder. `folder=<id>` matches that id as a UUID, so letter case does not matter.
+
+`PATCH` from `private` to `org_shared` keeps `folder_id` when the folder still fits the artifact's organization and the new access. A session share can set `organization_id` to the caller's current organization. When that is a different organization, the old folder no longer fits, and the same transaction sets `folder_id` to null. Claiming seeded artifacts does the same when the destination organization or creator makes the folder unfit. Replace, rename, type change, and public share create or revoke do not change `folderId`. Replace rejects a `folderId` field. Public artifact and share responses have no folder field. See [sharing.md](sharing.md).
 
 Signed-in artifact responses include `folderId`. It is a UUID or null. Older clients can ignore it.
 
@@ -45,7 +47,7 @@ Folder writes for one organization take a transaction advisory lock on that orga
 
 Delete checks for child folders and filed artifacts, then deletes the folder. A concurrent file or nest that lands first hits `ON DELETE RESTRICT` and is returned as `409 FOLDER_NOT_EMPTY`. The cap is counted under the same advisory lock.
 
-The web library does not show folders yet. The CLI creates, lists, renames, moves, and deletes folders, and it files artifacts with `upload --folder`, `list --folder`, and `move`. See [cli.md](cli.md). A client that already uploads, lists, renames, replaces, and shares keeps working when it omits the new flags. `folderId` on the artifact DTO is optional for those clients. The API still sends it.
+The web library and the CLI do not grow folder commands in this change. A client that already uploads, lists, renames, replaces, and shares keeps working. `folderId` on the artifact DTO is optional for those clients. The API still sends it.
 
 ## Open items
 

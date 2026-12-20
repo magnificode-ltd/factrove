@@ -498,8 +498,9 @@ export class ArtifactsService {
       const records = await this.artifacts.listPendingDeletions(actor.organization.id, type);
       return records.map((record) => this.toDto(record, null));
     }
-    if (folder !== undefined && folder !== "root") {
-      await this.folders.findReadable(actor, folder);
+    const requestedFolder = folder === undefined || folder === "root" ? folder : folder.toLowerCase();
+    if (requestedFolder !== undefined && requestedFolder !== "root") {
+      await this.folders.findReadable(actor, requestedFolder);
     }
     const records = await this.artifacts.list({
       view,
@@ -529,10 +530,10 @@ export class ArtifactsService {
     const items: ArtifactDto[] = [];
     for (const record of visibleRecords) {
       const visible = await this.folders.visibleFolderId(actor, record, byId.get(record.folderId ?? "") ?? null, cache);
-      if (folder === "root" && visible !== null) {
+      if (requestedFolder === "root" && visible !== null) {
         continue;
       }
-      if (folder !== undefined && folder !== "root" && visible !== folder) {
+      if (requestedFolder !== undefined && requestedFolder !== "root" && visible?.toLowerCase() !== requestedFolder) {
         continue;
       }
       items.push(this.toDto(record, null, visible));

@@ -213,7 +213,7 @@ function parseFolderFilter(value: unknown): "root" | string | undefined {
   if (!parsed.success) {
     throw new ApiErrorException(400, "INVALID_REQUEST", "folder must be root or a UUID.");
   }
-  return parsed.data;
+  return parsed.data.toLowerCase();
 }
 
 function parseListState(value: unknown): "deletion_pending" | undefined {
