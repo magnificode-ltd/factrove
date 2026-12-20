@@ -29,6 +29,8 @@ function sub(overrides: Partial<SubscriptionRow>): SubscriptionRow {
     plan: "team",
     status: "active",
     extraSeats: 0,
+    pendingSeatLimit: null,
+    pendingSeatLimitAt: null,
     currentPeriodEnd: null,
     provider: "paddle",
     providerUpdatedAt: at("2027-01-01T00:00:00Z"),
@@ -338,6 +340,41 @@ describe("PlanEntitlements", () => {
 
     const notHeld = fakeDb({ createdAt: created, subscription: null, members: 9, pending: 1, held: false });
     await expectApiError(pe.assert("org-1", "members.invite", notHeld as unknown as Prisma.TransactionClient, { invitationId: "inv-1" }), "LIMIT_REACHED");
+  });
+
+  it("assert uses a pending lower member limit for invitations", async () => {
+    const pendingAt = at("2027-03-01T00:00:00Z");
+    const subscription = sub({ extraSeats: 5, pendingSeatLimit: 12, pendingSeatLimitAt: pendingAt });
+    const pe = new PlanEntitlements(
+      fakeDb({ createdAt: created, subscription }) as unknown as PrismaService,
+      new FixedClock(at("2027-03-01T12:00:00Z")),
+    );
+    const db = fakeDb({
+      createdAt: created,
+      subscription,
+      members: 11,
+      pending: 1,
+    });
+    await expectApiError(
+      pe.assert("org-1", "members.invite", db as unknown as Prisma.TransactionClient),
+      "LIMIT_REACHED",
+    );
+  });
+
+  it("ignores a pending member limit older than the expiry bound", async () => {
+    const pendingAt = at("2027-03-01T00:00:00Z");
+    const subscription = sub({ extraSeats: 5, pendingSeatLimit: 12, pendingSeatLimitAt: pendingAt });
+    const pe = new PlanEntitlements(
+      fakeDb({ createdAt: created, subscription }) as unknown as PrismaService,
+      new FixedClock(at("2027-03-02T00:00:01Z")),
+    );
+    const db = fakeDb({
+      createdAt: created,
+      subscription,
+      members: 12,
+      pending: 0,
+    });
+    await expect(pe.assert("org-1", "members.invite", db as unknown as Prisma.TransactionClient)).resolves.toBeUndefined();
   });
 
   it("countSeatsInUse counts only pending invitations not expired", async () => {

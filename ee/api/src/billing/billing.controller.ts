@@ -16,9 +16,10 @@ import { ActorService, type ActorWithOrganization } from "@factrove/api/dist/aut
 import { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
 import { ApiErrorException, type ApiErrorCode } from "@factrove/api/dist/services/api-error.js";
 import { BILLING_PROVIDER, type BillingProvider, type CheckoutSessionResult, type CheckoutTransaction, type SubscriptionSnapshot } from "./provider/billing-provider.js";
+import { CLOCK, type Clock } from "./clock.js";
 import { countSeatsInUse } from "./plan-entitlements.js";
 import { lockOrganization } from "./purge-port.js";
-import { isPlanKey, plans, type PlanKey } from "./plans.js";
+import { isPlanKey, plans, seatCount, type PlanKey } from "./plans.js";
 
 type JsonRequest = {
   headers: Record<string, string | string[] | undefined>;
@@ -34,6 +35,8 @@ type ChangeRequest = {
 type ProviderSubscription = {
   providerSubscriptionId: string;
   providerCustomerId: string | null;
+  plan: string;
+  extraSeats: number;
 };
 
 type CheckoutOutcome =
@@ -85,6 +88,7 @@ export class BillingController {
     @Inject(ActorService) private readonly actors: ActorService,
     @Inject(PrismaService) private readonly prisma: PrismaService,
     @Inject(BILLING_PROVIDER) private readonly provider: BillingProvider | null,
+    @Inject(CLOCK) private readonly clock: Clock,
   ) {}
 
   @Get("billing/subscription")
@@ -381,8 +385,28 @@ export class BillingController {
       throw invalidRequest();
     }
     const change = checkedChange(parsed.data.plan, parsed.data.interval, parsed.data.extraSeats);
-    const subscription = await this.requireProviderSubscription(owner.actor.organization.id, false);
-    await this.assertSeatCapacity(owner.actor.organization.id, change.plan, change.extraSeats);
+    const organizationId = owner.actor.organization.id;
+    const subscription = await this.requireProviderSubscription(organizationId, false);
+    const requestedSeats = seatCount(change.plan, change.extraSeats);
+    const currentSeats = isPlanKey(subscription.plan)
+      ? seatCount(subscription.plan, subscription.extraSeats)
+      : requestedSeats;
+    const pendingSeatLimitAt = requestedSeats < currentSeats ? this.clock.now() : null;
+    if (pendingSeatLimitAt !== null) {
+      await this.prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT id FROM organization WHERE id = ${organizationId} FOR UPDATE`;
+        await this.assertSeatCapacity(organizationId, change.plan, change.extraSeats, tx);
+        await tx.subscription.update({
+          where: { organizationId },
+          data: {
+            pendingSeatLimit: requestedSeats,
+            pendingSeatLimitAt,
+          },
+        });
+      });
+    } else {
+      await this.assertSeatCapacity(organizationId, change.plan, change.extraSeats);
+    }
     try {
       await provider.changePlan({
         providerSubscriptionId: subscription.providerSubscriptionId,
@@ -392,6 +416,21 @@ export class BillingController {
       });
       return changeSubscriptionResponseSchema.parse({ status: "pending" });
     } catch {
+      if (pendingSeatLimitAt !== null) {
+        await this.prisma.subscription
+          .updateMany({
+            where: {
+              organizationId,
+              pendingSeatLimit: requestedSeats,
+              pendingSeatLimitAt,
+            },
+            data: {
+              pendingSeatLimit: null,
+              pendingSeatLimitAt: null,
+            },
+          })
+          .catch(() => undefined);
+      }
       throw providerError();
     }
   }
@@ -431,7 +470,7 @@ export class BillingController {
   private async requireProviderSubscription(organizationId: string, requireCustomer: boolean): Promise<ProviderSubscription> {
     const row = await this.prisma.subscription.findUnique({
       where: { organizationId },
-      select: { provider: true, providerCustomerId: true, providerSubscriptionId: true },
+      select: { provider: true, providerCustomerId: true, providerSubscriptionId: true, plan: true, extraSeats: true },
     });
     if (
       row === null ||
@@ -444,6 +483,8 @@ export class BillingController {
     return {
       providerSubscriptionId: row.providerSubscriptionId,
       providerCustomerId: row.providerCustomerId,
+      plan: row.plan,
+      extraSeats: row.extraSeats,
     };
   }
 
@@ -453,7 +494,7 @@ export class BillingController {
     extraSeats: number,
     tx?: Prisma.TransactionClient,
   ): Promise<void> {
-    const seats = plans[plan].includedSeats + extraSeats;
+    const seats = seatCount(plan, extraSeats);
     const used = await countSeatsInUse(tx ?? this.prisma, organizationId);
     if (seats < used.members + used.pending) {
       throw new ApiErrorException(409, "LIMIT_REACHED", SEATS_FULL_MESSAGE);

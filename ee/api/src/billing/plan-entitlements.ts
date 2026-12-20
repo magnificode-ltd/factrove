@@ -5,18 +5,19 @@ import type { EntitlementCheck, Entitlements } from "@factrove/api/dist/entitlem
 import { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
 import { ApiErrorException } from "@factrove/api/dist/services/api-error.js";
 import { CLOCK, type Clock } from "./clock.js";
-import { DELETE_AFTER_DAYS, TRIAL_DAYS, TRIAL_PLAN, isPlanKey, plans, type PlanKey } from "./plans.js";
+import { DELETE_AFTER_DAYS, TRIAL_DAYS, TRIAL_PLAN, isPlanKey, plans, seatCount, type PlanKey } from "./plans.js";
 
 export const DAY_MS = 86_400_000;
 export const BILLING_PATH = "/billing";
 export const GRANT_BANNER_DAYS = 30;
+export const PENDING_SEAT_LIMIT_TTL_MS = 24 * 60 * 60 * 1000;
 export const SHARE_NOTICE = "This link isn't available because its owner's subscription has ended. If someone sent it to you, ask them to renew.";
 export const ACCESS_CHECK_MESSAGE = "Organization access could not be checked. Try again.";
 export const SUSPENDED_MESSAGE = "Access to this organization is suspended.";
 export const SEATS_FULL_MESSAGE = "All seats are in use. Add seats in Billing.";
 export const PASSWORD_PLAN_MESSAGE = "Password-protected links need the Team plan. Change plans in Billing.";
 
-export type SubscriptionRow = { plan: string; status: "trialing" | "active" | "past_due" | "paused" | "canceled"; extraSeats: number; currentPeriodEnd: Date | null; provider: string; providerUpdatedAt: Date; pausedAt: Date | null; deletesAt: Date | null };
+export type SubscriptionRow = { plan: string; status: "trialing" | "active" | "past_due" | "paused" | "canceled"; extraSeats: number; pendingSeatLimit: number | null; pendingSeatLimitAt: Date | null; currentPeriodEnd: Date | null; provider: string; providerUpdatedAt: Date; pausedAt: Date | null; deletesAt: Date | null };
 export type OrganizationState =
   | { kind: "paying"; plan: PlanKey; extraSeats: number; grantEndsAt: Date | null }
   | { kind: "trial"; endsAt: Date }
@@ -79,6 +80,25 @@ export function resolveState(organization: { createdAt: Date }, subscription: Su
   }
 }
 
+function effectivePendingSeatLimit(subscription: SubscriptionRow, now: Date): number | null {
+  if (
+    subscription.pendingSeatLimit === null ||
+    subscription.pendingSeatLimit === undefined ||
+    !Number.isSafeInteger(subscription.pendingSeatLimit) ||
+    subscription.pendingSeatLimit < 0
+  ) {
+    return null;
+  }
+  if (
+    subscription.pendingSeatLimitAt !== null &&
+    subscription.pendingSeatLimitAt !== undefined &&
+    now.getTime() - subscription.pendingSeatLimitAt.getTime() > PENDING_SEAT_LIMIT_TTL_MS
+  ) {
+    return null;
+  }
+  return subscription.pendingSeatLimit;
+}
+
 function expired(endsAt: Date, deletesAt: Date | null): OrganizationState {
   return { kind: "expired", endsAt, deletesAt: deletesAt ?? addDays(endsAt, DELETE_AFTER_DAYS) };
 }
@@ -86,7 +106,7 @@ function expired(endsAt: Date, deletesAt: Date | null): OrganizationState {
 export function toEntitlements(state: OrganizationState, now: Date): EntitlementsResponse {
   if (state.kind === "paying") {
     const p = plans[state.plan];
-    const members = p.includedSeats + (p.extraSeats ? state.extraSeats : 0);
+    const members = seatCount(state.plan, state.extraSeats);
     let banner: { text: string; href: string } | null = null;
     if (state.grantEndsAt !== null && state.grantEndsAt.getTime() - now.getTime() <= GRANT_BANNER_DAYS * DAY_MS) {
       const n = daysLeft(state.grantEndsAt, now);
@@ -113,9 +133,18 @@ export class PlanEntitlements implements Entitlements {
     const db = tx ?? this.prisma;
     const organization = await db.organization.findUnique({ where: { id: organizationId }, select: { createdAt: true } });
     if (organization === null) throw new Error("Organization not found.");
-    const subscription = await db.subscription.findUnique({ where: { organizationId }, select: { plan: true, status: true, extraSeats: true, currentPeriodEnd: true, provider: true, providerUpdatedAt: true, pausedAt: true, deletesAt: true } });
+    const subscription = await db.subscription.findUnique({ where: { organizationId }, select: { plan: true, status: true, extraSeats: true, pendingSeatLimit: true, pendingSeatLimitAt: true, currentPeriodEnd: true, provider: true, providerUpdatedAt: true, pausedAt: true, deletesAt: true } });
     const now = this.clock.now();
-    return toEntitlements(resolveState(organization, subscription, now), now);
+    const entitlements = toEntitlements(resolveState(organization, subscription, now), now);
+    const pendingLimit = subscription === null ? null : effectivePendingSeatLimit(subscription, now);
+    if (
+      pendingLimit !== null &&
+      entitlements.limits.members !== null &&
+      entitlements.limits.members !== undefined
+    ) {
+      entitlements.limits.members = Math.min(entitlements.limits.members, pendingLimit);
+    }
+    return entitlements;
   }
 
   async assert(organizationId: string, action: EntitlementAction, tx?: Prisma.TransactionClient, check?: EntitlementCheck): Promise<void> {

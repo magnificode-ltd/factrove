@@ -47,6 +47,8 @@ export const ORGANIZATION_SELECT = {
       plan: true,
       status: true,
       extraSeats: true,
+      pendingSeatLimit: true,
+      pendingSeatLimitAt: true,
       currentPeriodEnd: true,
       provider: true,
       providerUpdatedAt: true,

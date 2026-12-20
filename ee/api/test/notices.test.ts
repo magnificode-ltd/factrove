@@ -9,6 +9,8 @@ const sub = (overrides: Partial<SubscriptionRow> = {}) =>
     plan: "team",
     status: "active",
     extraSeats: 0,
+    pendingSeatLimit: null,
+    pendingSeatLimitAt: null,
     currentPeriodEnd: null,
     provider: "paddle",
     providerUpdatedAt: at("2027-01-01T00:00:00Z"),

@@ -20,6 +20,8 @@ type SubscriptionRow = {
   interval: string;
   status: SubscriptionSnapshot["status"];
   extraSeats: number;
+  pendingSeatLimit?: number | null;
+  pendingSeatLimitAt?: Date | null;
   currentPeriodEnd: Date | null;
   cancelAtPeriodEnd: boolean;
   provider: string;
@@ -330,6 +332,48 @@ function seedIntent(prisma: FakePrisma, over: Partial<IntentRow> = {}): IntentRo
 }
 
 describe("BillingService.recordAndApply", () => {
+  it("clears the pending seat limit when an applied snapshot reaches it", async () => {
+    const { prisma, service } = makeService();
+    prisma.organizations.add("org_1");
+    prisma.subscriptions.set("org_1", {
+      ...snapshot({ extraSeats: 5 }),
+      provider: "paddle",
+      providerUpdatedAt: new Date("2026-01-01T00:00:00Z"),
+      pendingSeatLimit: 12,
+      pendingSeatLimitAt: new Date("2026-01-16T00:00:00Z"),
+    });
+    const outcome = await service.applySnapshot(
+      "paddle",
+      snapshot({ extraSeats: 2, occurredAt: new Date("2026-01-17T00:00:00Z") }),
+    );
+    expect(outcome).toBe("applied");
+    const row = prisma.subscriptions.get("org_1");
+    expect(row?.extraSeats).toBe(2);
+    expect(row?.pendingSeatLimit).toBeNull();
+    expect(row?.pendingSeatLimitAt).toBeNull();
+  });
+
+  it("clears the pending seat limit when an applied snapshot cancels the subscription", async () => {
+    const { prisma, service } = makeService();
+    prisma.organizations.add("org_1");
+    prisma.subscriptions.set("org_1", {
+      ...snapshot({ extraSeats: 5 }),
+      provider: "paddle",
+      providerUpdatedAt: new Date("2026-01-01T00:00:00Z"),
+      pendingSeatLimit: 12,
+      pendingSeatLimitAt: new Date("2026-01-16T00:00:00Z"),
+    });
+    const outcome = await service.applySnapshot(
+      "paddle",
+      snapshot({ status: "canceled", occurredAt: new Date("2026-01-17T00:00:00Z") }),
+    );
+    expect(outcome).toBe("applied");
+    const row = prisma.subscriptions.get("org_1");
+    expect(row?.status).toBe("canceled");
+    expect(row?.pendingSeatLimit).toBeNull();
+    expect(row?.pendingSeatLimitAt).toBeNull();
+  });
+
   it("applies a snapshot: creates the subscription row and marks the event processed", async () => {
     const { prisma, sent, service } = makeService();
     prisma.organizations.add("org_1");
@@ -1334,7 +1378,7 @@ describe("BillingController.createCheckoutSession", () => {
       },
     } as unknown as BillingProvider;
     return {
-      controller: new BillingController(actors, prisma, provider),
+      controller: new BillingController(actors, prisma, provider, new FixedClock()),
       checkoutRequests,
       intentRequests,
       intentQueries,
@@ -1614,5 +1658,174 @@ describe("BillingController.createCheckoutSession", () => {
     });
     expect(checkoutRequests).toEqual([]);
     expect(intentRequests).toEqual([]);
+  });
+});
+
+describe("BillingController.changeSubscription", () => {
+  type Row = {
+    organizationId: string;
+    provider: string;
+    providerSubscriptionId: string | null;
+    providerCustomerId: string | null;
+    plan: string;
+    extraSeats: number;
+    pendingSeatLimit: number | null;
+    pendingSeatLimitAt: Date | null;
+  };
+
+  function setup(options: { row: Row; used?: number; failChange?: boolean }) {
+    const requests: unknown[] = [];
+    const lockQueries: string[] = [];
+    const subscriptions = new Map<string, Row>([["org_1", options.row]]);
+    const actor = {
+      via: "session",
+      sessionId: "session_1",
+      organizationStatus: "ready",
+      apiKey: null,
+      membershipId: "member_1",
+      organization: { id: "org_1" },
+    } as unknown as ActorWithOrganization;
+    const actors = {
+      hasCredentialHeader: () => false,
+      requireOrganizationActor: async () => actor,
+    } as unknown as ActorService;
+    const rawPrisma = {
+      member: {
+        findUnique: async () => ({ role: "owner", user: { email: "owner@example.com" } }),
+      },
+      subscription: {
+        findUnique: async ({ where }: { where: { organizationId: string } }) =>
+          subscriptions.get(where.organizationId) ?? null,
+        update: async ({ where, data }: { where: { organizationId: string }; data: Partial<Row> }) => {
+          const row = subscriptions.get(where.organizationId);
+          if (!row) throw new Error("subscription not found");
+          Object.assign(row, data);
+          return row;
+        },
+        updateMany: async ({
+          where,
+          data,
+        }: {
+          where: { organizationId: string; pendingSeatLimit: number; pendingSeatLimitAt: Date };
+          data: Partial<Row>;
+        }) => {
+          const row = subscriptions.get(where.organizationId);
+          if (
+            row &&
+            row.pendingSeatLimit === where.pendingSeatLimit &&
+            row.pendingSeatLimitAt?.getTime() === where.pendingSeatLimitAt.getTime()
+          ) {
+            Object.assign(row, data);
+            return { count: 1 };
+          }
+          return { count: 0 };
+        },
+      },
+      $queryRaw: async (strings: TemplateStringsArray) => {
+        const sql = strings.join("?");
+        if (sql.includes("FOR UPDATE")) {
+          lockQueries.push(sql);
+          return [{ id: "org_1" }];
+        }
+        return [{ members: options.used ?? 0, pending: 0 }];
+      },
+      $executeRaw: async () => 0,
+      $transaction: async <T>(callback: (tx: unknown) => Promise<T>): Promise<T> => callback(rawPrisma),
+    };
+    const provider = {
+      name: "paddle",
+      async changePlan(input: unknown): Promise<void> {
+        requests.push(input);
+        if (options.failChange) throw new Error("provider failed");
+      },
+    } as unknown as BillingProvider;
+    const controller = new BillingController(
+      actors,
+      rawPrisma as unknown as PrismaService,
+      provider,
+      new FixedClock(),
+    );
+    return { controller, requests, subscriptions, lockQueries };
+  }
+
+  const request = {
+    headers: { "content-type": "application/json", "content-length": "47" },
+    body: { plan: "standard", interval: "month", extraSeats: 0 },
+  };
+
+  it("stores a pending lower limit under the organization lock before changing the plan", async () => {
+    const { controller, requests, subscriptions, lockQueries } = setup({
+      row: {
+        organizationId: "org_1",
+        provider: "paddle",
+        providerSubscriptionId: "sub_1",
+        providerCustomerId: "ct_1",
+        plan: "team",
+        extraSeats: 5,
+        pendingSeatLimit: null,
+        pendingSeatLimitAt: null,
+      },
+    });
+    await expect(controller.changeSubscription(request)).resolves.toEqual({ status: "pending" });
+    expect(lockQueries).toHaveLength(1);
+    expect(lockQueries[0]).toContain("FOR UPDATE");
+    expect(subscriptions.get("org_1")).toMatchObject({
+      pendingSeatLimit: 1,
+      pendingSeatLimitAt: new Date("2026-01-16T00:00:00Z"),
+    });
+    expect(requests).toEqual([
+      {
+        providerSubscriptionId: "sub_1",
+        plan: "standard",
+        interval: "month",
+        extraSeats: 0,
+      },
+    ]);
+  });
+
+  it("rechecks seat capacity inside the locked transaction", async () => {
+    const { controller, requests, subscriptions } = setup({
+      used: 2,
+      row: {
+        organizationId: "org_1",
+        provider: "paddle",
+        providerSubscriptionId: "sub_1",
+        providerCustomerId: "ct_1",
+        plan: "team",
+        extraSeats: 5,
+        pendingSeatLimit: null,
+        pendingSeatLimitAt: null,
+      },
+    });
+    await expect(controller.changeSubscription(request)).rejects.toMatchObject({
+      status: 409,
+      code: "LIMIT_REACHED",
+    });
+    expect(subscriptions.get("org_1")?.pendingSeatLimit).toBeNull();
+    expect(requests).toEqual([]);
+  });
+
+  it("clears only the pending limit stored by a failed plan change", async () => {
+    const { controller, subscriptions } = setup({
+      failChange: true,
+      row: {
+        organizationId: "org_1",
+        provider: "paddle",
+        providerSubscriptionId: "sub_1",
+        providerCustomerId: "ct_1",
+        plan: "team",
+        extraSeats: 5,
+        pendingSeatLimit: null,
+        pendingSeatLimitAt: null,
+      },
+    });
+    await expect(controller.changeSubscription(request)).rejects.toMatchObject({
+      status: 502,
+      code: "PROVIDER_ERROR",
+    });
+    expect(subscriptions.get("org_1")).toMatchObject({
+      pendingSeatLimit: null,
+      pendingSeatLimitAt: null,
+    });
   });
 });

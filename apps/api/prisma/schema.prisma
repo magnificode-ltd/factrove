@@ -249,6 +249,8 @@ model Subscription {
   interval               BillingInterval
   status                 SubscriptionStatus
   extraSeats             Int                @default(0) @map("extra_seats")
+  pendingSeatLimit       Int?               @map("pending_seat_limit")
+  pendingSeatLimitAt     DateTime?          @map("pending_seat_limit_at") @db.Timestamptz(3)
   currentPeriodEnd       DateTime?          @map("current_period_end") @db.Timestamptz(3)
   cancelAtPeriodEnd      Boolean            @default(false) @map("cancel_at_period_end")
   provider               String

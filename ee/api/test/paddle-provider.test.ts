@@ -1157,14 +1157,89 @@ describe("listCustomerSubscriptionStates", () => {
     );
   });
 
-  it("throws when the page cap is reached while has_more is true", async () => {
-    const { fetchImpl, calls } = makeFetch([
+  it("throws when pagination metadata is missing", async () => {
+    const { fetchImpl } = makeFetch([
       (call) =>
         call.url.includes("/subscriptions?customer_id=")
           ? {
               status: 200,
               body: {
                 data: [{ id: "sub_1", status: "active" }],
+                meta: {},
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(provider.listCustomerSubscriptionStates("ct_1")).rejects.toThrow(
+      new PaddleApiError(200, "incomplete_subscription_list"),
+    );
+  });
+
+  it("throws when has_more is not a boolean", async () => {
+    const { fetchImpl } = makeFetch([
+      (call) =>
+        call.url.includes("/subscriptions?customer_id=")
+          ? {
+              status: 200,
+              body: {
+                data: [{ id: "sub_1", status: "active" }],
+                meta: {
+                  pagination: { has_more: "true", next: "https://example.invalid/next" },
+                },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(provider.listCustomerSubscriptionStates("ct_1")).rejects.toThrow(
+      new PaddleApiError(200, "incomplete_subscription_list"),
+    );
+  });
+
+  it("throws when the cursor does not advance", async () => {
+    const firstUrl =
+      "https://sandbox-api.paddle.com/subscriptions?customer_id=ct_1&per_page=200&order_by=id[ASC]";
+    const secondUrl = firstUrl + "&after=sub_1";
+    const { fetchImpl, calls } = makeFetch([
+      (call) =>
+        call.url === firstUrl
+          ? {
+              status: 200,
+              body: {
+                data: [{ id: "sub_1", status: "active" }],
+                meta: { pagination: { has_more: true, next: secondUrl } },
+              },
+            }
+          : call.url === secondUrl
+            ? {
+                status: 200,
+                body: {
+                  data: [{ id: "sub_1", status: "active" }],
+                  meta: { pagination: { has_more: true, next: secondUrl } },
+                },
+              }
+            : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(provider.listCustomerSubscriptionStates("ct_1")).rejects.toThrow(
+      new PaddleApiError(200, "incomplete_subscription_list"),
+    );
+    expect(calls).toHaveLength(2);
+  });
+
+  it("throws when the page cap is reached while has_more is true", async () => {
+    let page = 0;
+    const { fetchImpl, calls } = makeFetch([
+      (call) =>
+        call.url.includes("/subscriptions?customer_id=")
+          ? {
+              status: 200,
+              body: {
+                data: [{ id: `sub_${++page}`, status: "active" }],
                 meta: {
                   pagination: { has_more: true, next: "https://example.invalid/next" },
                 },
@@ -1432,6 +1507,80 @@ describe("listSubscriptionTransactionIds", () => {
     await expect(provider.listSubscriptionTransactionIds("sub_1")).rejects.toThrow(
       new PaddleApiError(200, "incomplete_transaction_list"),
     );
+  });
+
+  it("fails when pagination metadata is missing", async () => {
+    const { fetchImpl } = makeFetch([
+      (call) =>
+        call.url.includes("/transactions?subscription_id=")
+          ? {
+              status: 200,
+              body: {
+                data: [{ id: "txn_1" }],
+                meta: {},
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(provider.listSubscriptionTransactionIds("sub_1")).rejects.toThrow(
+      new PaddleApiError(200, "incomplete_transaction_list"),
+    );
+  });
+
+  it("fails when has_more is not a boolean", async () => {
+    const { fetchImpl } = makeFetch([
+      (call) =>
+        call.url.includes("/transactions?subscription_id=")
+          ? {
+              status: 200,
+              body: {
+                data: [{ id: "txn_1" }],
+                meta: {
+                  pagination: { has_more: "true", next: "https://example.invalid/next" },
+                },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(provider.listSubscriptionTransactionIds("sub_1")).rejects.toThrow(
+      new PaddleApiError(200, "incomplete_transaction_list"),
+    );
+  });
+
+  it("fails when the cursor does not advance", async () => {
+    const firstUrl =
+      "https://sandbox-api.paddle.com/transactions?subscription_id=sub_1&per_page=30";
+    const nextUrl = firstUrl + "&after=txn_2";
+    const { fetchImpl, calls } = makeFetch([
+      (call) =>
+        call.url === firstUrl
+          ? {
+              status: 200,
+              body: {
+                data: [{ id: "txn_1" }, { id: "txn_2" }],
+                meta: { pagination: { has_more: true, next: nextUrl } },
+              },
+            }
+          : call.url === nextUrl
+            ? {
+                status: 200,
+                body: {
+                  data: [{ id: "txn_3" }],
+                  meta: { pagination: { has_more: true, next: nextUrl } },
+                },
+              }
+            : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(provider.listSubscriptionTransactionIds("sub_1")).rejects.toThrow(
+      new PaddleApiError(200, "incomplete_transaction_list"),
+    );
+    expect(calls).toHaveLength(2);
   });
 
   it("fails when a transaction has no id", async () => {

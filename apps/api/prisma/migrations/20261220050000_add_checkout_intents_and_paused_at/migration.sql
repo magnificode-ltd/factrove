@@ -4,6 +4,12 @@
 -- AlterTable
 ALTER TABLE "subscription" ADD COLUMN "paused_at" TIMESTAMPTZ(3);
 
+-- AlterTable
+ALTER TABLE "subscription" ADD COLUMN "pending_seat_limit" INTEGER;
+
+-- AlterTable
+ALTER TABLE "subscription" ADD COLUMN "pending_seat_limit_at" TIMESTAMPTZ(3);
+
 -- CreateTable
 CREATE TABLE "billing_checkout_intent" (
     "id" TEXT NOT NULL,

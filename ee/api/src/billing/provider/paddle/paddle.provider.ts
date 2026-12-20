@@ -103,6 +103,22 @@ function stringField(record: Record<string, unknown> | null, name: string): stri
   return typeof value === "string" && value.length > 0 ? value : null;
 }
 
+function requirePagination(raw: Record<string, unknown>, code: string): Record<string, unknown> {
+  const pagination = asRecord(asRecord(raw.meta)?.pagination);
+  if (pagination === null || typeof pagination.has_more !== "boolean") {
+    throw new PaddleApiError(200, code);
+  }
+  return pagination;
+}
+
+function cursorAfter(url: string): string | null {
+  try {
+    return new URL(url).searchParams.get("after");
+  } catch {
+    return null;
+  }
+}
+
 function subscriptionPortalUrl(url: string | null, subscriptionId: string): string | null {
   if (url === null) {
     return null;
@@ -536,12 +552,16 @@ export class PaddleProvider implements BillingProvider {
         }
         ids.push(id);
       }
-      const pagination = asRecord(asRecord(raw.meta)?.pagination);
-      if (pagination?.has_more !== true) {
+      const pagination = requirePagination(raw, "incomplete_transaction_list");
+      if (!pagination.has_more) {
         return ids;
       }
       const next = stringField(pagination, "next");
       if (next === null) {
+        throw new PaddleApiError(200, "incomplete_transaction_list");
+      }
+      const nextCursor = cursorAfter(next);
+      if (nextCursor === null || nextCursor === cursorAfter(url)) {
         throw new PaddleApiError(200, "incomplete_transaction_list");
       }
       url = next;
@@ -649,8 +669,8 @@ export class PaddleProvider implements BillingProvider {
         }
         states.push({ providerSubscriptionId, status });
       }
-      const pagination = asRecord(asRecord(raw.meta)?.pagination);
-      if (pagination?.has_more !== true) {
+      const pagination = requirePagination(raw, "incomplete_subscription_list");
+      if (!pagination.has_more) {
         return states;
       }
       const next = stringField(pagination, "next");
@@ -659,7 +679,7 @@ export class PaddleProvider implements BillingProvider {
       }
       const last = entities.length > 0 ? asRecord(entities[entities.length - 1]) : null;
       const lastId = stringField(last, "id");
-      if (lastId === null) {
+      if (lastId === null || lastId === after) {
         throw new PaddleApiError(200, "incomplete_subscription_list");
       }
       after = lastId;

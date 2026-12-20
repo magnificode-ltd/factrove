@@ -9,6 +9,7 @@ import { BillingAlerts, type AlertDetails } from "./alerts.js";
 import { attributeSnapshot, bindSnapshotIntent, type SnapshotIntentBinding } from "./checkout-intents.js";
 import { CLOCK, type Clock } from "./clock.js";
 import { lockOrganization } from "./purge-port.js";
+import { seatCount } from "./plans.js";
 import { BILLING_PROVIDER, type BillingProvider, type SubscriptionSnapshot, type WebhookResult } from "./provider/billing-provider.js";
 
 export type ApplyOutcome =
@@ -246,6 +247,12 @@ export class BillingService {
             row.pausedAt !== null
             ? row.pausedAt
             : s.occurredAt;
+    const pendingSeatLimit = row?.pendingSeatLimit ?? null;
+    const pendingSeatLimitAt = row?.pendingSeatLimitAt ?? null;
+    const seats = seatCount(s.plan, s.extraSeats);
+    const clearPending =
+      pendingSeatLimit !== null &&
+      (s.status === "canceled" || seats <= pendingSeatLimit);
     const data = {
       plan: s.plan,
       interval: s.interval,
@@ -259,6 +266,8 @@ export class BillingService {
       providerUpdatedAt: s.occurredAt,
       pausedAt,
       deletesAt: null,
+      pendingSeatLimit: clearPending ? null : pendingSeatLimit,
+      pendingSeatLimitAt: clearPending ? null : pendingSeatLimitAt,
     };
     await tx.subscription.upsert({
       where: { organizationId },
