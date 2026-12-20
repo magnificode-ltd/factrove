@@ -255,14 +255,14 @@ describe("paid subscriptions", () => {
 
   it("team canceled", () => {
     const active = toEntitlements(
-      resolveState({ createdAt: created }, sub({ plan: "team", status: "canceled", currentPeriodEnd: at("2027-03-10T00:00:00Z") }), now),
+      resolveState({ createdAt: created }, sub({ plan: "team", status: "canceled", currentPeriodEnd: at("2027-03-10T00:00:00Z"), verifiedPaidThrough: at("2027-03-10T00:00:00Z") }), now),
       now,
     );
     expect(active.status).toBe("active");
 
     const expiredState = resolveState(
       { createdAt: created },
-      sub({ plan: "team", status: "canceled", currentPeriodEnd: at("2027-02-01T00:00:00Z") }),
+      sub({ plan: "team", status: "canceled", currentPeriodEnd: at("2027-02-01T00:00:00Z"), verifiedPaidThrough: at("2027-02-01T00:00:00Z") }),
       now,
     );
     expect(expiredState).toEqual({
@@ -482,6 +482,7 @@ describe("PlanEntitlements", () => {
       status: "canceled",
       extraSeats: 5,
       currentPeriodEnd: at("2027-12-13T00:00:00Z"),
+      verifiedPaidThrough: at("2027-12-13T00:00:00Z"),
       providerSubscriptionId: "sub_1",
     });
     const pe = new PlanEntitlements(

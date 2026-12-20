@@ -92,6 +92,7 @@ export async function attributeSnapshot(
   providerName: string,
   snapshot: SubscriptionSnapshot,
   provider: BillingProvider | null,
+  deadlineMs?: number,
 ): Promise<SnapshotAttribution> {
   if (snapshot.organizationId !== null) {
     return { organizationId: snapshot.organizationId };
@@ -120,7 +121,7 @@ export async function attributeSnapshot(
   if (originTransactionId !== null && originTransactionId.length > 0) {
     transactionIds = [originTransactionId];
   } else if (provider !== null) {
-    transactionIds = await provider.listSubscriptionTransactionIds(snapshot.providerSubscriptionId);
+    transactionIds = await provider.listSubscriptionTransactionIds(snapshot.providerSubscriptionId, { deadline: deadlineMs });
   }
 
   let intent: IntentRow | null = null;

@@ -62,7 +62,7 @@ describe("scheduledNotices", () => {
     expect(scheduledNotices(resolveState({ createdAt: created }, active, at("2027-01-02T00:00:00Z")), active)).toEqual([]);
     expect(latest(created, active, at("2027-01-02T00:00:00Z"))).toBeNull();
 
-    const canceled = sub({ status: "canceled", currentPeriodEnd: at("2027-02-01T00:00:00Z") });
+    const canceled = sub({ status: "canceled", currentPeriodEnd: at("2027-02-01T00:00:00Z"), verifiedPaidThrough: at("2027-02-01T00:00:00Z") });
     expect(latest(created, canceled, at("2027-02-02T00:00:00Z"))).toBe("access_ended");
     expect(latest(created, canceled, at("2027-02-25T00:00:00Z"))).toBe("deletion_7d");
     expect(latest(created, canceled, at("2027-03-02T00:00:00Z"))).toBe("deletion_1d");

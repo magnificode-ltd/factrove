@@ -50,6 +50,7 @@ export const ORGANIZATION_SELECT = {
       pendingSeatLimit: true,
       pendingSeatLimitAt: true,
       currentPeriodEnd: true,
+      verifiedPaidThrough: true,
       provider: true,
       providerUpdatedAt: true,
       pausedAt: true,
@@ -217,7 +218,7 @@ export class LifecycleJob {
       return "inconsistent";
     }
     // A canceled row with no recorded paid-period end has no verified access end.
-    if (org.subscription !== null && org.subscription.provider !== "grant" && org.subscription.status === "canceled" && org.subscription.currentPeriodEnd === null) {
+    if (org.subscription !== null && org.subscription.provider !== "grant" && org.subscription.status === "canceled" && org.subscription.verifiedPaidThrough === null) {
       return "inconsistent";
     }
     if (state.deletesAt.getTime() > now.getTime()) {
@@ -396,7 +397,7 @@ export class LifecycleJob {
       if (this.overBudget(summary)) {
         return;
       }
-      const confirmation = await this.reconciliation.confirmForPurgeWithFingerprint(id);
+      const confirmation = await this.reconciliation.confirmForPurgeWithFingerprint(id, this.deadline);
       if (!confirmation.ok || confirmation.fingerprint === undefined) {
         summary.purgeDeferred += 1;
         this.logger.log("Purge deferred for organization " + id + ": provider reconciliation was not confirmed.");

@@ -22,7 +22,11 @@ type SubscriptionRow = {
   extraSeats: number;
   pendingSeatLimit?: number | null;
   pendingSeatLimitAt?: Date | null;
+  pendingPlan?: string | null;
+  pendingInterval?: string | null;
+  pendingExtraSeats?: number | null;
   currentPeriodEnd: Date | null;
+  verifiedPaidThrough?: Date | null;
   cancelAtPeriodEnd: boolean;
   provider: string;
   providerCustomerId: string | null;
@@ -216,6 +220,7 @@ class FakeProvider {
   readonly subscriptionSnapshots = new Map<string, SubscriptionSnapshot>();
   readonly subscriptionFetchErrors = new Set<string>();
   readonly transactionDetails = new Map<string, TransactionDetails | Error | null>();
+  readonly lastPaidPeriodEndReplies = new Map<string, Date | Error | null>();
   expectedItemsReply: { priceId: string; quantity: number }[] | null | undefined;
 
   async getSubscription(providerSubscriptionId: string): Promise<SubscriptionSnapshot | null> {
@@ -231,6 +236,14 @@ class FakeProvider {
       throw new Error("provider unavailable");
     }
     return ids;
+  }
+
+  async getLastPaidPeriodEnd(providerSubscriptionId: string): Promise<Date | null> {
+    const reply = this.lastPaidPeriodEndReplies.get(providerSubscriptionId);
+    if (reply instanceof Error) {
+      throw reply;
+    }
+    return reply ?? null;
   }
 
   async getCheckoutTransaction(): Promise<null> {
@@ -373,6 +386,106 @@ describe("BillingService.recordAndApply", () => {
     expect(row?.pendingSeatLimitAt).toBeNull();
   });
 
+  it("does not settle an upgrade marker from a renewal snapshot with identical terms", async () => {
+    const { prisma, service } = makeService();
+    prisma.organizations.add("org_1");
+    const pendingSeatLimitAt = new Date("2026-01-16T00:00:00Z");
+    prisma.subscriptions.set("org_1", {
+      ...snapshot({ plan: "standard", extraSeats: 0 }),
+      provider: "paddle",
+      providerUpdatedAt: new Date("2026-01-20T00:00:00Z"),
+      pendingSeatLimit: 1,
+      pendingSeatLimitAt,
+      pendingPlan: "team",
+      pendingInterval: "month",
+      pendingExtraSeats: 5,
+    });
+    const outcome = await service.applySnapshot(
+      "paddle",
+      snapshot({
+        plan: "standard",
+        interval: "month",
+        extraSeats: 0,
+        occurredAt: new Date("2026-01-17T00:00:00Z"),
+      }),
+      false,
+      true,
+    );
+    expect(outcome).toBe("stale");
+    const row = prisma.subscriptions.get("org_1");
+    expect(row?.pendingSeatLimit).toBe(1);
+    expect(row?.pendingSeatLimitAt).toEqual(pendingSeatLimitAt);
+    expect(row?.pendingPlan).toBe("team");
+    expect(row?.pendingInterval).toBe("month");
+    expect(row?.pendingExtraSeats).toBe(5);
+  });
+
+  it("settles and clears the pending marker when the snapshot matches the stored target", async () => {
+    const { prisma, service } = makeService();
+    prisma.organizations.add("org_1");
+    prisma.subscriptions.set("org_1", {
+      ...snapshot({ plan: "standard", extraSeats: 0 }),
+      provider: "paddle",
+      providerUpdatedAt: new Date("2026-01-15T00:00:00Z"),
+      pendingSeatLimit: 1,
+      pendingSeatLimitAt: new Date("2026-01-16T00:00:00Z"),
+      pendingPlan: "team",
+      pendingInterval: "month",
+      pendingExtraSeats: 5,
+    });
+    const outcome = await service.applySnapshot(
+      "paddle",
+      snapshot({
+        plan: "team",
+        interval: "month",
+        extraSeats: 5,
+        occurredAt: new Date("2026-01-17T00:00:00Z"),
+      }),
+    );
+    expect(outcome).toBe("applied");
+    const row = prisma.subscriptions.get("org_1");
+    expect(row?.plan).toBe("team");
+    expect(row?.extraSeats).toBe(5);
+    expect(row?.pendingSeatLimit).toBeNull();
+    expect(row?.pendingSeatLimitAt).toBeNull();
+    expect(row?.pendingPlan).toBeNull();
+    expect(row?.pendingInterval).toBeNull();
+    expect(row?.pendingExtraSeats).toBeNull();
+  });
+
+  it("settles a stale snapshot that matches the stored target", async () => {
+    const { prisma, service } = makeService();
+    prisma.organizations.add("org_1");
+    prisma.subscriptions.set("org_1", {
+      ...snapshot({ plan: "standard", extraSeats: 0 }),
+      provider: "paddle",
+      providerUpdatedAt: new Date("2026-01-20T00:00:00Z"),
+      pendingSeatLimit: 1,
+      pendingSeatLimitAt: new Date("2026-01-16T00:00:00Z"),
+      pendingPlan: "team",
+      pendingInterval: "month",
+      pendingExtraSeats: 5,
+    });
+    const outcome = await service.applySnapshot(
+      "paddle",
+      snapshot({
+        plan: "team",
+        interval: "month",
+        extraSeats: 5,
+        occurredAt: new Date("2026-01-17T00:00:00Z"),
+      }),
+      false,
+      true,
+    );
+    expect(outcome).toBe("stale");
+    const row = prisma.subscriptions.get("org_1");
+    expect(row?.pendingSeatLimit).toBeNull();
+    expect(row?.pendingSeatLimitAt).toBeNull();
+    expect(row?.pendingPlan).toBeNull();
+    expect(row?.pendingInterval).toBeNull();
+    expect(row?.pendingExtraSeats).toBeNull();
+  });
+
   it("keeps a pending downgrade reservation for a stale snapshot", async () => {
     const { prisma, service } = makeService();
     prisma.organizations.add("org_1");
@@ -415,6 +528,62 @@ describe("BillingService.recordAndApply", () => {
     expect(row?.status).toBe("canceled");
     expect(row?.pendingSeatLimit).toBeNull();
     expect(row?.pendingSeatLimitAt).toBeNull();
+  });
+
+  it("verifies and stores the paid-through date when a cancellation webhook is applied", async () => {
+    const { prisma, service, provider } = makeService();
+    prisma.organizations.add("org_1");
+    prisma.subscriptions.set("org_1", {
+      ...snapshot({ status: "active" }),
+      provider: "paddle",
+      providerUpdatedAt: new Date("2026-01-01T00:00:00Z"),
+    });
+    const verifiedEnd = new Date("2026-02-15T00:00:00Z");
+    provider.lastPaidPeriodEndReplies.set("sub_1", verifiedEnd);
+    const outcome = await service.recordAndApply(
+      "paddle",
+      { eventId: "evt_cancel", type: "subscription.canceled", payload: {} },
+      subscriptionResult(
+        snapshot({ status: "canceled", currentPeriodEnd: null }),
+        "subscription.canceled",
+      ),
+    );
+    expect(outcome).toBe("applied");
+    expect(prisma.subscriptions.get("org_1")).toMatchObject({
+      status: "canceled",
+      verifiedPaidThrough: verifiedEnd,
+    });
+  });
+
+  it("keeps the later paid-through date when cancellation verification is earlier than stored", async () => {
+    const { prisma, service, provider } = makeService();
+    prisma.organizations.add("org_1");
+    const storedEnd = new Date("2026-03-01T00:00:00Z");
+    prisma.subscriptions.set("org_1", {
+      ...snapshot({ status: "active" }),
+      provider: "paddle",
+      providerUpdatedAt: new Date("2026-01-01T00:00:00Z"),
+      verifiedPaidThrough: storedEnd,
+    });
+    provider.lastPaidPeriodEndReplies.set("sub_1", new Date("2026-02-01T00:00:00Z"));
+    const outcome = await service.applySnapshot(
+      "paddle",
+      snapshot({ status: "canceled", occurredAt: new Date("2026-01-17T00:00:00Z") }),
+    );
+    expect(outcome).toBe("applied");
+    expect(prisma.subscriptions.get("org_1")?.verifiedPaidThrough).toEqual(storedEnd);
+  });
+
+  it("fails closed when cancellation verification fails and nothing was stored", async () => {
+    const { prisma, service, provider } = makeService();
+    prisma.organizations.add("org_1");
+    provider.lastPaidPeriodEndReplies.set("sub_1", new Error("provider unavailable"));
+    const outcome = await service.applySnapshot(
+      "paddle",
+      snapshot({ status: "canceled", occurredAt: new Date("2026-01-17T00:00:00Z") }),
+    );
+    expect(outcome).toBe("applied");
+    expect(prisma.subscriptions.get("org_1")?.verifiedPaidThrough).toBeNull();
   });
 
   it("applies a snapshot: creates the subscription row and marks the event processed", async () => {
@@ -1767,6 +1936,9 @@ describe("BillingController.changeSubscription", () => {
     extraSeats: number;
     pendingSeatLimit: number | null;
     pendingSeatLimitAt: Date | null;
+    pendingPlan?: string | null;
+    pendingInterval?: string | null;
+    pendingExtraSeats?: number | null;
   };
 
   function setup(options: {
@@ -1883,6 +2055,9 @@ describe("BillingController.changeSubscription", () => {
     expect(subscriptions.get("org_1")).toMatchObject({
       pendingSeatLimit: 1,
       pendingSeatLimitAt: new Date("2026-01-16T00:00:00Z"),
+      pendingPlan: "standard",
+      pendingInterval: "month",
+      pendingExtraSeats: 0,
     });
     expect(requests).toEqual([
       {
@@ -1916,6 +2091,9 @@ describe("BillingController.changeSubscription", () => {
     expect(subscriptions.get("org_1")).toMatchObject({
       pendingSeatLimit: 1,
       pendingSeatLimitAt: new Date("2026-01-16T00:00:00Z"),
+      pendingPlan: "team",
+      pendingInterval: "month",
+      pendingExtraSeats: 5,
     });
     expect(requests).toEqual([
       {
@@ -2098,6 +2276,9 @@ describe("BillingController.changeSubscription", () => {
     expect(subscriptions.get("org_1")).toMatchObject({
       pendingSeatLimit: null,
       pendingSeatLimitAt: null,
+      pendingPlan: null,
+      pendingInterval: null,
+      pendingExtraSeats: null,
     });
     expect(requests).toHaveLength(1);
   });
@@ -2121,6 +2302,9 @@ describe("BillingController.changeSubscription", () => {
         extraSeats: 20,
         pendingSeatLimit: 1,
         pendingSeatLimitAt,
+        pendingPlan: "standard",
+        pendingInterval: "month",
+        pendingExtraSeats: 0,
       },
     });
     await expect(controller.changeSubscription(request)).resolves.toEqual({ status: "pending" });
@@ -2135,6 +2319,9 @@ describe("BillingController.changeSubscription", () => {
     expect(subscriptions.get("org_1")).toMatchObject({
       pendingSeatLimit: 1,
       pendingSeatLimitAt: retryAt,
+      pendingPlan: "standard",
+      pendingInterval: "month",
+      pendingExtraSeats: 0,
     });
   });
 

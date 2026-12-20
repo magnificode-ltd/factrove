@@ -45,6 +45,7 @@ type PurgeSubscriptionRow = {
   providerCustomerId: string | null;
   status: string;
   currentPeriodEnd: Date | null;
+  verifiedPaidThrough: Date | null;
   providerUpdatedAt: Date;
   deletesAt: Date | null;
 };
@@ -60,42 +61,44 @@ type ReconciliationOptions = { deadline?: number };
 
 export type PurgeConfirmation = { ok: boolean; fingerprint?: string };
 
-async function canceledPurgeDeferred(
+async function verifyPaidThrough(
   provider: BillingProvider,
-  snapshot: SubscriptionSnapshot,
-  storedRow: PurgeSubscriptionRow | null,
-  now: Date,
-): Promise<boolean> {
-  if (snapshot.status !== "canceled") {
-    return false;
-  }
+  providerSubscriptionId: string,
+  deadline?: number,
+): Promise<Date | null> {
   const getLastPaidPeriodEnd = provider.getLastPaidPeriodEnd;
   if (typeof getLastPaidPeriodEnd !== "function") {
-    return true;
+    return null;
   }
   let verifiedEnd: Date | null;
   try {
-    verifiedEnd = await getLastPaidPeriodEnd.call(provider, snapshot.providerSubscriptionId);
+    verifiedEnd = await getLastPaidPeriodEnd.call(provider, providerSubscriptionId, { deadline });
   } catch {
-    return true;
+    return null;
   }
   if (!(verifiedEnd instanceof Date) || !Number.isFinite(verifiedEnd.getTime())) {
+    return null;
+  }
+  return verifiedEnd;
+}
+
+function canceledPurgeDeferred(
+  providerName: string,
+  verifiedEnd: Date | null,
+  snapshot: SubscriptionSnapshot,
+  storedRow: PurgeSubscriptionRow | null,
+  now: Date,
+): boolean {
+  if (snapshot.status !== "canceled") {
+    return false;
+  }
+  if (verifiedEnd === null) {
     return true;
   }
-  let endsAtTime = verifiedEnd.getTime();
-  if (snapshot.currentPeriodEnd !== null) {
-    if (
-      !(snapshot.currentPeriodEnd instanceof Date) ||
-      !Number.isFinite(snapshot.currentPeriodEnd.getTime())
-    ) {
-      return true;
-    }
-    endsAtTime = Math.max(endsAtTime, snapshot.currentPeriodEnd.getTime());
-  }
-  const graceEndsAt = addDays(new Date(endsAtTime), DELETE_AFTER_DAYS);
+  const graceEndsAt = addDays(verifiedEnd, DELETE_AFTER_DAYS);
   const storedMatches =
     storedRow !== null &&
-    storedRow.provider === provider.name &&
+    storedRow.provider === providerName &&
     storedRow.providerSubscriptionId === snapshot.providerSubscriptionId &&
     storedRow.status === snapshot.status;
   const storedDeletesAt =
@@ -240,7 +243,7 @@ export class BillingReconciliation {
       }
       let attribution: SnapshotAttribution;
       try {
-        attribution = await this.resolveSnapshot(this.provider, snapshot);
+        attribution = await this.resolveSnapshot(this.provider, snapshot, options.deadline);
       } catch {
         result.failed += 1;
         if (deadlinePassed()) {
@@ -268,6 +271,12 @@ export class BillingReconciliation {
         const outcome = await this.billing.applySnapshot(this.provider.name, resolved, false, true);
         if (outcome === "applied") {
           result.repaired += 1;
+        }
+        if (resolved.status === "canceled") {
+          const verifiedEnd = await verifyPaidThrough(this.provider, resolved.providerSubscriptionId, options.deadline);
+          if (verifiedEnd !== null) {
+            await this.persistVerifiedPaidThrough(row.organizationId, verifiedEnd);
+          }
         }
         if (deadlinePassed()) {
           return stop();
@@ -300,7 +309,7 @@ export class BillingReconciliation {
         }
         let attribution: SnapshotAttribution;
         try {
-          attribution = await this.resolveSnapshot(this.provider, snapshot);
+          attribution = await this.resolveSnapshot(this.provider, snapshot, options.deadline);
         } catch {
           result.failed += 1;
           if (deadlinePassed()) {
@@ -395,6 +404,7 @@ export class BillingReconciliation {
             const confirmed = await this.confirmLiveCandidate(
               chosen.providerSubscriptionId,
               organizationId,
+              options.deadline,
             );
             if (deadlinePassed()) {
               return stop();
@@ -414,6 +424,12 @@ export class BillingReconciliation {
           );
           if (outcome === "applied") {
             result.repaired += 1;
+          }
+          if (chosen.status === "canceled") {
+            const verifiedEnd = await verifyPaidThrough(this.provider, chosen.providerSubscriptionId, options.deadline);
+            if (verifiedEnd !== null) {
+              await this.persistVerifiedPaidThrough(organizationId, verifiedEnd);
+            }
           }
           if (deadlinePassed()) {
             return stop();
@@ -472,11 +488,11 @@ export class BillingReconciliation {
     return finish();
   }
 
-  async confirmForPurge(organizationId: string): Promise<boolean> {
-    return (await this.confirmForPurgeWithFingerprint(organizationId)).ok;
+  async confirmForPurge(organizationId: string, deadline?: number): Promise<boolean> {
+    return (await this.confirmForPurgeWithFingerprint(organizationId, deadline)).ok;
   }
 
-  async confirmForPurgeWithFingerprint(organizationId: string): Promise<PurgeConfirmation> {
+  async confirmForPurgeWithFingerprint(organizationId: string, deadline?: number): Promise<PurgeConfirmation> {
     let baseline: string;
     try {
       baseline = await purgeStateFingerprint(this.prisma, organizationId);
@@ -491,6 +507,7 @@ export class BillingReconciliation {
         providerCustomerId: true,
         status: true,
         currentPeriodEnd: true,
+        verifiedPaidThrough: true,
         providerUpdatedAt: true,
         deletesAt: true,
       },
@@ -511,6 +528,9 @@ export class BillingReconciliation {
       if (!(row === null || row.provider === "grant" || row.providerSubscriptionId === null)) {
         return { ok: false };
       }
+      if (row !== null && row.status === "canceled") {
+        return { ok: false };
+      }
       return this.confirmedFingerprint(organizationId, baseline);
     }
     let intents: PurgeIntent[];
@@ -527,8 +547,11 @@ export class BillingReconciliation {
       return { ok: false };
     }
     if (row === null || row.provider === "grant" || row.providerSubscriptionId === null) {
+      if (row !== null && row.status === "canceled") {
+        return { ok: false };
+      }
       if (!(
-        await this.intentsHarmless(this.provider, organizationId, intents, null, null, row)
+        await this.intentsHarmless(this.provider, organizationId, intents, null, null, row, deadline)
       )) {
         return { ok: false };
       }
@@ -542,6 +565,7 @@ export class BillingReconciliation {
         row.providerSubscriptionId,
         row.status,
         row,
+        deadline,
       ))
     ) {
       return { ok: false };
@@ -557,7 +581,7 @@ export class BillingReconciliation {
     }
     let attribution: SnapshotAttribution;
     try {
-      attribution = await this.resolveSnapshot(this.provider, snapshot);
+      attribution = await this.resolveSnapshot(this.provider, snapshot, deadline);
     } catch {
       return { ok: false };
     }
@@ -572,13 +596,41 @@ export class BillingReconciliation {
       LIVE_ACCESS_STATUSES.includes(snapshot.status) ||
       (snapshot.status === "paused" &&
         now.getTime() < addDays(snapshot.pausedAt ?? snapshot.occurredAt, DELETE_AFTER_DAYS).getTime());
-    if (!snapshotDeferred) {
-      snapshotDeferred = await canceledPurgeDeferred(this.provider, snapshot, row, now);
+    if (snapshot.status === "canceled") {
+      const verifiedEnd = await verifyPaidThrough(this.provider, snapshot.providerSubscriptionId, deadline);
+      if (verifiedEnd === null) {
+        return { ok: false };
+      }
+      try {
+        await this.persistVerifiedPaidThrough(organizationId, verifiedEnd);
+      } catch {
+        return { ok: false };
+      }
+      snapshotDeferred = canceledPurgeDeferred(
+        this.provider.name,
+        verifiedEnd,
+        snapshot,
+        row,
+        now,
+      );
     }
     if (snapshotDeferred) {
       return { ok: false };
     }
     return this.confirmedFingerprint(organizationId, baseline);
+  }
+
+  private async persistVerifiedPaidThrough(
+    organizationId: string,
+    verifiedPaidThrough: Date,
+  ): Promise<void> {
+    await this.prisma.$transaction(async (tx) => {
+      await lockOrganization(tx, organizationId);
+      await tx.subscription.update({
+        where: { organizationId },
+        data: { verifiedPaidThrough },
+      });
+    });
   }
 
   private async confirmedFingerprint(
@@ -602,6 +654,7 @@ export class BillingReconciliation {
     confirmedSubscriptionId: string | null,
     confirmedSubscriptionStatus: string | null,
     storedSubscriptionRow: PurgeSubscriptionRow | null,
+    deadline?: number,
   ): Promise<boolean> {
     const attributedSubscriptionIds = new Set<string>();
     const attributedTransactionIds = new Set<string>();
@@ -632,9 +685,11 @@ export class BillingReconciliation {
         if (boundSnapshot === null || boundSnapshot.status !== "canceled") {
           return false;
         }
+        const verifiedEnd = await verifyPaidThrough(provider, boundSnapshot.providerSubscriptionId, deadline);
         if (
-          await canceledPurgeDeferred(
-            provider,
+          canceledPurgeDeferred(
+            provider.name,
+            verifiedEnd,
             boundSnapshot,
             storedSubscriptionRow,
             this.clock.now(),
@@ -679,9 +734,15 @@ export class BillingReconciliation {
           if (transactionSnapshot === null || transactionSnapshot.status !== "canceled") {
             return false;
           }
+          const verifiedEnd = await verifyPaidThrough(
+            provider,
+            transactionSnapshot.providerSubscriptionId,
+            deadline,
+          );
           if (
-            await canceledPurgeDeferred(
-              provider,
+            canceledPurgeDeferred(
+              provider.name,
+              verifiedEnd,
               transactionSnapshot,
               storedSubscriptionRow,
               this.clock.now(),
@@ -708,7 +769,7 @@ export class BillingReconciliation {
       for (const customerId of customerIds) {
         let states: { providerSubscriptionId: string; status: string }[];
         try {
-          states = await provider.listCustomerSubscriptionStates(customerId);
+          states = await provider.listCustomerSubscriptionStates(customerId, { deadline });
         } catch {
           return false;
         }
@@ -750,6 +811,7 @@ export class BillingReconciliation {
           try {
             transactionIds = await provider.listSubscriptionTransactionIds(
               state.providerSubscriptionId,
+              { deadline },
             );
           } catch {
             return false;
@@ -811,6 +873,7 @@ export class BillingReconciliation {
   private async confirmLiveCandidate(
     providerSubscriptionId: string,
     organizationId: string,
+    deadline?: number,
   ): Promise<SubscriptionSnapshot | null> {
     const provider = this.provider;
     if (provider === null) {
@@ -836,7 +899,7 @@ export class BillingReconciliation {
     try {
       attribution = await this.prisma.$transaction(
         async (tx): Promise<SnapshotAttribution> => {
-          const resolved = await attributeSnapshot(tx, provider.name, confirmed, provider);
+          const resolved = await attributeSnapshot(tx, provider.name, confirmed, provider, deadline);
           if (resolved.organizationId !== organizationId) {
             return resolved;
           }
@@ -869,13 +932,14 @@ export class BillingReconciliation {
   private async resolveSnapshot(
     provider: BillingProvider,
     snapshot: SubscriptionSnapshot,
+    deadline?: number,
   ): Promise<SnapshotAttribution> {
     if (snapshot.organizationId !== null) {
       return { organizationId: snapshot.organizationId };
     }
     const attribution = await this.prisma.$transaction(
       async (tx): Promise<SnapshotAttribution> => {
-        const resolved = await attributeSnapshot(tx, provider.name, snapshot, provider);
+        const resolved = await attributeSnapshot(tx, provider.name, snapshot, provider, deadline);
         if (resolved.organizationId !== null) {
           await lockOrganization(tx, resolved.organizationId);
           if (

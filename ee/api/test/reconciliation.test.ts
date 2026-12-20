@@ -33,6 +33,9 @@ type SubscriptionRow = {
   deletesAt?: Date | null;
   pendingSeatLimit?: number | null;
   pendingSeatLimitAt?: Date | null;
+  pendingPlan?: string | null;
+  pendingInterval?: string | null;
+  pendingExtraSeats?: number | null;
 };
 
 type EventRow = {
@@ -676,6 +679,87 @@ describe("BillingReconciliation.reconcileAll", () => {
       extraSeats: 2,
       pendingSeatLimit: 1,
       pendingSeatLimitAt,
+    });
+    expect(sent).toEqual([]);
+  });
+
+  it("does not settle an upgrade marker from a renewal snapshot with identical terms", async () => {
+    const provider = new FakeProvider();
+    const { prisma, sent, reconciliation } = makeReconciliationWithService(provider);
+    prisma.organizations.add("org_1");
+    const pendingSeatLimitAt = new Date("2026-01-16T00:00:00Z");
+    prisma.subscriptions.set("org_1", {
+      ...subscriptionRow("org_1"),
+      plan: "standard",
+      extraSeats: 0,
+      providerUpdatedAt: new Date("2026-01-20T00:00:00Z"),
+      pendingSeatLimit: 1,
+      pendingSeatLimitAt,
+      pendingPlan: "team",
+      pendingInterval: "month",
+      pendingExtraSeats: 5,
+    });
+    provider.replies.set(
+      "sub_1",
+      snapshot({
+        organizationId: "org_1",
+        plan: "standard",
+        interval: "month",
+        extraSeats: 0,
+        occurredAt: new Date("2026-01-17T00:00:00Z"),
+      }),
+    );
+
+    const result = await reconciliation.reconcileAll();
+
+    expect(result).toEqual({ checked: 1, repaired: 0, failed: 0, truncated: false });
+    expect(prisma.subscriptions.get("org_1")).toMatchObject({
+      pendingSeatLimit: 1,
+      pendingSeatLimitAt,
+      pendingPlan: "team",
+      pendingInterval: "month",
+      pendingExtraSeats: 5,
+    });
+    expect(sent).toEqual([]);
+  });
+
+  it("settles and clears the pending marker when reconciliation reads the stored target", async () => {
+    const provider = new FakeProvider();
+    const { prisma, sent, reconciliation } = makeReconciliationWithService(provider);
+    prisma.organizations.add("org_1");
+    prisma.subscriptions.set("org_1", {
+      ...subscriptionRow("org_1"),
+      plan: "standard",
+      extraSeats: 0,
+      providerUpdatedAt: new Date("2026-01-15T00:00:00Z"),
+      pendingSeatLimit: 1,
+      pendingSeatLimitAt: new Date("2026-01-16T00:00:00Z"),
+      pendingPlan: "team",
+      pendingInterval: "month",
+      pendingExtraSeats: 5,
+    });
+    provider.replies.set(
+      "sub_1",
+      snapshot({
+        organizationId: "org_1",
+        plan: "team",
+        interval: "month",
+        extraSeats: 5,
+        occurredAt: new Date("2026-01-17T00:00:00Z"),
+      }),
+    );
+
+    const result = await reconciliation.reconcileAll();
+
+    expect(result).toEqual({ checked: 1, repaired: 1, failed: 0, truncated: false });
+    expect(prisma.subscriptions.get("org_1")).toMatchObject({
+      plan: "team",
+      extraSeats: 5,
+      pendingSeatLimit: null,
+      pendingSeatLimitAt: null,
+      pendingPlan: null,
+      pendingInterval: null,
+      pendingExtraSeats: null,
     });
     expect(sent).toEqual([]);
   });

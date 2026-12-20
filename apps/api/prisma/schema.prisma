@@ -1,4 +1,3 @@
-
 generator client {
   provider = "prisma-client-js"
 }
@@ -251,7 +250,11 @@ model Subscription {
   extraSeats             Int                @default(0) @map("extra_seats")
   pendingSeatLimit       Int?               @map("pending_seat_limit")
   pendingSeatLimitAt     DateTime?          @map("pending_seat_limit_at") @db.Timestamptz(3)
+  pendingPlan            String?            @map("pending_plan")
+  pendingInterval        String?            @map("pending_interval")
+  pendingExtraSeats      Int?               @map("pending_extra_seats")
   currentPeriodEnd       DateTime?          @map("current_period_end") @db.Timestamptz(3)
+  verifiedPaidThrough    DateTime?          @map("verified_paid_through") @db.Timestamptz(3)
   cancelAtPeriodEnd      Boolean            @default(false) @map("cancel_at_period_end")
   provider               String
   providerCustomerId     String?            @map("provider_customer_id")

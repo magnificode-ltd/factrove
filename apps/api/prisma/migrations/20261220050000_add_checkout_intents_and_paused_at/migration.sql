@@ -10,6 +10,18 @@ ALTER TABLE "subscription" ADD COLUMN "pending_seat_limit" INTEGER;
 -- AlterTable
 ALTER TABLE "subscription" ADD COLUMN "pending_seat_limit_at" TIMESTAMPTZ(3);
 
+-- AlterTable
+ALTER TABLE "subscription" ADD COLUMN "pending_plan" TEXT;
+
+-- AlterTable
+ALTER TABLE "subscription" ADD COLUMN "pending_interval" TEXT;
+
+-- AlterTable
+ALTER TABLE "subscription" ADD COLUMN "pending_extra_seats" INTEGER;
+
+-- AlterTable
+ALTER TABLE "subscription" ADD COLUMN "verified_paid_through" TIMESTAMPTZ(3);
+
 -- CreateTable
 CREATE TABLE "billing_checkout_intent" (
     "id" TEXT NOT NULL,

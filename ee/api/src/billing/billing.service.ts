@@ -57,6 +57,8 @@ export class BillingService {
     event: { eventId: string; type: string; payload: unknown },
     result: WebhookResult,
   ): Promise<ApplyOutcome> {
+    const verifiedPaidEnd =
+      result.kind === "ignored" ? null : await this.verifyCanceledPaidThrough(result.snapshot);
     const settled = await this.prisma.$transaction(async (tx): Promise<TransactionResult> => {
       try {
         await tx.billingEvent.create({
@@ -81,7 +83,7 @@ export class BillingService {
             : undefined;
         return { outcome: ("ignored_" + reason) as ApplyOutcome, alert };
       }
-      const settled = await this.applySnapshotIn(tx, provider, result.snapshot, false);
+      const settled = await this.applySnapshotIn(tx, provider, result.snapshot, false, false, verifiedPaidEnd);
       if (
         settled.outcome === "applied" ||
         settled.outcome === "stale" ||
@@ -107,13 +109,34 @@ export class BillingService {
     currentSnapshot = true,
     resolvePendingSeatLimit = false,
   ): Promise<ApplyOutcome> {
+    const verifiedPaidEnd = await this.verifyCanceledPaidThrough(snapshot);
     const settled = await this.prisma.$transaction((tx) =>
-      this.applySnapshotIn(tx, provider, snapshot, currentSnapshot, resolvePendingSeatLimit),
+      this.applySnapshotIn(tx, provider, snapshot, currentSnapshot, resolvePendingSeatLimit, verifiedPaidEnd),
     );
     if (settled.alert) {
       await this.alerts.send(settled.alert.condition, settled.alert.subjectId, settled.alert.details);
     }
     return settled.outcome;
+  }
+
+  private async verifyCanceledPaidThrough(snapshot: SubscriptionSnapshot): Promise<Date | null> {
+    if (snapshot.status !== "canceled") {
+      return null;
+    }
+    const provider = this.provider;
+    const getLastPaidPeriodEnd = provider?.getLastPaidPeriodEnd;
+    if (provider === null || typeof getLastPaidPeriodEnd !== "function") {
+      return null;
+    }
+    try {
+      const verifiedEnd = await getLastPaidPeriodEnd.call(provider, snapshot.providerSubscriptionId);
+      if (!(verifiedEnd instanceof Date) || !Number.isFinite(verifiedEnd.getTime())) {
+        return null;
+      }
+      return verifiedEnd;
+    } catch {
+      return null;
+    }
   }
 
   private async applySnapshotIn(
@@ -122,6 +145,7 @@ export class BillingService {
     s: SubscriptionSnapshot,
     currentSnapshot: boolean,
     resolvePendingSeatLimit = false,
+    verifiedPaidEnd: Date | null = null,
   ): Promise<TransactionResult> {
     let organizationId: string;
     let binding: SnapshotIntentBinding | undefined;
@@ -166,16 +190,30 @@ export class BillingService {
       s.occurredAt <= row.providerUpdatedAt
     ) {
       if (resolvePendingSeatLimit && row.pendingSeatLimit !== null) {
+        const pendingPlan = row.pendingPlan ?? null;
+        const pendingInterval = row.pendingInterval ?? null;
+        const pendingExtraSeats = row.pendingExtraSeats ?? null;
+        const hasPendingTarget =
+          pendingPlan !== null || pendingInterval !== null || pendingExtraSeats !== null;
+        const matchesPendingTarget =
+          pendingPlan !== null &&
+          pendingInterval !== null &&
+          pendingExtraSeats !== null &&
+          s.plan === pendingPlan &&
+          s.interval === pendingInterval &&
+          s.extraSeats === pendingExtraSeats;
         const storedSeats =
           isPlanKey(row.plan) ? seatCount(row.plan, row.extraSeats) : row.pendingSeatLimit;
         const storedGuardsLowerLimit = row.pendingSeatLimit < storedSeats;
+        const storedSeatRule =
+          storedGuardsLowerLimit
+            ? storedSeats <= row.pendingSeatLimit
+            : row.pendingSeatLimitAt !== null &&
+              row.providerUpdatedAt > row.pendingSeatLimitAt &&
+              storedSeats >= row.pendingSeatLimit;
         const storedSettled =
           row.status === "canceled" ||
-          (storedGuardsLowerLimit && storedSeats <= row.pendingSeatLimit) ||
-          (!storedGuardsLowerLimit &&
-            row.pendingSeatLimitAt !== null &&
-            row.providerUpdatedAt > row.pendingSeatLimitAt &&
-            storedSeats >= row.pendingSeatLimit);
+          (hasPendingTarget ? matchesPendingTarget && storedSeatRule : storedSeatRule);
         if (storedSettled) {
           await tx.subscription.upsert({
             where: { organizationId },
@@ -195,8 +233,17 @@ export class BillingService {
               deletesAt: null,
               pendingSeatLimit: null,
               pendingSeatLimitAt: null,
+              pendingPlan: null,
+              pendingInterval: null,
+              pendingExtraSeats: null,
             },
-            update: { pendingSeatLimit: null, pendingSeatLimitAt: null },
+            update: {
+              pendingSeatLimit: null,
+              pendingSeatLimitAt: null,
+              pendingPlan: null,
+              pendingInterval: null,
+              pendingExtraSeats: null,
+            },
           });
         }
       }
@@ -274,6 +321,20 @@ export class BillingService {
       s.currentPeriodEnd === null
         ? row.currentPeriodEnd
         : s.currentPeriodEnd;
+    const storedVerifiedPaidThrough =
+      row !== null &&
+      row.provider === provider &&
+      row.providerSubscriptionId === s.providerSubscriptionId
+        ? row.verifiedPaidThrough ?? null
+        : null;
+    const verifiedPaidThrough =
+      s.status === "canceled"
+        ? verifiedPaidEnd !== null &&
+          (storedVerifiedPaidThrough === null ||
+            verifiedPaidEnd.getTime() > storedVerifiedPaidThrough.getTime())
+          ? verifiedPaidEnd
+          : storedVerifiedPaidThrough
+        : null;
     const pausedAt =
       s.status !== "paused"
         ? null
@@ -288,6 +349,18 @@ export class BillingService {
             : s.occurredAt;
     const pendingSeatLimit = row?.pendingSeatLimit ?? null;
     const pendingSeatLimitAt = row?.pendingSeatLimitAt ?? null;
+    const pendingPlan = row?.pendingPlan ?? null;
+    const pendingInterval = row?.pendingInterval ?? null;
+    const pendingExtraSeats = row?.pendingExtraSeats ?? null;
+    const hasPendingTarget =
+      pendingPlan !== null || pendingInterval !== null || pendingExtraSeats !== null;
+    const matchesPendingTarget =
+      pendingPlan !== null &&
+      pendingInterval !== null &&
+      pendingExtraSeats !== null &&
+      s.plan === pendingPlan &&
+      s.interval === pendingInterval &&
+      s.extraSeats === pendingExtraSeats;
     const seats = seatCount(s.plan, s.extraSeats);
     const rowSeats =
       row !== null && isPlanKey(row.plan)
@@ -302,26 +375,31 @@ export class BillingService {
         s.interval !== row.interval ||
         s.extraSeats !== row.extraSeats
       );
+    const pendingSeatRule =
+      pendingSeatLimit !== null &&
+      (
+        pendingSeatLimitAt === null
+          ? seats <= pendingSeatLimit
+          : (resolvePendingSeatLimit ? this.clock.now() : s.occurredAt) > pendingSeatLimitAt &&
+            (guardsLowerLimit
+              ? seats <= pendingSeatLimit
+              : seats >= pendingSeatLimit && reflectsChange)
+      );
+    const pendingSettled =
+      pendingSeatLimit !== null &&
+      (hasPendingTarget ? matchesPendingTarget : true) &&
+      pendingSeatRule;
     const clearPending =
       pendingSeatLimit !== null &&
       (currentSnapshot || confirmedState || resolvePendingSeatLimit) &&
-      (
-        s.status === "canceled" ||
-        (
-          pendingSeatLimitAt === null
-            ? seats <= pendingSeatLimit
-            : (resolvePendingSeatLimit ? this.clock.now() : s.occurredAt) > pendingSeatLimitAt &&
-              (guardsLowerLimit
-                ? seats <= pendingSeatLimit
-                : seats >= pendingSeatLimit && reflectsChange)
-        )
-      );
+      (s.status === "canceled" || pendingSettled);
     const data = {
       plan: s.plan,
       interval: s.interval,
       status: s.status,
       extraSeats: s.extraSeats,
       currentPeriodEnd,
+      verifiedPaidThrough,
       cancelAtPeriodEnd: s.cancelAtPeriodEnd,
       provider,
       providerCustomerId: s.providerCustomerId,
@@ -331,6 +409,9 @@ export class BillingService {
       deletesAt: null,
       pendingSeatLimit: clearPending ? null : pendingSeatLimit,
       pendingSeatLimitAt: clearPending ? null : pendingSeatLimitAt,
+      pendingPlan: pendingSeatLimit !== null && !clearPending ? pendingPlan : null,
+      pendingInterval: pendingSeatLimit !== null && !clearPending ? pendingInterval : null,
+      pendingExtraSeats: pendingSeatLimit !== null && !clearPending ? pendingExtraSeats : null,
     };
     await tx.subscription.upsert({
       where: { organizationId },

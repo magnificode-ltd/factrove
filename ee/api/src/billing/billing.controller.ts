@@ -498,6 +498,9 @@ export class BillingController {
         extraSeats: true,
         pendingSeatLimit: true,
         pendingSeatLimitAt: true,
+        pendingPlan: true,
+        pendingInterval: true,
+        pendingExtraSeats: true,
       },
     });
     if (
@@ -508,7 +511,13 @@ export class BillingController {
       throw billingError(404, "SUBSCRIPTION_NOT_FOUND", SUBSCRIPTION_NOT_FOUND_MESSAGE);
     }
 
-    let pendingMarker: { pendingSeatLimit: number; pendingSeatLimitAt: Date } | null = null;
+    let pendingMarker: {
+      pendingSeatLimit: number;
+      pendingSeatLimitAt: Date;
+      pendingPlan: string | null;
+      pendingInterval: string | null;
+      pendingExtraSeats: number | null;
+    } | null = null;
     let pendingOutcome: "settled" | "retryable" | null = null;
     if (
       storedSubscription.pendingSeatLimit !== null &&
@@ -523,6 +532,9 @@ export class BillingController {
       pendingMarker = {
         pendingSeatLimit: storedSubscription.pendingSeatLimit,
         pendingSeatLimitAt: storedSubscription.pendingSeatLimitAt,
+        pendingPlan: storedSubscription.pendingPlan ?? null,
+        pendingInterval: storedSubscription.pendingInterval ?? null,
+        pendingExtraSeats: storedSubscription.pendingExtraSeats ?? null,
       };
       let snapshot: SubscriptionSnapshot | null;
       try {
@@ -536,10 +548,23 @@ export class BillingController {
       const termsDiffer =
         snapshot.plan !== storedSubscription.plan ||
         snapshot.extraSeats !== storedSubscription.extraSeats;
+      const hasPendingTarget =
+        pendingMarker.pendingPlan !== null ||
+        pendingMarker.pendingInterval !== null ||
+        pendingMarker.pendingExtraSeats !== null;
+      const matchesPendingTarget =
+        pendingMarker.pendingPlan !== null &&
+        pendingMarker.pendingInterval !== null &&
+        pendingMarker.pendingExtraSeats !== null &&
+        snapshot.plan === pendingMarker.pendingPlan &&
+        snapshot.interval === pendingMarker.pendingInterval &&
+        snapshot.extraSeats === pendingMarker.pendingExtraSeats;
+      const previousChangeApplied =
+        hasPendingTarget ? matchesPendingTarget : termsDiffer;
       if (
         snapshot.status === "canceled" ||
         (snapshot.occurredAt.getTime() > pendingMarker.pendingSeatLimitAt.getTime() &&
-          termsDiffer)
+          previousChangeApplied)
       ) {
         pendingOutcome = "settled";
       } else if (
@@ -564,6 +589,9 @@ export class BillingController {
           extraSeats: true,
           pendingSeatLimit: true,
           pendingSeatLimitAt: true,
+          pendingPlan: true,
+          pendingInterval: true,
+          pendingExtraSeats: true,
         },
       });
       if (
@@ -585,7 +613,10 @@ export class BillingController {
           subscription.pendingSeatLimitAt === null ||
           subscription.pendingSeatLimitAt === undefined ||
           subscription.pendingSeatLimitAt.getTime() !==
-            pendingMarker.pendingSeatLimitAt.getTime()
+            pendingMarker.pendingSeatLimitAt.getTime() ||
+          (subscription.pendingPlan ?? null) !== pendingMarker.pendingPlan ||
+          (subscription.pendingInterval ?? null) !== pendingMarker.pendingInterval ||
+          (subscription.pendingExtraSeats ?? null) !== pendingMarker.pendingExtraSeats
         ) {
           throw billingError(409, "PLAN_CHANGE_IN_PROGRESS", PREVIOUS_PLAN_CHANGE_MESSAGE);
         }
@@ -595,10 +626,16 @@ export class BillingController {
               organizationId,
               pendingSeatLimit: pendingMarker.pendingSeatLimit,
               pendingSeatLimitAt: pendingMarker.pendingSeatLimitAt,
+              pendingPlan: pendingMarker.pendingPlan,
+              pendingInterval: pendingMarker.pendingInterval,
+              pendingExtraSeats: pendingMarker.pendingExtraSeats,
             },
             data: {
               pendingSeatLimit: null,
               pendingSeatLimitAt: null,
+              pendingPlan: null,
+              pendingInterval: null,
+              pendingExtraSeats: null,
             },
           });
           if (cleared.count !== 1) {
@@ -606,22 +643,45 @@ export class BillingController {
           }
         }
       }
+      if (pendingOutcome === "retryable") {
+        if (
+          pendingMarker === null ||
+          pendingMarker.pendingPlan !== change.plan ||
+          pendingMarker.pendingInterval !== change.interval ||
+          pendingMarker.pendingExtraSeats !== change.extraSeats
+        ) {
+          throw billingError(409, "PLAN_CHANGE_IN_PROGRESS", PREVIOUS_PLAN_CHANGE_MESSAGE);
+        }
+      }
       const currentSeats = isPlanKey(subscription.plan)
         ? seatCount(subscription.plan, subscription.extraSeats)
         : requestedSeats;
       await this.assertSeatCapacity(organizationId, change.plan, change.extraSeats, tx);
       const pendingSeatLimitAt = this.clock.now();
-      const pendingSeatLimit = Math.min(currentSeats, requestedSeats);
+      let pendingSeatLimit = Math.min(currentSeats, requestedSeats);
+      let pendingPlan: string | null = change.plan;
+      let pendingInterval: string | null = change.interval;
+      let pendingExtraSeats: number | null = change.extraSeats;
       if (pendingOutcome === "retryable" && pendingMarker !== null) {
+        pendingSeatLimit = pendingMarker.pendingSeatLimit;
+        pendingPlan = pendingMarker.pendingPlan;
+        pendingInterval = pendingMarker.pendingInterval;
+        pendingExtraSeats = pendingMarker.pendingExtraSeats;
         const replaced = await tx.subscription.updateMany({
           where: {
             organizationId,
             pendingSeatLimit: pendingMarker.pendingSeatLimit,
             pendingSeatLimitAt: pendingMarker.pendingSeatLimitAt,
+            pendingPlan: pendingMarker.pendingPlan,
+            pendingInterval: pendingMarker.pendingInterval,
+            pendingExtraSeats: pendingMarker.pendingExtraSeats,
           },
           data: {
             pendingSeatLimit,
             pendingSeatLimitAt,
+            pendingPlan,
+            pendingInterval,
+            pendingExtraSeats,
           },
         });
         if (replaced.count !== 1) {
@@ -633,6 +693,9 @@ export class BillingController {
           data: {
             pendingSeatLimit,
             pendingSeatLimitAt,
+            pendingPlan,
+            pendingInterval,
+            pendingExtraSeats,
           },
         });
       }
@@ -640,6 +703,9 @@ export class BillingController {
         providerSubscriptionId: subscription.providerSubscriptionId,
         pendingSeatLimit,
         pendingSeatLimitAt,
+        pendingPlan,
+        pendingInterval,
+        pendingExtraSeats,
       };
     });
     try {
@@ -661,10 +727,16 @@ export class BillingController {
               organizationId,
               pendingSeatLimit: pending.pendingSeatLimit,
               pendingSeatLimitAt: pending.pendingSeatLimitAt,
+              pendingPlan: pending.pendingPlan,
+              pendingInterval: pending.pendingInterval,
+              pendingExtraSeats: pending.pendingExtraSeats,
             },
             data: {
               pendingSeatLimit: null,
               pendingSeatLimitAt: null,
+              pendingPlan: null,
+              pendingInterval: null,
+              pendingExtraSeats: null,
             },
           })
           .catch(() => undefined);

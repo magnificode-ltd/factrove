@@ -14,6 +14,7 @@ import { API_CONFIG, type ApiConfig } from "@factrove/api/dist/services/api-conf
 import { BLOB_STORE, type BlobStore } from "@factrove/api/dist/storage/blob-store.js";
 import { billingApiOptions } from "../src/billing/billing.module.js";
 import { CLOCK } from "../src/billing/clock.js";
+import { seatCount } from "../src/billing/plans.js";
 import {
   BILLING_PROVIDER,
   WebhookRejected,
@@ -648,12 +649,27 @@ describe("billing HTTP", () => {
       providerCustomerId: "customer_a",
       providerSubscriptionId: "sub_a",
     });
+    expect(rowAAfter?.pendingSeatLimit).toBe(
+      Math.min(seatCount("standard", 0), seatCount("team", 0)),
+    );
+    expect(rowAAfter?.pendingSeatLimitAt).toEqual(clock.current);
+    expect(rowAAfter?.pendingPlan).toBe("team");
+    expect(rowAAfter?.pendingInterval).toBe("year");
+    expect(rowAAfter?.pendingExtraSeats).toBe(0);
     const rowABeforeRecord = rowABefore as unknown as Record<string, unknown>;
     const rowAAfterRecord = rowAAfter as unknown as Record<string, unknown>;
     const changedFields = Object.keys(rowAAfterRecord).filter(
       (field) => JSON.stringify(rowAAfterRecord[field]) !== JSON.stringify(rowABeforeRecord[field]),
     );
-    expect(changedFields.some((field) => field.toLowerCase().includes("pending"))).toBe(true);
+    const allowedChangedFields = new Set([
+      "pendingSeatLimit",
+      "pendingSeatLimitAt",
+      "pendingPlan",
+      "pendingInterval",
+      "pendingExtraSeats",
+      "updatedAt",
+    ]);
+    expect(changedFields.filter((field) => !allowedChangedFields.has(field))).toEqual([]);
     expect(rowBAfter).toEqual(rowBBefore);
   });
 

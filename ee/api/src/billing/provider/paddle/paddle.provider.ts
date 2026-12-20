@@ -629,7 +629,7 @@ export class PaddleProvider implements BillingProvider {
       if (status === null) {
         throw new PaddleApiError(200, "missing_transaction_status");
       }
-      if (status !== "completed" && status !== "paid" && status !== "billed") {
+      if (status !== "completed" && status !== "paid") {
         continue;
       }
       if (stringField(transaction, "subscription_id") !== providerSubscriptionId) {
