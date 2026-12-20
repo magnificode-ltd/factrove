@@ -153,6 +153,7 @@ describe("PostgreSQL artifact persistence", () => {
       "20261213170000_artifact_deletion_claim",
       "20261213180000_artifact_deletion_claim_recovery",
       "20261213190000_artifact_deletion_audit_link",
+      "20261220050000_add_checkout_intents_and_paused_at",
     ]);
   });
 
@@ -179,6 +180,7 @@ describe("PostgreSQL artifact persistence", () => {
       "apikey",
       "artifact",
       "artifact_deletion_audit",
+      "billing_checkout_intent",
       "billing_event",
       "billing_grant_run",
       "billing_notice",
@@ -825,9 +827,11 @@ describe("billing tables on an existing database", () => {
         .map((entry) => entry.name)
         .sort();
       const billingMigration = "20261213150000_add_billing_tables";
+      const checkoutMigration = "20261220050000_add_checkout_intents_and_paused_at";
       expect(names).toContain(billingMigration);
+      expect(names).toContain(checkoutMigration);
       for (const name of names) {
-        if (name === billingMigration) {
+        if (name === billingMigration || name === checkoutMigration) {
           continue;
         }
         const sql = await readFile(fileURLToPath(new URL(`../prisma/migrations/${name}/migration.sql`, import.meta.url)), "utf8");
@@ -859,6 +863,11 @@ describe("billing tables on an existing database", () => {
         "utf8",
       );
       await client.query(billingSql);
+      const checkoutSql = await readFile(
+        fileURLToPath(new URL(`../prisma/migrations/${checkoutMigration}/migration.sql`, import.meta.url)),
+        "utf8",
+      );
+      await client.query(checkoutSql);
 
       const artifact = await client.query<{ object_key: string; mime_type: string; type: string }>(
         `SELECT "object_key", "mime_type", "type"::text AS type FROM "artifact" WHERE "id" = '00000000-0000-4000-8000-000000000099'`,
@@ -870,7 +879,13 @@ describe("billing tables on an existing database", () => {
           type: "tech_spec",
         },
       ]);
-      for (const table of ["subscription", "billing_event", "billing_notice", "billing_grant_run"]) {
+      for (const table of [
+        "subscription",
+        "billing_checkout_intent",
+        "billing_event",
+        "billing_notice",
+        "billing_grant_run",
+      ]) {
         const count = await client.query<{ count: string }>(`SELECT COUNT(*)::text AS count FROM "${table}"`);
         expect(count.rows[0]?.count).toBe("0");
       }
@@ -881,6 +896,11 @@ describe("billing tables on an existing database", () => {
          ORDER BY e.enumsortorder`,
       );
       expect(statuses.rows.map((row) => row.enumlabel)).toEqual(["trialing", "active", "past_due", "paused", "canceled"]);
+      const pausedAt = await client.query<{ data_type: string }>(
+        `SELECT data_type FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = 'subscription' AND column_name = 'paused_at'`,
+      );
+      expect(pausedAt.rows).toEqual([{ data_type: "timestamp with time zone" }]);
     } finally {
       await client.end();
       const cleanup = new Client({ connectionString: withDatabase(baseUrl, "postgres") });

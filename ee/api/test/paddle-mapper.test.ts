@@ -90,6 +90,7 @@ describe("toSnapshot", () => {
       currentPeriodEnd: new Date("2027-12-20T09:00:00Z"),
       cancelAtPeriodEnd: false,
       extraSeats: 3,
+      pausedAt: null,
       occurredAt: new Date("2026-12-20T09:00:05.118Z"),
     });
   });
@@ -110,6 +111,30 @@ describe("toSnapshot", () => {
   it("maps a canceled subscription", async () => {
     const snapshot = await snapshotFrom("subscription-canceled.json", catalog());
     expect(snapshot.status).toBe("canceled");
+  });
+
+  it("maps paused_at to pausedAt", async () => {
+    const env = fixture<Envelope>(CREATED);
+    const data = structuredClone(env.data) as { status: string; paused_at: string | null };
+    data.status = "paused";
+    data.paused_at = "2026-12-20T10:00:00Z";
+    const result = await toSnapshot(data, new Date("2026-12-21T10:00:00Z"), catalog());
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.snapshot.pausedAt).toEqual(new Date("2026-12-20T10:00:00Z"));
+  });
+
+  it("maps a missing or invalid paused_at to null", async () => {
+    const env = fixture<Envelope>(CREATED);
+    for (const pausedAt of [null, "not-a-date"]) {
+      const data = structuredClone(env.data) as { status: string; paused_at: string | null };
+      data.status = "paused";
+      data.paused_at = pausedAt;
+      const result = await toSnapshot(data, new Date(env.occurred_at), catalog());
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      expect(result.snapshot.pausedAt).toBeNull();
+    }
   });
 
   it("maps a scheduled cancel", async () => {

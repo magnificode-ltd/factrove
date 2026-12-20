@@ -20,6 +20,7 @@ export interface SubscriptionSnapshot {
   currentPeriodEnd: Date | null;
   cancelAtPeriodEnd: boolean;
   extraSeats: number; // the seat item's quantity; 0 when there is none
+  pausedAt?: Date | null;
   occurredAt: Date;
 }
 
@@ -61,6 +62,9 @@ export interface BillingProvider {
   listSubscriptionTransactionIds(providerSubscriptionId: string): Promise<string[]>;
   // Lists subscription snapshots so reconciliation can restore missing local rows.
   listSubscriptions?(): Promise<SubscriptionSnapshot[]>;
+  // Lists a customer's subscription snapshots, paged; throws when the list is incomplete.
+  listSubscriptionsByCustomer?(providerCustomerId: string): Promise<SubscriptionSnapshot[]>;
+  listCustomerSubscriptions?(providerCustomerId: string): Promise<SubscriptionSnapshot[]>;
   // The catalog the adapter matched at startup; prices are not in code.
   listOfferedPrices(): Promise<OfferedPrice[]>;
   clientConfig(): { environment: "sandbox" | "production"; clientToken: string };

@@ -110,6 +110,28 @@ function subscriptionPortalUrl(url: string | null, subscriptionId: string): stri
   }
 }
 
+const PORTAL_HOSTNAMES = [
+  "customer-portal.paddle.com",
+  "sandbox-customer-portal.paddle.com",
+];
+
+function portalSessionUrl(url: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new PaddleApiError(200, "missing_portal_url");
+  }
+  if (parsed.protocol !== "https:" || !PORTAL_HOSTNAMES.includes(parsed.hostname)) {
+    throw new PaddleApiError(200, "missing_portal_url");
+  }
+  if (!parsed.searchParams.has("token")) {
+    return url;
+  }
+  parsed.searchParams.delete("token");
+  return parsed.toString();
+}
+
 // Paddle wraps single-entity responses in "data"; list responses too. Unwrap once,
 // defensively, so a bare payload also works.
 function unwrapData(raw: Record<string, unknown>): Record<string, unknown> {
@@ -379,7 +401,7 @@ export class PaddleProvider implements BillingProvider {
     if (url === null) {
       throw new PaddleApiError(200, "missing_portal_url");
     }
-    return { url };
+    return { url: portalSessionUrl(url) };
   }
 
   async getSubscription(providerSubscriptionId: string): Promise<SubscriptionSnapshot | null> {
@@ -492,6 +514,50 @@ export class PaddleProvider implements BillingProvider {
       after = lastId;
     }
     return snapshots;
+  }
+
+  async listSubscriptionsByCustomer(providerCustomerId: string): Promise<SubscriptionSnapshot[]> {
+    const catalog = await this.ensureCatalog();
+    const snapshots: SubscriptionSnapshot[] = [];
+    let after: string | null = null;
+    for (let page = 0; page < MAX_SUBSCRIPTION_LIST_PAGES; page += 1) {
+      const url =
+        this.baseUrl +
+        "/subscriptions?customer_id=" + encodeURIComponent(providerCustomerId) +
+        "&per_page=200&order_by=id[ASC]" +
+        (after === null ? "" : `&after=${encodeURIComponent(after)}`);
+      const raw = await this.request("GET", url);
+      const entities = Array.isArray(raw.data) ? raw.data : [];
+      for (const entity of entities) {
+        const occurredAt = subscriptionRevisionTime(entity);
+        if (occurredAt === null) {
+          continue;
+        }
+        const result = await toSnapshot(entity, occurredAt, catalog);
+        if (result.ok) {
+          snapshots.push(result.snapshot);
+        }
+      }
+      const pagination = asRecord(asRecord(raw.meta)?.pagination);
+      if (pagination?.has_more !== true) {
+        return snapshots;
+      }
+      const next = stringField(pagination, "next");
+      if (next === null) {
+        throw new PaddleApiError(200, "incomplete_subscription_list");
+      }
+      const last = entities.length > 0 ? asRecord(entities[entities.length - 1]) : null;
+      const lastId = stringField(last, "id");
+      if (lastId === null) {
+        throw new PaddleApiError(200, "incomplete_subscription_list");
+      }
+      after = lastId;
+    }
+    throw new PaddleApiError(200, "incomplete_subscription_list");
+  }
+
+  async listCustomerSubscriptions(providerCustomerId: string): Promise<SubscriptionSnapshot[]> {
+    return this.listSubscriptionsByCustomer(providerCustomerId);
   }
 
   async listOfferedPrices(): Promise<OfferedPrice[]> {

@@ -16,7 +16,7 @@ export const SUSPENDED_MESSAGE = "Access to this organization is suspended.";
 export const SEATS_FULL_MESSAGE = "All seats are in use. Add seats in Billing.";
 export const PASSWORD_PLAN_MESSAGE = "Password-protected links need the Team plan. Change plans in Billing.";
 
-export type SubscriptionRow = { plan: string; status: "trialing" | "active" | "past_due" | "paused" | "canceled"; extraSeats: number; currentPeriodEnd: Date | null; provider: string; providerUpdatedAt: Date; deletesAt: Date | null };
+export type SubscriptionRow = { plan: string; status: "trialing" | "active" | "past_due" | "paused" | "canceled"; extraSeats: number; currentPeriodEnd: Date | null; provider: string; providerUpdatedAt: Date; pausedAt: Date | null; deletesAt: Date | null };
 export type OrganizationState =
   | { kind: "paying"; plan: PlanKey; extraSeats: number; grantEndsAt: Date | null }
   | { kind: "trial"; endsAt: Date }
@@ -65,7 +65,7 @@ export function resolveState(organization: { createdAt: Date }, subscription: Su
     case "past_due":
       return paying;
     case "paused":
-      return expired(subscription.providerUpdatedAt, subscription.deletesAt);
+      return expired(subscription.pausedAt ?? subscription.providerUpdatedAt, subscription.deletesAt);
     case "canceled": {
       // Access lasts to the end of the last paid period. Without a recorded end there is none.
       const endsAt = subscription.currentPeriodEnd ?? subscription.providerUpdatedAt;
@@ -113,7 +113,7 @@ export class PlanEntitlements implements Entitlements {
     const db = tx ?? this.prisma;
     const organization = await db.organization.findUnique({ where: { id: organizationId }, select: { createdAt: true } });
     if (organization === null) throw new Error("Organization not found.");
-    const subscription = await db.subscription.findUnique({ where: { organizationId }, select: { plan: true, status: true, extraSeats: true, currentPeriodEnd: true, provider: true, providerUpdatedAt: true, deletesAt: true } });
+    const subscription = await db.subscription.findUnique({ where: { organizationId }, select: { plan: true, status: true, extraSeats: true, currentPeriodEnd: true, provider: true, providerUpdatedAt: true, pausedAt: true, deletesAt: true } });
     const now = this.clock.now();
     return toEntitlements(resolveState(organization, subscription, now), now);
   }

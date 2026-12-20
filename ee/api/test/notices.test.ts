@@ -12,6 +12,7 @@ const sub = (overrides: Partial<SubscriptionRow> = {}) =>
     currentPeriodEnd: null,
     provider: "paddle",
     providerUpdatedAt: at("2027-01-01T00:00:00Z"),
+    pausedAt: null,
     deletesAt: null,
     ...overrides,
   }) as SubscriptionRow;

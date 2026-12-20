@@ -10,14 +10,15 @@ import { BillingController } from "../src/billing/billing.controller.js";
 import type { BillingAlerts } from "../src/billing/alerts.js";
 import type { Clock } from "../src/billing/clock.js";
 import { BillingService } from "../src/billing/billing.service.js";
-import type { SubscriptionSnapshot, WebhookResult } from "../src/billing/provider/billing-provider.js";
+import type { CheckoutTransaction, SubscriptionSnapshot, WebhookResult } from "../src/billing/provider/billing-provider.js";
 import type { BillingProvider } from "../src/billing/provider/billing-provider.js";
+import { addDays, resolveState } from "../src/billing/plan-entitlements.js";
 
 type SubscriptionRow = {
   organizationId: string;
   plan: string;
   interval: string;
-  status: string;
+  status: SubscriptionSnapshot["status"];
   extraSeats: number;
   currentPeriodEnd: Date | null;
   cancelAtPeriodEnd: boolean;
@@ -25,6 +26,7 @@ type SubscriptionRow = {
   providerCustomerId: string | null;
   providerSubscriptionId: string | null;
   providerUpdatedAt: Date;
+  pausedAt: Date | null;
   deletesAt: Date | null;
 };
 
@@ -48,6 +50,7 @@ type IntentRow = {
   interval: string;
   extraSeats: number;
   status: string;
+  createdAt?: Date;
 };
 
 class FixedClock implements Clock {
@@ -252,6 +255,7 @@ function snapshot(over: Partial<SubscriptionSnapshot> = {}): SubscriptionSnapsho
     currentPeriodEnd: new Date("2026-02-01T00:00:00Z"),
     cancelAtPeriodEnd: false,
     extraSeats: 0,
+    pausedAt: null,
     occurredAt: new Date("2026-01-15T00:00:00Z"),
     ...over,
   };
@@ -566,6 +570,81 @@ describe("BillingService.recordAndApply", () => {
     });
     expect(sent).toHaveLength(0);
   });
+
+  it("keeps the original pausedAt and deletion date when a paused subscription is updated", async () => {
+    const { prisma, service } = makeService();
+    prisma.organizations.add("org_1");
+    const pausedAt = new Date("2026-01-15T00:00:00Z");
+    await service.applySnapshot(
+      "paddle",
+      snapshot({ status: "paused", pausedAt, occurredAt: pausedAt }),
+    );
+    const outcome = await service.applySnapshot(
+      "paddle",
+      snapshot({
+        status: "paused",
+        pausedAt: new Date("2026-01-20T00:00:00Z"),
+        occurredAt: new Date("2026-01-20T00:00:00Z"),
+      }),
+    );
+    expect(outcome).toBe("applied");
+    const row = prisma.subscriptions.get("org_1");
+    expect(row).toMatchObject({
+      status: "paused",
+      providerUpdatedAt: new Date("2026-01-20T00:00:00Z"),
+      pausedAt,
+    });
+    if (!row) throw new Error("missing subscription row");
+    expect(resolveState({ createdAt: new Date("2026-01-01T00:00:00Z") }, row, new Date("2026-02-01T00:00:00Z"))).toEqual({
+      kind: "expired",
+      endsAt: pausedAt,
+      deletesAt: addDays(pausedAt, 30),
+    });
+  });
+
+  it("starts a new pause date after resuming and pausing again", async () => {
+    const { prisma, service } = makeService();
+    prisma.organizations.add("org_1");
+    await service.applySnapshot(
+      "paddle",
+      snapshot({ status: "paused", pausedAt: new Date("2026-01-15T00:00:00Z") }),
+    );
+    await service.applySnapshot(
+      "paddle",
+      snapshot({ status: "active", occurredAt: new Date("2026-01-18T00:00:00Z") }),
+    );
+    expect(prisma.subscriptions.get("org_1")?.pausedAt).toBeNull();
+    await service.applySnapshot(
+      "paddle",
+      snapshot({
+        status: "paused",
+        pausedAt: new Date("2026-01-25T00:00:00Z"),
+        occurredAt: new Date("2026-01-26T00:00:00Z"),
+      }),
+    );
+    expect(prisma.subscriptions.get("org_1")).toMatchObject({
+      status: "paused",
+      providerUpdatedAt: new Date("2026-01-26T00:00:00Z"),
+      pausedAt: new Date("2026-01-25T00:00:00Z"),
+    });
+  });
+
+  it("fills pausedAt for an older paused row from occurredAt when pausedAt is unavailable", async () => {
+    const { prisma, service } = makeService();
+    prisma.organizations.add("org_1");
+    prisma.subscriptions.set("org_1", {
+      ...snapshot({ status: "paused", pausedAt: null }),
+      provider: "paddle",
+      providerUpdatedAt: new Date("2026-01-15T00:00:00Z"),
+    });
+    await service.applySnapshot(
+      "paddle",
+      snapshot({ status: "paused", pausedAt: null, occurredAt: new Date("2026-01-20T00:00:00Z") }),
+    );
+    expect(prisma.subscriptions.get("org_1")).toMatchObject({
+      pausedAt: new Date("2026-01-20T00:00:00Z"),
+    });
+  });
 });
 
 describe("BillingService.applySnapshot", () => {
@@ -745,12 +824,22 @@ describe("BillingService checkout intent attribution", () => {
 });
 
 describe("BillingController.createCheckoutSession", () => {
-  function setup(
-    row: { provider: string; status: string } | null,
-    options: { failIntent?: boolean } = {},
-  ) {
+  type CheckoutSetupOptions = {
+    failIntent?: boolean;
+    failCheckout?: boolean;
+    failTransactionLookup?: boolean;
+    intents?: IntentRow[];
+    transactions?: Record<string, CheckoutTransaction | null>;
+  };
+
+  function setup(row: { provider: string; status: string } | null, options: CheckoutSetupOptions = {}) {
     const checkoutRequests: unknown[] = [];
     const intentRequests: unknown[] = [];
+    const intents = new Map<string, IntentRow & { createdAt: Date }>();
+    for (const intent of options.intents ?? []) {
+      const seeded = { ...intent, createdAt: intent.createdAt ?? new Date() };
+      intents.set(seeded.id, seeded);
+    }
     const actor = {
       via: "session",
       sessionId: "session_1",
@@ -763,28 +852,68 @@ describe("BillingController.createCheckoutSession", () => {
       hasCredentialHeader: () => false,
       requireOrganizationActor: async () => actor,
     } as unknown as ActorService;
-    const prisma = {
+    const rawPrisma = {
       subscription: {
         findUnique: async () => row,
       },
       billingCheckoutIntent: {
-        create: async ({ data }: { data: unknown }) => {
+        findMany: async ({
+          where,
+        }: {
+          where: { organizationId: string; provider: string; status: string };
+        }) => {
+          return [...intents.values()]
+            .filter(
+              (intent) =>
+                intent.organizationId === where.organizationId &&
+                intent.provider === where.provider &&
+                intent.status === where.status,
+            )
+            .sort((left, right) => right.createdAt.getTime() - left.createdAt.getTime());
+        },
+        create: async ({ data }: { data: Record<string, unknown> }) => {
           intentRequests.push(data);
           if (options.failIntent === true) {
             throw new Error("intent store failed");
           }
-          return data;
+          const intent = {
+            id: `intent_${intents.size + 1}`,
+            ...data,
+            createdAt: new Date(),
+          } as IntentRow & { createdAt: Date };
+          intents.set(intent.id, intent);
+          return intent;
+        },
+        update: async ({ where, data }: { where: { id: string }; data: Partial<IntentRow> }) => {
+          const intent = intents.get(where.id);
+          if (intent === undefined) {
+            throw new Error("intent not found");
+          }
+          Object.assign(intent, data);
+          return intent;
         },
       },
       member: {
         findUnique: async () => ({ role: "owner", user: { email: "owner@example.com" } }),
       },
       $queryRaw: async () => [{ members: 0, pending: 0 }],
-    } as unknown as PrismaService;
+      $executeRaw: async () => 0,
+      $transaction: async <T>(callback: (tx: unknown) => Promise<T>): Promise<T> => callback(rawPrisma),
+    };
+    const prisma = rawPrisma as unknown as PrismaService;
     const provider = {
       name: "paddle",
+      async getCheckoutTransaction(providerTransactionId: string): Promise<CheckoutTransaction | null> {
+        if (options.failTransactionLookup === true) {
+          throw new Error("provider lookup failed");
+        }
+        return options.transactions?.[providerTransactionId] ?? null;
+      },
       async createCheckoutSession(input: unknown) {
         checkoutRequests.push(input);
+        if (options.failCheckout === true) {
+          throw new Error("provider checkout failed");
+        }
         return {
           url: "https://example.com/checkout",
           providerTransactionId: "txn_checkout",
@@ -796,6 +925,23 @@ describe("BillingController.createCheckoutSession", () => {
       controller: new BillingController(actors, prisma, provider),
       checkoutRequests,
       intentRequests,
+      intents,
+    };
+  }
+
+  function openIntent(over: Partial<IntentRow> = {}): IntentRow {
+    return {
+      id: "intent_1",
+      organizationId: "org_1",
+      provider: "paddle",
+      providerTransactionId: "txn_open",
+      providerCustomerId: null,
+      providerSubscriptionId: null,
+      plan: "team",
+      interval: "month",
+      extraSeats: 0,
+      status: "open",
+      ...over,
     };
   }
 
@@ -849,5 +995,109 @@ describe("BillingController.createCheckoutSession", () => {
     });
     expect(checkoutRequests).toHaveLength(1);
     expect(intentRequests).toHaveLength(1);
+  });
+
+  it("reuses the url from an open payable checkout intent without creating another transaction", async () => {
+    const { controller, checkoutRequests, intentRequests, intents } = setup(null, {
+      intents: [openIntent()],
+      transactions: {
+        txn_open: { status: "ready", url: "https://example.com/reused", providerSubscriptionId: null },
+      },
+    });
+    await expect(controller.createCheckoutSession(request)).resolves.toEqual({
+      url: "https://example.com/reused",
+    });
+    expect(checkoutRequests).toEqual([]);
+    expect(intentRequests).toEqual([]);
+    expect(intents.get("intent_1")?.status).toBe("open");
+  });
+
+  it.each(["paid", "completed", "billed"])(
+    "returns 409 when the open checkout transaction is %s",
+    async (status) => {
+      const { controller, checkoutRequests, intentRequests, intents } = setup(null, {
+        intents: [openIntent()],
+        transactions: {
+          txn_open: { status, url: "https://example.com/checkout", providerSubscriptionId: "sub_1" },
+        },
+      });
+      await expect(controller.createCheckoutSession(request)).rejects.toMatchObject({
+        status: 409,
+        code: "SUBSCRIPTION_EXISTS",
+        message: "The organization already has an active subscription.",
+      });
+      expect(checkoutRequests).toEqual([]);
+      expect(intentRequests).toEqual([]);
+      expect(intents.get("intent_1")?.status).toBe("open");
+    },
+  );
+
+  it("closes a canceled transaction intent and creates a new checkout", async () => {
+    const { controller, checkoutRequests, intentRequests, intents } = setup(null, {
+      intents: [openIntent()],
+      transactions: {
+        txn_open: { status: "canceled", url: null, providerSubscriptionId: null },
+      },
+    });
+    await expect(controller.createCheckoutSession(request)).resolves.toEqual({
+      url: "https://example.com/checkout",
+    });
+    expect(intents.get("intent_1")?.status).toBe("closed");
+    expect(checkoutRequests).toHaveLength(1);
+    expect(intentRequests).toEqual([
+      {
+        organizationId: "org_1",
+        provider: "paddle",
+        providerTransactionId: "txn_checkout",
+        providerCustomerId: "ctm_checkout",
+        plan: "team",
+        interval: "month",
+        extraSeats: 0,
+        status: "open",
+      },
+    ]);
+  });
+
+  it("closes a missing transaction intent and creates a new checkout", async () => {
+    const { controller, checkoutRequests, intents } = setup(null, {
+      intents: [openIntent()],
+      transactions: { txn_open: null },
+    });
+    await expect(controller.createCheckoutSession(request)).resolves.toEqual({
+      url: "https://example.com/checkout",
+    });
+    expect(intents.get("intent_1")?.status).toBe("closed");
+    expect(checkoutRequests).toHaveLength(1);
+  });
+
+  it("returns 409 instead of creating a checkout with different terms than a payable intent", async () => {
+    const { controller, checkoutRequests, intents } = setup(null, {
+      intents: [openIntent({ plan: "standard" })],
+      transactions: {
+        txn_open: { status: "draft", url: "https://example.com/checkout", providerSubscriptionId: null },
+      },
+    });
+    await expect(controller.createCheckoutSession(request)).rejects.toMatchObject({
+      status: 409,
+      code: "SUBSCRIPTION_EXISTS",
+      message: "The organization already has an active subscription.",
+    });
+    expect(checkoutRequests).toEqual([]);
+    expect(intents.get("intent_1")?.status).toBe("open");
+  });
+
+  it("returns a provider error without creating a checkout when transaction lookup fails", async () => {
+    const { controller, checkoutRequests, intentRequests, intents } = setup(null, {
+      intents: [openIntent()],
+      failTransactionLookup: true,
+    });
+    await expect(controller.createCheckoutSession(request)).rejects.toMatchObject({
+      status: 502,
+      code: "PROVIDER_ERROR",
+      message: "Billing provider request failed. Try again.",
+    });
+    expect(checkoutRequests).toEqual([]);
+    expect(intentRequests).toEqual([]);
+    expect(intents.get("intent_1")?.status).toBe("open");
   });
 });

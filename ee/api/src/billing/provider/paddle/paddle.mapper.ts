@@ -273,6 +273,7 @@ export async function toSnapshot(
       currentPeriodEnd: endsAt === undefined ? null : new Date(endsAt),
       cancelAtPeriodEnd: sub.scheduled_change?.action === "cancel",
       extraSeats,
+      pausedAt: parseDate(sub.paused_at),
       occurredAt,
     },
   };

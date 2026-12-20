@@ -8,10 +8,29 @@ import { BillingAlerts } from "./alerts.js";
 import { attributeSnapshot, type SnapshotAttribution } from "./checkout-intents.js";
 import { BillingService } from "./billing.service.js";
 import { CLOCK, type Clock } from "./clock.js";
-import { BILLING_PROVIDER, type BillingProvider, type SubscriptionSnapshot } from "./provider/billing-provider.js";
+import {
+  BILLING_PROVIDER,
+  type BillingProvider,
+  type CheckoutTransaction,
+  type SubscriptionSnapshot,
+} from "./provider/billing-provider.js";
 
 const UNPROCESSED_EVENT_AGE_MS = 60 * 60 * 1000;
 const LIVE_STATUSES: readonly string[] = ["active", "trialing", "past_due", "paused"];
+const ACTIVE_TRANSACTION_STATUSES: readonly string[] = [
+  "draft",
+  "ready",
+  "billed",
+  "paid",
+  "completed",
+  "past_due",
+];
+
+type PurgeIntent = {
+  providerTransactionId: string;
+  providerSubscriptionId: string | null;
+  providerCustomerId: string | null;
+};
 
 type ReconciliationResult = { checked: number; repaired: number; failed: number };
 
@@ -185,13 +204,38 @@ export class BillingReconciliation {
       where: { organizationId },
       select: { provider: true, providerSubscriptionId: true },
     });
-    if (row === null || row.provider === "grant") {
-      return true;
-    }
-    if (row.providerSubscriptionId === null) {
-      return true;
-    }
     if (this.provider === null) {
+      let intents: Array<{ id: string }>;
+      try {
+        intents = await this.prisma.billingCheckoutIntent.findMany({
+          where: { organizationId },
+          select: { id: true },
+        });
+      } catch {
+        return false;
+      }
+      if (intents.length > 0) {
+        return false;
+      }
+      return row === null || row.provider === "grant" || row.providerSubscriptionId === null;
+    }
+    let intents: PurgeIntent[];
+    try {
+      intents = await this.prisma.billingCheckoutIntent.findMany({
+        where: { organizationId, provider: this.provider.name },
+        select: {
+          providerTransactionId: true,
+          providerSubscriptionId: true,
+          providerCustomerId: true,
+        },
+      });
+    } catch {
+      return false;
+    }
+    if (row === null || row.provider === "grant" || row.providerSubscriptionId === null) {
+      return this.intentsHarmless(this.provider, intents, null);
+    }
+    if (!(await this.intentsHarmless(this.provider, intents, row.providerSubscriptionId))) {
       return false;
     }
     let snapshot: SubscriptionSnapshot | null;
@@ -221,6 +265,121 @@ export class BillingReconciliation {
     } catch {
       return false;
     }
+  }
+
+  private async intentsHarmless(
+    provider: BillingProvider,
+    intents: readonly PurgeIntent[],
+    confirmedSubscriptionId: string | null,
+  ): Promise<boolean> {
+    if (intents.length === 0) {
+      return true;
+    }
+    const attributedSubscriptionIds = new Set<string>();
+    const attributedTransactionIds = new Set<string>();
+    const customerIds = new Set<string>();
+    for (const intent of intents) {
+      attributedTransactionIds.add(intent.providerTransactionId);
+      if (intent.providerSubscriptionId !== null) {
+        attributedSubscriptionIds.add(intent.providerSubscriptionId);
+      }
+      if (intent.providerCustomerId !== null) {
+        customerIds.add(intent.providerCustomerId);
+      }
+
+      const matchesConfirmed =
+        confirmedSubscriptionId !== null &&
+        intent.providerSubscriptionId === confirmedSubscriptionId;
+      let boundSnapshot: SubscriptionSnapshot | null = null;
+      if (intent.providerSubscriptionId !== null && !matchesConfirmed) {
+        try {
+          boundSnapshot = await provider.getSubscription(intent.providerSubscriptionId);
+        } catch {
+          return false;
+        }
+        if (boundSnapshot === null || boundSnapshot.status !== "canceled") {
+          return false;
+        }
+      }
+
+      if (!matchesConfirmed) {
+        let transaction: CheckoutTransaction | null;
+        try {
+          transaction = await provider.getCheckoutTransaction(intent.providerTransactionId);
+        } catch {
+          return false;
+        }
+        if (transaction === null) {
+          return false;
+        }
+
+        if (transaction.providerSubscriptionId !== null) {
+          if (
+            intent.providerSubscriptionId !== null &&
+            intent.providerSubscriptionId !== transaction.providerSubscriptionId
+          ) {
+            return false;
+          }
+          attributedSubscriptionIds.add(transaction.providerSubscriptionId);
+          let transactionSnapshot: SubscriptionSnapshot | null;
+          if (
+            boundSnapshot !== null &&
+            intent.providerSubscriptionId === transaction.providerSubscriptionId
+          ) {
+            transactionSnapshot = boundSnapshot;
+          } else {
+            try {
+              transactionSnapshot = await provider.getSubscription(transaction.providerSubscriptionId);
+            } catch {
+              return false;
+            }
+          }
+          if (transactionSnapshot === null || transactionSnapshot.status !== "canceled") {
+            return false;
+          }
+        }
+
+        if (transaction.status !== "canceled") {
+          if (!ACTIVE_TRANSACTION_STATUSES.includes(transaction.status)) {
+            return false;
+          }
+          if (transaction.providerSubscriptionId === null) {
+            if (boundSnapshot === null || boundSnapshot.status !== "canceled") {
+              return false;
+            }
+          }
+        }
+      }
+    }
+
+    const listCustomerSubscriptions =
+      provider.listSubscriptionsByCustomer ?? provider.listCustomerSubscriptions;
+    if (listCustomerSubscriptions !== undefined && customerIds.size > 0) {
+      for (const customerId of customerIds) {
+        let snapshots: SubscriptionSnapshot[];
+        try {
+          snapshots = await listCustomerSubscriptions.call(provider, customerId);
+        } catch {
+          return false;
+        }
+        if (!Array.isArray(snapshots)) {
+          return false;
+        }
+        for (const snapshot of snapshots) {
+          if (snapshot.status === "canceled") {
+            continue;
+          }
+          const attributed =
+            attributedSubscriptionIds.has(snapshot.providerSubscriptionId) ||
+            (snapshot.originTransactionId != null &&
+              attributedTransactionIds.has(snapshot.originTransactionId));
+          if (attributed) {
+            return false;
+          }
+        }
+      }
+    }
+    return true;
   }
 
   private async resolveSnapshot(

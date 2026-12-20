@@ -50,6 +50,7 @@ export const ORGANIZATION_SELECT = {
       currentPeriodEnd: true,
       provider: true,
       providerUpdatedAt: true,
+      pausedAt: true,
       deletesAt: true,
     },
   },

@@ -1,3 +1,4 @@
+import type { Prisma } from "@prisma/client";
 import { Controller, Get, HttpCode, Inject, Post, Put, Req } from "@nestjs/common";
 import {
   billingRedirectResponseSchema,
@@ -14,8 +15,9 @@ import { jsonBody } from "@factrove/api/dist/controllers/json-body.js";
 import { ActorService, type ActorWithOrganization } from "@factrove/api/dist/auth/actor.service.js";
 import { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
 import { ApiErrorException, type ApiErrorCode } from "@factrove/api/dist/services/api-error.js";
-import { BILLING_PROVIDER, type BillingProvider } from "./provider/billing-provider.js";
+import { BILLING_PROVIDER, type BillingProvider, type CheckoutTransaction } from "./provider/billing-provider.js";
 import { countSeatsInUse } from "./plan-entitlements.js";
+import { lockOrganization } from "./purge-port.js";
 import { isPlanKey, plans, type PlanKey } from "./plans.js";
 
 type JsonRequest = {
@@ -33,6 +35,11 @@ type ProviderSubscription = {
   providerSubscriptionId: string;
   providerCustomerId: string | null;
 };
+
+type CheckoutOutcome =
+  | { result: "redirect"; url: string }
+  | { result: "subscription_exists" }
+  | { result: "provider_error" };
 
 type BillingErrorCode =
   | ApiErrorCode
@@ -152,44 +159,112 @@ export class BillingController {
       throw invalidRequest();
     }
     const change = checkedChange(parsed.data.plan, parsed.data.interval, parsed.data.extraSeats);
-    const row = await this.prisma.subscription.findUnique({
-      where: { organizationId: owner.actor.organization.id },
-      select: { provider: true, status: true },
-    });
-    if (
-      row !== null &&
-      row.provider !== "grant" &&
-      (
-        row.status === "active" ||
-        row.status === "trialing" ||
-        row.status === "past_due" ||
-        row.status === "paused"
-      )
-    ) {
+    const organizationId = owner.actor.organization.id;
+    const outcome = await this.prisma.$transaction(
+      async (tx): Promise<CheckoutOutcome> => {
+        await lockOrganization(tx, organizationId);
+        const row = await tx.subscription.findUnique({
+          where: { organizationId },
+          select: { provider: true, status: true },
+        });
+        if (
+          row !== null &&
+          row.provider !== "grant" &&
+          (
+            row.status === "active" ||
+            row.status === "trialing" ||
+            row.status === "past_due" ||
+            row.status === "paused"
+          )
+        ) {
+          return { result: "subscription_exists" };
+        }
+        await this.assertSeatCapacity(organizationId, change.plan, change.extraSeats, tx);
+        const intents = await tx.billingCheckoutIntent.findMany({
+          where: { organizationId, provider: provider.name, status: "open" },
+          orderBy: { createdAt: "desc" },
+          select: {
+            id: true,
+            providerTransactionId: true,
+            plan: true,
+            interval: true,
+            extraSeats: true,
+          },
+        });
+        for (const intent of intents) {
+          let transaction: CheckoutTransaction | null;
+          try {
+            transaction = await provider.getCheckoutTransaction(intent.providerTransactionId);
+          } catch {
+            return { result: "provider_error" };
+          }
+          if (transaction === null || transaction.status === "canceled") {
+            await tx.billingCheckoutIntent.update({
+              where: { id: intent.id },
+              data: { status: "closed" },
+            });
+            continue;
+          }
+          if (
+            transaction.status === "paid" ||
+            transaction.status === "completed" ||
+            transaction.status === "billed"
+          ) {
+            return { result: "subscription_exists" };
+          }
+          if (transaction.status === "draft" || transaction.status === "ready") {
+            if (
+              intent.plan !== change.plan ||
+              intent.interval !== change.interval ||
+              intent.extraSeats !== change.extraSeats ||
+              transaction.url === null
+            ) {
+              return { result: "subscription_exists" };
+            }
+            return { result: "redirect", url: transaction.url };
+          }
+          return { result: "subscription_exists" };
+        }
+        let result: { url: string; providerTransactionId: string; providerCustomerId: string | null };
+        try {
+          result = await provider.createCheckoutSession({
+            organizationId,
+            email: owner.email,
+            plan: change.plan,
+            interval: change.interval,
+            extraSeats: change.extraSeats,
+          });
+        } catch {
+          return { result: "provider_error" };
+        }
+        try {
+          await tx.billingCheckoutIntent.create({
+            data: {
+              organizationId,
+              provider: provider.name,
+              providerTransactionId: result.providerTransactionId,
+              providerCustomerId: result.providerCustomerId,
+              plan: change.plan,
+              interval: change.interval,
+              extraSeats: change.extraSeats,
+              status: "open",
+            },
+          });
+        } catch {
+          throw providerError();
+        }
+        return { result: "redirect", url: result.url };
+      },
+      { maxWait: 10_000, timeout: 60_000 },
+    );
+    if (outcome.result === "subscription_exists") {
       throw billingError(409, "SUBSCRIPTION_EXISTS", SUBSCRIPTION_EXISTS_MESSAGE);
     }
-    await this.assertSeatCapacity(owner.actor.organization.id, change.plan, change.extraSeats);
+    if (outcome.result === "provider_error") {
+      throw providerError();
+    }
     try {
-      const result = await provider.createCheckoutSession({
-        organizationId: owner.actor.organization.id,
-        email: owner.email,
-        plan: change.plan,
-        interval: change.interval,
-        extraSeats: change.extraSeats,
-      });
-      await this.prisma.billingCheckoutIntent.create({
-        data: {
-          organizationId: owner.actor.organization.id,
-          provider: provider.name,
-          providerTransactionId: result.providerTransactionId,
-          providerCustomerId: result.providerCustomerId,
-          plan: change.plan,
-          interval: change.interval,
-          extraSeats: change.extraSeats,
-          status: "open",
-        },
-      });
-      return billingRedirectResponseSchema.parse({ url: result.url });
+      return billingRedirectResponseSchema.parse({ url: outcome.url });
     } catch {
       throw providerError();
     }
@@ -317,9 +392,14 @@ export class BillingController {
     };
   }
 
-  private async assertSeatCapacity(organizationId: string, plan: PlanKey, extraSeats: number): Promise<void> {
+  private async assertSeatCapacity(
+    organizationId: string,
+    plan: PlanKey,
+    extraSeats: number,
+    tx?: Prisma.TransactionClient,
+  ): Promise<void> {
     const seats = plans[plan].includedSeats + extraSeats;
-    const used = await countSeatsInUse(this.prisma, organizationId);
+    const used = await countSeatsInUse(tx ?? this.prisma, organizationId);
     if (seats < used.members + used.pending) {
       throw new ApiErrorException(409, "LIMIT_REACHED", SEATS_FULL_MESSAGE);
     }

@@ -165,6 +165,16 @@ export class BillingService {
       s.currentPeriodEnd === null
         ? row.currentPeriodEnd
         : s.currentPeriodEnd;
+    const pausedAt =
+      s.status !== "paused"
+        ? null
+        : row !== null &&
+          row.provider === provider &&
+          row.providerSubscriptionId === s.providerSubscriptionId &&
+          row.status === "paused" &&
+          row.pausedAt !== null
+          ? row.pausedAt
+          : (s.pausedAt ?? s.occurredAt);
     const data = {
       plan: s.plan,
       interval: s.interval,
@@ -176,6 +186,7 @@ export class BillingService {
       providerCustomerId: s.providerCustomerId,
       providerSubscriptionId: s.providerSubscriptionId,
       providerUpdatedAt: s.occurredAt,
+      pausedAt,
       deletesAt: null,
     };
     await tx.subscription.upsert({

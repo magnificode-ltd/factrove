@@ -8,7 +8,11 @@ import type { BillingAlerts } from "../src/billing/alerts.js";
 import type { ApplyOutcome, BillingService } from "../src/billing/billing.service.js";
 import type { Clock } from "../src/billing/clock.js";
 import { BillingReconciliation } from "../src/billing/reconciliation.js";
-import type { BillingProvider, SubscriptionSnapshot } from "../src/billing/provider/billing-provider.js";
+import type {
+  BillingProvider,
+  CheckoutTransaction,
+  SubscriptionSnapshot,
+} from "../src/billing/provider/billing-provider.js";
 
 type SubscriptionRow = {
   organizationId: string;
@@ -53,6 +57,16 @@ class FakePrisma {
   readonly organizations = new Set<string>();
 
   readonly billingCheckoutIntent = {
+    findMany: async ({
+      where,
+    }: {
+      where: { organizationId?: string; provider?: string };
+    }): Promise<IntentRow[]> =>
+      [...this.intents.values()].filter(
+        (intent) =>
+          (where.organizationId === undefined || intent.organizationId === where.organizationId) &&
+          (where.provider === undefined || intent.provider === where.provider),
+      ),
     findUnique: async ({
       where,
     }: {
@@ -178,6 +192,8 @@ class FakeBilling {
 class FakeProvider {
   readonly name = "paddle";
   readonly replies = new Map<string, SubscriptionSnapshot | Error | null>();
+  readonly transactionReplies = new Map<string, CheckoutTransaction | Error | null>();
+  readonly customerReplies = new Map<string, SubscriptionSnapshot[] | Error>();
   readonly listReplies: SubscriptionSnapshot[] = [];
   readonly transactionIdsBySubscription = new Map<string, string[]>();
 
@@ -193,12 +209,26 @@ class FakeProvider {
     return this.listReplies;
   }
 
+  async listSubscriptionsByCustomer(providerCustomerId: string): Promise<SubscriptionSnapshot[]> {
+    const reply = this.customerReplies.get(providerCustomerId);
+    if (reply instanceof Error) {
+      throw reply;
+    }
+    return reply ?? [];
+  }
+
   async listSubscriptionTransactionIds(providerSubscriptionId: string): Promise<string[]> {
     return this.transactionIdsBySubscription.get(providerSubscriptionId) ?? [];
   }
 
-  async getCheckoutTransaction(): Promise<null> {
-    return null;
+  async getCheckoutTransaction(
+    providerTransactionId: string,
+  ): Promise<CheckoutTransaction | null> {
+    const reply = this.transactionReplies.get(providerTransactionId);
+    if (reply instanceof Error) {
+      throw reply;
+    }
+    return reply ?? null;
   }
 }
 
@@ -675,6 +705,11 @@ describe("BillingReconciliation.confirmForPurge", () => {
     seedIntent(prisma, { extraSeats: 3 });
     provider.transactionIdsBySubscription.set("sub_1", ["txn_1"]);
     provider.replies.set("sub_1", snapshot({ providerSubscriptionId: "sub_1", status: "active" }));
+    provider.transactionReplies.set("txn_1", {
+      status: "canceled",
+      url: null,
+      providerSubscriptionId: null,
+    });
 
     expect(await reconciliation.confirmForPurge("org_1")).toBe(false);
     expect(billing.calls).toEqual([]);
@@ -698,6 +733,117 @@ describe("BillingReconciliation.confirmForPurge", () => {
     expect(billing.calls).toHaveLength(1);
     expect(billing.calls[0]).toMatchObject({ provider: "paddle" });
     expect(prisma.subscriptions.get("org_1")).toMatchObject({ status: "active", providerSubscriptionId: "sub_1" });
+  });
+
+  it("defers a missing row with a paid checkout replacement", async () => {
+    const provider = new FakeProvider();
+    const { prisma, billing, reconciliation } = makeReconciliation(provider);
+    seedIntent(prisma, { organizationId: "org_missing", providerSubscriptionId: null });
+    provider.transactionReplies.set("txn_1", {
+      status: "paid",
+      url: null,
+      providerSubscriptionId: "sub_new",
+    });
+    provider.replies.set("sub_new", snapshot({ providerSubscriptionId: "sub_new", status: "active" }));
+
+    expect(await reconciliation.confirmForPurge("org_missing")).toBe(false);
+    expect(billing.calls).toEqual([]);
+  });
+
+  it("defers a missing row with an open checkout", async () => {
+    const provider = new FakeProvider();
+    const { prisma, billing, reconciliation } = makeReconciliation(provider);
+    seedIntent(prisma, { organizationId: "org_missing", providerSubscriptionId: null });
+    provider.transactionReplies.set("txn_1", {
+      status: "ready",
+      url: "https://pay.example.com/checkout?_ptxn=txn_1",
+      providerSubscriptionId: null,
+    });
+
+    expect(await reconciliation.confirmForPurge("org_missing")).toBe(false);
+    expect(billing.calls).toEqual([]);
+  });
+
+  it("allows a missing row with no checkout intents", async () => {
+    const provider = new FakeProvider();
+    const { billing, reconciliation } = makeReconciliation(provider);
+
+    expect(await reconciliation.confirmForPurge("org_missing")).toBe(true);
+    expect(billing.calls).toEqual([]);
+  });
+
+  it("defers a grant row with a live bound replacement subscription", async () => {
+    const provider = new FakeProvider();
+    const { prisma, billing, reconciliation } = makeReconciliation(provider);
+    prisma.subscriptions.set("org_grant", subscriptionRow("org_grant", "sub_grant"));
+    prisma.subscriptions.get("org_grant")!.provider = "grant";
+    seedIntent(prisma, {
+      organizationId: "org_grant",
+      providerSubscriptionId: "sub_replacement",
+    });
+    provider.replies.set(
+      "sub_replacement",
+      snapshot({ providerSubscriptionId: "sub_replacement", status: "active" }),
+    );
+
+    expect(await reconciliation.confirmForPurge("org_grant")).toBe(false);
+    expect(billing.calls).toEqual([]);
+  });
+
+  it("defers a canceled row with a pending checkout", async () => {
+    const provider = new FakeProvider();
+    const { prisma, billing, reconciliation } = makeReconciliation(provider);
+    prisma.subscriptions.set("org_1", subscriptionRow("org_1", "sub_1"));
+    prisma.subscriptions.get("org_1")!.status = "canceled";
+    seedIntent(prisma, { organizationId: "org_1", providerSubscriptionId: null });
+    provider.transactionReplies.set("txn_1", {
+      status: "draft",
+      url: "https://pay.example.com/checkout?_ptxn=txn_1",
+      providerSubscriptionId: null,
+    });
+
+    expect(await reconciliation.confirmForPurge("org_1")).toBe(false);
+    expect(billing.calls).toEqual([]);
+  });
+
+  it("defers a missing row when a provider call fails", async () => {
+    const provider = new FakeProvider();
+    const { prisma, billing, reconciliation } = makeReconciliation(provider);
+    seedIntent(prisma, { organizationId: "org_missing", providerSubscriptionId: "sub_fail" });
+    provider.replies.set("sub_fail", new Error("provider unavailable"));
+
+    expect(await reconciliation.confirmForPurge("org_missing")).toBe(false);
+    expect(billing.calls).toEqual([]);
+  });
+
+  it("defers when the customer subscription list shows a live replacement", async () => {
+    const provider = new FakeProvider();
+    const { prisma, billing, reconciliation } = makeReconciliation(provider);
+    seedIntent(prisma, {
+      organizationId: "org_missing",
+      providerSubscriptionId: "sub_old",
+      providerCustomerId: "ct_1",
+    });
+    provider.replies.set("sub_old", snapshot({ providerSubscriptionId: "sub_old", status: "canceled" }));
+    provider.transactionReplies.set("txn_1", {
+      status: "canceled",
+      url: null,
+      providerSubscriptionId: null,
+    });
+    provider.customerReplies.set("ct_1", [
+      snapshot({ providerSubscriptionId: "sub_new", originTransactionId: "txn_1", status: "active" }),
+    ]);
+
+    expect(await reconciliation.confirmForPurge("org_missing")).toBe(false);
+    expect(billing.calls).toEqual([]);
+  });
+
+  it("defers when no provider is configured but checkout intents exist", async () => {
+    const { prisma, billing, reconciliation } = makeReconciliation(null);
+    seedIntent(prisma, { organizationId: "org_missing" });
+
+    expect(await reconciliation.confirmForPurge("org_missing")).toBe(false);
+    expect(billing.calls).toEqual([]);
   });
 
   it("returns false when applying the confirmed snapshot throws", async () => {

@@ -32,6 +32,7 @@ function sub(overrides: Partial<SubscriptionRow>): SubscriptionRow {
     currentPeriodEnd: null,
     provider: "paddle",
     providerUpdatedAt: at("2027-01-01T00:00:00Z"),
+    pausedAt: null,
     deletesAt: null,
     ...overrides,
   };
@@ -222,6 +223,20 @@ describe("paid subscriptions", () => {
     const state = resolveState({ createdAt: created }, sub({ plan: "team", status: "paused" }), now);
     const e = toEntitlements(state, now);
     expect(e.status).toBe("suspended");
+  });
+
+  it("team paused uses pausedAt instead of providerUpdatedAt", () => {
+    const pausedAt = at("2027-02-01T00:00:00Z");
+    const state = resolveState(
+      { createdAt: created },
+      sub({ plan: "team", status: "paused", pausedAt, providerUpdatedAt: at("2027-02-20T00:00:00Z") }),
+      now,
+    );
+    expect(state).toEqual({
+      kind: "expired",
+      endsAt: pausedAt,
+      deletesAt: addDays(pausedAt, 30),
+    });
   });
 
   it("team canceled", () => {

@@ -1,3 +1,4 @@
+
 generator client {
   provider = "prisma-client-js"
 }
@@ -75,17 +76,17 @@ model Verification {
 }
 
 model Organization {
-  id             String               @id
-  name           String
-  slug           String
-  logo           String?
-  createdAt      DateTime
-  metadata       String?
-  members        Member[]
-  invitations    Invitation[]
-  artifacts      Artifact[]
-  apiKeys        Apikey[]
-  subscription   Subscription?
+  id                     String                  @id
+  name                   String
+  slug                   String
+  logo                   String?
+  createdAt              DateTime
+  metadata               String?
+  members                Member[]
+  invitations            Invitation[]
+  artifacts              Artifact[]
+  apiKeys                Apikey[]
+  subscription           Subscription?
   billingNotices         BillingNotice[]
   billingCheckoutIntents BillingCheckoutIntent[]
   memberRemovals         MemberRemovalAudit[]
@@ -264,19 +265,19 @@ model Subscription {
 }
 
 model BillingCheckoutIntent {
-  id                     String           @id @default(cuid())
-  organizationId         String           @map("organization_id")
-  organization           Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  id                     String          @id @default(cuid())
+  organizationId         String          @map("organization_id")
+  organization           Organization    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   provider               String
-  providerTransactionId  String           @map("provider_transaction_id")
-  providerCustomerId     String?          @map("provider_customer_id")
-  providerSubscriptionId String?          @map("provider_subscription_id")
+  providerTransactionId  String          @map("provider_transaction_id")
+  providerCustomerId     String?         @map("provider_customer_id")
+  providerSubscriptionId String?         @map("provider_subscription_id")
   plan                   String
   interval               BillingInterval
-  extraSeats             Int              @default(0) @map("extra_seats")
-  status                 String           @default("open")
-  createdAt              DateTime         @default(now()) @map("created_at") @db.Timestamptz(3)
-  updatedAt              DateTime         @updatedAt @map("updated_at") @db.Timestamptz(3)
+  extraSeats             Int             @default(0) @map("extra_seats")
+  status                 String          @default("open")
+  createdAt              DateTime        @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt              DateTime        @updatedAt @map("updated_at") @db.Timestamptz(3)
 
   @@unique([provider, providerTransactionId])
   @@unique([provider, providerSubscriptionId])
