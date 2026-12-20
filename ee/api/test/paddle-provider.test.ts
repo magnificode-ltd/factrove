@@ -1,0 +1,2029 @@
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
+import { WebhookRejected } from "../src/billing/provider/billing-provider.js";
+import {
+  PaddleApiError,
+  PaddleProvider,
+  readPaddleConfig,
+  type PaddleConfig,
+  type PaddleFetch,
+} from "../src/billing/provider/paddle/paddle.provider.js";
+
+const CONFIG: PaddleConfig = {
+  environment: "sandbox",
+  apiKey: "test-api-key",
+  webhookSecret: "test-webhook-secret",
+  clientToken: "test-client-token",
+};
+
+type Envelope = { event_id: string; event_type: string; occurred_at: string; data: Record<string, unknown> };
+type Call = { url: string; method: string; headers: Record<string, string>; body: unknown };
+type RouteResult = { status: number; body: unknown };
+type Route = (call: Call) => RouteResult | undefined;
+
+function fixture<T>(name: string): T {
+  return JSON.parse(
+    readFileSync(fileURLToPath(new URL(`./fixtures/paddle/${name}`, import.meta.url)), "utf8"),
+  ) as T;
+}
+
+// A fetch stub that records every call and answers from the first matching route.
+function makeFetch(routes: Route[]): { fetchImpl: PaddleFetch; calls: Call[] } {
+  const calls: Call[] = [];
+  const fetchImpl: PaddleFetch = async (url, init) => {
+    const call: Call = {
+      url,
+      method: init?.method ?? "GET",
+      headers: init?.headers ?? {},
+      body: init?.body === undefined ? undefined : JSON.parse(init.body),
+    };
+    calls.push(call);
+    for (const route of routes) {
+      const result = route(call);
+      if (result !== undefined) {
+        return {
+          ok: result.status >= 200 && result.status < 300,
+          status: result.status,
+          json: async () => result.body,
+        };
+      }
+    }
+    return { ok: false, status: 500, json: async () => ({ error: { code: "unexpected" } }) };
+  };
+  return { fetchImpl, calls };
+}
+
+function pricesRoute(): Route {
+  return (call) =>
+    call.url.includes("/prices") ? { status: 200, body: fixture("price-list.json") } : undefined;
+}
+
+function findCall(calls: Call[], method: string, fragment: string): Call | undefined {
+  return calls.find((call) => call.method === method && call.url.includes(fragment));
+}
+
+async function signedSubscriptionData(name: string): Promise<Record<string, unknown>> {
+  const event = fixture<Envelope>(name);
+  return structuredClone(event.data);
+}
+
+async function signedEventBody(
+  name: string,
+  mutate?: (data: Record<string, unknown>) => void,
+): Promise<Uint8Array> {
+  const envelope = fixture<Envelope>(name);
+  const data = await signedSubscriptionData(name);
+  mutate?.(data);
+  return new TextEncoder().encode(JSON.stringify({ ...envelope, data }));
+}
+
+describe("readPaddleConfig", () => {
+  it("returns null when the environment is empty (billing disabled)", () => {
+    expect(readPaddleConfig({})).toBeNull();
+    expect(readPaddleConfig({ PADDLE_ENVIRONMENT: "" })).toBeNull();
+    expect(readPaddleConfig({ PADDLE_ENVIRONMENT: "   " })).toBeNull();
+  });
+
+  it("rejects an environment that is not sandbox or production", () => {
+    expect(() =>
+      readPaddleConfig({
+        PADDLE_ENVIRONMENT: "staging",
+        PADDLE_API_KEY: "k",
+        PADDLE_WEBHOOK_SECRET: "w",
+        PADDLE_CLIENT_TOKEN: "c",
+      }),
+    ).toThrow(/PADDLE_ENVIRONMENT/);
+  });
+
+  it("rejects missing keys without echoing their values", () => {
+    const secret = "super-secret-value";
+    expect(() => readPaddleConfig({ PADDLE_ENVIRONMENT: "sandbox" })).toThrow(/PADDLE_API_KEY/);
+    expect(() =>
+      readPaddleConfig({ PADDLE_ENVIRONMENT: "sandbox", PADDLE_API_KEY: secret }),
+    ).toThrow(/PADDLE_WEBHOOK_SECRET/);
+    expect(() =>
+      readPaddleConfig({
+        PADDLE_ENVIRONMENT: "sandbox",
+        PADDLE_API_KEY: secret,
+        PADDLE_WEBHOOK_SECRET: secret,
+      }),
+    ).toThrow(/PADDLE_CLIENT_TOKEN/);
+    try {
+      readPaddleConfig({ PADDLE_ENVIRONMENT: "sandbox", PADDLE_API_KEY: secret });
+      expect.unreachable();
+    } catch (error) {
+      expect((error as Error).message).not.toContain(secret);
+    }
+  });
+
+  it("reads a complete config", () => {
+    expect(
+      readPaddleConfig({
+        PADDLE_ENVIRONMENT: "production",
+        PADDLE_API_KEY: "k",
+        PADDLE_WEBHOOK_SECRET: "w",
+        PADDLE_CLIENT_TOKEN: "c",
+      }),
+    ).toEqual({ environment: "production", apiKey: "k", webhookSecret: "w", clientToken: "c" });
+  });
+});
+
+describe("createCheckoutSession", () => {
+  it("creates a transaction with complete items and reference custom_data, and returns checkout details", async () => {
+    const { fetchImpl, calls } = makeFetch([
+      pricesRoute(),
+      (call) =>
+        call.method === "GET" && call.url.includes("/customers?email=")
+          ? { status: 200, body: { data: [] } }
+          : undefined,
+      (call) =>
+        call.method === "POST" && call.url.endsWith("/customers")
+          ? { status: 201, body: { data: { id: "ctm_new" } } }
+          : undefined,
+      (call) =>
+        call.method === "POST" && call.url.endsWith("/transactions")
+          ? { status: 201, body: { data: { id: "txn_1", checkout: { url: "https://pay.example.com/checkout?_ptxn=txn_1" } } } }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    const result = await provider.createCheckoutSession({
+      organizationId: "org_123",
+      email: "user@example.com",
+      plan: "team",
+      interval: "year",
+      extraSeats: 3,
+    });
+
+    expect(result).toEqual({
+      url: "https://pay.example.com/checkout?_ptxn=txn_1",
+      providerTransactionId: "txn_1",
+      providerCustomerId: "ctm_new",
+      items: [
+        { priceId: "pri_01hvteam_year_base", quantity: 1 },
+        { priceId: "pri_01hvteam_year_seat", quantity: 3 },
+      ],
+    });
+    const transaction = findCall(calls, "POST", "/transactions");
+    expect(transaction?.body).toEqual({
+      items: [
+        { price_id: "pri_01hvteam_year_base", quantity: 1 },
+        { price_id: "pri_01hvteam_year_seat", quantity: 3 },
+      ],
+      customer_id: "ctm_new",
+      custom_data: { organizationId: "org_123" },
+    });
+    expect(transaction?.headers.Authorization).toBe("Bearer test-api-key");
+    expect(transaction?.headers["Content-Type"]).toBe("application/json");
+    expect(transaction?.url).toBe("https://sandbox-api.paddle.com/transactions");
+  });
+
+  it("omits the seat item for a plan that does not allow extra seats", async () => {
+    const { fetchImpl, calls } = makeFetch([
+      pricesRoute(),
+      (call) =>
+        call.method === "GET" && call.url.includes("/customers?email=")
+          ? { status: 200, body: { data: [{ id: "ctm_existing" }] } }
+          : undefined,
+      (call) =>
+        call.method === "POST" && call.url.endsWith("/transactions")
+          ? { status: 201, body: { data: { id: "txn_2", checkout: { url: "https://pay.example.com/c" } } } }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await provider.createCheckoutSession({
+      organizationId: "org_123",
+      email: "user@example.com",
+      plan: "standard",
+      interval: "month",
+      extraSeats: 2,
+    });
+
+    const transaction = findCall(calls, "POST", "/transactions");
+    expect(transaction?.body).toMatchObject({
+      items: [{ price_id: "pri_01hvstandard_month_base", quantity: 1 }],
+    });
+  });
+
+  it("reuses an existing customer instead of creating one", async () => {
+    const { fetchImpl, calls } = makeFetch([
+      pricesRoute(),
+      (call) =>
+        call.method === "GET" && call.url.includes("/customers?email=")
+          ? { status: 200, body: { data: [{ id: "ctm_existing" }] } }
+          : undefined,
+      (call) =>
+        call.method === "POST" && call.url.endsWith("/transactions")
+          ? { status: 201, body: { data: { id: "txn_3", checkout: { url: "https://pay.example.com/c" } } } }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await provider.createCheckoutSession({
+      organizationId: "org_123",
+      email: "user@example.com",
+      plan: "team",
+      interval: "month",
+      extraSeats: 0,
+    });
+
+    expect(calls.filter((call) => call.method === "POST" && call.url.endsWith("/customers"))).toHaveLength(0);
+    const transaction = findCall(calls, "POST", "/transactions");
+    expect(transaction?.body).toMatchObject({ customer_id: "ctm_existing" });
+  });
+
+  it("recovers the existing customer after a 409 customer_already_exists", async () => {
+    let customerLookups = 0;
+    const { fetchImpl, calls } = makeFetch([
+      pricesRoute(),
+      (call) => {
+        if (call.method !== "GET" || !call.url.includes("/customers?email=")) return undefined;
+        customerLookups += 1;
+        return {
+          status: 200,
+          body: { data: customerLookups === 1 ? [] : [{ id: "ctm_raced" }] },
+        };
+      },
+      (call) =>
+        call.method === "POST" && call.url.endsWith("/customers")
+          ? { status: 409, body: { error: { code: "customer_already_exists" } } }
+          : undefined,
+      (call) =>
+        call.method === "POST" && call.url.endsWith("/transactions")
+          ? { status: 201, body: { data: { id: "txn_4", checkout: { url: "https://pay.example.com/c" } } } }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await provider.createCheckoutSession({
+      organizationId: "org_123",
+      email: "user@example.com",
+      plan: "team",
+      interval: "month",
+      extraSeats: 0,
+    });
+
+    expect(customerLookups).toBe(2);
+    const transaction = findCall(calls, "POST", "/transactions");
+    expect(transaction?.body).toMatchObject({ customer_id: "ctm_raced" });
+  });
+
+  it("throws PaddleApiError when the transaction has no id", async () => {
+    const { fetchImpl } = makeFetch([
+      pricesRoute(),
+      (call) =>
+        call.method === "GET" && call.url.includes("/customers?email=")
+          ? { status: 200, body: { data: [{ id: "ctm_existing" }] } }
+          : undefined,
+      (call) =>
+        call.method === "POST" && call.url.endsWith("/transactions")
+          ? { status: 201, body: { data: { checkout: { url: "https://pay.example.com/c" } } } }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(
+      provider.createCheckoutSession({
+        organizationId: "org_123",
+        email: "user@example.com",
+        plan: "team",
+        interval: "month",
+        extraSeats: 0,
+      }),
+    ).rejects.toThrow(new PaddleApiError(200, "missing_transaction_id"));
+  });
+
+  it("throws PaddleApiError when the transaction has no checkout url", async () => {
+    const { fetchImpl } = makeFetch([
+      pricesRoute(),
+      (call) =>
+        call.method === "GET" && call.url.includes("/customers?email=")
+          ? { status: 200, body: { data: [{ id: "ctm_existing" }] } }
+          : undefined,
+      (call) =>
+        call.method === "POST" && call.url.endsWith("/transactions")
+          ? { status: 201, body: { data: { id: "txn_5", checkout: null } } }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(
+      provider.createCheckoutSession({
+        organizationId: "org_123",
+        email: "user@example.com",
+        plan: "team",
+        interval: "month",
+        extraSeats: 0,
+      }),
+    ).rejects.toThrow(PaddleApiError);
+  });
+});
+
+describe("previewPlanChange", () => {
+  it("maps immediate_transaction totals and next_transaction billing period", async () => {
+    const { fetchImpl, calls } = makeFetch([
+      pricesRoute(),
+      (call) =>
+        call.method === "PATCH" && call.url.endsWith("/preview")
+          ? {
+              status: 200,
+              body: {
+                data: {
+                  immediate_transaction: {
+                    details: { totals: { grand_total: "1234", currency_code: "USD" } },
+                  },
+                  next_transaction: {
+                    billing_period: { starts_at: "2027-02-01T00:00:00Z", ends_at: "2027-03-01T00:00:00Z" },
+                  },
+                },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    const preview = await provider.previewPlanChange({
+      providerSubscriptionId: "sub_1",
+      plan: "team",
+      interval: "month",
+      extraSeats: 5,
+    });
+
+    expect(preview).toEqual({
+      amountDueNow: 1234,
+      currency: "USD",
+      nextBilledAt: new Date("2027-02-01T00:00:00Z"),
+    });
+    const patch = findCall(calls, "PATCH", "/preview");
+    expect(patch?.body).toEqual({
+      items: [
+        { price_id: "pri_01hvteam_month_base", quantity: 1 },
+        { price_id: "pri_01hvteam_month_seat", quantity: 5 },
+      ],
+      proration_billing_mode: "prorated_immediately",
+    });
+  });
+
+  it("reports zero due now when immediate_transaction is null", async () => {
+    const { fetchImpl } = makeFetch([
+      pricesRoute(),
+      (call) =>
+        call.method === "PATCH" && call.url.endsWith("/preview")
+          ? {
+              status: 200,
+              body: {
+                data: {
+                  immediate_transaction: null,
+                  next_transaction: {
+                    billing_period: { starts_at: "2027-02-01T00:00:00Z" },
+                    details: { totals: { currency_code: "EUR" } },
+                  },
+                },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    const preview = await provider.previewPlanChange({
+      providerSubscriptionId: "sub_1",
+      plan: "team",
+      interval: "month",
+      extraSeats: 0,
+    });
+
+    expect(preview.amountDueNow).toBe(0);
+    expect(preview.currency).toBe("EUR");
+    expect(preview.nextBilledAt).toEqual(new Date("2027-02-01T00:00:00Z"));
+  });
+
+  it("falls back to the subscription next_billed_at and returns null when neither exists", async () => {
+    const { fetchImpl } = makeFetch([
+      pricesRoute(),
+      (call) =>
+        call.method === "PATCH" && call.url.endsWith("/preview")
+          ? {
+              status: 200,
+              body: {
+                data: {
+                  immediate_transaction: null,
+                  next_transaction: null,
+                  next_billed_at: "2027-03-01T00:00:00Z",
+                  currency_code: "USD",
+                },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    const preview = await provider.previewPlanChange({
+      providerSubscriptionId: "sub_1",
+      plan: "standard",
+      interval: "year",
+      extraSeats: 0,
+    });
+
+    expect(preview.nextBilledAt).toEqual(new Date("2027-03-01T00:00:00Z"));
+    expect(preview.currency).toBe("USD");
+  });
+});
+
+describe("changePlan", () => {
+  it("sends the complete item list with prorated_immediately", async () => {
+    const { fetchImpl, calls } = makeFetch([
+      pricesRoute(),
+      (call) =>
+        call.method === "PATCH" && !call.url.endsWith("/preview")
+          ? { status: 200, body: { data: { id: "sub_1" } } }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await provider.changePlan({
+      providerSubscriptionId: "sub_1",
+      plan: "team",
+      interval: "year",
+      extraSeats: 5,
+    });
+
+    const patch = findCall(calls, "PATCH", "/subscriptions/sub_1");
+    expect(patch?.body).toEqual({
+      items: [
+        { price_id: "pri_01hvteam_year_base", quantity: 1 },
+        { price_id: "pri_01hvteam_year_seat", quantity: 5 },
+      ],
+      proration_billing_mode: "prorated_immediately",
+    });
+  });
+});
+
+describe("createPortalSession", () => {
+  it("selects the matching subscription and removes only the token", async () => {
+    const { fetchImpl, calls } = makeFetch([
+      (call) =>
+        call.method === "POST" && call.url.endsWith("/portal-sessions")
+          ? {
+              status: 201,
+              body: {
+                data: {
+                  urls: {
+                    general: { overview: "https://customer-portal.paddle.com/overview" },
+                    subscriptions: [
+                      {
+                        id: "sub_2",
+                        update_subscription_payment_method:
+                          "https://customer-portal.paddle.com/other-card?token=other-secret&subscription_id=sub_2",
+                      },
+                      {
+                        id: "sub_1",
+                        update_subscription_payment_method:
+                          "https://customer-portal.paddle.com/update-card?action=update_subscription_payment_method&token=secret&subscription_id=sub_1",
+                      },
+                    ],
+                  },
+                },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    const session = await provider.createPortalSession({
+      providerCustomerId: "ctm_1",
+      providerSubscriptionId: "sub_1",
+    });
+
+    expect(session).toEqual({
+      url:
+        "https://customer-portal.paddle.com/update-card?action=update_subscription_payment_method&subscription_id=sub_1",
+    });
+    const post = findCall(calls, "POST", "/portal-sessions");
+    expect(post?.body).toEqual({ subscription_ids: ["sub_1"] });
+  });
+
+  it("returns a valid link unchanged when it has no token", async () => {
+    const url =
+      "https://sandbox-customer-portal.paddle.com/update-card?action=update_subscription_payment_method&subscription_id=sub_1";
+    const { fetchImpl } = makeFetch([
+      (call) =>
+        call.method === "POST" && call.url.endsWith("/portal-sessions")
+          ? {
+              status: 201,
+              body: {
+                data: {
+                  urls: {
+                    subscriptions: [
+                      {
+                        id: "sub_1",
+                        update_subscription_payment_method: url,
+                      },
+                    ],
+                  },
+                },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    const session = await provider.createPortalSession({
+      providerCustomerId: "ctm_1",
+      providerSubscriptionId: "sub_1",
+    });
+
+    expect(session).toEqual({ url });
+  });
+
+  it("keeps subscriptionPortalUrl scoping when entries have no ids", async () => {
+    const { fetchImpl } = makeFetch([
+      (call) =>
+        call.method === "POST" && call.url.endsWith("/portal-sessions")
+          ? {
+              status: 201,
+              body: {
+                data: {
+                  urls: {
+                    subscriptions: [
+                      {
+                        update_subscription_payment_method:
+                          "https://customer-portal.paddle.com/other-card?subscription_id=sub_2",
+                        cancel_subscription:
+                          "https://customer-portal.paddle.com/cancel?token=secret&action=cancel_subscription&subscription_id=sub_1",
+                      },
+                    ],
+                  },
+                },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    const session = await provider.createPortalSession({
+      providerCustomerId: "ctm_1",
+      providerSubscriptionId: "sub_1",
+    });
+
+    expect(session).toEqual({
+      url:
+        "https://customer-portal.paddle.com/cancel?action=cancel_subscription&subscription_id=sub_1",
+    });
+  });
+
+  it("rejects a portal link on a foreign host", async () => {
+    const { fetchImpl } = makeFetch([
+      (call) =>
+        call.method === "POST" && call.url.endsWith("/portal-sessions")
+          ? {
+              status: 201,
+              body: {
+                data: {
+                  urls: {
+                    subscriptions: [
+                      {
+                        id: "sub_1",
+                        update_subscription_payment_method:
+                          "https://customer-portal.example.com/update-card?subscription_id=sub_1",
+                      },
+                    ],
+                  },
+                },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(
+      provider.createPortalSession({
+        providerCustomerId: "ctm_1",
+        providerSubscriptionId: "sub_1",
+      }),
+    ).rejects.toThrow(new PaddleApiError(200, "missing_portal_url"));
+  });
+
+  it("rejects a non-https portal link", async () => {
+    const { fetchImpl } = makeFetch([
+      (call) =>
+        call.method === "POST" && call.url.endsWith("/portal-sessions")
+          ? {
+              status: 201,
+              body: {
+                data: {
+                  urls: {
+                    subscriptions: [
+                      {
+                        id: "sub_1",
+                        update_subscription_payment_method:
+                          "http://customer-portal.paddle.com/update-card?subscription_id=sub_1",
+                      },
+                    ],
+                  },
+                },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(
+      provider.createPortalSession({
+        providerCustomerId: "ctm_1",
+        providerSubscriptionId: "sub_1",
+      }),
+    ).rejects.toThrow(new PaddleApiError(200, "missing_portal_url"));
+  });
+
+  it("throws when only the general overview link exists", async () => {
+    const { fetchImpl } = makeFetch([
+      (call) =>
+        call.method === "POST" && call.url.endsWith("/portal-sessions")
+          ? {
+              status: 201,
+              body: {
+                data: {
+                  urls: {
+                    general: { overview: "https://customer-portal.paddle.com/overview" },
+                    subscriptions: [],
+                  },
+                },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(
+      provider.createPortalSession({
+        providerCustomerId: "ctm_1",
+        providerSubscriptionId: "sub_1",
+      }),
+    ).rejects.toThrow(new PaddleApiError(200, "missing_portal_url"));
+  });
+
+  it("ignores a subscriptions entry for a different subscription id", async () => {
+    const { fetchImpl } = makeFetch([
+      (call) =>
+        call.method === "POST" && call.url.endsWith("/portal-sessions")
+          ? {
+              status: 201,
+              body: {
+                data: {
+                  urls: {
+                    subscriptions: [
+                      {
+                        id: "sub_2",
+                        update_subscription_payment_method:
+                          "https://customer-portal.paddle.com/other-card",
+                      },
+                    ],
+                  },
+                },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(
+      provider.createPortalSession({
+        providerCustomerId: "ctm_1",
+        providerSubscriptionId: "sub_1",
+      }),
+    ).rejects.toThrow(new PaddleApiError(200, "missing_portal_url"));
+  });
+});
+describe("getSubscription", () => {
+  it("returns null on 404", async () => {
+    const { fetchImpl } = makeFetch([
+      pricesRoute(),
+      (call) =>
+        call.method === "GET" && call.url.includes("/subscriptions/")
+          ? { status: 404, body: { error: { code: "not_found" } } }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(provider.getSubscription("sub_missing")).resolves.toBeNull();
+  });
+
+  it("maps a fetched subscription to a snapshot", async () => {
+    const data = await signedSubscriptionData("subscription-created-team-yearly-3-seats.json");
+    data.updated_at = "2026-12-20T09:00:05.118Z";
+    const { fetchImpl } = makeFetch([
+      pricesRoute(),
+      (call) =>
+        call.method === "GET" && call.url.includes("/subscriptions/")
+          ? { status: 200, body: { data } }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl, () => Date.parse("2027-01-15T09:00:00Z"));
+
+    const snapshot = await provider.getSubscription("sub_01hv7x2k9m3n4p5q6r7s8t9v0w");
+
+    expect(snapshot).toMatchObject({
+      providerSubscriptionId: "sub_01hv7x2k9m3n4p5q6r7s8t9v0w",
+      organizationId: null,
+      originTransactionId: null,
+      plan: "team",
+      interval: "year",
+      extraSeats: 3,
+    });
+  });
+
+  it("uses updated_at as occurredAt", async () => {
+    const data = await signedSubscriptionData("subscription-created-team-yearly-3-seats.json");
+    data.updated_at = "2026-12-20T08:30:00Z";
+    const { fetchImpl } = makeFetch([
+      pricesRoute(),
+      (call) =>
+        call.method === "GET" && call.url.includes("/subscriptions/")
+          ? { status: 200, body: { data } }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl, () => Date.parse("2027-01-15T09:00:00Z"));
+
+    const snapshot = await provider.getSubscription("sub_01hv7x2k9m3n4p5q6r7s8t9v0w");
+
+    expect(snapshot?.occurredAt).toEqual(new Date("2026-12-20T08:30:00Z"));
+  });
+
+  it("uses updated_at as revision time and paused_at as pausedAt", async () => {
+    const data = await signedSubscriptionData("subscription-created-team-yearly-3-seats.json");
+    data.status = "paused";
+    data.paused_at = "2026-12-20T10:00:00Z";
+    data.updated_at = "2026-12-21T10:00:00Z";
+    const { fetchImpl } = makeFetch([
+      pricesRoute(),
+      (call) =>
+        call.method === "GET" && call.url.includes("/subscriptions/")
+          ? { status: 200, body: { data } }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl, () => Date.parse("2027-01-15T09:00:00Z"));
+
+    const snapshot = await provider.getSubscription("sub_01hv7x2k9m3n4p5q6r7s8t9v0w");
+
+    expect(snapshot?.occurredAt).toEqual(new Date("2026-12-21T10:00:00Z"));
+    expect(snapshot?.pausedAt).toEqual(new Date("2026-12-20T10:00:00Z"));
+  });
+
+  it("gives the same occurredAt for repeated reads of an unchanged subscription", async () => {
+    const data = await signedSubscriptionData("subscription-created-team-yearly-3-seats.json");
+    data.updated_at = "2026-12-20T08:30:00Z";
+    const { fetchImpl } = makeFetch([
+      pricesRoute(),
+      (call) =>
+        call.method === "GET" && call.url.includes("/subscriptions/")
+          ? { status: 200, body: { data } }
+          : undefined,
+    ]);
+    let nowMs = Date.parse("2027-01-15T09:00:00Z");
+    const provider = new PaddleProvider(CONFIG, fetchImpl, () => nowMs);
+
+    const first = await provider.getSubscription("sub_01hv7x2k9m3n4p5q6r7s8t9v0w");
+    nowMs += 60_000;
+    const second = await provider.getSubscription("sub_01hv7x2k9m3n4p5q6r7s8t9v0w");
+
+    expect(first?.occurredAt).toEqual(new Date("2026-12-20T08:30:00Z"));
+    expect(second?.occurredAt).toEqual(first?.occurredAt);
+  });
+
+  it("fails when updated_at is invalid", async () => {
+    const data = await signedSubscriptionData("subscription-created-team-yearly-3-seats.json");
+    data.updated_at = "not-a-date";
+    const { fetchImpl } = makeFetch([
+      pricesRoute(),
+      (call) =>
+        call.method === "GET" && call.url.includes("/subscriptions/")
+          ? { status: 200, body: { data } }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl, () => Date.parse("2027-01-15T09:00:00Z"));
+
+    await expect(provider.getSubscription("sub_01hv7x2k9m3n4p5q6r7s8t9v0w")).rejects.toThrow(
+      new PaddleApiError(200, "missing_revision"),
+    );
+  });
+
+  it("fails when updated_at is missing", async () => {
+    const data = await signedSubscriptionData("subscription-created-team-yearly-3-seats.json");
+    delete data.updated_at;
+    const { fetchImpl } = makeFetch([
+      pricesRoute(),
+      (call) =>
+        call.method === "GET" && call.url.includes("/subscriptions/")
+          ? { status: 200, body: { data } }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl, () => Date.parse("2027-01-15T09:00:00Z"));
+
+    await expect(provider.getSubscription("sub_01hv7x2k9m3n4p5q6r7s8t9v0w")).rejects.toThrow(
+      new PaddleApiError(200, "missing_revision"),
+    );
+  });
+
+  it("maps a fetched subscription without trusting custom_data organizationId", async () => {
+    const data = await signedSubscriptionData("subscription-created-team-yearly-3-seats.json");
+    data.updated_at = "2026-12-20T08:30:00Z";
+    const customData = data.custom_data as Record<string, unknown>;
+    customData.organizationId = "org_456";
+    const { fetchImpl } = makeFetch([
+      pricesRoute(),
+      (call) =>
+        call.method === "GET" && call.url.includes("/subscriptions/")
+          ? { status: 200, body: { data } }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl, () => Date.parse("2027-01-15T09:00:00Z"));
+
+    const snapshot = await provider.getSubscription("sub_01hv7x2k9m3n4p5q6r7s8t9v0w");
+    expect(snapshot?.organizationId).toBeNull();
+  });
+});
+
+describe("point read deadlines", () => {
+  it("fails point reads past the deadline before fetching", async () => {
+    const deadline = 999;
+    const { fetchImpl, calls } = makeFetch([pricesRoute()]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl, () => 1_000);
+    await provider.loadCatalog();
+
+    await expect(provider.getSubscription("sub_1", { deadline })).rejects.toThrow(
+      "Paddle request deadline exceeded",
+    );
+    await expect(provider.getCheckoutTransaction("txn_1", { deadline })).rejects.toThrow(
+      "Paddle request deadline exceeded",
+    );
+    await expect(provider.getTransactionDetails("txn_1", { deadline })).rejects.toThrow(
+      "Paddle request deadline exceeded",
+    );
+    expect(calls.map((call) => call.url)).toEqual([
+      "https://sandbox-api.paddle.com/prices?status=active&per_page=200",
+    ]);
+  });
+});
+
+describe("listSubscriptions", () => {
+  it("pages through subscriptions using the last id and configured base URL", async () => {
+    const first = await signedSubscriptionData("subscription-created-team-yearly-3-seats.json");
+    first.id = "sub_1";
+    first.updated_at = "2026-12-20T08:30:00Z";
+    const second = await signedSubscriptionData("subscription-created-team-yearly-3-seats.json");
+    second.id = "sub_2";
+    second.updated_at = "2026-12-20T09:30:00Z";
+    const { fetchImpl, calls } = makeFetch([
+      pricesRoute(),
+      (call) =>
+        call.url === "https://sandbox-api.paddle.com/subscriptions?per_page=200&order_by=id[ASC]"
+          ? {
+              status: 200,
+              body: {
+                data: [first],
+                meta: {
+                  pagination: {
+                    has_more: true,
+                    next: "https://evil.example/subscriptions?after=sub_1",
+                  },
+                },
+              },
+            }
+          : undefined,
+      (call) =>
+        call.url ===
+        "https://sandbox-api.paddle.com/subscriptions?per_page=200&order_by=id[ASC]&after=sub_1"
+          ? {
+              status: 200,
+              body: { data: [second], meta: { pagination: { has_more: false, next: null } } },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl, () => Date.parse("2027-01-15T09:00:00Z"));
+
+    const snapshots = await provider.listSubscriptions();
+
+    expect(snapshots.map((snapshot) => snapshot.providerSubscriptionId)).toEqual(["sub_1", "sub_2"]);
+    expect(
+      calls
+        .filter((call) => call.url.includes("/subscriptions?"))
+        .map((call) => call.url),
+    ).toEqual([
+      "https://sandbox-api.paddle.com/subscriptions?per_page=200&order_by=id[ASC]",
+      "https://sandbox-api.paddle.com/subscriptions?per_page=200&order_by=id[ASC]&after=sub_1",
+    ]);
+    expect(snapshots[0]).toMatchObject({
+      providerSubscriptionId: "sub_1",
+      organizationId: null,
+      originTransactionId: null,
+      plan: "team",
+      interval: "year",
+      extraSeats: 3,
+    });
+  });
+
+  it("stops pagination when the deadline passes between pages", async () => {
+    const deadline = 2_000;
+    let nowMs = 1_000;
+    const first = await signedSubscriptionData("subscription-created-team-yearly-3-seats.json");
+    first.id = "sub_1";
+    first.updated_at = "2026-12-20T08:30:00Z";
+    const firstUrl =
+      "https://sandbox-api.paddle.com/subscriptions?per_page=200&order_by=id[ASC]";
+    const { fetchImpl, calls } = makeFetch([
+      pricesRoute(),
+      (call) => {
+        if (call.url !== firstUrl) {
+          return undefined;
+        }
+        nowMs = deadline;
+        return {
+          status: 200,
+          body: {
+            data: [first],
+            meta: {
+              pagination: {
+                has_more: true,
+                next: firstUrl + "&after=sub_1",
+              },
+            },
+          },
+        };
+      },
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl, () => nowMs);
+
+    await expect(provider.listSubscriptions({ deadline })).rejects.toThrow(
+      new PaddleApiError(200, "incomplete_subscription_list"),
+    );
+    expect(calls.filter((call) => call.url.includes("/subscriptions?"))).toHaveLength(1);
+  });
+
+  it("keeps subscriptions whose custom_data organization binding differs", async () => {
+    const valid = await signedSubscriptionData("subscription-created-team-yearly-3-seats.json");
+    valid.id = "sub_valid";
+    valid.updated_at = "2026-12-20T08:30:00Z";
+    const invalid = await signedSubscriptionData("subscription-created-team-yearly-3-seats.json");
+    invalid.id = "sub_invalid";
+    invalid.updated_at = "2026-12-20T08:31:00Z";
+    (invalid.custom_data as Record<string, unknown>).organizationId = "org_456";
+    const { fetchImpl } = makeFetch([
+      pricesRoute(),
+      (call) =>
+        call.url === "https://sandbox-api.paddle.com/subscriptions?per_page=200&order_by=id[ASC]"
+          ? {
+              status: 200,
+              body: {
+                data: [valid, invalid],
+                meta: { pagination: { has_more: false, next: null } },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl, () => Date.parse("2027-01-15T09:00:00Z"));
+
+    const snapshots = await provider.listSubscriptions();
+
+    expect(snapshots.map((snapshot) => snapshot.providerSubscriptionId)).toEqual(["sub_valid", "sub_invalid"]);
+    expect(snapshots.map((snapshot) => snapshot.organizationId)).toEqual([null, null]);
+  });
+
+  it("skips subscriptions whose revision time is missing or invalid", async () => {
+    const valid = await signedSubscriptionData("subscription-created-team-yearly-3-seats.json");
+    valid.id = "sub_valid";
+    valid.updated_at = "2026-12-20T08:30:00Z";
+    const missing = await signedSubscriptionData("subscription-created-team-yearly-3-seats.json");
+    missing.id = "sub_missing_revision";
+    delete missing.updated_at;
+    const invalid = await signedSubscriptionData("subscription-created-team-yearly-3-seats.json");
+    invalid.id = "sub_invalid_revision";
+    invalid.updated_at = "not-a-date";
+    const { fetchImpl } = makeFetch([
+      pricesRoute(),
+      (call) =>
+        call.url === "https://sandbox-api.paddle.com/subscriptions?per_page=200&order_by=id[ASC]"
+          ? {
+              status: 200,
+              body: {
+                data: [valid, missing, invalid],
+                meta: { pagination: { has_more: false, next: null } },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl, () => Date.parse("2027-01-15T09:00:00Z"));
+
+    const snapshots = await provider.listSubscriptions();
+
+    expect(snapshots.map((snapshot) => snapshot.providerSubscriptionId)).toEqual(["sub_valid"]);
+  });
+});
+
+describe("listSubscriptionsByCustomer", () => {
+  it("pages through a customer's subscriptions with the customer filter", async () => {
+    const first = await signedSubscriptionData("subscription-created-team-yearly-3-seats.json");
+    first.id = "sub_1";
+    first.updated_at = "2026-12-20T08:30:00Z";
+    const second = await signedSubscriptionData("subscription-created-team-yearly-3-seats.json");
+    second.id = "sub_2";
+    second.updated_at = "2026-12-20T09:30:00Z";
+    const firstUrl =
+      "https://sandbox-api.paddle.com/subscriptions?customer_id=ct_1&per_page=200&order_by=id[ASC]";
+    const secondUrl = firstUrl + "&after=sub_1";
+    const { fetchImpl, calls } = makeFetch([
+      pricesRoute(),
+      (call) =>
+        call.url === firstUrl
+          ? {
+              status: 200,
+              body: {
+                data: [first],
+                meta: { pagination: { has_more: true, next: secondUrl } },
+              },
+            }
+          : undefined,
+      (call) =>
+        call.url === secondUrl
+          ? {
+              status: 200,
+              body: {
+                data: [second],
+                meta: { pagination: { has_more: false, next: null } },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl, () => Date.parse("2027-01-15T09:00:00Z"));
+
+    const snapshots = await provider.listSubscriptionsByCustomer("ct_1");
+
+    expect(snapshots.map((snapshot) => snapshot.providerSubscriptionId)).toEqual(["sub_1", "sub_2"]);
+    expect(calls.filter((call) => call.url.includes("/subscriptions?")).map((call) => call.url)).toEqual([
+      firstUrl,
+      secondUrl,
+    ]);
+  });
+
+  it("fails when pagination is incomplete", async () => {
+    const { fetchImpl } = makeFetch([
+      pricesRoute(),
+      (call) =>
+        call.url.includes("/subscriptions?customer_id=")
+          ? {
+              status: 200,
+              body: {
+                data: [{ id: "sub_1" }],
+                meta: { pagination: { has_more: true, next: null } },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(provider.listSubscriptionsByCustomer("ct_1")).rejects.toThrow(
+      new PaddleApiError(200, "incomplete_subscription_list"),
+    );
+  });
+});
+
+describe("listCustomerSubscriptionStates", () => {
+  it("pages through ids and statuses without catalog mapping or revision checks", async () => {
+    const unknownItems = await signedSubscriptionData("subscription-created-team-yearly-3-seats.json");
+    unknownItems.id = "sub_unknown_items";
+    unknownItems.status = "active";
+    unknownItems.updated_at = "not-a-date";
+    ((unknownItems.items as Record<string, unknown>[])[0].price as Record<string, unknown>).id =
+      "pri_unknown";
+    const missingRevision = await signedSubscriptionData("subscription-created-team-yearly-3-seats.json");
+    missingRevision.id = "sub_missing_revision";
+    missingRevision.status = "future_status";
+    delete missingRevision.updated_at;
+    const firstUrl =
+      "https://sandbox-api.paddle.com/subscriptions?customer_id=ct_1&per_page=200&order_by=id[ASC]";
+    const secondUrl = firstUrl + "&after=sub_unknown_items";
+    const { fetchImpl, calls } = makeFetch([
+      (call) =>
+        call.url === firstUrl
+          ? {
+              status: 200,
+              body: {
+                data: [unknownItems],
+                meta: { pagination: { has_more: true, next: secondUrl } },
+              },
+            }
+          : undefined,
+      (call) =>
+        call.url === secondUrl
+          ? {
+              status: 200,
+              body: {
+                data: [missingRevision],
+                meta: { pagination: { has_more: false, next: null } },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    const states = await provider.listCustomerSubscriptionStates("ct_1");
+
+    expect(states).toEqual([
+      { providerSubscriptionId: "sub_unknown_items", status: "active" },
+      { providerSubscriptionId: "sub_missing_revision", status: "future_status" },
+    ]);
+    expect(calls.map((call) => call.url)).toEqual([firstUrl, secondUrl]);
+  });
+
+  it("throws when data is not an array", async () => {
+    const { fetchImpl } = makeFetch([
+      (call) =>
+        call.url.includes("/subscriptions?customer_id=")
+          ? {
+              status: 200,
+              body: { data: { id: "sub_1", status: "active" } },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(provider.listCustomerSubscriptionStates("ct_1")).rejects.toThrow(
+      new PaddleApiError(200, "invalid_subscription_list"),
+    );
+  });
+
+  it("throws when an entity lacks a string id or status", async () => {
+    const { fetchImpl } = makeFetch([
+      (call) =>
+        call.url.includes("/subscriptions?customer_id=")
+          ? {
+              status: 200,
+              body: {
+                data: [
+                  { id: "sub_1", status: "active" },
+                  { id: "sub_2", status: 7 },
+                ],
+                meta: { pagination: { has_more: false, next: null } },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(provider.listCustomerSubscriptionStates("ct_1")).rejects.toThrow(
+      new PaddleApiError(200, "invalid_subscription_list"),
+    );
+  });
+
+  it("throws when pagination is incomplete", async () => {
+    const { fetchImpl } = makeFetch([
+      (call) =>
+        call.url.includes("/subscriptions?customer_id=")
+          ? {
+              status: 200,
+              body: {
+                data: [{ id: "sub_1", status: "active" }],
+                meta: { pagination: { has_more: true, next: null } },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(provider.listCustomerSubscriptionStates("ct_1")).rejects.toThrow(
+      new PaddleApiError(200, "incomplete_subscription_list"),
+    );
+  });
+
+  it("throws when pagination has no last id", async () => {
+    const { fetchImpl } = makeFetch([
+      (call) =>
+        call.url.includes("/subscriptions?customer_id=")
+          ? {
+              status: 200,
+              body: {
+                data: [],
+                meta: { pagination: { has_more: true, next: "https://example.invalid/next" } },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(provider.listCustomerSubscriptionStates("ct_1")).rejects.toThrow(
+      new PaddleApiError(200, "incomplete_subscription_list"),
+    );
+  });
+
+  it("throws when pagination metadata is missing", async () => {
+    const { fetchImpl } = makeFetch([
+      (call) =>
+        call.url.includes("/subscriptions?customer_id=")
+          ? {
+              status: 200,
+              body: {
+                data: [{ id: "sub_1", status: "active" }],
+                meta: {},
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(provider.listCustomerSubscriptionStates("ct_1")).rejects.toThrow(
+      new PaddleApiError(200, "incomplete_subscription_list"),
+    );
+  });
+
+  it("throws when has_more is not a boolean", async () => {
+    const { fetchImpl } = makeFetch([
+      (call) =>
+        call.url.includes("/subscriptions?customer_id=")
+          ? {
+              status: 200,
+              body: {
+                data: [{ id: "sub_1", status: "active" }],
+                meta: {
+                  pagination: { has_more: "true", next: "https://example.invalid/next" },
+                },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(provider.listCustomerSubscriptionStates("ct_1")).rejects.toThrow(
+      new PaddleApiError(200, "incomplete_subscription_list"),
+    );
+  });
+
+  it("throws when the cursor does not advance", async () => {
+    const firstUrl =
+      "https://sandbox-api.paddle.com/subscriptions?customer_id=ct_1&per_page=200&order_by=id[ASC]";
+    const secondUrl = firstUrl + "&after=sub_1";
+    const { fetchImpl, calls } = makeFetch([
+      (call) =>
+        call.url === firstUrl
+          ? {
+              status: 200,
+              body: {
+                data: [{ id: "sub_1", status: "active" }],
+                meta: { pagination: { has_more: true, next: secondUrl } },
+              },
+            }
+          : call.url === secondUrl
+            ? {
+                status: 200,
+                body: {
+                  data: [{ id: "sub_1", status: "active" }],
+                  meta: { pagination: { has_more: true, next: secondUrl } },
+                },
+              }
+            : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(provider.listCustomerSubscriptionStates("ct_1")).rejects.toThrow(
+      new PaddleApiError(200, "incomplete_subscription_list"),
+    );
+    expect(calls).toHaveLength(2);
+  });
+
+  it("throws when the page cap is reached while has_more is true", async () => {
+    let page = 0;
+    const { fetchImpl, calls } = makeFetch([
+      (call) =>
+        call.url.includes("/subscriptions?customer_id=")
+          ? {
+              status: 200,
+              body: {
+                data: [{ id: `sub_${++page}`, status: "active" }],
+                meta: {
+                  pagination: { has_more: true, next: "https://example.invalid/next" },
+                },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(provider.listCustomerSubscriptionStates("ct_1")).rejects.toThrow(
+      new PaddleApiError(200, "incomplete_subscription_list"),
+    );
+    expect(calls).toHaveLength(500);
+  });
+});
+
+describe("getCheckoutTransaction", () => {
+  it("maps a checkout transaction", async () => {
+    const { fetchImpl, calls } = makeFetch([
+      (call) =>
+        call.method === "GET" && call.url.endsWith("/transactions/txn_1")
+          ? {
+              status: 200,
+              body: {
+                data: {
+                  id: "txn_1",
+                  status: "completed",
+                  subscription_id: "sub_1",
+                  checkout: { url: "https://pay.example.com/checkout?_ptxn=txn_1" },
+                },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    const transaction = await provider.getCheckoutTransaction("txn_1");
+
+    expect(transaction).toEqual({
+      status: "completed",
+      url: "https://pay.example.com/checkout?_ptxn=txn_1",
+      providerSubscriptionId: "sub_1",
+    });
+    expect(findCall(calls, "GET", "/transactions/txn_1")?.url).toBe(
+      "https://sandbox-api.paddle.com/transactions/txn_1",
+    );
+  });
+
+  it("keeps null url and subscription id", async () => {
+    const { fetchImpl } = makeFetch([
+      (call) =>
+        call.method === "GET" && call.url.endsWith("/transactions/txn_1")
+          ? { status: 200, body: { data: { status: "draft", subscription_id: null, checkout: null } } }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(provider.getCheckoutTransaction("txn_1")).resolves.toEqual({
+      status: "draft",
+      url: null,
+      providerSubscriptionId: null,
+    });
+  });
+
+  it("returns null on 404", async () => {
+    const { fetchImpl } = makeFetch([
+      (call) =>
+        call.method === "GET" && call.url.endsWith("/transactions/txn_missing")
+          ? { status: 404, body: { error: { code: "not_found" } } }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(provider.getCheckoutTransaction("txn_missing")).resolves.toBeNull();
+  });
+
+  it("fails when the transaction status is missing", async () => {
+    const { fetchImpl } = makeFetch([
+      (call) =>
+        call.method === "GET" && call.url.endsWith("/transactions/txn_1")
+          ? { status: 200, body: { data: { subscription_id: "sub_1", checkout: null } } }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(provider.getCheckoutTransaction("txn_1")).rejects.toThrow(
+      new PaddleApiError(200, "missing_transaction_status"),
+    );
+  });
+});
+
+describe("getTransactionDetails", () => {
+  it("maps transaction status, customer, subscription, and items", async () => {
+    const { fetchImpl, calls } = makeFetch([
+      (call) =>
+        call.method === "GET" && call.url.endsWith("/transactions/txn_1")
+          ? {
+              status: 200,
+              body: {
+                data: {
+                  id: "txn_1",
+                  status: "completed",
+                  customer_id: "ctm_1",
+                  subscription_id: "sub_1",
+                  items: [
+                    { price: { id: "pri_01hvteam_year_base" }, quantity: 1 },
+                    { price_id: "pri_01hvteam_year_seat", quantity: 3 },
+                  ],
+                },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    const details = await provider.getTransactionDetails("txn_1");
+
+    expect(details).toEqual({
+      status: "completed",
+      providerCustomerId: "ctm_1",
+      providerSubscriptionId: "sub_1",
+      items: [
+        { priceId: "pri_01hvteam_year_base", quantity: 1 },
+        { priceId: "pri_01hvteam_year_seat", quantity: 3 },
+      ],
+    });
+    expect(findCall(calls, "GET", "/transactions/txn_1")?.url).toBe(
+      "https://sandbox-api.paddle.com/transactions/txn_1",
+    );
+  });
+
+  it("keeps null customer and subscription ids", async () => {
+    const { fetchImpl } = makeFetch([
+      (call) =>
+        call.method === "GET" && call.url.endsWith("/transactions/txn_1")
+          ? {
+              status: 200,
+              body: {
+                data: {
+                  status: "ready",
+                  customer_id: null,
+                  subscription_id: null,
+                  items: [],
+                },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(provider.getTransactionDetails("txn_1")).resolves.toEqual({
+      status: "ready",
+      providerCustomerId: null,
+      providerSubscriptionId: null,
+      items: [],
+    });
+  });
+
+  it("returns null on 404", async () => {
+    const { fetchImpl } = makeFetch([
+      (call) =>
+        call.method === "GET" && call.url.endsWith("/transactions/txn_missing")
+          ? { status: 404, body: { error: { code: "not_found" } } }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(provider.getTransactionDetails("txn_missing")).resolves.toBeNull();
+  });
+
+  it("fails when transaction status is missing", async () => {
+    const { fetchImpl } = makeFetch([
+      (call) =>
+        call.method === "GET" && call.url.endsWith("/transactions/txn_1")
+          ? { status: 200, body: { data: { items: [] } } }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(provider.getTransactionDetails("txn_1")).rejects.toThrow(
+      new PaddleApiError(200, "missing_transaction_status"),
+    );
+  });
+});
+
+describe("expectedCheckoutItems", () => {
+  it("maps checkout terms to base and seat price ids", async () => {
+    const { fetchImpl } = makeFetch([pricesRoute()]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(provider.expectedCheckoutItems("team", "year", 3)).resolves.toEqual([
+      { priceId: "pri_01hvteam_year_base", quantity: 1 },
+      { priceId: "pri_01hvteam_year_seat", quantity: 3 },
+    ]);
+  });
+
+  it("ignores extra seats for plans without seat pricing", async () => {
+    const { fetchImpl } = makeFetch([pricesRoute()]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(provider.expectedCheckoutItems("standard", "month", 3)).resolves.toEqual([
+      { priceId: "pri_01hvstandard_month_base", quantity: 1 },
+    ]);
+  });
+
+  it("returns null when the catalog cannot resolve checkout items", async () => {
+    const { fetchImpl } = makeFetch([
+      (call) => call.url.includes("/prices") ? { status: 200, body: { data: [] } } : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(provider.expectedCheckoutItems("team", "month", 0)).resolves.toBeNull();
+  });
+});
+
+describe("listSubscriptionTransactionIds", () => {
+  it("pages through transactions for a subscription", async () => {
+    const firstUrl = "https://sandbox-api.paddle.com/transactions?subscription_id=sub_1&per_page=30";
+    const nextUrl = firstUrl + "&after=txn_2";
+    const { fetchImpl, calls } = makeFetch([
+      (call) =>
+        call.url === firstUrl
+          ? {
+              status: 200,
+              body: {
+                data: [{ id: "txn_1" }, { id: "txn_2" }],
+                meta: { pagination: { has_more: true, next: nextUrl } },
+              },
+            }
+          : undefined,
+      (call) =>
+        call.url === nextUrl
+          ? {
+              status: 200,
+              body: {
+                data: [{ id: "txn_3" }],
+                meta: { pagination: { has_more: false, next: null } },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    const ids = await provider.listSubscriptionTransactionIds("sub_1");
+
+    expect(ids).toEqual(["txn_1", "txn_2", "txn_3"]);
+    expect(calls.map((call) => call.url)).toEqual([firstUrl, nextUrl]);
+  });
+
+  it("stops before the first page request when the deadline has passed", async () => {
+    const deadline = 999;
+    const { fetchImpl, calls } = makeFetch([]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl, () => 1_000);
+
+    await expect(
+      provider.listSubscriptionTransactionIds("sub_1", { deadline }),
+    ).rejects.toThrow(new PaddleApiError(200, "incomplete_transaction_list"));
+    expect(calls).toHaveLength(0);
+  });
+
+  it("fails when pagination is incomplete", async () => {
+    const { fetchImpl } = makeFetch([
+      (call) =>
+        call.url.includes("/transactions?subscription_id=")
+          ? {
+              status: 200,
+              body: {
+                data: [{ id: "txn_1" }],
+                meta: { pagination: { has_more: true, next: null } },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(provider.listSubscriptionTransactionIds("sub_1")).rejects.toThrow(
+      new PaddleApiError(200, "incomplete_transaction_list"),
+    );
+  });
+
+  it("fails when pagination metadata is missing", async () => {
+    const { fetchImpl } = makeFetch([
+      (call) =>
+        call.url.includes("/transactions?subscription_id=")
+          ? {
+              status: 200,
+              body: {
+                data: [{ id: "txn_1" }],
+                meta: {},
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(provider.listSubscriptionTransactionIds("sub_1")).rejects.toThrow(
+      new PaddleApiError(200, "incomplete_transaction_list"),
+    );
+  });
+
+  it("fails when has_more is not a boolean", async () => {
+    const { fetchImpl } = makeFetch([
+      (call) =>
+        call.url.includes("/transactions?subscription_id=")
+          ? {
+              status: 200,
+              body: {
+                data: [{ id: "txn_1" }],
+                meta: {
+                  pagination: { has_more: "true", next: "https://example.invalid/next" },
+                },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(provider.listSubscriptionTransactionIds("sub_1")).rejects.toThrow(
+      new PaddleApiError(200, "incomplete_transaction_list"),
+    );
+  });
+
+  it("fails when the cursor does not advance", async () => {
+    const firstUrl =
+      "https://sandbox-api.paddle.com/transactions?subscription_id=sub_1&per_page=30";
+    const nextUrl = firstUrl + "&after=txn_2";
+    const { fetchImpl, calls } = makeFetch([
+      (call) =>
+        call.url === firstUrl
+          ? {
+              status: 200,
+              body: {
+                data: [{ id: "txn_1" }, { id: "txn_2" }],
+                meta: { pagination: { has_more: true, next: nextUrl } },
+              },
+            }
+          : call.url === nextUrl
+            ? {
+                status: 200,
+                body: {
+                  data: [{ id: "txn_3" }],
+                  meta: { pagination: { has_more: true, next: nextUrl } },
+                },
+              }
+            : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(provider.listSubscriptionTransactionIds("sub_1")).rejects.toThrow(
+      new PaddleApiError(200, "incomplete_transaction_list"),
+    );
+    expect(calls).toHaveLength(2);
+  });
+
+  it("fails when a transaction has no id", async () => {
+    const { fetchImpl } = makeFetch([
+      (call) =>
+        call.url.includes("/transactions?subscription_id=")
+          ? {
+              status: 200,
+              body: { data: [{}], meta: { pagination: { has_more: false, next: null } } },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(provider.listSubscriptionTransactionIds("sub_1")).rejects.toThrow(
+      new PaddleApiError(200, "missing_transaction_id"),
+    );
+  });
+});
+
+describe("scanLastPaidPeriodEnd", () => {
+  const pendingCursor = {
+    nextAfter: null,
+    listComplete: false,
+    pendingTransactionIds: ["txn_1"],
+    latestEndIso: null,
+    pagesFetched: 0,
+  };
+  const emptyCursor = {
+    nextAfter: null,
+    listComplete: false,
+    pendingTransactionIds: [],
+    latestEndIso: null,
+    pagesFetched: 0,
+  };
+  const abortError = () => {
+    const error = new Error("request timed out");
+    error.name = "AbortError";
+    return error;
+  };
+
+  it("marks a transaction-read abort retryable before the scan deadline", async () => {
+    const { fetchImpl } = makeFetch([
+      () => {
+        throw abortError();
+      },
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl, () => 1_000);
+
+    const result = await provider.scanLastPaidPeriodEnd("sub_1", pendingCursor, { deadline: 5_000 });
+
+    expect(result).toEqual({ status: "partial", cursor: pendingCursor, retryableError: true });
+  });
+
+  it("marks a transaction-list abort retryable before the scan deadline", async () => {
+    const { fetchImpl } = makeFetch([
+      (call) => {
+        if (call.url.includes("/transactions?subscription_id=")) throw abortError();
+        return undefined;
+      },
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl, () => 1_000);
+
+    const result = await provider.scanLastPaidPeriodEnd("sub_1", emptyCursor, { deadline: 5_000 });
+
+    expect(result).toEqual({ status: "partial", cursor: emptyCursor, retryableError: true });
+  });
+
+  it("does not mark a request abort retryable once the scan deadline has passed", async () => {
+    const deadline = 5_000;
+    let nowMs = 1_000;
+    const { fetchImpl } = makeFetch([
+      (call) => {
+        if (call.url.includes("/transactions?subscription_id=")) {
+          nowMs = deadline;
+          throw abortError();
+        }
+        return undefined;
+      },
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl, () => nowMs);
+
+    const result = await provider.scanLastPaidPeriodEnd("sub_1", emptyCursor, { deadline });
+
+    expect(result).toEqual({ status: "partial", cursor: emptyCursor });
+  });
+});
+
+describe("listOfferedPrices", () => {
+  it("lists the offered base prices with seat prices where the plan allows them", async () => {
+    const { fetchImpl } = makeFetch([pricesRoute()]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    const offered = await provider.listOfferedPrices();
+
+    expect(offered).toEqual([
+      { plan: "standard", interval: "month", price: { amount: 1000, currency: "USD" }, extraSeatPrice: null },
+      { plan: "standard", interval: "year", price: { amount: 10000, currency: "USD" }, extraSeatPrice: null },
+      { plan: "team", interval: "month", price: { amount: 2000, currency: "USD" }, extraSeatPrice: { amount: 300, currency: "USD" } },
+      { plan: "team", interval: "year", price: { amount: 20000, currency: "USD" }, extraSeatPrice: { amount: 3000, currency: "USD" } },
+    ]);
+  });
+});
+
+describe("clientConfig", () => {
+  it("exposes only the environment and the client token", () => {
+    const provider = new PaddleProvider(CONFIG, () => Promise.reject(new Error("unused")));
+    expect(provider.clientConfig()).toEqual({
+      environment: "sandbox",
+      clientToken: "test-client-token",
+    });
+  });
+});
+
+describe("parseWebhook", () => {
+  const NOW_MS = Date.parse("2027-01-15T09:00:00Z");
+
+  async function sign(secret: string, ts: string, body: Uint8Array): Promise<string> {
+    const key = await crypto.subtle.importKey(
+      "raw",
+      new TextEncoder().encode(secret),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign"],
+    );
+    const tsBytes = new TextEncoder().encode(ts);
+    const payload = new Uint8Array(tsBytes.length + 1 + body.length);
+    payload.set(tsBytes, 0);
+    payload.set([0x3a], tsBytes.length);
+    payload.set(body, tsBytes.length + 1);
+    const signature = new Uint8Array(await crypto.subtle.sign("HMAC", key, payload));
+    return Array.from(signature, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  }
+
+  function header(ts: string, h1: string): string {
+    return `ts=${ts};h1=${h1}`;
+  }
+
+  function providerWithCatalog(): PaddleProvider {
+    const { fetchImpl } = makeFetch([pricesRoute()]);
+    return new PaddleProvider(CONFIG, fetchImpl, () => NOW_MS);
+  }
+
+  it("accepts a valid signature and maps a subscription event", async () => {
+    const body = await signedEventBody(
+      "subscription-created-team-yearly-3-seats.json",
+      (data) => {
+        data.updated_at = "2026-12-20T08:30:00Z";
+      },
+    );
+    const ts = String(NOW_MS / 1000);
+    const h1 = await sign(CONFIG.webhookSecret, ts, body);
+
+    const result = await providerWithCatalog().parseWebhook(body, {
+      "Paddle-Signature": header(ts, h1),
+    });
+
+    expect(result.kind).toBe("subscription");
+    if (result.kind !== "subscription") return;
+    expect(result.eventId).toBe("evt_01jf8k2m3n4p5q6r7s8t9v0w1");
+    expect(result.type).toBe("subscription.created");
+    expect(result.snapshot).toMatchObject({
+      organizationId: null,
+      originTransactionId: "txn_01hv7wptq8987qeep44cyrewp9",
+      plan: "team",
+      interval: "year",
+      extraSeats: 3,
+    });
+    expect(result.snapshot.occurredAt).toEqual(new Date("2026-12-20T08:30:00Z"));
+  });
+
+  it("keeps originTransactionId null for subscription.updated", async () => {
+    const body = await signedEventBody(
+      "subscription-updated-seats-3-to-5.json",
+      (data) => {
+        data.updated_at = "2027-03-04T10:15:22.118Z";
+      },
+    );
+    const ts = String(NOW_MS / 1000);
+    const h1 = await sign(CONFIG.webhookSecret, ts, body);
+
+    const result = await providerWithCatalog().parseWebhook(body, {
+      "paddle-signature": header(ts, h1),
+    });
+
+    expect(result.kind).toBe("subscription");
+    if (result.kind !== "subscription") return;
+    expect(result.snapshot.organizationId).toBeNull();
+    expect(result.snapshot.originTransactionId).toBeNull();
+  });
+
+  it("ignores a subscription event with a missing updated_at", async () => {
+    const body = await signedEventBody("subscription-created-team-yearly-3-seats.json");
+    const ts = String(NOW_MS / 1000);
+    const h1 = await sign(CONFIG.webhookSecret, ts, body);
+
+    const result = await providerWithCatalog().parseWebhook(body, {
+      "paddle-signature": header(ts, h1),
+    });
+
+    expect(result).toMatchObject({
+      kind: "ignored",
+      eventId: "evt_01jf8k2m3n4p5q6r7s8t9v0w1",
+      type: "subscription.created",
+      reason: "invalid",
+    });
+  });
+
+  it("ignores a subscription event with an invalid updated_at", async () => {
+    const body = await signedEventBody(
+      "subscription-created-team-yearly-3-seats.json",
+      (data) => {
+        data.updated_at = "not-a-date";
+      },
+    );
+    const ts = String(NOW_MS / 1000);
+    const h1 = await sign(CONFIG.webhookSecret, ts, body);
+
+    const result = await providerWithCatalog().parseWebhook(body, {
+      "paddle-signature": header(ts, h1),
+    });
+
+    expect(result).toMatchObject({
+      kind: "ignored",
+      eventId: "evt_01jf8k2m3n4p5q6r7s8t9v0w1",
+      type: "subscription.created",
+      reason: "invalid",
+    });
+  });
+
+  it("rejects a bad signature", async () => {
+    const body = await signedEventBody("subscription-created-team-yearly-3-seats.json");
+    const ts = String(NOW_MS / 1000);
+    const h1 = await sign("wrong-secret", ts, body);
+
+    await expect(
+      providerWithCatalog().parseWebhook(body, { "paddle-signature": header(ts, h1) }),
+    ).rejects.toThrow(WebhookRejected);
+  });
+
+  it("maps a subscription event without custom_data as unattributed", async () => {
+    const event = fixture<Envelope>("subscription-created-no-org.json");
+    event.data.updated_at = "2027-01-15T08:30:00Z";
+    const body = new TextEncoder().encode(JSON.stringify(event));
+    const ts = String(NOW_MS / 1000);
+    const h1 = await sign(CONFIG.webhookSecret, ts, body);
+
+    const result = await providerWithCatalog().parseWebhook(body, {
+      "paddle-signature": header(ts, h1),
+    });
+
+    expect(result.kind).toBe("subscription");
+    if (result.kind !== "subscription") return;
+    expect(result.eventId).toBe("evt_01jf8k2m3n4p5q6r7s8t9v0w6");
+    expect(result.type).toBe("subscription.created");
+    expect(result.snapshot.organizationId).toBeNull();
+    expect(result.snapshot.originTransactionId).toBe("txn_01hv7wptq8987qeep44cyrewp9");
+  });
+
+  it("maps a subscription event even when custom_data organizationId changed", async () => {
+    const body = await signedEventBody(
+      "subscription-created-team-yearly-3-seats.json",
+      (data) => {
+        data.updated_at = "2026-12-20T08:30:00Z";
+        (data.custom_data as Record<string, unknown>).organizationId = "org_456";
+      },
+    );
+    const ts = String(NOW_MS / 1000);
+    const h1 = await sign(CONFIG.webhookSecret, ts, body);
+
+    const result = await providerWithCatalog().parseWebhook(body, {
+      "paddle-signature": header(ts, h1),
+    });
+
+    expect(result.kind).toBe("subscription");
+    if (result.kind !== "subscription") return;
+    expect(result.snapshot.organizationId).toBeNull();
+    expect(result.snapshot.originTransactionId).toBe("txn_01hv7wptq8987qeep44cyrewp9");
+  });
+
+  it("maps a subscription event without any organization signature", async () => {
+    const event = fixture<Envelope>("subscription-created-team-yearly-3-seats.json");
+    event.data.updated_at = "2026-12-20T08:30:00Z";
+    const body = new TextEncoder().encode(JSON.stringify(event));
+    const ts = String(NOW_MS / 1000);
+    const h1 = await sign(CONFIG.webhookSecret, ts, body);
+
+    const result = await providerWithCatalog().parseWebhook(body, {
+      "paddle-signature": header(ts, h1),
+    });
+
+    expect(result.kind).toBe("subscription");
+    if (result.kind !== "subscription") return;
+    expect(result.snapshot.organizationId).toBeNull();
+    expect(result.snapshot.originTransactionId).toBe("txn_01hv7wptq8987qeep44cyrewp9");
+  });
+
+  it("verifies a signature and returns the envelope without loading the catalog", async () => {
+    const { fetchImpl, calls } = makeFetch([]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl, () => NOW_MS);
+    const body = await signedEventBody("subscription-created-team-yearly-3-seats.json");
+    const ts = String(NOW_MS / 1000);
+    const h1 = await sign(CONFIG.webhookSecret, ts, body);
+
+    const envelope = await provider.verifyWebhookEnvelope(body, {
+      "paddle-signature": header(ts, h1),
+    });
+
+    expect(envelope).toEqual({
+      eventId: "evt_01jf8k2m3n4p5q6r7s8t9v0w1",
+      type: "subscription.created",
+    });
+    expect(calls).toEqual([]);
+  });
+
+  it("maps a stored payload with the same rules as parseWebhook", async () => {
+    const event = fixture<Envelope>("subscription-created-team-yearly-3-seats.json");
+    event.data.updated_at = "2026-12-20T08:30:00Z";
+
+    const result = await providerWithCatalog().parseStoredEvent(event);
+
+    expect(result.kind).toBe("subscription");
+    if (result.kind !== "subscription") return;
+    expect(result.snapshot.originTransactionId).toBe("txn_01hv7wptq8987qeep44cyrewp9");
+    expect(result.snapshot.plan).toBe("team");
+  });
+
+  it("ignores non-subscription stored payloads and rejects malformed ones", async () => {
+    const provider = providerWithCatalog();
+    expect(
+      await provider.parseStoredEvent({
+        event_id: "evt_payment",
+        event_type: "transaction.completed",
+        occurred_at: "2026-12-20T08:30:00Z",
+        data: {},
+      }),
+    ).toEqual({ kind: "ignored", eventId: "evt_payment", type: "transaction.completed" });
+    await expect(provider.parseStoredEvent({})).rejects.toThrow(WebhookRejected);
+  });
+});
+
+describe("PaddleApiError", () => {
+  it("carries status and code only, never the body or the key", async () => {
+    const { fetchImpl } = makeFetch([
+      pricesRoute(),
+      (call) =>
+        call.method === "GET" && call.url.includes("/subscriptions/")
+          ? {
+              status: 400,
+              body: {
+                error: { code: "invalid_field", detail: "leaked-detail-value" },
+                meta: { request_id: "req_1" },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    try {
+      await provider.getSubscription("sub_1");
+      expect.unreachable();
+    } catch (error) {
+      expect(error).toBeInstanceOf(PaddleApiError);
+      const apiError = error as PaddleApiError;
+      expect(apiError.status).toBe(400);
+      expect(apiError.code).toBe("invalid_field");
+      expect(apiError.message).not.toContain("leaked-detail-value");
+      expect(apiError.message).not.toContain(CONFIG.apiKey);
+    }
+  });
+
+
+  it("sanitizes unsafe multiline provider error codes", () => {
+    expect(new PaddleApiError(400, "bad\ncode").code).toBe("unknown");
+  });
+});

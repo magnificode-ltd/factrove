@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { createFactroveClient, FactroveApiError } from "../src/index.js";
+import type { BillingChangeRequest } from "@factrove/contracts";
 
 const artifact = {
   id: "123e4567-e89b-42d3-a456-426614174000",
@@ -617,7 +618,7 @@ describe("Factrove API client", () => {
       return jsonResponse({ url: "https://checkout.example.com/session/1" }, 201);
     });
     const client = createFactroveClient({ baseUrl: "http://localhost:3001", cookie: "session=1", fetch: fetchStub as typeof fetch });
-    const body = { plan: "team_v2", interval: "month", extraSeats: 3 };
+    const body = { plan: "team_v2", interval: "month", extraSeats: 3 } satisfies BillingChangeRequest;
 
     await expect(client.createCheckoutSession(body)).resolves.toEqual({ url: "https://checkout.example.com/session/1" });
     await expect(client.previewPlanChange(body)).resolves.toEqual({

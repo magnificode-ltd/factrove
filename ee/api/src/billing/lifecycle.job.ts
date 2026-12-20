@@ -8,6 +8,8 @@ import type { Prisma } from "@prisma/client";
 import { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
 import { EMAIL_SENDER, type EmailSender } from "@factrove/api/dist/mail/email-sender.js";
 import { BillingAlerts } from "./alerts.js";
+import { BillingService } from "./billing.service.js";
+import { BillingReconciliation, purgeStateFingerprint } from "./reconciliation.js";
 import { CLOCK, type Clock } from "./clock.js";
 import { LIFECYCLE_CONFIG, type LifecycleConfig } from "./lifecycle-config.js";
 import { buildNotice, latestDueNotice, scheduledNotices } from "./notices.js";
@@ -26,10 +28,15 @@ export type LifecycleSummary = {
   noticesSent: number;
   noticeFailures: number;
   purgeCandidates: number;
+  purgeDeferred: number;
   purged: number;
   artifactsDeleted: number;
   artifactsKept: number;
   eventsDeleted: number;
+  reconciliationChecked: number;
+  reconciliationRepaired: number;
+  reconciliationFailed: number;
+  unprocessedEvents: number;
 };
 
 export const ORGANIZATION_SELECT = {
@@ -41,9 +48,13 @@ export const ORGANIZATION_SELECT = {
       plan: true,
       status: true,
       extraSeats: true,
+      pendingSeatLimit: true,
+      pendingSeatLimitAt: true,
       currentPeriodEnd: true,
+      verifiedPaidThrough: true,
       provider: true,
       providerUpdatedAt: true,
+      pausedAt: true,
       deletesAt: true,
     },
   },
@@ -69,6 +80,8 @@ export class LifecycleJob {
     @Inject(BillingAlerts) private readonly alerts: BillingAlerts,
     @Inject(ORG_PURGE) private readonly orgPurge: OrgPurge,
     @Inject(LIFECYCLE_CONFIG) private readonly config: LifecycleConfig,
+    @Inject(BillingReconciliation) private readonly reconciliation: BillingReconciliation,
+    @Inject(BillingService) private readonly billing: BillingService,
   ) {}
 
   async run(): Promise<LifecycleSummary> {
@@ -78,10 +91,15 @@ export class LifecycleJob {
       noticesSent: 0,
       noticeFailures: 0,
       purgeCandidates: 0,
+      purgeDeferred: 0,
       purged: 0,
       artifactsDeleted: 0,
       artifactsKept: 0,
       eventsDeleted: 0,
+      reconciliationChecked: 0,
+      reconciliationRepaired: 0,
+      reconciliationFailed: 0,
+      unprocessedEvents: 0,
     };
     await this.prisma.$transaction(
       async (tx) => {
@@ -92,8 +110,11 @@ export class LifecycleJob {
         summary.ran = true;
         const [session] = await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
         this.lockPid = session?.pid ?? -1;
-        this.deadline = Date.now() + this.config.runBudgetMs;
+        const runStartedAt = Date.now();
+        this.deadline = runStartedAt + this.config.runBudgetMs;
         await this.step("notices", () => this.sendNotices(summary), summary);
+        await this.step("events", () => this.billing.processPendingEvents(this.deadline), summary);
+        await this.step("reconcile", () => this.reconcile(summary, runStartedAt), summary);
         await this.step("purge", () => this.purgeExpired(summary), summary);
         await this.step("retention", () => this.deleteOldEvents(summary), summary);
       },
@@ -200,7 +221,7 @@ export class LifecycleJob {
       return "inconsistent";
     }
     // A canceled row with no recorded paid-period end has no verified access end.
-    if (org.subscription !== null && org.subscription.provider !== "grant" && org.subscription.status === "canceled" && org.subscription.currentPeriodEnd === null) {
+    if (org.subscription !== null && org.subscription.provider !== "grant" && org.subscription.status === "canceled" && org.subscription.verifiedPaidThrough === null) {
       return "inconsistent";
     }
     if (state.deletesAt.getTime() > now.getTime()) {
@@ -317,6 +338,18 @@ export class LifecycleJob {
     }
   }
 
+  private async reconcile(summary: LifecycleSummary, runStartedAt: number): Promise<void> {
+    const reconcileDeadline = Math.min(
+      this.deadline,
+      runStartedAt + Math.floor(this.config.runBudgetMs / 2),
+    );
+    const result = await this.reconciliation.reconcileAll({ deadline: reconcileDeadline });
+    summary.reconciliationChecked = result.checked;
+    summary.reconciliationRepaired = result.repaired;
+    summary.reconciliationFailed = result.failed;
+    summary.unprocessedEvents = await this.reconciliation.checkUnprocessed();
+  }
+
   private async purgeExpired(summary: LifecycleSummary): Promise<void> {
     const now = this.clock.now();
     const marker = await this.prisma.billingGrantRun.findFirst({
@@ -367,10 +400,31 @@ export class LifecycleJob {
       if (this.overBudget(summary)) {
         return;
       }
+      const confirmation = await this.reconciliation.confirmForPurgeWithFingerprint(id, this.deadline);
+      if (!confirmation.ok || confirmation.fingerprint === undefined) {
+        summary.purgeDeferred += 1;
+        this.logger.log("Purge deferred for organization " + id + ": provider reconciliation was not confirmed.");
+        await this.alerts.send("purge.reconcile_unconfirmed", id, { organizationId: id });
+        continue;
+      }
+      const fingerprint = confirmation.fingerprint;
       // Runs inside the organization lock, right before the content is claimed, with fresh rows.
       const recheck: Recheck = async (db) => {
         const fresh = await db.organization.findUnique({ where: { id }, select: ORGANIZATION_SELECT });
-        return (await this.lockHeld(db)) && fresh !== null && this.verdict(fresh, marker.ranAt, this.clock.now()) === "eligible";
+        if (
+          !(await this.lockHeld(db)) ||
+          fresh === null ||
+          this.verdict(fresh, marker.ranAt, this.clock.now()) !== "eligible"
+        ) {
+          return false;
+        }
+        // Checkout and subscription writes take the same organization advisory lock, so once the
+        // fingerprint matches under the claim lock no checkout can commit until the claim ends.
+        try {
+          return (await purgeStateFingerprint(db, id)) === fingerprint;
+        } catch {
+          return false;
+        }
       };
       try {
         const result = await this.orgPurge.purge(id, recheck, () => this.overBudget(summary));

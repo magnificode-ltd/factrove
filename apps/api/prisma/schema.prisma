@@ -75,19 +75,20 @@ model Verification {
 }
 
 model Organization {
-  id             String               @id
-  name           String
-  slug           String
-  logo           String?
-  createdAt      DateTime
-  metadata       String?
-  members        Member[]
-  invitations    Invitation[]
-  artifacts      Artifact[]
-  apiKeys        Apikey[]
-  subscription   Subscription?
-  billingNotices BillingNotice[]
-  memberRemovals MemberRemovalAudit[]
+  id                     String                  @id
+  name                   String
+  slug                   String
+  logo                   String?
+  createdAt              DateTime
+  metadata               String?
+  members                Member[]
+  invitations            Invitation[]
+  artifacts              Artifact[]
+  apiKeys                Apikey[]
+  subscription           Subscription?
+  billingNotices         BillingNotice[]
+  billingCheckoutIntents BillingCheckoutIntent[]
+  memberRemovals         MemberRemovalAudit[]
 
   @@unique([slug])
   @@map("organization")
@@ -247,13 +248,20 @@ model Subscription {
   interval               BillingInterval
   status                 SubscriptionStatus
   extraSeats             Int                @default(0) @map("extra_seats")
+  pendingSeatLimit       Int?               @map("pending_seat_limit")
+  pendingSeatLimitAt     DateTime?          @map("pending_seat_limit_at") @db.Timestamptz(3)
+  pendingPlan            String?            @map("pending_plan")
+  pendingInterval        String?            @map("pending_interval")
+  pendingExtraSeats      Int?               @map("pending_extra_seats")
   currentPeriodEnd       DateTime?          @map("current_period_end") @db.Timestamptz(3)
+  verifiedPaidThrough    DateTime?          @map("verified_paid_through") @db.Timestamptz(3)
   cancelAtPeriodEnd      Boolean            @default(false) @map("cancel_at_period_end")
   provider               String
   providerCustomerId     String?            @map("provider_customer_id")
   providerSubscriptionId String?            @map("provider_subscription_id")
   providerUpdatedAt      DateTime           @map("provider_updated_at") @db.Timestamptz(3)
   deletesAt              DateTime?          @map("deletes_at") @db.Timestamptz(3)
+  pausedAt               DateTime?          @map("paused_at") @db.Timestamptz(3)
   createdAt              DateTime           @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt              DateTime           @updatedAt @map("updated_at") @db.Timestamptz(3)
 
@@ -261,16 +269,44 @@ model Subscription {
   @@map("subscription")
 }
 
+model BillingCheckoutIntent {
+  id                     String          @id @default(cuid())
+  organizationId         String          @map("organization_id")
+  organization           Organization    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  provider               String
+  providerTransactionId  String          @map("provider_transaction_id")
+  providerCustomerId     String?         @map("provider_customer_id")
+  providerSubscriptionId String?         @map("provider_subscription_id")
+  plan                   String
+  interval               BillingInterval
+  extraSeats             Int             @default(0) @map("extra_seats")
+  expectedItems          Json?           @map("expected_items")
+  status                 String          @default("open")
+  createdAt              DateTime        @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt              DateTime        @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@unique([provider, providerTransactionId])
+  @@unique([provider, providerSubscriptionId])
+  @@index([organizationId, status])
+  @@map("billing_checkout_intent")
+}
+
 model BillingEvent {
-  id              String    @id @default(cuid())
-  provider        String
-  providerEventId String    @map("provider_event_id")
-  type            String
-  payload         Json
-  receivedAt      DateTime  @default(now()) @map("received_at") @db.Timestamptz(3)
-  processedAt     DateTime? @map("processed_at") @db.Timestamptz(3)
+  id                String    @id @default(cuid())
+  provider          String
+  providerEventId   String    @map("provider_event_id")
+  type              String
+  payload           Json
+  receivedAt        DateTime  @default(now()) @map("received_at") @db.Timestamptz(3)
+  processedAt       DateTime? @map("processed_at") @db.Timestamptz(3)
+  lockedUntil       DateTime? @map("locked_until") @db.Timestamptz(3)
+  attempts          Int       @default(0)
+  nextAttemptAt     DateTime? @map("next_attempt_at") @db.Timestamptz(3)
+  failedAt          DateTime? @map("failed_at") @db.Timestamptz(3)
+  verificationState Json?     @map("verification_state")
 
   @@unique([provider, providerEventId])
+  @@index([processedAt, nextAttemptAt])
   @@map("billing_event")
 }
 

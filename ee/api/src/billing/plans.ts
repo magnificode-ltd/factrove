@@ -29,6 +29,10 @@ export const plans: Record<PlanKey, Plan> = {
   },
 };
 
+export function seatCount(plan: PlanKey, extraSeats: number): number {
+  return plans[plan].includedSeats + (plans[plan].extraSeats ? extraSeats : 0);
+}
+
 export const OFFERED: PlanKey[] = ["standard", "team"];
 
 export function isPlanKey(value: string): value is PlanKey {

@@ -1,0 +1,52 @@
+{
+  "event_id": "evt_01jf8k2m3n4p5q6r7s8t9v0w6",
+  "event_type": "subscription.created",
+  "occurred_at": "2027-01-15T09:00:05.118Z",
+  "notification_id": "ntf_01hv01jf8k2m3n4p5q6r7s8t9v0w6",
+  "data": {
+    "id": "sub_01hv7x2k9m3n4p5q6r7s8t9v0w",
+    "transaction_id": "txn_01hv7wptq8987qeep44cyrewp9",
+    "status": "active",
+    "customer_id": "ctm_01hv7wzq1a2b3c4d5e6f7g8h9j",
+    "billing_cycle": {
+      "interval": "year",
+      "frequency": 1
+    },
+    "current_billing_period": {
+      "starts_at": "2026-12-20T09:00:00Z",
+      "ends_at": "2027-12-20T09:00:00Z"
+    },
+    "scheduled_change": null,
+    "custom_data": null,
+    "items": [
+      {
+        "quantity": 1,
+        "price": {
+          "id": "pri_01hvteam_year_base",
+          "unit_price": {
+            "amount": "20000",
+            "currency_code": "USD"
+          },
+          "custom_data": {
+            "plan": "team",
+            "item": "base"
+          }
+        }
+      },
+      {
+        "quantity": 3,
+        "price": {
+          "id": "pri_01hvteam_year_seat",
+          "unit_price": {
+            "amount": "3000",
+            "currency_code": "USD"
+          },
+          "custom_data": {
+            "plan": "team",
+            "item": "seat"
+          }
+        }
+      }
+    ]
+  }
+}

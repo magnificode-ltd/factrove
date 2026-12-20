@@ -468,6 +468,34 @@ describe("lifecycle job", () => {
     expect(await noticeKinds(org.organizationId)).toEqual([]);
   });
 
+  it("skips purge when a checkout intent is created after confirmation", async () => {
+    await addMarker();
+    lifecycleConfig.purgeLive = true;
+    const org = await seedOrganization("intent-after-confirm", CREATED, 1, 0);
+    await addSubscription(org.organizationId, "grant", GRANT_ENDS_AT);
+    await addArtifact(org.organizationId, org.ownerUserId);
+    clock.current = new Date("2028-02-01T00:00:00Z");
+    purgeFake.beforeRecheck = async (id) => {
+      if (id !== org.organizationId) return;
+      await prisma.billingCheckoutIntent.create({
+        data: {
+          id: randomUUID(),
+          organizationId: id,
+          provider: "paddle",
+          providerTransactionId: "txn-" + randomUUID(),
+          providerSubscriptionId: null,
+          plan: "team",
+          interval: "month",
+          extraSeats: 0,
+          status: "open",
+        },
+      });
+    };
+    const summary = await job.run();
+    expect(purgeFake.purged).not.toContain(org.organizationId);
+    expect(summary.purged).toBe(0);
+  });
+
   it("claims and deletes the content through the real purge port only while the recheck holds", async () => {
     const port = app.get(CoreOrgPurge);
     const kept = await seedOrganization("real-kept", CREATED, 1, 0);
