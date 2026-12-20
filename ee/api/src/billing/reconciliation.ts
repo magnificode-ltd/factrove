@@ -986,22 +986,25 @@ export class BillingReconciliation {
     }
     let attribution: SnapshotAttribution;
     try {
-      attribution = await this.prisma.$transaction(
-        async (tx): Promise<SnapshotAttribution> => {
-          const resolved = await attributeSnapshot(tx, provider.name, confirmed, provider, deadline);
-          if (resolved.organizationId !== organizationId) {
-            return resolved;
-          }
-          await lockOrganization(tx, organizationId);
-          if (
-            resolved.binding !== undefined &&
-            !(await bindSnapshotIntent(tx, resolved.binding))
-          ) {
-            return { organizationId: null };
-          }
-          return resolved;
-        },
-      );
+      attribution = await attributeSnapshot(this.prisma, provider.name, confirmed, provider, deadline);
+    } catch {
+      return null;
+    }
+    let bound = true;
+    try {
+      bound = await this.prisma.$transaction(async (tx): Promise<boolean> => {
+        if (attribution.organizationId !== organizationId) {
+          return true;
+        }
+        await lockOrganization(tx, organizationId);
+        if (
+          attribution.binding !== undefined &&
+          !(await bindSnapshotIntent(tx, attribution.binding))
+        ) {
+          return false;
+        }
+        return true;
+      });
     } catch {
       return null;
     }
@@ -1012,7 +1015,7 @@ export class BillingReconciliation {
         attribution.alert.details,
       );
     }
-    if (attribution.organizationId !== organizationId) {
+    if (!bound || attribution.organizationId !== organizationId) {
       return null;
     }
     return { ...confirmed, organizationId };
@@ -1026,25 +1029,24 @@ export class BillingReconciliation {
     if (snapshot.organizationId !== null) {
       return { organizationId: snapshot.organizationId };
     }
-    const attribution = await this.prisma.$transaction(
-      async (tx): Promise<SnapshotAttribution> => {
-        const resolved = await attributeSnapshot(tx, provider.name, snapshot, provider, deadline);
-        if (resolved.organizationId !== null) {
-          await lockOrganization(tx, resolved.organizationId);
-          if (
-            resolved.binding !== undefined &&
-            !(await bindSnapshotIntent(tx, resolved.binding))
-          ) {
-            return { organizationId: null };
-          }
+    const attribution = await attributeSnapshot(this.prisma, provider.name, snapshot, provider, deadline);
+    let resolved: SnapshotAttribution = attribution;
+    if (attribution.organizationId !== null) {
+      resolved = await this.prisma.$transaction(async (tx): Promise<SnapshotAttribution> => {
+        await lockOrganization(tx, attribution.organizationId!);
+        if (
+          attribution.binding !== undefined &&
+          !(await bindSnapshotIntent(tx, attribution.binding))
+        ) {
+          return { organizationId: null };
         }
-        return resolved;
-      },
-    );
-    if (attribution.alert !== undefined) {
-      await this.alerts.send(attribution.alert.condition, attribution.alert.subjectId, attribution.alert.details);
+        return attribution;
+      });
     }
-    return attribution;
+    if (resolved.alert !== undefined) {
+      await this.alerts.send(resolved.alert.condition, resolved.alert.subjectId, resolved.alert.details);
+    }
+    return resolved;
   }
 
   async checkUnprocessed(): Promise<number> {

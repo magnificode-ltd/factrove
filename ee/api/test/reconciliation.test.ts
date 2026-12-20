@@ -73,6 +73,7 @@ class FakePrisma {
   readonly events: EventRow[] = [];
   readonly intents = new Map<string, IntentRow>();
   readonly organizations = new Set<string>();
+  transactionHook?: () => void;
 
   readonly billingCheckoutIntent = {
     findMany: async ({
@@ -248,6 +249,7 @@ class FakePrisma {
   }
 
   async $transaction<T>(callback: (tx: FakePrisma) => Promise<T>): Promise<T> {
+    this.transactionHook?.();
     return callback(this);
   }
 
@@ -1328,6 +1330,47 @@ describe("BillingReconciliation intent attribution", () => {
     expect(sent).toEqual([]);
   });
 
+  it("confirms a replacement candidate after provider reads outside the lock transaction", async () => {
+    const provider = new FakeProvider();
+    const { prisma, reconciliation } = makeReconciliation(provider);
+    prisma.organizations.add("org_1");
+    prisma.subscriptions.set("org_1", subscriptionRow("org_1", "sub_old"));
+    prisma.subscriptions.get("org_1")!.status = "canceled";
+    seedIntent(prisma, { providerSubscriptionId: null });
+    provider.transactionIdsBySubscription.set("sub_new", ["txn_1"]);
+    provider.transactionDetailsReplies.set(
+      "txn_1",
+      transactionDetails({ providerSubscriptionId: "sub_new" }),
+    );
+    provider.listReplies.push(
+      snapshot({ providerSubscriptionId: "sub_new", organizationId: "org_1" }),
+    );
+    provider.replies.set(
+      "sub_new",
+      snapshot({ providerSubscriptionId: "sub_new", organizationId: null }),
+    );
+    const order: string[] = [];
+    prisma.transactionHook = () => order.push("transaction");
+    const getSubscription = provider.getSubscription.bind(provider);
+    provider.getSubscription = async (providerSubscriptionId: string) => {
+      order.push("getSubscription");
+      return getSubscription(providerSubscriptionId);
+    };
+    const listTransactionIds = provider.listSubscriptionTransactionIds.bind(provider);
+    provider.listSubscriptionTransactionIds = async (providerSubscriptionId: string) => {
+      order.push("provider_listing");
+      return listTransactionIds(providerSubscriptionId);
+    };
+
+    const result = await reconciliation.reconcileAll();
+
+    expect(result.repaired).toBe(1);
+    expect(order.filter((entry) => entry === "transaction")).toHaveLength(1);
+    const transactionIndex = order.indexOf("transaction");
+    expect(order.lastIndexOf("getSubscription")).toBeLessThan(transactionIndex);
+    expect(order.indexOf("provider_listing")).toBeLessThan(transactionIndex);
+  });
+
   it("attributes a row snapshot by origin transaction without listing transactions", async () => {
     const provider = new FakeProvider();
     const { prisma, billing, sent, reconciliation } = makeReconciliation(provider);
@@ -1608,6 +1651,43 @@ describe("BillingReconciliation.confirmForPurge", () => {
         details: { organizationId: "org_1" },
       },
     ]);
+  });
+
+  it("reads attribution provider data before the lock transaction", async () => {
+    const provider = new FakeProvider();
+    const { prisma, reconciliation } = makeReconciliation(provider);
+    prisma.subscriptions.set("org_1", subscriptionRow("org_1", "sub_1"));
+    seedIntent(prisma, { providerSubscriptionId: null });
+    provider.transactionIdsBySubscription.set("sub_1", ["txn_1"]);
+    provider.transactionReplies.set("txn_1", {
+      status: "canceled",
+      url: null,
+      providerSubscriptionId: null,
+    });
+    provider.transactionDetailsReplies.set(
+      "txn_1",
+      transactionDetails({ providerSubscriptionId: "sub_1" }),
+    );
+    provider.replies.set(
+      "sub_1",
+      snapshot({ providerSubscriptionId: "sub_1", status: "past_due" }),
+    );
+    const order: string[] = [];
+    prisma.transactionHook = () => order.push("transaction");
+    const getSubscription = provider.getSubscription.bind(provider);
+    provider.getSubscription = async (providerSubscriptionId: string) => {
+      order.push("getSubscription");
+      return getSubscription(providerSubscriptionId);
+    };
+    const listTransactionIds = provider.listSubscriptionTransactionIds.bind(provider);
+    provider.listSubscriptionTransactionIds = async (providerSubscriptionId: string) => {
+      order.push("provider_listing");
+      return listTransactionIds(providerSubscriptionId);
+    };
+
+    await reconciliation.confirmForPurge("org_1");
+
+    expect(order).toEqual(["getSubscription", "provider_listing", "transaction"]);
   });
 
   it("confirms a canceled row without refreshing subscription state", async () => {

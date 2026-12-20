@@ -1671,6 +1671,74 @@ describe("listSubscriptionTransactionIds", () => {
   });
 });
 
+describe("scanLastPaidPeriodEnd", () => {
+  const pendingCursor = {
+    nextAfter: null,
+    listComplete: false,
+    pendingTransactionIds: ["txn_1"],
+    latestEndIso: null,
+    pagesFetched: 0,
+  };
+  const emptyCursor = {
+    nextAfter: null,
+    listComplete: false,
+    pendingTransactionIds: [],
+    latestEndIso: null,
+    pagesFetched: 0,
+  };
+  const abortError = () => {
+    const error = new Error("request timed out");
+    error.name = "AbortError";
+    return error;
+  };
+
+  it("marks a transaction-read abort retryable before the scan deadline", async () => {
+    const { fetchImpl } = makeFetch([
+      () => {
+        throw abortError();
+      },
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl, () => 1_000);
+
+    const result = await provider.scanLastPaidPeriodEnd("sub_1", pendingCursor, { deadline: 5_000 });
+
+    expect(result).toEqual({ status: "partial", cursor: pendingCursor, retryableError: true });
+  });
+
+  it("marks a transaction-list abort retryable before the scan deadline", async () => {
+    const { fetchImpl } = makeFetch([
+      (call) => {
+        if (call.url.includes("/transactions?subscription_id=")) throw abortError();
+        return undefined;
+      },
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl, () => 1_000);
+
+    const result = await provider.scanLastPaidPeriodEnd("sub_1", emptyCursor, { deadline: 5_000 });
+
+    expect(result).toEqual({ status: "partial", cursor: emptyCursor, retryableError: true });
+  });
+
+  it("does not mark a request abort retryable once the scan deadline has passed", async () => {
+    const deadline = 5_000;
+    let nowMs = 1_000;
+    const { fetchImpl } = makeFetch([
+      (call) => {
+        if (call.url.includes("/transactions?subscription_id=")) {
+          nowMs = deadline;
+          throw abortError();
+        }
+        return undefined;
+      },
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl, () => nowMs);
+
+    const result = await provider.scanLastPaidPeriodEnd("sub_1", emptyCursor, { deadline });
+
+    expect(result).toEqual({ status: "partial", cursor: emptyCursor });
+  });
+});
+
 describe("listOfferedPrices", () => {
   it("lists the offered base prices with seat prices where the plan allows them", async () => {
     const { fetchImpl } = makeFetch([pricesRoute()]);

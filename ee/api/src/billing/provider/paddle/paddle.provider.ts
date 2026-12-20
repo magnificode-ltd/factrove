@@ -753,10 +753,10 @@ export class PaddleProvider implements BillingProvider {
         try {
           transaction = await this.fetchTransaction(transactionId, options);
         } catch (error) {
-          if (deadlineReached() || isDeadlineOrAbortError(error)) {
+          if (deadlineReached()) {
             return { status: "partial", cursor: scanCursor };
           }
-          if (isRetryableScanError(error)) {
+          if (isDeadlineOrAbortError(error) || isRetryableScanError(error)) {
             return { status: "partial", cursor: scanCursor, retryableError: true };
           }
           throw error;
@@ -812,10 +812,10 @@ export class PaddleProvider implements BillingProvider {
       try {
         raw = await this.request("GET", url, undefined, options);
       } catch (error) {
-        if (deadlineReached() || isDeadlineOrAbortError(error)) {
+        if (deadlineReached()) {
           return { status: "partial", cursor: scanCursor };
         }
-        if (isRetryableScanError(error)) {
+        if (isDeadlineOrAbortError(error) || isRetryableScanError(error)) {
           return { status: "partial", cursor: scanCursor, retryableError: true };
         }
         throw error;

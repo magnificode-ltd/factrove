@@ -31,6 +31,20 @@ type PaidThroughVerification =
   | { status: "empty" }
   | { status: "failed" };
 
+type PreReplacementRow = {
+  provider: string;
+  providerSubscriptionId: string;
+  status: string;
+};
+
+type PreReplacementConfirmation =
+  | {
+      confirmed: SubscriptionSnapshot;
+      attribution?: SnapshotAttribution;
+      expectedRow: PreReplacementRow;
+    }
+  | { rejected: true; expectedRow: PreReplacementRow };
+
 class AttributionRetryError extends Error {
   constructor() {
     super("Checkout transaction is paid but its subscription is not linked yet.");
@@ -81,6 +95,7 @@ function parsePaidHistoryScanCursor(value: unknown): PaidHistoryScanCursor | nul
     return null;
   }
   const record = parsed as Record<string, unknown>;
+  if (record.scanComplete === true) return null;
   const { nextAfter, listComplete, pendingTransactionIds, latestEndIso, pagesFetched } = record;
   if (nextAfter !== null && typeof nextAfter !== "string") return null;
   if (typeof listComplete !== "boolean") return null;
@@ -102,6 +117,27 @@ function parsePaidHistoryScanCursor(value: unknown): PaidHistoryScanCursor | nul
     latestEndIso,
     pagesFetched,
   };
+}
+
+function parseCompletedScanResult(value: unknown): { end: Date | null } | null {
+  let parsed: unknown = value;
+  if (typeof parsed === "string") {
+    try {
+      parsed = JSON.parse(parsed);
+    } catch {
+      return null;
+    }
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return null;
+  }
+  const record = parsed as Record<string, unknown>;
+  if (record.scanComplete !== true) return null;
+  if (record.endIso !== null && typeof record.endIso !== "string") return null;
+  if (record.endIso === null) return { end: null };
+  const end = new Date(record.endIso);
+  if (!Number.isFinite(end.getTime())) return null;
+  return { end };
 }
 
 type EventClaim = {
@@ -168,6 +204,29 @@ export class BillingService {
       result.kind === "ignored"
         ? null
         : await this.verifyCanceledPaidThrough(result.snapshot, Date.now() + 3000);
+    let preAttribution: SnapshotAttribution | undefined;
+    let preReplacementConfirmation: PreReplacementConfirmation | undefined;
+    if (result.kind === "subscription") {
+      if (result.snapshot.organizationId === null) {
+        preAttribution = await attributeSnapshot(
+          this.prisma,
+          provider,
+          result.snapshot,
+          this.provider,
+          undefined,
+          { allowStoredMappingShortcut: result.snapshot.status === "canceled" },
+        );
+      }
+      const replacementOrganizationId =
+        result.snapshot.organizationId ?? preAttribution?.organizationId ?? null;
+      preReplacementConfirmation = await this.precomputeReplacementConfirmation(
+        provider,
+        result.snapshot,
+        replacementOrganizationId,
+        undefined,
+        false,
+      );
+    }
     const settled = await this.prisma.$transaction(async (tx): Promise<TransactionResult> => {
       try {
         await tx.billingEvent.create({
@@ -183,7 +242,18 @@ export class BillingService {
         if (isUniqueViolation(error)) return { outcome: "duplicate" satisfies ApplyOutcome };
         throw error;
       }
-      return this.settleResultIn(tx, provider, event.eventId, result, verifiedPaidEnd);
+      return this.settleResultIn(
+        tx,
+        provider,
+        event.eventId,
+        result,
+        verifiedPaidEnd,
+        undefined,
+        undefined,
+        undefined,
+        preAttribution,
+        preReplacementConfirmation,
+      );
     });
     return await this.settleAndAlert(settled);
   }
@@ -352,14 +422,36 @@ export class BillingService {
         throw new Error("Billing event claim lease is at risk.");
       }
       let preAttribution: SnapshotAttribution | undefined;
-      if (result.kind === "subscription" && result.snapshot.organizationId === null) {
-        preAttribution = await attributeSnapshot(
-          this.prisma,
+      let preReplacementConfirmation: PreReplacementConfirmation | undefined;
+      if (result.kind === "subscription") {
+        if (result.snapshot.organizationId === null) {
+          preAttribution = await attributeSnapshot(
+            this.prisma,
+            event.provider,
+            result.snapshot,
+            this.provider,
+            attemptDeadline,
+            { allowStoredMappingShortcut: result.snapshot.status === "canceled" },
+          );
+          if (
+            Date.now() >=
+            Math.min(claim.leaseDeadlineMs, attemptDeadline + EVENT_SETTLE_RESERVE_MS) -
+              EVENT_SETTLE_SAFETY_MARGIN_MS
+          ) {
+            throw new Error("Billing event claim lease is at risk.");
+          }
+          if (preAttribution.organizationId === null && preAttribution.retry) {
+            throw new AttributionRetryError();
+          }
+        }
+        const replacementOrganizationId =
+          result.snapshot.organizationId ?? preAttribution?.organizationId ?? null;
+        preReplacementConfirmation = await this.precomputeReplacementConfirmation(
           event.provider,
           result.snapshot,
-          this.provider,
+          replacementOrganizationId,
           attemptDeadline,
-          { allowStoredMappingShortcut: result.snapshot.status === "canceled" },
+          false,
         );
         if (
           Date.now() >=
@@ -367,9 +459,6 @@ export class BillingService {
             EVENT_SETTLE_SAFETY_MARGIN_MS
         ) {
           throw new Error("Billing event claim lease is at risk.");
-        }
-        if (preAttribution.organizationId === null && preAttribution.retry) {
-          throw new AttributionRetryError();
         }
       }
       const settled = await this.prisma.$transaction((tx) =>
@@ -383,6 +472,7 @@ export class BillingService {
           event.id,
           claim,
           preAttribution,
+          preReplacementConfirmation,
         ),
       );
       const outcome = await this.settleAndAlert(settled);
@@ -403,39 +493,65 @@ export class BillingService {
               claim.lockedUntil.getTime() - this.clock.now().getTime() - 2_000,
             ),
         );
-        const previousCursor = parsePaidHistoryScanCursor(claim.verificationState);
-        const normalizedPreviousCursor =
-          previousCursor ?? INITIAL_PAID_HISTORY_SCAN_CURSOR;
         let verification: PaidThroughVerification;
-        const provider = this.provider;
-        const scanLastPaidPeriodEnd = provider?.scanLastPaidPeriodEnd;
-        if (provider !== null && typeof scanLastPaidPeriodEnd === "function") {
-          let scanResult: PaidHistoryScanStepResult | null = null;
-          try {
-            scanResult = await scanLastPaidPeriodEnd.call(
-              provider,
-              result.snapshot.providerSubscriptionId,
-              previousCursor,
-              { deadline: verifyDeadline },
-            );
-          } catch {
-            scanResult = null;
-          }
-          if (scanResult === null) {
-            verification = { status: "failed" };
-          } else if (scanResult.status === "partial") {
-            const hasProgress =
-              JSON.stringify(scanResult.cursor) !==
-              JSON.stringify(normalizedPreviousCursor);
-            if (scanResult.retryableError === true) {
-              if (hasProgress) {
-                await this.persistScanProgressAndBackoff(
+        let completedScanThisAttempt = false;
+        const completedScanResult = parseCompletedScanResult(claim.verificationState);
+        if (completedScanResult !== null) {
+          verification =
+            completedScanResult.end === null
+              ? { status: "empty" }
+              : { status: "verified", end: completedScanResult.end };
+        } else {
+          const previousCursor = parsePaidHistoryScanCursor(claim.verificationState);
+          const normalizedPreviousCursor =
+            previousCursor ?? INITIAL_PAID_HISTORY_SCAN_CURSOR;
+          const provider = this.provider;
+          const scanLastPaidPeriodEnd = provider?.scanLastPaidPeriodEnd;
+          if (provider !== null && typeof scanLastPaidPeriodEnd === "function") {
+            let scanResult: PaidHistoryScanStepResult | null = null;
+            try {
+              scanResult = await scanLastPaidPeriodEnd.call(
+                provider,
+                result.snapshot.providerSubscriptionId,
+                previousCursor,
+                { deadline: verifyDeadline },
+              );
+            } catch {
+              scanResult = null;
+            }
+            if (scanResult === null) {
+              verification = { status: "failed" };
+            } else if (scanResult.status === "partial") {
+              const hasProgress =
+                JSON.stringify(scanResult.cursor) !==
+                JSON.stringify(normalizedPreviousCursor);
+              if (scanResult.retryableError === true) {
+                if (hasProgress) {
+                  await this.persistScanProgressAndBackoff(
+                    event.id,
+                    event.provider,
+                    event.providerEventId,
+                    claim,
+                    scanResult.cursor,
+                    this.clock.now(),
+                  );
+                } else {
+                  await this.releaseClaim(
+                    event.id,
+                    event.provider,
+                    event.providerEventId,
+                    claim.lockedUntil,
+                    claim.attempts,
+                    this.clock.now(),
+                  );
+                }
+              } else if (hasProgress) {
+                await this.persistScanProgressAndReleaseClaim(
                   event.id,
                   event.provider,
                   event.providerEventId,
                   claim,
                   scanResult.cursor,
-                  this.clock.now(),
                 );
               } else {
                 await this.releaseClaim(
@@ -447,40 +563,24 @@ export class BillingService {
                   this.clock.now(),
                 );
               }
-            } else if (hasProgress) {
-              await this.persistScanProgressAndReleaseClaim(
-                event.id,
-                event.provider,
-                event.providerEventId,
-                claim,
-                scanResult.cursor,
-              );
+              return outcome;
+            } else if (scanResult.end === null) {
+              verification = { status: "empty" };
+            } else if (
+              scanResult.end instanceof Date &&
+              Number.isFinite(scanResult.end.getTime())
+            ) {
+              verification = { status: "verified", end: scanResult.end };
+              completedScanThisAttempt = true;
             } else {
-              await this.releaseClaim(
-                event.id,
-                event.provider,
-                event.providerEventId,
-                claim.lockedUntil,
-                claim.attempts,
-                this.clock.now(),
-              );
+              verification = { status: "failed" };
             }
-            return outcome;
-          } else if (scanResult.end === null) {
-            verification = { status: "empty" };
-          } else if (
-            scanResult.end instanceof Date &&
-            Number.isFinite(scanResult.end.getTime())
-          ) {
-            verification = { status: "verified", end: scanResult.end };
           } else {
-            verification = { status: "failed" };
+            verification = await this.verifyCanceledPaidThroughStatus(
+              result.snapshot,
+              verifyDeadline,
+            );
           }
-        } else {
-          verification = await this.verifyCanceledPaidThroughStatus(
-            result.snapshot,
-            verifyDeadline,
-          );
         }
 
         if (verification.status === "failed") {
@@ -497,6 +597,20 @@ export class BillingService {
         if (verification.status === "verified") {
           const verifiedEnd = verification.end;
           if (result.snapshot.organizationId === null) {
+            if (completedScanThisAttempt) {
+              await this.persistCompletedScanResult(event.id, claim, verifiedEnd);
+            }
+            if (Date.now() >= verifyDeadline - EVENT_SETTLE_SAFETY_MARGIN_MS) {
+              await this.releaseClaim(
+                event.id,
+                event.provider,
+                event.providerEventId,
+                claim.lockedUntil,
+                claim.attempts,
+                this.clock.now(),
+              );
+              return outcome;
+            }
             let fullAttribution: SnapshotAttribution;
             try {
               fullAttribution = await attributeSnapshot(
@@ -739,6 +853,29 @@ export class BillingService {
     });
   }
 
+  private async persistCompletedScanResult(
+    eventId: string,
+    claim: EventClaim,
+    end: Date,
+  ): Promise<void> {
+    const updated = await this.prisma.billingEvent.updateMany({
+      where: {
+        id: eventId,
+        processedAt: null,
+        failedAt: null,
+        lockedUntil: claim.lockedUntil,
+        attempts: claim.attempts,
+      },
+      data: {
+        verificationState: {
+          scanComplete: true,
+          endIso: end.toISOString(),
+        } as Prisma.InputJsonValue,
+      },
+    });
+    if (updated.count !== 1) throw new ClaimLostError();
+  }
+
   private async persistScanProgressAndReleaseClaim(
     eventId: string,
     provider: string,
@@ -832,6 +969,7 @@ export class BillingService {
     eventDbId?: string,
     claim?: EventClaim,
     preAttribution?: SnapshotAttribution,
+    preReplacementConfirmation?: PreReplacementConfirmation,
   ): Promise<SettledResult> {
     if (claim !== undefined) {
       if (eventDbId === undefined) throw new ClaimLostError();
@@ -856,6 +994,7 @@ export class BillingService {
       verifiedPaidEnd,
       deadlineMs,
       preAttribution,
+      preReplacementConfirmation,
     );
     const retryVerification =
       (settled.outcome === "applied" || settled.outcome === "stale") &&
@@ -893,6 +1032,26 @@ export class BillingService {
     deadlineMs?: number,
   ): Promise<ApplyOutcome> {
     const verifiedPaidEnd = await this.verifyCanceledPaidThrough(snapshot, deadlineMs);
+    let preAttribution: SnapshotAttribution | undefined;
+    if (snapshot.organizationId === null) {
+      preAttribution = await attributeSnapshot(
+        this.prisma,
+        provider,
+        snapshot,
+        this.provider,
+        deadlineMs,
+        { allowStoredMappingShortcut: snapshot.status === "canceled" && !currentSnapshot },
+      );
+    }
+    const replacementOrganizationId =
+      snapshot.organizationId ?? preAttribution?.organizationId ?? null;
+    const preReplacementConfirmation = await this.precomputeReplacementConfirmation(
+      provider,
+      snapshot,
+      replacementOrganizationId,
+      deadlineMs,
+      currentSnapshot,
+    );
     const settled = await this.prisma.$transaction((tx) =>
       this.applySnapshotIn(
         tx,
@@ -902,6 +1061,8 @@ export class BillingService {
         resolvePendingSeatLimit,
         verifiedPaidEnd,
         deadlineMs,
+        preAttribution,
+        preReplacementConfirmation,
       ),
     );
     if (settled.alert) {
@@ -974,6 +1135,84 @@ export class BillingService {
     }
   }
 
+  private async precomputeReplacementConfirmation(
+    providerName: string,
+    snapshot: SubscriptionSnapshot,
+    organizationId: string | null,
+    deadlineMs: number | undefined,
+    currentSnapshot: boolean,
+  ): Promise<PreReplacementConfirmation | undefined> {
+    if (
+      currentSnapshot ||
+      organizationId === null ||
+      !LIVE_STATUSES.includes(snapshot.status)
+    ) {
+      return undefined;
+    }
+    const row = await this.prisma.subscription.findUnique({
+      where: { organizationId },
+      select: { provider: true, providerSubscriptionId: true, status: true },
+    });
+    if (
+      row === null ||
+      row.provider !== providerName ||
+      row.providerSubscriptionId === null ||
+      row.providerSubscriptionId === snapshot.providerSubscriptionId ||
+      row.status !== "canceled"
+    ) {
+      return undefined;
+    }
+    const expectedRow = {
+      provider: row.provider,
+      providerSubscriptionId: row.providerSubscriptionId,
+      status: row.status,
+    };
+    if (this.provider === null) {
+      return { rejected: true, expectedRow };
+    }
+    let confirmed: SubscriptionSnapshot | null;
+    try {
+      confirmed = await this.provider.getSubscription(
+        snapshot.providerSubscriptionId,
+        deadlineMs === undefined ? undefined : { deadline: deadlineMs },
+      );
+    } catch {
+      return { rejected: true, expectedRow };
+    }
+    if (
+      confirmed === null ||
+      confirmed.providerSubscriptionId !== snapshot.providerSubscriptionId ||
+      !LIVE_STATUSES.includes(confirmed.status)
+    ) {
+      return { rejected: true, expectedRow };
+    }
+    if (confirmed.organizationId !== null) {
+      if (confirmed.organizationId !== organizationId) {
+        return { rejected: true, expectedRow };
+      }
+      return { confirmed, expectedRow };
+    }
+    let attribution: SnapshotAttribution;
+    try {
+      attribution = await attributeSnapshot(
+        this.prisma,
+        providerName,
+        confirmed,
+        this.provider,
+        deadlineMs,
+      );
+    } catch {
+      return { rejected: true, expectedRow };
+    }
+    if (attribution.retry) {
+      throw new AttributionRetryError();
+    }
+    if (attribution.organizationId === null || attribution.organizationId !== organizationId) {
+      return { rejected: true, expectedRow };
+    }
+    return { confirmed, attribution, expectedRow };
+  }
+
   private async applySnapshotIn(
     tx: Prisma.TransactionClient,
     provider: string,
@@ -983,20 +1222,18 @@ export class BillingService {
     verifiedPaidEnd: Date | null = null,
     deadlineMs?: number,
     preAttribution?: SnapshotAttribution,
+    preReplacementConfirmation?: PreReplacementConfirmation,
   ): Promise<TransactionResult> {
     let organizationId: string;
     let binding: SnapshotIntentBinding | undefined;
     if (s.organizationId === null) {
-      const attribution =
-        preAttribution ??
-        (await attributeSnapshot(
-          tx,
-          provider,
-          s,
-          this.provider,
-          deadlineMs,
-          { allowStoredMappingShortcut: s.status === "canceled" && !currentSnapshot },
-        ));
+      if (preAttribution === undefined) {
+        if (currentSnapshot) {
+          return { outcome: "ignored_no_organization" };
+        }
+        throw new AttributionRetryError();
+      }
+      const attribution = preAttribution;
       if (attribution.organizationId === null) {
         if (attribution.retry) {
           if (currentSnapshot) {
@@ -1137,40 +1374,29 @@ export class BillingService {
         return { outcome: "ignored_other_subscription" };
       }
       if (!currentSnapshot) {
-        if (this.provider === null) {
-          return { outcome: "ignored_other_subscription" };
+        if (preReplacementConfirmation === undefined) {
+          throw new AttributionRetryError();
         }
-        let confirmed: SubscriptionSnapshot | null;
-        try {
-          confirmed = await this.provider.getSubscription(
-            s.providerSubscriptionId,
-            deadlineMs === undefined ? undefined : { deadline: deadlineMs },
-          );
-        } catch {
-          return { outcome: "ignored_other_subscription" };
-        }
+        const expectedRow = preReplacementConfirmation.expectedRow;
         if (
-          confirmed === null ||
-          confirmed.providerSubscriptionId !== s.providerSubscriptionId ||
-          !LIVE_STATUSES.includes(confirmed.status)
+          row.provider !== expectedRow.provider ||
+          row.providerSubscriptionId !== expectedRow.providerSubscriptionId ||
+          row.status !== expectedRow.status
         ) {
+          throw new AttributionRetryError();
+        }
+        if ("rejected" in preReplacementConfirmation) {
           return { outcome: "ignored_other_subscription" };
         }
-        let confirmedOrganizationId = confirmed.organizationId;
+        let confirmedOrganizationId = preReplacementConfirmation.confirmed.organizationId;
         let confirmedBinding: SnapshotIntentBinding | undefined;
         if (confirmedOrganizationId === null) {
-          let attribution;
-          try {
-            attribution = await attributeSnapshot(tx, provider, confirmed, this.provider, deadlineMs);
-          } catch {
-            return { outcome: "ignored_other_subscription" };
-          }
-          if (attribution.retry) {
+          const attribution = preReplacementConfirmation.attribution;
+          if (attribution === undefined || attribution.organizationId === null) {
             throw new AttributionRetryError();
           }
           confirmedOrganizationId = attribution.organizationId;
-          confirmedBinding =
-            attribution.organizationId === null ? undefined : attribution.binding;
+          confirmedBinding = attribution.binding;
         }
         if (confirmedOrganizationId !== organizationId) {
           return { outcome: "ignored_other_subscription" };
@@ -1181,7 +1407,7 @@ export class BillingService {
         ) {
           return { outcome: "ignored_other_subscription" };
         }
-        s = confirmed;
+        s = preReplacementConfirmation.confirmed;
       }
     }
     const currentPeriodEnd =
