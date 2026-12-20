@@ -188,7 +188,7 @@ export class FoldersService {
         }
         throw error;
       }
-    });
+    }, (tx) => this.artifacts.lockMembership(tx, input));
   }
 
   async moveArtifact(actor: ActorWithOrganization, record: ArtifactRecord, folderId: string | null): Promise<ArtifactRecord> {
@@ -411,7 +411,7 @@ function canWriteFolder(actor: ActorWithOrganization, folder: FolderRecord): boo
 }
 
 function ownsLockedArtifact(actor: ActorWithOrganization, locked: ArtifactRecord): boolean {
-  if (locked.creatorUserId !== actor.user.id) {
+  if (locked.deletionClaim || locked.creatorUserId !== actor.user.id) {
     return false;
   }
   return actor.via !== "api-key" || locked.organizationId === actor.organization.id;

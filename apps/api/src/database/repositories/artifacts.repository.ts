@@ -55,50 +55,6 @@ const ARTIFACT_RETURNING = Prisma.sql`
     deletion_claim AS "deletionClaim"
 `;
 
-async function lockMembership(tx: Prisma.TransactionClient, input: CreateArtifactInput): Promise<void> {
-  if (input.membership) {
-    // Lock order: the user, then the organization, then that membership,
-    // then the API key. A removal locks the same prefix before it
-    // invalidates keys. A new membership for the same user does not match
-    // the id that authenticated this request.
-    await tx.$queryRaw`SELECT id FROM "user" WHERE id = ${input.creatorUserId} FOR UPDATE`;
-    const organization = await tx.$queryRaw<Array<{ id: string }>>`
-      SELECT id FROM organization WHERE id = ${input.organizationId} FOR UPDATE
-    `;
-    if (organization.length !== 1) {
-      throw new ArtifactMembershipError();
-    }
-    const membership = await tx.$queryRaw<Array<{ id: string }>>`
-      SELECT id
-      FROM member
-      WHERE id = ${input.membership.memberId}
-        AND "userId" = ${input.creatorUserId}
-        AND "organizationId" = ${input.organizationId}
-      FOR SHARE
-    `;
-    if (membership.length !== 1) {
-      throw new ArtifactMembershipError();
-    }
-    if (input.membership.apiKeyId) {
-      const keys = await tx.$queryRaw<Array<{ key_digest: string; enabled: boolean | null; metadata: string | null }>>`
-        SELECT "key" AS key_digest, enabled, metadata
-        FROM apikey
-        WHERE id = ${input.membership.apiKeyId}
-        FOR UPDATE
-      `;
-      const key = keys[0];
-      if (
-        !key
-        || key.enabled === false
-        || key.key_digest.startsWith("invalidated:")
-        || createdByMemberIdFrom(key.metadata) !== input.membership.memberId
-      ) {
-        throw new ArtifactMembershipError();
-      }
-    }
-  }
-}
-
 function memberStillInOrganization(creatorUserId: string, organizationId: string): Prisma.Sql {
   return Prisma.sql`
     EXISTS (
@@ -139,28 +95,58 @@ export class ArtifactsRepository {
 
   async create(input: CreateArtifactInput): Promise<ArtifactRecord> {
     return this.prisma.$transaction(async (tx) => {
-      await lockMembership(tx, input);
-      const row = await tx.artifact.create({
-        data: {
-          id: input.id,
-          creatorUserId: input.creatorUserId,
-          organizationId: input.organizationId,
-          accessType: input.accessType,
-          type: input.type ?? "general",
-          mimeType: input.mimeType,
-          sizeBytes: input.sizeBytes,
-          name: input.name ?? null,
-          folderId: input.folderId ?? null,
-          objectKey: input.objectKey ?? `${input.id}.html`,
-          uploadedAt: input.uploadedAt ?? null,
-        },
-      });
-      return toArtifactRecord(row);
+      await this.lockMembership(tx, input);
+      return this.createInTransaction(tx, input);
     });
   }
 
+  // Lock order: the user, then the organization, then that membership,
+  // then the API key. A removal locks the same prefix before it
+  // invalidates keys. A new membership for the same user does not match
+  // the id that authenticated this request. Callers that also lock folders
+  // call this first so folder locks always follow these.
+  async lockMembership(tx: Prisma.TransactionClient, input: CreateArtifactInput): Promise<void> {
+    if (!input.membership) {
+      return;
+    }
+    await tx.$queryRaw`SELECT id FROM "user" WHERE id = ${input.creatorUserId} FOR UPDATE`;
+    const organization = await tx.$queryRaw<Array<{ id: string }>>`
+      SELECT id FROM organization WHERE id = ${input.organizationId} FOR UPDATE
+    `;
+    if (organization.length !== 1) {
+      throw new ArtifactMembershipError();
+    }
+    const membership = await tx.$queryRaw<Array<{ id: string }>>`
+      SELECT id
+      FROM member
+      WHERE id = ${input.membership.memberId}
+        AND "userId" = ${input.creatorUserId}
+        AND "organizationId" = ${input.organizationId}
+      FOR SHARE
+    `;
+    if (membership.length !== 1) {
+      throw new ArtifactMembershipError();
+    }
+    if (input.membership.apiKeyId) {
+      const keys = await tx.$queryRaw<Array<{ key_digest: string; enabled: boolean | null; metadata: string | null }>>`
+        SELECT "key" AS key_digest, enabled, metadata
+        FROM apikey
+        WHERE id = ${input.membership.apiKeyId}
+        FOR UPDATE
+      `;
+      const key = keys[0];
+      if (
+        !key
+        || key.enabled === false
+        || key.key_digest.startsWith("invalidated:")
+        || createdByMemberIdFrom(key.metadata) !== input.membership.memberId
+      ) {
+        throw new ArtifactMembershipError();
+      }
+    }
+  }
+
   async createInTransaction(tx: Prisma.TransactionClient, input: CreateArtifactInput): Promise<ArtifactRecord> {
-    await lockMembership(tx, input);
     const row = await tx.artifact.create({
       data: {
         id: input.id,

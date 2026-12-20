@@ -523,12 +523,12 @@ export class ArtifactsService {
         }
       });
     }
-    const available = records.filter((record) => !suspendedOrganizations.has(record.organizationId));
-    const folderIds = available.flatMap((record) => record.folderId === null ? [] : [record.folderId]);
+    const visibleRecords = records.filter((record) => !suspendedOrganizations.has(record.organizationId));
+    const folderIds = visibleRecords.flatMap((record) => record.folderId === null ? [] : [record.folderId]);
     const byId = await this.folders.foldersById(folderIds);
     const cache = new Map<string, boolean>();
     const items: ArtifactDto[] = [];
-    for (const record of available) {
+    for (const record of visibleRecords) {
       const visible = await this.folders.visibleFolderId(actor, record, byId.get(record.folderId ?? "") ?? null, cache);
       if (requestedFolder === "root" && visible !== null) {
         continue;
@@ -546,9 +546,10 @@ export class ArtifactsService {
     const actor = await this.actors.requireCurrentOrganization(request);
     const folderId = readMoveArtifact(readBody());
     const record = await this.artifacts.findById(id);
-    if (!record || !this.ownsInKeyOrganization(actor, record)) {
+    if (!record || record.deletionClaim || !this.ownsInKeyOrganization(actor, record)) {
       throw artifactNotFound();
     }
+    await this.actors.ensureOrganizationAccessById(record.organizationId);
     const updated = await this.folders.moveArtifact(actor, record, folderId);
     return this.toDto(updated, this.grantIssuer(request, actor));
   }
