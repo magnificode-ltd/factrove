@@ -16,9 +16,19 @@ export const CHECKOUT_INTENT_MISMATCH_CONDITION = "subscription.checkout_intent_
 
 export type AttributionAlert = { condition: string; subjectId: string; details: AlertDetails };
 
+export type SnapshotIntentBinding = {
+  intentId: string;
+  providerSubscriptionId: string;
+};
+
 export type SnapshotAttribution =
-  | { organizationId: string; alert?: undefined }
-  | { organizationId: null; alert?: AttributionAlert };
+  | {
+      organizationId: string;
+      alert?: undefined;
+      binding?: SnapshotIntentBinding;
+      retry?: undefined;
+    }
+  | { organizationId: null; alert?: AttributionAlert; retry?: true };
 
 type IntentDb = Pick<Prisma.TransactionClient, "billingCheckoutIntent" | "subscription">;
 
@@ -31,6 +41,7 @@ type IntentRow = {
   plan: string;
   interval: string;
   extraSeats: number;
+  expectedItems?: Prisma.JsonValue | null;
   status: string;
 };
 
@@ -45,7 +56,36 @@ function sameItems(left: readonly TransactionItem[], right: readonly Transaction
   return leftKeys.every((key, index) => key === rightKeys[index]);
 }
 
-// Resolves an unattributed snapshot to its organization and binds the intent on success.
+// undefined marks a legacy intent with no stored items; null marks an unusable stored value.
+function storedExpectedItems(value: Prisma.JsonValue | null | undefined): TransactionItem[] | null | undefined {
+  if (value === null || value === undefined) {
+    return undefined;
+  }
+  if (!Array.isArray(value)) {
+    return null;
+  }
+  const items: TransactionItem[] = [];
+  for (const entry of value) {
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+      return null;
+    }
+    const priceId = entry.priceId;
+    const quantity = entry.quantity;
+    if (
+      typeof priceId !== "string" ||
+      typeof quantity !== "number" ||
+      !Number.isInteger(quantity) ||
+      quantity < 0
+    ) {
+      return null;
+    }
+    items.push({ priceId, quantity });
+  }
+  return items;
+}
+
+// Resolves an unattributed snapshot to its organization without writing. Callers lock the
+// organization before binding the returned intent so checkout and attribution writes serialize.
 // Explicit organization ids are left untouched for legacy rows and callers that already resolved.
 export async function attributeSnapshot(
   db: IntentDb,
@@ -67,10 +107,10 @@ export async function attributeSnapshot(
   });
   if (bound !== null) {
     if (bound.status === "open") {
-      await db.billingCheckoutIntent.update({
-        where: { id: bound.id },
-        data: { status: "completed" },
-      });
+      return {
+        organizationId: bound.organizationId,
+        binding: { intentId: bound.id, providerSubscriptionId: snapshot.providerSubscriptionId },
+      };
     }
     return { organizationId: bound.organizationId };
   }
@@ -109,24 +149,31 @@ export async function attributeSnapshot(
     if (transaction === null) {
       return { organizationId: null };
     }
+    const customerMatches =
+      intent.providerCustomerId === null ||
+      transaction.providerCustomerId === intent.providerCustomerId;
+    if (
+      transaction.status === "paid" &&
+      transaction.providerSubscriptionId === null &&
+      customerMatches
+    ) {
+      return { organizationId: null, retry: true };
+    }
     if (!isPlanKey(intent.plan) || (intent.interval !== "month" && intent.interval !== "year")) {
       return { organizationId: null };
     }
     const interval: Interval = intent.interval;
-    const expectedItems = await provider.expectedCheckoutItems(
-      intent.plan,
-      interval,
-      intent.extraSeats,
-    );
+    const storedItems = storedExpectedItems(intent.expectedItems);
+    const expectedItems =
+      storedItems === undefined
+        ? await provider.expectedCheckoutItems(intent.plan, interval, intent.extraSeats)
+        : storedItems;
     if (expectedItems === null) {
       return { organizationId: null };
     }
     const statusValid =
       transaction.status === "completed" ||
       (transaction.status === "paid" && transaction.providerSubscriptionId !== null);
-    const customerMatches =
-      intent.providerCustomerId === null ||
-      transaction.providerCustomerId === intent.providerCustomerId;
     if (
       !statusValid ||
       transaction.providerSubscriptionId !== snapshot.providerSubscriptionId ||
@@ -142,11 +189,10 @@ export async function attributeSnapshot(
         },
       };
     }
-    await db.billingCheckoutIntent.update({
-      where: { id: intent.id },
-      data: { providerSubscriptionId: snapshot.providerSubscriptionId, status: "completed" },
-    });
-    return { organizationId: intent.organizationId };
+    return {
+      organizationId: intent.organizationId,
+      binding: { intentId: intent.id, providerSubscriptionId: snapshot.providerSubscriptionId },
+    };
   }
 
   // Rows created before checkout intents still attribute by their stored subscription row.
@@ -163,4 +209,33 @@ export async function attributeSnapshot(
     return { organizationId: existing.organizationId };
   }
   return { organizationId: null };
+}
+
+// Completes an intent resolved by attributeSnapshot. The caller must hold the organization lock;
+// this recheck prevents a stale resolution from overwriting an intent already bound elsewhere.
+export async function bindSnapshotIntent(
+  db: Pick<Prisma.TransactionClient, "billingCheckoutIntent">,
+  binding: SnapshotIntentBinding,
+): Promise<boolean> {
+  const intent = await db.billingCheckoutIntent.findUnique({
+    where: { id: binding.intentId },
+    select: { providerSubscriptionId: true },
+  });
+  if (intent === null) {
+    return false;
+  }
+  if (
+    intent.providerSubscriptionId !== null &&
+    intent.providerSubscriptionId !== binding.providerSubscriptionId
+  ) {
+    return false;
+  }
+  await db.billingCheckoutIntent.update({
+    where: { id: binding.intentId },
+    data: {
+      providerSubscriptionId: binding.providerSubscriptionId,
+      status: "completed",
+    },
+  });
+  return true;
 }

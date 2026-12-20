@@ -22,6 +22,9 @@ CREATE TABLE "billing_checkout_intent" (
     CONSTRAINT "billing_checkout_intent_pkey" PRIMARY KEY ("id")
 );
 
+-- AlterTable
+ALTER TABLE "billing_checkout_intent" ADD COLUMN "expected_items" JSONB;
+
 -- CreateIndex
 CREATE INDEX "billing_checkout_intent_organization_id_status_idx" ON "billing_checkout_intent"("organization_id", "status");
 

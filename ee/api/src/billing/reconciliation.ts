@@ -6,9 +6,10 @@ import { Inject, Injectable } from "@nestjs/common";
 import type { Prisma } from "@prisma/client";
 import { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
 import { BillingAlerts } from "./alerts.js";
-import { attributeSnapshot, type SnapshotAttribution } from "./checkout-intents.js";
+import { attributeSnapshot, bindSnapshotIntent, type SnapshotAttribution } from "./checkout-intents.js";
 import { BillingService } from "./billing.service.js";
 import { CLOCK, type Clock } from "./clock.js";
+import { lockOrganization } from "./purge-port.js";
 import {
   BILLING_PROVIDER,
   type BillingProvider,
@@ -26,19 +27,6 @@ const ACTIVE_TRANSACTION_STATUSES: readonly string[] = [
   "completed",
   "past_due",
 ];
-
-function isCustomerSubscriptionSnapshot(value: unknown): value is SubscriptionSnapshot {
-  if (value === null || typeof value !== "object") {
-    return false;
-  }
-  const snapshot = value as Partial<SubscriptionSnapshot>;
-  return (
-    typeof snapshot.providerSubscriptionId === "string" &&
-    snapshot.providerSubscriptionId.length > 0 &&
-    typeof snapshot.status === "string" &&
-    (snapshot.status === "canceled" || LIVE_STATUSES.includes(snapshot.status))
-  );
-}
 
 type PurgeIntent = {
   providerTransactionId: string;
@@ -152,7 +140,7 @@ export class BillingReconciliation {
         const resolved = snapshot.organizationId === attribution.organizationId
           ? snapshot
           : { ...snapshot, organizationId: attribution.organizationId };
-        const outcome = await this.billing.applySnapshot(this.provider.name, resolved);
+        const outcome = await this.billing.applySnapshot(this.provider.name, resolved, false);
         if (outcome === "applied") {
           result.repaired += 1;
         }
@@ -245,7 +233,7 @@ export class BillingReconciliation {
           if (row !== null && !refresh && !grantReplacement && !canceledReplacement) {
             continue;
           }
-          const outcome = await this.billing.applySnapshot(this.provider.name, chosen);
+          const outcome = await this.billing.applySnapshot(this.provider.name, chosen, false);
           if (outcome === "applied") {
             result.repaired += 1;
           }
@@ -265,6 +253,12 @@ export class BillingReconciliation {
   }
 
   async confirmForPurgeWithFingerprint(organizationId: string): Promise<PurgeConfirmation> {
+    let baseline: string;
+    try {
+      baseline = await purgeStateFingerprint(this.prisma, organizationId);
+    } catch {
+      return { ok: false };
+    }
     const row = await this.prisma.subscription.findUnique({
       where: { organizationId },
       select: { provider: true, providerSubscriptionId: true, providerCustomerId: true },
@@ -285,7 +279,7 @@ export class BillingReconciliation {
       if (!(row === null || row.provider === "grant" || row.providerSubscriptionId === null)) {
         return { ok: false };
       }
-      return this.confirmedFingerprint(organizationId);
+      return this.confirmedFingerprint(organizationId, baseline);
     }
     let intents: PurgeIntent[];
     try {
@@ -305,7 +299,7 @@ export class BillingReconciliation {
       if (!(await this.intentsHarmless(this.provider, organizationId, intents, null, storedCustomerId))) {
         return { ok: false };
       }
-      return this.confirmedFingerprint(organizationId);
+      return this.confirmedFingerprint(organizationId, baseline);
     }
     if (
       !(await this.intentsHarmless(
@@ -336,20 +330,18 @@ export class BillingReconciliation {
     if (attribution.organizationId === null || attribution.organizationId !== organizationId) {
       return { ok: false };
     }
-    try {
-      const resolved = snapshot.organizationId === attribution.organizationId
-        ? snapshot
-        : { ...snapshot, organizationId: attribution.organizationId };
-      await this.billing.applySnapshot(this.provider.name, resolved);
-    } catch {
-      return { ok: false };
-    }
-    return this.confirmedFingerprint(organizationId);
+    return this.confirmedFingerprint(organizationId, baseline);
   }
 
-  private async confirmedFingerprint(organizationId: string): Promise<PurgeConfirmation> {
+  private async confirmedFingerprint(
+    organizationId: string,
+    baseline: string,
+  ): Promise<PurgeConfirmation> {
     try {
-      return { ok: true, fingerprint: await purgeStateFingerprint(this.prisma, organizationId) };
+      if ((await purgeStateFingerprint(this.prisma, organizationId)) !== baseline) {
+        return { ok: false };
+      }
+      return { ok: true, fingerprint: baseline };
     } catch {
       return { ok: false };
     }
@@ -442,32 +434,38 @@ export class BillingReconciliation {
       }
     }
 
-    if (provider.listSubscriptionsByCustomer !== undefined && customerIds.size > 0) {
+    if (provider.listCustomerSubscriptionStates !== undefined && customerIds.size > 0) {
       for (const customerId of customerIds) {
-        let snapshots: SubscriptionSnapshot[];
+        let states: { providerSubscriptionId: string; status: string }[];
         try {
-          snapshots = await provider.listSubscriptionsByCustomer(customerId);
+          states = await provider.listCustomerSubscriptionStates(customerId);
         } catch {
           return false;
         }
-        if (!Array.isArray(snapshots)) {
+        if (!Array.isArray(states)) {
           return false;
         }
-        for (const snapshot of snapshots) {
-          if (!isCustomerSubscriptionSnapshot(snapshot)) {
+        for (const state of states) {
+          if (
+            state === null ||
+            typeof state !== "object" ||
+            typeof state.providerSubscriptionId !== "string" ||
+            state.providerSubscriptionId.length === 0 ||
+            typeof state.status !== "string"
+          ) {
             return false;
           }
-          if (snapshot.status === "canceled") {
+          if (state.status === "canceled") {
             continue;
           }
-          if (attributedSubscriptionIds.has(snapshot.providerSubscriptionId)) {
+          if (attributedSubscriptionIds.has(state.providerSubscriptionId)) {
             return false;
           }
 
           let transactionIds: string[];
           try {
             transactionIds = await provider.listSubscriptionTransactionIds(
-              snapshot.providerSubscriptionId,
+              state.providerSubscriptionId,
             );
           } catch {
             return false;
@@ -490,7 +488,7 @@ export class BillingReconciliation {
               where: {
                 provider_providerSubscriptionId: {
                   provider: provider.name,
-                  providerSubscriptionId: snapshot.providerSubscriptionId,
+                  providerSubscriptionId: state.providerSubscriptionId,
                 },
               },
               select: { organizationId: true },
@@ -533,7 +531,21 @@ export class BillingReconciliation {
     if (snapshot.organizationId !== null) {
       return { organizationId: snapshot.organizationId };
     }
-    const attribution = await attributeSnapshot(this.prisma, provider.name, snapshot, provider);
+    const attribution = await this.prisma.$transaction(
+      async (tx): Promise<SnapshotAttribution> => {
+        const resolved = await attributeSnapshot(tx, provider.name, snapshot, provider);
+        if (resolved.organizationId !== null) {
+          await lockOrganization(tx, resolved.organizationId);
+          if (
+            resolved.binding !== undefined &&
+            !(await bindSnapshotIntent(tx, resolved.binding))
+          ) {
+            return { organizationId: null };
+          }
+        }
+        return resolved;
+      },
+    );
     if (attribution.alert !== undefined) {
       await this.alerts.send(attribution.alert.condition, attribution.alert.subjectId, attribution.alert.details);
     }

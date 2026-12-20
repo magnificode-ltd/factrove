@@ -21,6 +21,7 @@ import {
   type OfferedPrice,
   type PlanChangePreview,
   type SubscriptionSnapshot,
+  type TransactionItem,
   type WebhookResult,
 } from "../src/billing/provider/billing-provider.js";
 import { verifyPaddleSignature } from "../src/billing/provider/paddle/paddle-signature.js";
@@ -176,12 +177,20 @@ class FakeProvider implements BillingProvider {
     url: string;
     providerTransactionId: string;
     providerCustomerId: string | null;
+    items: TransactionItem[];
   }> {
     this.checkoutRequests.push(input);
+    const items: TransactionItem[] = [
+      { priceId: `pri_01hv${input.plan}_${input.interval}_base`, quantity: 1 },
+    ];
+    if (input.plan === "team" && input.extraSeats > 0) {
+      items.push({ priceId: `pri_01hv${input.plan}_${input.interval}_seat`, quantity: input.extraSeats });
+    }
     return {
       url: "https://example.com/checkout",
       providerTransactionId: `txn_${randomUUID()}`,
       providerCustomerId: `ctm_${randomUUID()}`,
+      items,
     };
   }
 
@@ -909,5 +918,8 @@ describe("billing HTTP", () => {
     });
     expect(intent?.providerTransactionId).toMatch(/^txn_/);
     expect(intent?.providerCustomerId).toMatch(/^ctm_/);
+    expect(intent?.expectedItems).toEqual([
+      { priceId: "pri_01hvteam_month_base", quantity: 1 },
+    ]);
   });
 });

@@ -20,6 +20,7 @@ import {
   type OfferedPrice,
   type PlanChangePreview,
   type SubscriptionSnapshot,
+  type TransactionItem,
   type WebhookResult,
 } from "../src/billing/provider/billing-provider.js";
 import {
@@ -84,11 +85,13 @@ class FakeProvider implements BillingProvider {
     url: string;
     providerTransactionId: string;
     providerCustomerId: string | null;
+    items: TransactionItem[];
   }> {
     return {
       url: "https://example.com/checkout",
       providerTransactionId: "txn_1",
       providerCustomerId: "ctm_1",
+      items: [{ priceId: "pri_01hvteam_month_base", quantity: 1 }],
     };
   }
 

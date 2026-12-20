@@ -6,6 +6,8 @@ import type { PlanKey } from "../../plans.js";
 import { OFFERED, plans } from "../../plans.js";
 import type {
   BillingProvider,
+  CheckoutSessionResult,
+  CustomerSubscriptionState,
   Interval,
   OfferedPrice,
   PlanChangePreview,
@@ -281,7 +283,7 @@ export class PaddleProvider implements BillingProvider {
     plan: PlanKey;
     interval: Interval;
     extraSeats: number;
-  }): Promise<{ url: string; providerTransactionId: string; providerCustomerId: string | null }> {
+  }): Promise<CheckoutSessionResult> {
     const items = await this.buildItems(i.plan, i.interval, i.extraSeats);
     const customerId = await this.findOrCreateCustomer(i.email);
     const raw = await this.request("POST", this.baseUrl + "/transactions", {
@@ -299,7 +301,12 @@ export class PaddleProvider implements BillingProvider {
     if (url === null) {
       throw new PaddleApiError(200, "missing_checkout_url");
     }
-    return { url, providerTransactionId, providerCustomerId: customerId };
+    return {
+      url,
+      providerTransactionId,
+      providerCustomerId: customerId,
+      items: items.map((item) => ({ priceId: item.price_id, quantity: item.quantity })),
+    };
   }
 
   private async findOrCreateCustomer(email: string): Promise<string> {
@@ -602,6 +609,49 @@ export class PaddleProvider implements BillingProvider {
       const pagination = asRecord(asRecord(raw.meta)?.pagination);
       if (pagination?.has_more !== true) {
         return snapshots;
+      }
+      const next = stringField(pagination, "next");
+      if (next === null) {
+        throw new PaddleApiError(200, "incomplete_subscription_list");
+      }
+      const last = entities.length > 0 ? asRecord(entities[entities.length - 1]) : null;
+      const lastId = stringField(last, "id");
+      if (lastId === null) {
+        throw new PaddleApiError(200, "incomplete_subscription_list");
+      }
+      after = lastId;
+    }
+    throw new PaddleApiError(200, "incomplete_subscription_list");
+  }
+
+  async listCustomerSubscriptionStates(
+    providerCustomerId: string,
+  ): Promise<CustomerSubscriptionState[]> {
+    const states: CustomerSubscriptionState[] = [];
+    let after: string | null = null;
+    for (let page = 0; page < MAX_SUBSCRIPTION_LIST_PAGES; page += 1) {
+      const url =
+        this.baseUrl +
+        "/subscriptions?customer_id=" + encodeURIComponent(providerCustomerId) +
+        "&per_page=200&order_by=id[ASC]" +
+        (after === null ? "" : `&after=${encodeURIComponent(after)}`);
+      const raw = await this.request("GET", url);
+      if (!Array.isArray(raw.data)) {
+        throw new PaddleApiError(200, "invalid_subscription_list");
+      }
+      const entities = raw.data;
+      for (const entity of entities) {
+        const record = asRecord(entity);
+        const providerSubscriptionId = stringField(record, "id");
+        const status = stringField(record, "status");
+        if (providerSubscriptionId === null || status === null) {
+          throw new PaddleApiError(200, "invalid_subscription_list");
+        }
+        states.push({ providerSubscriptionId, status });
+      }
+      const pagination = asRecord(asRecord(raw.meta)?.pagination);
+      if (pagination?.has_more !== true) {
+        return states;
       }
       const next = stringField(pagination, "next");
       if (next === null) {

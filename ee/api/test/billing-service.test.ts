@@ -49,6 +49,7 @@ type IntentRow = {
   plan: string;
   interval: string;
   extraSeats: number;
+  expectedItems?: { priceId: string; quantity: number }[] | null;
   status: string;
   createdAt?: Date;
 };
@@ -320,6 +321,7 @@ function seedIntent(prisma: FakePrisma, over: Partial<IntentRow> = {}): IntentRo
     plan: "team",
     interval: "month",
     extraSeats: 0,
+    expectedItems: null,
     status: "open",
     ...over,
   };
@@ -898,6 +900,31 @@ describe("BillingService checkout intent attribution", () => {
     });
   });
 
+  it("attributes using stored expected items when the catalog price ids differ", async () => {
+    const { prisma, sent, service, provider } = makeService();
+    prisma.organizations.add("org_1");
+    seedIntent(prisma, {
+      expectedItems: [{ priceId: "pri_01hvteam_month_base_old", quantity: 1 }],
+    });
+    provider.expectedItemsReply = [{ priceId: "pri_01hvteam_month_base_new", quantity: 1 }];
+    provider.transactionDetails.set(
+      "txn_1",
+      transactionDetails({ items: [{ priceId: "pri_01hvteam_month_base_old", quantity: 1 }] }),
+    );
+    const outcome = await service.applySnapshot(
+      "paddle",
+      unattributed({ originTransactionId: "txn_1" }),
+    );
+
+    expect(outcome).toBe("applied");
+    expect(sent).toEqual([]);
+    expect(prisma.intents.get("intent_1")).toMatchObject({
+      providerSubscriptionId: "sub_1",
+      status: "completed",
+    });
+    expect(prisma.subscriptions.get("org_1")?.providerSubscriptionId).toBe("sub_1");
+  });
+
   it("looks up subscription transactions when the snapshot has no origin transaction", async () => {
     const { prisma, sent, service, provider } = makeService();
     prisma.organizations.add("org_1");
@@ -1068,7 +1095,7 @@ describe("BillingService checkout intent attribution", () => {
     });
   });
 
-  it("alerts and ignores a paid transaction without a subscription id", async () => {
+  it("treats a paid transaction without a subscription id as unattributable during reconciliation", async () => {
     const { prisma, sent, service, provider } = makeService();
     prisma.organizations.add("org_1");
     seedIntent(prisma);
@@ -1083,13 +1110,35 @@ describe("BillingService checkout intent attribution", () => {
 
     expect(outcome).toBe("ignored_no_organization");
     expect(prisma.subscriptions.size).toBe(0);
-    expect(sent).toEqual([
-      {
-        condition: "subscription.checkout_intent_mismatch",
-        subjectId: "sub_1",
-        details: { organizationId: "org_1" },
-      },
-    ]);
+    expect(prisma.intents.get("intent_1")).toMatchObject({
+      providerSubscriptionId: null,
+      status: "open",
+    });
+    expect(sent).toEqual([]);
+  });
+
+  it("retries a webhook when a paid transaction has no subscription id yet", async () => {
+    const { prisma, sent, service, provider } = makeService();
+    prisma.organizations.add("org_1");
+    seedIntent(prisma);
+    provider.transactionDetails.set("txn_1", transactionDetails({
+      status: "paid",
+      providerSubscriptionId: null,
+    }));
+    await expect(
+      service.recordAndApply(
+        "paddle",
+        { eventId: "evt_1", type: "subscription.created", payload: {} },
+        subscriptionResult(unattributed({ originTransactionId: "txn_1" }), "subscription.created"),
+      ),
+    ).rejects.toThrow("Checkout transaction is paid but its subscription is not linked yet.");
+    expect(prisma.subscriptions.size).toBe(0);
+    expect(prisma.events.get("paddle|evt_1")?.processedAt).toBeNull();
+    expect(prisma.intents.get("intent_1")).toMatchObject({
+      providerSubscriptionId: null,
+      status: "open",
+    });
+    expect(sent).toEqual([]);
   });
 
   it("does not attribute an intent already bound to a different subscription", async () => {
@@ -1162,6 +1211,7 @@ describe("BillingController.createCheckoutSession", () => {
   ) {
     const checkoutRequests: unknown[] = [];
     const intentRequests: unknown[] = [];
+    const intentQueries: Array<{ organizationId: string; provider: string; status: string[] }> = [];
     const intents = new Map<string, IntentRow & { createdAt: Date }>();
     for (const intent of options.intents ?? []) {
       const seeded = { ...intent, createdAt: intent.createdAt ?? new Date() };
@@ -1187,14 +1237,29 @@ describe("BillingController.createCheckoutSession", () => {
         findMany: async ({
           where,
         }: {
-          where: { organizationId: string; provider: string; status: string };
+          where: {
+            organizationId: string;
+            provider: string;
+            status: string | string[] | { in: string[] };
+          };
         }) => {
+          const statuses =
+            typeof where.status === "string"
+              ? [where.status]
+              : Array.isArray(where.status)
+                ? where.status
+                : where.status.in;
+          intentQueries.push({
+            organizationId: where.organizationId,
+            provider: where.provider,
+            status: statuses,
+          });
           return [...intents.values()]
             .filter(
               (intent) =>
                 intent.organizationId === where.organizationId &&
                 intent.provider === where.provider &&
-                intent.status === where.status,
+                statuses.includes(intent.status),
             )
             .sort((left, right) => right.createdAt.getTime() - left.createdAt.getTime());
         },
@@ -1242,15 +1307,29 @@ describe("BillingController.createCheckoutSession", () => {
         }
         return options.subscriptionSnapshots?.[providerSubscriptionId] ?? null;
       },
-      async createCheckoutSession(input: unknown) {
+      async createCheckoutSession(input: {
+        organizationId: string;
+        email: string;
+        plan: string;
+        interval: string;
+        extraSeats: number;
+      }) {
         checkoutRequests.push(input);
         if (options.failCheckout === true) {
           throw new Error("provider checkout failed");
+        }
+        const items = [{ priceId: `pri_01hv${input.plan}_${input.interval}_base`, quantity: 1 }];
+        if (input.plan === "team" && input.extraSeats > 0) {
+          items.push({
+            priceId: `pri_01hv${input.plan}_${input.interval}_seat`,
+            quantity: input.extraSeats,
+          });
         }
         return {
           url: "https://example.com/checkout",
           providerTransactionId: "txn_checkout",
           providerCustomerId: "ctm_checkout",
+          items,
         };
       },
     } as unknown as BillingProvider;
@@ -1258,6 +1337,7 @@ describe("BillingController.createCheckoutSession", () => {
       controller: new BillingController(actors, prisma, provider),
       checkoutRequests,
       intentRequests,
+      intentQueries,
       intents,
     };
   }
@@ -1316,6 +1396,7 @@ describe("BillingController.createCheckoutSession", () => {
         plan: "team",
         interval: "month",
         extraSeats: 0,
+        expectedItems: [{ priceId: "pri_01hvteam_month_base", quantity: 1 }],
         status: "open",
       },
     ]);
@@ -1326,6 +1407,24 @@ describe("BillingController.createCheckoutSession", () => {
     await expect(controller.createCheckoutSession(request)).resolves.toEqual({ url: "https://example.com/checkout" });
     expect(checkoutRequests).toHaveLength(1);
     expect(intentRequests).toHaveLength(1);
+  });
+
+  it("reads completed and open intents together in one query", async () => {
+    const { controller, intentQueries } = setup(null, {
+      intents: [completedIntent(), openIntent()],
+      subscriptionSnapshots: {
+        sub_bound: snapshot({ providerSubscriptionId: "sub_bound", status: "canceled" }),
+      },
+      transactions: {
+        txn_open: { status: "ready", url: "https://example.com/reused", providerSubscriptionId: null },
+      },
+    });
+    await expect(controller.createCheckoutSession(request)).resolves.toEqual({
+      url: "https://example.com/reused",
+    });
+    expect(intentQueries).toEqual([
+      { organizationId: "org_1", provider: "paddle", status: ["open", "completed"] },
+    ]);
   });
 
   it("returns a provider error without a url when storing the intent fails", async () => {
@@ -1395,6 +1494,7 @@ describe("BillingController.createCheckoutSession", () => {
         plan: "team",
         interval: "month",
         extraSeats: 0,
+        expectedItems: [{ priceId: "pri_01hvteam_month_base", quantity: 1 }],
         status: "open",
       },
     ]);

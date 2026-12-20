@@ -6,7 +6,7 @@ import { Inject, Injectable } from "@nestjs/common";
 import type { Prisma } from "@prisma/client";
 import { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
 import { BillingAlerts, type AlertDetails } from "./alerts.js";
-import { attributeSnapshot } from "./checkout-intents.js";
+import { attributeSnapshot, bindSnapshotIntent, type SnapshotIntentBinding } from "./checkout-intents.js";
 import { CLOCK, type Clock } from "./clock.js";
 import { lockOrganization } from "./purge-port.js";
 import { BILLING_PROVIDER, type BillingProvider, type SubscriptionSnapshot, type WebhookResult } from "./provider/billing-provider.js";
@@ -24,6 +24,13 @@ export type ApplyOutcome =
 
 type AlertSpec = { condition: string; subjectId: string; details: AlertDetails };
 type TransactionResult = { outcome: ApplyOutcome; alert?: AlertSpec };
+
+class AttributionRetryError extends Error {
+  constructor() {
+    super("Checkout transaction is paid but its subscription is not linked yet.");
+    this.name = "AttributionRetryError";
+  }
+}
 
 const UNMAPPED_REASONS = ["no_organization", "unknown_items", "invalid"] as const;
 const ACTIVE_STATUSES: readonly string[] = ["active", "trialing", "past_due"];
@@ -93,8 +100,14 @@ export class BillingService {
   }
 
   // Same rules as recordAndApply without the billing_event insert; used by reconciliation.
-  async applySnapshot(provider: string, snapshot: SubscriptionSnapshot): Promise<ApplyOutcome> {
-    const settled = await this.prisma.$transaction((tx) => this.applySnapshotIn(tx, provider, snapshot, true));
+  async applySnapshot(
+    provider: string,
+    snapshot: SubscriptionSnapshot,
+    currentSnapshot = true,
+  ): Promise<ApplyOutcome> {
+    const settled = await this.prisma.$transaction((tx) =>
+      this.applySnapshotIn(tx, provider, snapshot, currentSnapshot),
+    );
     if (settled.alert) {
       await this.alerts.send(settled.alert.condition, settled.alert.subjectId, settled.alert.details);
     }
@@ -108,17 +121,28 @@ export class BillingService {
     currentSnapshot: boolean,
   ): Promise<TransactionResult> {
     let organizationId: string;
+    let binding: SnapshotIntentBinding | undefined;
     if (s.organizationId === null) {
       const attribution = await attributeSnapshot(tx, provider, s, this.provider);
       if (attribution.organizationId === null) {
+        if (attribution.retry) {
+          if (currentSnapshot) {
+            return { outcome: "ignored_no_organization" };
+          }
+          throw new AttributionRetryError();
+        }
         return { outcome: "ignored_no_organization", alert: attribution.alert };
       }
       organizationId = attribution.organizationId;
+      binding = attribution.binding;
     } else {
       organizationId = s.organizationId;
     }
     // Same lock the purge takes, so a subscription change and a purge never interleave.
     await lockOrganization(tx, organizationId);
+    if (binding !== undefined && !(await bindSnapshotIntent(tx, binding))) {
+      return { outcome: "ignored_no_organization" };
+    }
     const organization = await tx.organization.findUnique({ where: { id: organizationId }, select: { id: true } });
     if (!organization) {
       return {
@@ -176,16 +200,28 @@ export class BillingService {
           return { outcome: "ignored_other_subscription" };
         }
         let confirmedOrganizationId = confirmed.organizationId;
+        let confirmedBinding: SnapshotIntentBinding | undefined;
         if (confirmedOrganizationId === null) {
+          let attribution;
           try {
-            confirmedOrganizationId = (
-              await attributeSnapshot(tx, provider, confirmed, this.provider)
-            ).organizationId;
+            attribution = await attributeSnapshot(tx, provider, confirmed, this.provider);
           } catch {
             return { outcome: "ignored_other_subscription" };
           }
+          if (attribution.retry) {
+            throw new AttributionRetryError();
+          }
+          confirmedOrganizationId = attribution.organizationId;
+          confirmedBinding =
+            attribution.organizationId === null ? undefined : attribution.binding;
         }
         if (confirmedOrganizationId !== organizationId) {
+          return { outcome: "ignored_other_subscription" };
+        }
+        if (
+          confirmedBinding !== undefined &&
+          !(await bindSnapshotIntent(tx, confirmedBinding))
+        ) {
           return { outcome: "ignored_other_subscription" };
         }
         s = confirmed;

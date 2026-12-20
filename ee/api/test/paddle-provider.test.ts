@@ -160,6 +160,10 @@ describe("createCheckoutSession", () => {
       url: "https://pay.example.com/checkout?_ptxn=txn_1",
       providerTransactionId: "txn_1",
       providerCustomerId: "ctm_new",
+      items: [
+        { priceId: "pri_01hvteam_year_base", quantity: 1 },
+        { priceId: "pri_01hvteam_year_seat", quantity: 3 },
+      ],
     });
     const transaction = findCall(calls, "POST", "/transactions");
     expect(transaction?.body).toEqual({
@@ -1022,6 +1026,158 @@ describe("listSubscriptionsByCustomer", () => {
     await expect(provider.listSubscriptionsByCustomer("ct_1")).rejects.toThrow(
       new PaddleApiError(200, "incomplete_subscription_list"),
     );
+  });
+});
+
+describe("listCustomerSubscriptionStates", () => {
+  it("pages through ids and statuses without catalog mapping or revision checks", async () => {
+    const unknownItems = await signedSubscriptionData("subscription-created-team-yearly-3-seats.json");
+    unknownItems.id = "sub_unknown_items";
+    unknownItems.status = "active";
+    unknownItems.updated_at = "not-a-date";
+    ((unknownItems.items as Record<string, unknown>[])[0].price as Record<string, unknown>).id =
+      "pri_unknown";
+    const missingRevision = await signedSubscriptionData("subscription-created-team-yearly-3-seats.json");
+    missingRevision.id = "sub_missing_revision";
+    missingRevision.status = "future_status";
+    delete missingRevision.updated_at;
+    const firstUrl =
+      "https://sandbox-api.paddle.com/subscriptions?customer_id=ct_1&per_page=200&order_by=id[ASC]";
+    const secondUrl = firstUrl + "&after=sub_unknown_items";
+    const { fetchImpl, calls } = makeFetch([
+      (call) =>
+        call.url === firstUrl
+          ? {
+              status: 200,
+              body: {
+                data: [unknownItems],
+                meta: { pagination: { has_more: true, next: secondUrl } },
+              },
+            }
+          : undefined,
+      (call) =>
+        call.url === secondUrl
+          ? {
+              status: 200,
+              body: {
+                data: [missingRevision],
+                meta: { pagination: { has_more: false, next: null } },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    const states = await provider.listCustomerSubscriptionStates("ct_1");
+
+    expect(states).toEqual([
+      { providerSubscriptionId: "sub_unknown_items", status: "active" },
+      { providerSubscriptionId: "sub_missing_revision", status: "future_status" },
+    ]);
+    expect(calls.map((call) => call.url)).toEqual([firstUrl, secondUrl]);
+  });
+
+  it("throws when data is not an array", async () => {
+    const { fetchImpl } = makeFetch([
+      (call) =>
+        call.url.includes("/subscriptions?customer_id=")
+          ? {
+              status: 200,
+              body: { data: { id: "sub_1", status: "active" } },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(provider.listCustomerSubscriptionStates("ct_1")).rejects.toThrow(
+      new PaddleApiError(200, "invalid_subscription_list"),
+    );
+  });
+
+  it("throws when an entity lacks a string id or status", async () => {
+    const { fetchImpl } = makeFetch([
+      (call) =>
+        call.url.includes("/subscriptions?customer_id=")
+          ? {
+              status: 200,
+              body: {
+                data: [
+                  { id: "sub_1", status: "active" },
+                  { id: "sub_2", status: 7 },
+                ],
+                meta: { pagination: { has_more: false, next: null } },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(provider.listCustomerSubscriptionStates("ct_1")).rejects.toThrow(
+      new PaddleApiError(200, "invalid_subscription_list"),
+    );
+  });
+
+  it("throws when pagination is incomplete", async () => {
+    const { fetchImpl } = makeFetch([
+      (call) =>
+        call.url.includes("/subscriptions?customer_id=")
+          ? {
+              status: 200,
+              body: {
+                data: [{ id: "sub_1", status: "active" }],
+                meta: { pagination: { has_more: true, next: null } },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(provider.listCustomerSubscriptionStates("ct_1")).rejects.toThrow(
+      new PaddleApiError(200, "incomplete_subscription_list"),
+    );
+  });
+
+  it("throws when pagination has no last id", async () => {
+    const { fetchImpl } = makeFetch([
+      (call) =>
+        call.url.includes("/subscriptions?customer_id=")
+          ? {
+              status: 200,
+              body: {
+                data: [],
+                meta: { pagination: { has_more: true, next: "https://example.invalid/next" } },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(provider.listCustomerSubscriptionStates("ct_1")).rejects.toThrow(
+      new PaddleApiError(200, "incomplete_subscription_list"),
+    );
+  });
+
+  it("throws when the page cap is reached while has_more is true", async () => {
+    const { fetchImpl, calls } = makeFetch([
+      (call) =>
+        call.url.includes("/subscriptions?customer_id=")
+          ? {
+              status: 200,
+              body: {
+                data: [{ id: "sub_1", status: "active" }],
+                meta: {
+                  pagination: { has_more: true, next: "https://example.invalid/next" },
+                },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(provider.listCustomerSubscriptionStates("ct_1")).rejects.toThrow(
+      new PaddleApiError(200, "incomplete_subscription_list"),
+    );
+    expect(calls).toHaveLength(500);
   });
 });
 

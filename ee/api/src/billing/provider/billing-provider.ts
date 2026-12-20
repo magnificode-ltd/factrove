@@ -41,6 +41,11 @@ export interface OfferedPrice {
   extraSeatPrice: { amount: number; currency: string } | null;
 }
 
+export interface CustomerSubscriptionState {
+  providerSubscriptionId: string;
+  status: string;
+}
+
 export interface CheckoutTransaction {
   status: string;
   url: string | null;
@@ -59,9 +64,16 @@ export interface TransactionDetails {
   items: TransactionItem[];
 }
 
+export interface CheckoutSessionResult {
+  url: string;
+  providerTransactionId: string;
+  providerCustomerId: string | null;
+  items: TransactionItem[];
+}
+
 export interface BillingProvider {
   readonly name: string; // 'paddle'
-  createCheckoutSession(i: { organizationId: string; email: string; plan: PlanKey; interval: Interval; extraSeats: number }): Promise<{ url: string; providerTransactionId: string; providerCustomerId: string | null }>;
+  createCheckoutSession(i: { organizationId: string; email: string; plan: PlanKey; interval: Interval; extraSeats: number }): Promise<CheckoutSessionResult>;
   previewPlanChange(i: { providerSubscriptionId: string; plan: PlanKey; interval: Interval; extraSeats: number }): Promise<PlanChangePreview>;
   changePlan(i: { providerSubscriptionId: string; plan: PlanKey; interval: Interval; extraSeats: number }): Promise<void>;
   createPortalSession(i: { providerCustomerId: string; providerSubscriptionId: string }): Promise<{ url: string }>;
@@ -84,6 +96,8 @@ export interface BillingProvider {
   listSubscriptions?(): Promise<SubscriptionSnapshot[]>;
   // Lists a customer's subscription snapshots, paged; throws when the list is incomplete.
   listSubscriptionsByCustomer?(providerCustomerId: string): Promise<SubscriptionSnapshot[]>;
+  // Lists a customer's subscription ids and statuses without catalog mapping, paged; throws when incomplete.
+  listCustomerSubscriptionStates?(providerCustomerId: string): Promise<CustomerSubscriptionState[]>;
   // The catalog the adapter matched at startup; prices are not in code.
   listOfferedPrices(): Promise<OfferedPrice[]>;
   clientConfig(): { environment: "sandbox" | "production"; clientToken: string };

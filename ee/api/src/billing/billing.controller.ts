@@ -15,7 +15,7 @@ import { jsonBody } from "@factrove/api/dist/controllers/json-body.js";
 import { ActorService, type ActorWithOrganization } from "@factrove/api/dist/auth/actor.service.js";
 import { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
 import { ApiErrorException, type ApiErrorCode } from "@factrove/api/dist/services/api-error.js";
-import { BILLING_PROVIDER, type BillingProvider, type CheckoutTransaction, type SubscriptionSnapshot } from "./provider/billing-provider.js";
+import { BILLING_PROVIDER, type BillingProvider, type CheckoutSessionResult, type CheckoutTransaction, type SubscriptionSnapshot } from "./provider/billing-provider.js";
 import { countSeatsInUse } from "./plan-entitlements.js";
 import { lockOrganization } from "./purge-port.js";
 import { isPlanKey, plans, type PlanKey } from "./plans.js";
@@ -179,15 +179,24 @@ export class BillingController {
         ) {
           return { result: "subscription_exists" };
         }
-        const completedIntents = await tx.billingCheckoutIntent.findMany({
-          where: { organizationId, provider: provider.name, status: "completed" },
+        const checkoutIntents = await tx.billingCheckoutIntent.findMany({
+          where: {
+            organizationId,
+            provider: provider.name,
+            status: { in: ["open", "completed"] },
+          },
           orderBy: { createdAt: "desc" },
           select: {
             id: true,
             providerTransactionId: true,
             providerSubscriptionId: true,
+            plan: true,
+            interval: true,
+            extraSeats: true,
+            status: true,
           },
         });
+        const completedIntents = checkoutIntents.filter((intent) => intent.status === "completed");
         for (const intent of completedIntents) {
           const needsProviderCheck =
             row === null ||
@@ -235,18 +244,8 @@ export class BillingController {
           }
         }
         await this.assertSeatCapacity(organizationId, change.plan, change.extraSeats, tx);
-        const intents = await tx.billingCheckoutIntent.findMany({
-          where: { organizationId, provider: provider.name, status: "open" },
-          orderBy: { createdAt: "desc" },
-          select: {
-            id: true,
-            providerTransactionId: true,
-            plan: true,
-            interval: true,
-            extraSeats: true,
-          },
-        });
-        for (const intent of intents) {
+        const openIntents = checkoutIntents.filter((intent) => intent.status === "open");
+        for (const intent of openIntents) {
           let transaction: CheckoutTransaction | null;
           try {
             transaction = await provider.getCheckoutTransaction(intent.providerTransactionId);
@@ -280,7 +279,7 @@ export class BillingController {
           }
           return { result: "subscription_exists" };
         }
-        let result: { url: string; providerTransactionId: string; providerCustomerId: string | null };
+        let result: CheckoutSessionResult;
         try {
           result = await provider.createCheckoutSession({
             organizationId,
@@ -302,6 +301,7 @@ export class BillingController {
               plan: change.plan,
               interval: change.interval,
               extraSeats: change.extraSeats,
+              expectedItems: result.items as unknown as Prisma.InputJsonValue,
               status: "open",
             },
           });
