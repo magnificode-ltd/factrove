@@ -706,6 +706,7 @@ export class BillingController {
         pendingPlan,
         pendingInterval,
         pendingExtraSeats,
+        retry: pendingOutcome === "retryable",
       };
     });
     try {
@@ -719,6 +720,7 @@ export class BillingController {
     } catch (error) {
       if (
         pending.pendingSeatLimitAt !== null &&
+        !pending.retry &&
         isDefinitiveProviderRejection(error)
       ) {
         await this.prisma.subscription

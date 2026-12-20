@@ -268,15 +268,15 @@ export class BillingReconciliation {
         if (deadlinePassed()) {
           return stop();
         }
-        const outcome = await this.billing.applySnapshot(this.provider.name, resolved, false, true);
+        const outcome = await this.billing.applySnapshot(
+          this.provider.name,
+          resolved,
+          false,
+          true,
+          options.deadline,
+        );
         if (outcome === "applied") {
           result.repaired += 1;
-        }
-        if (resolved.status === "canceled") {
-          const verifiedEnd = await verifyPaidThrough(this.provider, resolved.providerSubscriptionId, options.deadline);
-          if (verifiedEnd !== null) {
-            await this.persistVerifiedPaidThrough(row.organizationId, verifiedEnd);
-          }
         }
         if (deadlinePassed()) {
           return stop();
@@ -421,15 +421,11 @@ export class BillingReconciliation {
             this.provider.name,
             chosen,
             confirmCandidate,
+            false,
+            options.deadline,
           );
           if (outcome === "applied") {
             result.repaired += 1;
-          }
-          if (chosen.status === "canceled") {
-            const verifiedEnd = await verifyPaidThrough(this.provider, chosen.providerSubscriptionId, options.deadline);
-            if (verifiedEnd !== null) {
-              await this.persistVerifiedPaidThrough(organizationId, verifiedEnd);
-            }
           }
           if (deadlinePassed()) {
             return stop();
@@ -570,6 +566,9 @@ export class BillingReconciliation {
     ) {
       return { ok: false };
     }
+    if (deadline !== undefined && Date.now() >= deadline) {
+      return { ok: false };
+    }
     let snapshot: SubscriptionSnapshot | null;
     try {
       snapshot = await this.provider.getSubscription(row.providerSubscriptionId);
@@ -602,7 +601,18 @@ export class BillingReconciliation {
         return { ok: false };
       }
       try {
-        await this.persistVerifiedPaidThrough(organizationId, verifiedEnd);
+        const persisted = await this.persistVerifiedPaidThrough(
+          organizationId,
+          verifiedEnd,
+          {
+            provider: row.provider,
+            providerSubscriptionId: row.providerSubscriptionId,
+            providerUpdatedAt: row.providerUpdatedAt,
+          },
+        );
+        if (!persisted) {
+          return { ok: false };
+        }
       } catch {
         return { ok: false };
       }
@@ -623,13 +633,25 @@ export class BillingReconciliation {
   private async persistVerifiedPaidThrough(
     organizationId: string,
     verifiedPaidThrough: Date,
-  ): Promise<void> {
-    await this.prisma.$transaction(async (tx) => {
+    expected: {
+      provider: string;
+      providerSubscriptionId: string;
+      providerUpdatedAt: Date;
+    },
+  ): Promise<boolean> {
+    return await this.prisma.$transaction(async (tx) => {
       await lockOrganization(tx, organizationId);
-      await tx.subscription.update({
-        where: { organizationId },
+      const result = await tx.subscription.updateMany({
+        where: {
+          organizationId,
+          provider: expected.provider,
+          providerSubscriptionId: expected.providerSubscriptionId,
+          status: "canceled",
+          providerUpdatedAt: expected.providerUpdatedAt,
+        },
         data: { verifiedPaidThrough },
       });
+      return result.count === 1;
     });
   }
 
@@ -677,6 +699,9 @@ export class BillingReconciliation {
         intent.providerSubscriptionId === confirmedSubscriptionId;
       let boundSnapshot: SubscriptionSnapshot | null = null;
       if (intent.providerSubscriptionId !== null && !matchesConfirmed) {
+        if (deadline !== undefined && Date.now() >= deadline) {
+          return false;
+        }
         try {
           boundSnapshot = await provider.getSubscription(intent.providerSubscriptionId);
         } catch {
@@ -700,6 +725,9 @@ export class BillingReconciliation {
       }
 
       if (!matchesConfirmed) {
+        if (deadline !== undefined && Date.now() >= deadline) {
+          return false;
+        }
         let transaction: CheckoutTransaction | null;
         try {
           transaction = await provider.getCheckoutTransaction(intent.providerTransactionId);
@@ -725,6 +753,9 @@ export class BillingReconciliation {
           ) {
             transactionSnapshot = boundSnapshot;
           } else {
+            if (deadline !== undefined && Date.now() >= deadline) {
+              return false;
+            }
             try {
               transactionSnapshot = await provider.getSubscription(transaction.providerSubscriptionId);
             } catch {

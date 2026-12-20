@@ -57,8 +57,16 @@ export class BillingService {
     event: { eventId: string; type: string; payload: unknown },
     result: WebhookResult,
   ): Promise<ApplyOutcome> {
+    const existingEvent = await this.prisma.billingEvent.findUnique({
+      where: { provider_providerEventId: { provider, providerEventId: event.eventId } },
+    });
+    if (existingEvent !== null) {
+      return "duplicate";
+    }
     const verifiedPaidEnd =
-      result.kind === "ignored" ? null : await this.verifyCanceledPaidThrough(result.snapshot);
+      result.kind === "ignored"
+        ? null
+        : await this.verifyCanceledPaidThrough(result.snapshot, Date.now() + 3000);
     const settled = await this.prisma.$transaction(async (tx): Promise<TransactionResult> => {
       try {
         await tx.billingEvent.create({
@@ -108,8 +116,9 @@ export class BillingService {
     snapshot: SubscriptionSnapshot,
     currentSnapshot = true,
     resolvePendingSeatLimit = false,
+    deadlineMs?: number,
   ): Promise<ApplyOutcome> {
-    const verifiedPaidEnd = await this.verifyCanceledPaidThrough(snapshot);
+    const verifiedPaidEnd = await this.verifyCanceledPaidThrough(snapshot, deadlineMs);
     const settled = await this.prisma.$transaction((tx) =>
       this.applySnapshotIn(tx, provider, snapshot, currentSnapshot, resolvePendingSeatLimit, verifiedPaidEnd),
     );
@@ -119,7 +128,10 @@ export class BillingService {
     return settled.outcome;
   }
 
-  private async verifyCanceledPaidThrough(snapshot: SubscriptionSnapshot): Promise<Date | null> {
+  private async verifyCanceledPaidThrough(
+    snapshot: SubscriptionSnapshot,
+    deadline?: number,
+  ): Promise<Date | null> {
     if (snapshot.status !== "canceled") {
       return null;
     }
@@ -129,7 +141,10 @@ export class BillingService {
       return null;
     }
     try {
-      const verifiedEnd = await getLastPaidPeriodEnd.call(provider, snapshot.providerSubscriptionId);
+      const verifiedEnd =
+        deadline === undefined
+          ? await getLastPaidPeriodEnd.call(provider, snapshot.providerSubscriptionId)
+          : await getLastPaidPeriodEnd.call(provider, snapshot.providerSubscriptionId, { deadline });
       if (!(verifiedEnd instanceof Date) || !Number.isFinite(verifiedEnd.getTime())) {
         return null;
       }
@@ -149,7 +164,6 @@ export class BillingService {
   ): Promise<TransactionResult> {
     let organizationId: string;
     let binding: SnapshotIntentBinding | undefined;
-    let confirmedState = false;
     if (s.organizationId === null) {
       const attribution = await attributeSnapshot(tx, provider, s, this.provider);
       if (attribution.organizationId === null) {
@@ -195,13 +209,13 @@ export class BillingService {
         const pendingExtraSeats = row.pendingExtraSeats ?? null;
         const hasPendingTarget =
           pendingPlan !== null || pendingInterval !== null || pendingExtraSeats !== null;
-        const matchesPendingTarget =
+        const storedMatchesPendingTarget =
           pendingPlan !== null &&
           pendingInterval !== null &&
           pendingExtraSeats !== null &&
-          s.plan === pendingPlan &&
-          s.interval === pendingInterval &&
-          s.extraSeats === pendingExtraSeats;
+          row.plan === pendingPlan &&
+          row.interval === pendingInterval &&
+          row.extraSeats === pendingExtraSeats;
         const storedSeats =
           isPlanKey(row.plan) ? seatCount(row.plan, row.extraSeats) : row.pendingSeatLimit;
         const storedGuardsLowerLimit = row.pendingSeatLimit < storedSeats;
@@ -213,7 +227,7 @@ export class BillingService {
               storedSeats >= row.pendingSeatLimit;
         const storedSettled =
           row.status === "canceled" ||
-          (hasPendingTarget ? matchesPendingTarget && storedSeatRule : storedSeatRule);
+          (hasPendingTarget ? storedMatchesPendingTarget && storedSeatRule : storedSeatRule);
         if (storedSettled) {
           await tx.subscription.upsert({
             where: { organizationId },
@@ -246,6 +260,25 @@ export class BillingService {
             },
           });
         }
+      }
+      if (
+        s.status === "canceled" &&
+        row.status === "canceled" &&
+        row.providerSubscriptionId === s.providerSubscriptionId &&
+        verifiedPaidEnd !== null &&
+        (row.verifiedPaidThrough == null ||
+          verifiedPaidEnd.getTime() > row.verifiedPaidThrough.getTime())
+      ) {
+        await tx.subscription.updateMany({
+          where: {
+            organizationId,
+            provider,
+            providerSubscriptionId: s.providerSubscriptionId,
+            status: "canceled",
+            providerUpdatedAt: row.providerUpdatedAt,
+          },
+          data: { verifiedPaidThrough: verifiedPaidEnd },
+        });
       }
       return { outcome: "stale" };
     }
@@ -311,7 +344,6 @@ export class BillingService {
           return { outcome: "ignored_other_subscription" };
         }
         s = confirmed;
-        confirmedState = true;
       }
     }
     const currentPeriodEnd =
@@ -390,9 +422,7 @@ export class BillingService {
       (hasPendingTarget ? matchesPendingTarget : true) &&
       pendingSeatRule;
     const clearPending =
-      pendingSeatLimit !== null &&
-      (currentSnapshot || confirmedState || resolvePendingSeatLimit) &&
-      (s.status === "canceled" || pendingSettled);
+      pendingSeatLimit !== null && (s.status === "canceled" || pendingSettled);
     const data = {
       plan: s.plan,
       interval: s.interval,
