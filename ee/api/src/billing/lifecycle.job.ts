@@ -107,9 +107,10 @@ export class LifecycleJob {
         summary.ran = true;
         const [session] = await tx.$queryRaw<{ pid: number }[]>`SELECT pg_backend_pid() AS pid`;
         this.lockPid = session?.pid ?? -1;
-        this.deadline = Date.now() + this.config.runBudgetMs;
+        const runStartedAt = Date.now();
+        this.deadline = runStartedAt + this.config.runBudgetMs;
         await this.step("notices", () => this.sendNotices(summary), summary);
-        await this.step("reconcile", () => this.reconcile(summary), summary);
+        await this.step("reconcile", () => this.reconcile(summary, runStartedAt), summary);
         await this.step("purge", () => this.purgeExpired(summary), summary);
         await this.step("retention", () => this.deleteOldEvents(summary), summary);
       },
@@ -333,8 +334,12 @@ export class LifecycleJob {
     }
   }
 
-  private async reconcile(summary: LifecycleSummary): Promise<void> {
-    const result = await this.reconciliation.reconcileAll();
+  private async reconcile(summary: LifecycleSummary, runStartedAt: number): Promise<void> {
+    const reconcileDeadline = Math.min(
+      this.deadline,
+      runStartedAt + Math.floor(this.config.runBudgetMs / 2),
+    );
+    const result = await this.reconciliation.reconcileAll({ deadline: reconcileDeadline });
     summary.reconciliationChecked = result.checked;
     summary.reconciliationRepaired = result.repaired;
     summary.reconciliationFailed = result.failed;

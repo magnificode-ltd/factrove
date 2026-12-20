@@ -12,7 +12,7 @@ import {
   toEntitlements,
   type SubscriptionRow,
 } from "../src/billing/plan-entitlements.js";
-import { plans } from "../src/billing/plans.js";
+import { plans, seatCount } from "../src/billing/plans.js";
 import type { Clock } from "../src/billing/clock.js";
 
 const at = (iso: string) => new Date(iso);
@@ -46,12 +46,24 @@ function fakeDb(state: {
   members?: number;
   pending?: number;
   held?: boolean;
+  intents?: Array<{
+    status: string;
+    plan: string;
+    extraSeats: number;
+    providerSubscriptionId?: string | null;
+  }>;
 }) {
   const calls: string[] = [];
   return {
     calls,
     organization: { findUnique: async () => ({ createdAt: state.createdAt }) },
     subscription: { findUnique: async () => state.subscription },
+    billingCheckoutIntent: {
+      findMany: async ({ where }: { where: { status: { in: string[] } } }) =>
+        (state.intents ?? [])
+          .filter((intent) => where.status.in.includes(intent.status))
+          .map((intent) => ({ providerSubscriptionId: null, ...intent })),
+    },
     $queryRaw: async (strings: TemplateStringsArray) => {
       const sql = strings.join("?");
       calls.push(sql);
@@ -361,7 +373,7 @@ describe("PlanEntitlements", () => {
     );
   });
 
-  it("ignores a pending member limit older than the expiry bound", async () => {
+  it("keeps a pending member limit after the previous expiry window", async () => {
     const pendingAt = at("2027-03-01T00:00:00Z");
     const subscription = sub({ extraSeats: 5, pendingSeatLimit: 12, pendingSeatLimitAt: pendingAt });
     const pe = new PlanEntitlements(
@@ -374,7 +386,123 @@ describe("PlanEntitlements", () => {
       members: 12,
       pending: 0,
     });
+    await expectApiError(
+      pe.assert("org-1", "members.invite", db as unknown as Prisma.TransactionClient),
+      "LIMIT_REACHED",
+    );
+  });
+
+  it("uses the Standard seat limit for an open checkout intent during a trial", async () => {
+    const intents = [{ status: "open", plan: "standard", extraSeats: 0, providerSubscriptionId: null }];
+    const pe = new PlanEntitlements(
+      fakeDb({ createdAt: created, subscription: null, intents }) as unknown as PrismaService,
+      new FixedClock(at("2027-01-02T00:00:00Z")),
+    );
+    await expect(pe.get("org-1")).resolves.toMatchObject({
+      limits: { members: plans.standard.includedSeats },
+    });
+    const db = fakeDb({ createdAt: created, subscription: null, intents, members: 1, pending: 0 });
+    await expectApiError(
+      pe.assert("org-1", "members.invite", db as unknown as Prisma.TransactionClient),
+      "LIMIT_REACHED",
+    );
+  });
+
+  it("restores the trial seat limit after the checkout intent is closed", async () => {
+    const intents = [{ status: "closed", plan: "standard", extraSeats: 0, providerSubscriptionId: null }];
+    const pe = new PlanEntitlements(
+      fakeDb({ createdAt: created, subscription: null, intents }) as unknown as PrismaService,
+      new FixedClock(at("2027-01-02T00:00:00Z")),
+    );
+    await expect(pe.get("org-1")).resolves.toMatchObject({
+      limits: { members: plans.team.includedSeats },
+    });
+    const db = fakeDb({ createdAt: created, subscription: null, intents, members: 1, pending: 0 });
     await expect(pe.assert("org-1", "members.invite", db as unknown as Prisma.TransactionClient)).resolves.toBeUndefined();
+  });
+
+  it("uses the Standard seat limit for an open checkout intent during a grant", async () => {
+    const subscription = sub({
+      provider: "grant",
+      extraSeats: 5,
+      currentPeriodEnd: at("2027-12-13T00:00:00Z"),
+    });
+    const intents = [{ status: "open", plan: "standard", extraSeats: 0, providerSubscriptionId: null }];
+    const pe = new PlanEntitlements(
+      fakeDb({ createdAt: created, subscription, intents }) as unknown as PrismaService,
+      new FixedClock(at("2027-01-02T00:00:00Z")),
+    );
+    await expect(pe.get("org-1")).resolves.toMatchObject({
+      limits: { members: plans.standard.includedSeats },
+    });
+    const db = fakeDb({ createdAt: created, subscription, intents, members: 2, pending: 0 });
+    await expectApiError(
+      pe.assert("org-1", "members.invite", db as unknown as Prisma.TransactionClient),
+      "LIMIT_REACHED",
+    );
+  });
+
+  it("restores the grant seat limit after the checkout intent is closed", async () => {
+    const subscription = sub({
+      provider: "grant",
+      extraSeats: 5,
+      currentPeriodEnd: at("2027-12-13T00:00:00Z"),
+    });
+    const intents = [{ status: "closed", plan: "standard", extraSeats: 0, providerSubscriptionId: null }];
+    const pe = new PlanEntitlements(
+      fakeDb({ createdAt: created, subscription, intents }) as unknown as PrismaService,
+      new FixedClock(at("2027-01-02T00:00:00Z")),
+    );
+    await expect(pe.get("org-1")).resolves.toMatchObject({
+      limits: { members: seatCount("team", 5) },
+    });
+    const db = fakeDb({ createdAt: created, subscription, intents, members: 14, pending: 0 });
+    await expect(pe.assert("org-1", "members.invite", db as unknown as Prisma.TransactionClient)).resolves.toBeUndefined();
+  });
+
+  it("keeps a completed checkout intent reserved until its subscription row is present", async () => {
+    const intents = [{ status: "completed", plan: "standard", extraSeats: 0, providerSubscriptionId: "sub_1" }];
+    const subscription = sub({
+      provider: "grant",
+      extraSeats: 5,
+      currentPeriodEnd: at("2027-12-13T00:00:00Z"),
+    });
+    const pe = new PlanEntitlements(
+      fakeDb({ createdAt: created, subscription, intents }) as unknown as PrismaService,
+      new FixedClock(at("2027-01-02T00:00:00Z")),
+    );
+    await expect(pe.get("org-1")).resolves.toMatchObject({
+      limits: { members: plans.standard.includedSeats },
+    });
+  });
+
+  it("releases a completed checkout intent once its subscription row is applied", async () => {
+    const intents = [{ status: "completed", plan: "standard", extraSeats: 0, providerSubscriptionId: "sub_1" }];
+    const subscription = sub({
+      status: "canceled",
+      extraSeats: 5,
+      currentPeriodEnd: at("2027-12-13T00:00:00Z"),
+      providerSubscriptionId: "sub_1",
+    });
+    const pe = new PlanEntitlements(
+      fakeDb({ createdAt: created, subscription, intents }) as unknown as PrismaService,
+      new FixedClock(at("2027-01-02T00:00:00Z")),
+    );
+    await expect(pe.get("org-1")).resolves.toMatchObject({
+      limits: { members: seatCount("team", 5) },
+    });
+  });
+
+  it("ignores checkout intents while an active paid subscription governs seats", async () => {
+    const intents = [{ status: "open", plan: "standard", extraSeats: 0, providerSubscriptionId: null }];
+    const subscription = sub({ status: "active", extraSeats: 5 });
+    const pe = new PlanEntitlements(
+      fakeDb({ createdAt: created, subscription, intents }) as unknown as PrismaService,
+      new FixedClock(at("2027-03-01T00:00:00Z")),
+    );
+    await expect(pe.get("org-1")).resolves.toMatchObject({
+      limits: { members: seatCount("team", 5) },
+    });
   });
 
   it("countSeatsInUse counts only pending invitations not expired", async () => {

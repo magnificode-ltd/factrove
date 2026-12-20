@@ -105,9 +105,10 @@ export class BillingService {
     provider: string,
     snapshot: SubscriptionSnapshot,
     currentSnapshot = true,
+    resolvePendingSeatLimit = false,
   ): Promise<ApplyOutcome> {
     const settled = await this.prisma.$transaction((tx) =>
-      this.applySnapshotIn(tx, provider, snapshot, currentSnapshot),
+      this.applySnapshotIn(tx, provider, snapshot, currentSnapshot, resolvePendingSeatLimit),
     );
     if (settled.alert) {
       await this.alerts.send(settled.alert.condition, settled.alert.subjectId, settled.alert.details);
@@ -120,6 +121,7 @@ export class BillingService {
     provider: string,
     s: SubscriptionSnapshot,
     currentSnapshot: boolean,
+    resolvePendingSeatLimit = false,
   ): Promise<TransactionResult> {
     let organizationId: string;
     let binding: SnapshotIntentBinding | undefined;
@@ -162,6 +164,20 @@ export class BillingService {
       (row.providerSubscriptionId === null || row.providerSubscriptionId === s.providerSubscriptionId) &&
       s.occurredAt <= row.providerUpdatedAt
     ) {
+      if (
+        resolvePendingSeatLimit &&
+        row.pendingSeatLimit !== null &&
+        row.pendingSeatLimit !== undefined &&
+        (s.status === "canceled" || seatCount(s.plan, s.extraSeats) <= row.pendingSeatLimit)
+      ) {
+        await tx.subscription.update({
+          where: { organizationId },
+          data: {
+            pendingSeatLimit: null,
+            pendingSeatLimitAt: null,
+          },
+        });
+      }
       return { outcome: "stale" };
     }
     if (

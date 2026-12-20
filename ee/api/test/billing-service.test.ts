@@ -1673,7 +1673,7 @@ describe("BillingController.changeSubscription", () => {
     pendingSeatLimitAt: Date | null;
   };
 
-  function setup(options: { row: Row; used?: number; failChange?: boolean }) {
+  function setup(options: { row: Row; lockedRow?: Row; used?: number; changeError?: unknown }) {
     const requests: unknown[] = [];
     const lockQueries: string[] = [];
     const subscriptions = new Map<string, Row>([["org_1", options.row]]);
@@ -1725,6 +1725,7 @@ describe("BillingController.changeSubscription", () => {
         const sql = strings.join("?");
         if (sql.includes("FOR UPDATE")) {
           lockQueries.push(sql);
+          if (options.lockedRow !== undefined) subscriptions.set("org_1", options.lockedRow);
           return [{ id: "org_1" }];
         }
         return [{ members: options.used ?? 0, pending: 0 }];
@@ -1736,7 +1737,7 @@ describe("BillingController.changeSubscription", () => {
       name: "paddle",
       async changePlan(input: unknown): Promise<void> {
         requests.push(input);
-        if (options.failChange) throw new Error("provider failed");
+        if (options.changeError !== undefined) throw options.changeError;
       },
     } as unknown as BillingProvider;
     const controller = new BillingController(
@@ -1783,6 +1784,45 @@ describe("BillingController.changeSubscription", () => {
     ]);
   });
 
+  it("re-reads the subscription row under the organization lock", async () => {
+    const { controller, requests, subscriptions, lockQueries } = setup({
+      row: {
+        organizationId: "org_1",
+        provider: "paddle",
+        providerSubscriptionId: "sub_1",
+        providerCustomerId: "ct_1",
+        plan: "team",
+        extraSeats: 5,
+        pendingSeatLimit: null,
+        pendingSeatLimitAt: null,
+      },
+      lockedRow: {
+        organizationId: "org_1",
+        provider: "paddle",
+        providerSubscriptionId: "sub_2",
+        providerCustomerId: "ct_1",
+        plan: "standard",
+        extraSeats: 0,
+        pendingSeatLimit: null,
+        pendingSeatLimitAt: null,
+      },
+    });
+    await expect(controller.changeSubscription(request)).resolves.toEqual({ status: "pending" });
+    expect(lockQueries).toHaveLength(1);
+    expect(requests).toEqual([
+      {
+        providerSubscriptionId: "sub_2",
+        plan: "standard",
+        interval: "month",
+        extraSeats: 0,
+      },
+    ]);
+    expect(subscriptions.get("org_1")).toMatchObject({
+      pendingSeatLimit: null,
+      pendingSeatLimitAt: null,
+    });
+  });
+
   it("rechecks seat capacity inside the locked transaction", async () => {
     const { controller, requests, subscriptions } = setup({
       used: 2,
@@ -1805,9 +1845,98 @@ describe("BillingController.changeSubscription", () => {
     expect(requests).toEqual([]);
   });
 
-  it("clears only the pending limit stored by a failed plan change", async () => {
-    const { controller, subscriptions } = setup({
-      failChange: true,
+  it("rejects a second lowering change while a pending seat limit is unsettled", async () => {
+    const pendingSeatLimitAt = new Date("2026-01-16T00:00:00Z");
+    const { controller, requests, subscriptions } = setup({
+      row: {
+        organizationId: "org_1",
+        provider: "paddle",
+        providerSubscriptionId: "sub_1",
+        providerCustomerId: "ct_1",
+        plan: "team",
+        extraSeats: 20,
+        pendingSeatLimit: 1,
+        pendingSeatLimitAt,
+      },
+    });
+    await expect(
+      controller.changeSubscription({
+        ...request,
+        body: { plan: "team", interval: "month", extraSeats: 5 },
+      }),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: "PLAN_CHANGE_IN_PROGRESS",
+      message: "A previous subscription change is still being applied.",
+    });
+    expect(subscriptions.get("org_1")).toMatchObject({
+      pendingSeatLimit: 1,
+      pendingSeatLimitAt,
+    });
+    expect(requests).toEqual([]);
+  });
+
+  it("rejects a non-lowering change while a pending seat limit is unsettled", async () => {
+    const pendingSeatLimitAt = new Date("2026-01-16T00:00:00Z");
+    const { controller, requests, subscriptions } = setup({
+      row: {
+        organizationId: "org_1",
+        provider: "paddle",
+        providerSubscriptionId: "sub_1",
+        providerCustomerId: "ct_1",
+        plan: "team",
+        extraSeats: 0,
+        pendingSeatLimit: 1,
+        pendingSeatLimitAt,
+      },
+    });
+    await expect(
+      controller.changeSubscription({
+        ...request,
+        body: { plan: "team", interval: "month", extraSeats: 2 },
+      }),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: "PLAN_CHANGE_IN_PROGRESS",
+      message: "A previous subscription change is still being applied.",
+    });
+    expect(subscriptions.get("org_1")).toMatchObject({
+      pendingSeatLimit: 1,
+      pendingSeatLimitAt,
+    });
+    expect(requests).toEqual([]);
+  });
+
+  it("keeps the pending seat reservation when the provider outcome is uncertain", async () => {
+    const { controller, requests, subscriptions } = setup({
+      changeError: new Error("provider request timed out"),
+      row: {
+        organizationId: "org_1",
+        provider: "paddle",
+        providerSubscriptionId: "sub_1",
+        providerCustomerId: "ct_1",
+        plan: "team",
+        extraSeats: 5,
+        pendingSeatLimit: null,
+        pendingSeatLimitAt: null,
+      },
+    });
+    await expect(controller.changeSubscription(request)).rejects.toMatchObject({
+      status: 502,
+      code: "PROVIDER_ERROR",
+    });
+    expect(subscriptions.get("org_1")).toMatchObject({
+      pendingSeatLimit: 1,
+      pendingSeatLimitAt: new Date("2026-01-16T00:00:00Z"),
+    });
+    expect(requests).toHaveLength(1);
+  });
+
+  it("clears the pending seat reservation on a definitive provider rejection", async () => {
+    const rejection = new Error("provider rejected the request");
+    (rejection as { status?: number }).status = 400;
+    const { controller, requests, subscriptions } = setup({
+      changeError: rejection,
       row: {
         organizationId: "org_1",
         provider: "paddle",
@@ -1827,5 +1956,6 @@ describe("BillingController.changeSubscription", () => {
       pendingSeatLimit: null,
       pendingSeatLimitAt: null,
     });
+    expect(requests).toHaveLength(1);
   });
 });

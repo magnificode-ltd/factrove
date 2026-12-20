@@ -17,7 +17,7 @@ export const SUSPENDED_MESSAGE = "Access to this organization is suspended.";
 export const SEATS_FULL_MESSAGE = "All seats are in use. Add seats in Billing.";
 export const PASSWORD_PLAN_MESSAGE = "Password-protected links need the Team plan. Change plans in Billing.";
 
-export type SubscriptionRow = { plan: string; status: "trialing" | "active" | "past_due" | "paused" | "canceled"; extraSeats: number; pendingSeatLimit: number | null; pendingSeatLimitAt: Date | null; currentPeriodEnd: Date | null; provider: string; providerUpdatedAt: Date; pausedAt: Date | null; deletesAt: Date | null };
+export type SubscriptionRow = { plan: string; status: "trialing" | "active" | "past_due" | "paused" | "canceled"; extraSeats: number; pendingSeatLimit: number | null; pendingSeatLimitAt: Date | null; currentPeriodEnd: Date | null; provider: string; providerSubscriptionId?: string | null; providerUpdatedAt: Date; pausedAt: Date | null; deletesAt: Date | null };
 export type OrganizationState =
   | { kind: "paying"; plan: PlanKey; extraSeats: number; grantEndsAt: Date | null }
   | { kind: "trial"; endsAt: Date }
@@ -80,7 +80,7 @@ export function resolveState(organization: { createdAt: Date }, subscription: Su
   }
 }
 
-function effectivePendingSeatLimit(subscription: SubscriptionRow, now: Date): number | null {
+function effectivePendingSeatLimit(subscription: SubscriptionRow): number | null {
   if (
     subscription.pendingSeatLimit === null ||
     subscription.pendingSeatLimit === undefined ||
@@ -89,14 +89,57 @@ function effectivePendingSeatLimit(subscription: SubscriptionRow, now: Date): nu
   ) {
     return null;
   }
-  if (
-    subscription.pendingSeatLimitAt !== null &&
-    subscription.pendingSeatLimitAt !== undefined &&
-    now.getTime() - subscription.pendingSeatLimitAt.getTime() > PENDING_SEAT_LIMIT_TTL_MS
-  ) {
+  return subscription.pendingSeatLimit;
+}
+
+type CheckoutIntentRow = {
+  status: string;
+  plan: string;
+  extraSeats: number;
+  providerSubscriptionId: string | null;
+};
+
+function hasLivePaidSubscription(subscription: SubscriptionRow | null): boolean {
+  return (
+    subscription !== null &&
+    subscription.provider !== "grant" &&
+    (
+      subscription.status === "active" ||
+      subscription.status === "trialing" ||
+      subscription.status === "past_due" ||
+      subscription.status === "paused"
+    )
+  );
+}
+
+function checkoutIntentSeatLimit(
+  subscription: SubscriptionRow | null,
+  intents: readonly CheckoutIntentRow[],
+): number | null {
+  if (hasLivePaidSubscription(subscription)) {
     return null;
   }
-  return subscription.pendingSeatLimit;
+  let limit: number | null = null;
+  for (const intent of intents) {
+    if (intent.status === "completed" && subscription !== null && subscription.provider !== "grant") {
+      const subscriptionId = subscription.providerSubscriptionId;
+      if (
+        intent.providerSubscriptionId === null ||
+        subscriptionId === undefined ||
+        subscriptionId === intent.providerSubscriptionId
+      ) {
+        continue;
+      }
+    } else if (intent.status !== "open" && intent.status !== "completed") {
+      continue;
+    }
+    if (!isPlanKey(intent.plan) || !Number.isSafeInteger(intent.extraSeats) || intent.extraSeats < 0) {
+      continue;
+    }
+    const seats = seatCount(intent.plan, intent.extraSeats);
+    limit = limit === null ? seats : Math.min(limit, seats);
+  }
+  return limit;
 }
 
 function expired(endsAt: Date, deletesAt: Date | null): OrganizationState {
@@ -133,16 +176,34 @@ export class PlanEntitlements implements Entitlements {
     const db = tx ?? this.prisma;
     const organization = await db.organization.findUnique({ where: { id: organizationId }, select: { createdAt: true } });
     if (organization === null) throw new Error("Organization not found.");
-    const subscription = await db.subscription.findUnique({ where: { organizationId }, select: { plan: true, status: true, extraSeats: true, pendingSeatLimit: true, pendingSeatLimitAt: true, currentPeriodEnd: true, provider: true, providerUpdatedAt: true, pausedAt: true, deletesAt: true } });
+    const subscription = await db.subscription.findUnique({ where: { organizationId }, select: { plan: true, status: true, extraSeats: true, pendingSeatLimit: true, pendingSeatLimitAt: true, currentPeriodEnd: true, provider: true, providerSubscriptionId: true, providerUpdatedAt: true, pausedAt: true, deletesAt: true } });
     const now = this.clock.now();
     const entitlements = toEntitlements(resolveState(organization, subscription, now), now);
-    const pendingLimit = subscription === null ? null : effectivePendingSeatLimit(subscription, now);
+    const pendingLimit = subscription === null ? null : effectivePendingSeatLimit(subscription);
     if (
       pendingLimit !== null &&
       entitlements.limits.members !== null &&
       entitlements.limits.members !== undefined
     ) {
       entitlements.limits.members = Math.min(entitlements.limits.members, pendingLimit);
+    }
+    if (!hasLivePaidSubscription(subscription)) {
+      const intents = await db.billingCheckoutIntent.findMany({
+        where: { organizationId, status: { in: ["open", "completed"] } },
+        select: {
+          status: true,
+          plan: true,
+          extraSeats: true,
+          providerSubscriptionId: true,
+        },
+      });
+      const checkoutLimit = checkoutIntentSeatLimit(subscription, intents);
+      if (checkoutLimit !== null) {
+        entitlements.limits.members =
+          entitlements.limits.members === null || entitlements.limits.members === undefined
+            ? checkoutLimit
+            : Math.min(entitlements.limits.members, checkoutLimit);
+      }
     }
     return entitlements;
   }

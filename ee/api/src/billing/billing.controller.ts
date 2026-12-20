@@ -47,6 +47,7 @@ type CheckoutOutcome =
 type BillingErrorCode =
   | ApiErrorCode
   | "BILLING_NOT_CONFIGURED"
+  | "PLAN_CHANGE_IN_PROGRESS"
   | "SUBSCRIPTION_EXISTS"
   | "SUBSCRIPTION_NOT_FOUND"
   | "PROVIDER_ERROR";
@@ -57,6 +58,7 @@ const OWNER_MESSAGE = "Only an owner can manage billing.";
 const NOT_CONFIGURED_MESSAGE = "Billing is not configured.";
 const SUBSCRIPTION_EXISTS_MESSAGE = "The organization already has an active subscription.";
 const SUBSCRIPTION_NOT_FOUND_MESSAGE = "No active subscription was found.";
+const PREVIOUS_PLAN_CHANGE_MESSAGE = "A previous subscription change is still being applied.";
 const SEATS_FULL_MESSAGE = "This change does not include enough seats for the organization.";
 const PROVIDER_ERROR_MESSAGE = "Billing provider request failed. Try again.";
 
@@ -70,6 +72,14 @@ function invalidRequest(): ApiErrorException {
 
 function providerError(): ApiErrorException {
   return billingError(502, "PROVIDER_ERROR", PROVIDER_ERROR_MESSAGE);
+}
+
+function isDefinitiveProviderRejection(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) {
+    return false;
+  }
+  const status = (error as { status?: unknown }).status;
+  return typeof status === "number" && status >= 400 && status < 500 && status !== 408;
 }
 
 function checkedChange(plan: string, interval: "month" | "year", extraSeats: number): ChangeRequest {
@@ -167,6 +177,7 @@ export class BillingController {
     const outcome = await this.prisma.$transaction(
       async (tx): Promise<CheckoutOutcome> => {
         await lockOrganization(tx, organizationId);
+        await tx.$queryRaw`SELECT id FROM organization WHERE id = ${organizationId} FOR UPDATE`;
         const row = await tx.subscription.findUnique({
           where: { organizationId },
           select: { provider: true, status: true, providerSubscriptionId: true },
@@ -386,16 +397,39 @@ export class BillingController {
     }
     const change = checkedChange(parsed.data.plan, parsed.data.interval, parsed.data.extraSeats);
     const organizationId = owner.actor.organization.id;
-    const subscription = await this.requireProviderSubscription(organizationId, false);
     const requestedSeats = seatCount(change.plan, change.extraSeats);
-    const currentSeats = isPlanKey(subscription.plan)
-      ? seatCount(subscription.plan, subscription.extraSeats)
-      : requestedSeats;
-    const pendingSeatLimitAt = requestedSeats < currentSeats ? this.clock.now() : null;
-    if (pendingSeatLimitAt !== null) {
-      await this.prisma.$transaction(async (tx) => {
-        await tx.$queryRaw`SELECT id FROM organization WHERE id = ${organizationId} FOR UPDATE`;
-        await this.assertSeatCapacity(organizationId, change.plan, change.extraSeats, tx);
+    const pending = await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM organization WHERE id = ${organizationId} FOR UPDATE`;
+      const subscription = await tx.subscription.findUnique({
+        where: { organizationId },
+        select: {
+          provider: true,
+          providerSubscriptionId: true,
+          plan: true,
+          extraSeats: true,
+          pendingSeatLimit: true,
+          pendingSeatLimitAt: true,
+        },
+      });
+      if (
+        subscription === null ||
+        subscription.provider === "grant" ||
+        subscription.providerSubscriptionId === null
+      ) {
+        throw billingError(404, "SUBSCRIPTION_NOT_FOUND", SUBSCRIPTION_NOT_FOUND_MESSAGE);
+      }
+      if (
+        subscription.pendingSeatLimit !== null &&
+        subscription.pendingSeatLimit !== undefined
+      ) {
+        throw billingError(409, "PLAN_CHANGE_IN_PROGRESS", PREVIOUS_PLAN_CHANGE_MESSAGE);
+      }
+      const currentSeats = isPlanKey(subscription.plan)
+        ? seatCount(subscription.plan, subscription.extraSeats)
+        : requestedSeats;
+      await this.assertSeatCapacity(organizationId, change.plan, change.extraSeats, tx);
+      const pendingSeatLimitAt = requestedSeats < currentSeats ? this.clock.now() : null;
+      if (pendingSeatLimitAt !== null) {
         await tx.subscription.update({
           where: { organizationId },
           data: {
@@ -403,26 +437,31 @@ export class BillingController {
             pendingSeatLimitAt,
           },
         });
-      });
-    } else {
-      await this.assertSeatCapacity(organizationId, change.plan, change.extraSeats);
-    }
+      }
+      return {
+        providerSubscriptionId: subscription.providerSubscriptionId,
+        pendingSeatLimitAt,
+      };
+    });
     try {
       await provider.changePlan({
-        providerSubscriptionId: subscription.providerSubscriptionId,
+        providerSubscriptionId: pending.providerSubscriptionId,
         plan: change.plan,
         interval: change.interval,
         extraSeats: change.extraSeats,
       });
       return changeSubscriptionResponseSchema.parse({ status: "pending" });
-    } catch {
-      if (pendingSeatLimitAt !== null) {
+    } catch (error) {
+      if (
+        pending.pendingSeatLimitAt !== null &&
+        isDefinitiveProviderRejection(error)
+      ) {
         await this.prisma.subscription
           .updateMany({
             where: {
               organizationId,
               pendingSeatLimit: requestedSeats,
-              pendingSeatLimitAt,
+              pendingSeatLimitAt: pending.pendingSeatLimitAt,
             },
             data: {
               pendingSeatLimit: null,
