@@ -144,6 +144,13 @@ function isDeadlineOrAbortError(error: unknown): boolean {
   return name === "AbortError" || /deadline|abort/i.test(message);
 }
 
+function isRetryableScanError(error: unknown): boolean {
+  return (
+    error instanceof PaddleApiError &&
+    (error.status === 429 || error.status === 408 || error.status >= 500)
+  ) || !(error instanceof PaddleApiError);
+}
+
 function subscriptionPortalUrl(url: string | null, subscriptionId: string): string | null {
   if (url === null) {
     return null;
@@ -749,6 +756,9 @@ export class PaddleProvider implements BillingProvider {
           if (deadlineReached() || isDeadlineOrAbortError(error)) {
             return { status: "partial", cursor: scanCursor };
           }
+          if (isRetryableScanError(error)) {
+            return { status: "partial", cursor: scanCursor, retryableError: true };
+          }
           throw error;
         }
         if (transaction === null) {
@@ -804,6 +814,9 @@ export class PaddleProvider implements BillingProvider {
       } catch (error) {
         if (deadlineReached() || isDeadlineOrAbortError(error)) {
           return { status: "partial", cursor: scanCursor };
+        }
+        if (isRetryableScanError(error)) {
+          return { status: "partial", cursor: scanCursor, retryableError: true };
         }
         throw error;
       }

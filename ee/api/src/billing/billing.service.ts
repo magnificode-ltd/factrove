@@ -6,7 +6,7 @@ import { Inject, Injectable, Logger } from "@nestjs/common";
 import { Prisma } from "@prisma/client";
 import { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
 import { BillingAlerts, type AlertDetails } from "./alerts.js";
-import { attributeSnapshot, bindSnapshotIntent, completeSnapshotIntent, type SnapshotIntentBinding } from "./checkout-intents.js";
+import { attributeSnapshot, bindSnapshotIntent, completeSnapshotIntent, type SnapshotAttribution, type SnapshotIntentBinding } from "./checkout-intents.js";
 import { CLOCK, type Clock } from "./clock.js";
 import { lockOrganization } from "./purge-port.js";
 import { isPlanKey, seatCount } from "./plans.js";
@@ -54,6 +54,13 @@ const EVENT_SETTLE_SAFETY_MARGIN_MS = 1_000;
 const EVENT_RETRY_BASE_MS = 30_000;
 const EVENT_RETRY_MAX_MS = 60 * 60 * 1000;
 const EVENT_MAX_ATTEMPTS = 12;
+const INITIAL_PAID_HISTORY_SCAN_CURSOR: PaidHistoryScanCursor = {
+  nextAfter: null,
+  listComplete: false,
+  pendingTransactionIds: [],
+  latestEndIso: null,
+  pagesFetched: 0,
+};
 const ACTIVE_STATUSES: readonly string[] = ["active", "trialing", "past_due"];
 const LIVE_STATUSES: readonly string[] = [...ACTIVE_STATUSES, "paused"];
 
@@ -97,7 +104,12 @@ function parsePaidHistoryScanCursor(value: unknown): PaidHistoryScanCursor | nul
   };
 }
 
-type EventClaim = { lockedUntil: Date; attempts: number; leaseDeadlineMs: number };
+type EventClaim = {
+  lockedUntil: Date;
+  attempts: number;
+  leaseDeadlineMs: number;
+  verificationState: unknown;
+};
 
 @Injectable()
 export class BillingService {
@@ -306,9 +318,14 @@ export class BillingService {
     }
     const current = await this.prisma.billingEvent.findUnique({
       where: { id: event.id },
-      select: { attempts: true },
+      select: { attempts: true, verificationState: true },
     });
-    return { lockedUntil, attempts: current?.attempts ?? event.attempts + 1, leaseDeadlineMs };
+    return {
+      lockedUntil,
+      attempts: current?.attempts ?? event.attempts + 1,
+      leaseDeadlineMs,
+      verificationState: current?.verificationState ?? null,
+    };
   }
 
   private async processClaimedEvent(
@@ -334,6 +351,27 @@ export class BillingService {
       ) {
         throw new Error("Billing event claim lease is at risk.");
       }
+      let preAttribution: SnapshotAttribution | undefined;
+      if (result.kind === "subscription" && result.snapshot.organizationId === null) {
+        preAttribution = await attributeSnapshot(
+          this.prisma,
+          event.provider,
+          result.snapshot,
+          this.provider,
+          attemptDeadline,
+          { allowStoredMappingShortcut: result.snapshot.status === "canceled" },
+        );
+        if (
+          Date.now() >=
+          Math.min(claim.leaseDeadlineMs, attemptDeadline + EVENT_SETTLE_RESERVE_MS) -
+            EVENT_SETTLE_SAFETY_MARGIN_MS
+        ) {
+          throw new Error("Billing event claim lease is at risk.");
+        }
+        if (preAttribution.organizationId === null && preAttribution.retry) {
+          throw new AttributionRetryError();
+        }
+      }
       const settled = await this.prisma.$transaction((tx) =>
         this.settleResultIn(
           tx,
@@ -344,6 +382,7 @@ export class BillingService {
           attemptDeadline,
           event.id,
           claim,
+          preAttribution,
         ),
       );
       const outcome = await this.settleAndAlert(settled);
@@ -364,7 +403,9 @@ export class BillingService {
               claim.lockedUntil.getTime() - this.clock.now().getTime() - 2_000,
             ),
         );
-        const previousCursor = parsePaidHistoryScanCursor(event.verificationState);
+        const previousCursor = parsePaidHistoryScanCursor(claim.verificationState);
+        const normalizedPreviousCursor =
+          previousCursor ?? INITIAL_PAID_HISTORY_SCAN_CURSOR;
         let verification: PaidThroughVerification;
         const provider = this.provider;
         const scanLastPaidPeriodEnd = provider?.scanLastPaidPeriodEnd;
@@ -383,7 +424,30 @@ export class BillingService {
           if (scanResult === null) {
             verification = { status: "failed" };
           } else if (scanResult.status === "partial") {
-            if (JSON.stringify(scanResult.cursor) !== JSON.stringify(previousCursor)) {
+            const hasProgress =
+              JSON.stringify(scanResult.cursor) !==
+              JSON.stringify(normalizedPreviousCursor);
+            if (scanResult.retryableError === true) {
+              if (hasProgress) {
+                await this.persistScanProgressAndBackoff(
+                  event.id,
+                  event.provider,
+                  event.providerEventId,
+                  claim,
+                  scanResult.cursor,
+                  this.clock.now(),
+                );
+              } else {
+                await this.releaseClaim(
+                  event.id,
+                  event.provider,
+                  event.providerEventId,
+                  claim.lockedUntil,
+                  claim.attempts,
+                  this.clock.now(),
+                );
+              }
+            } else if (hasProgress) {
               await this.persistScanProgressAndReleaseClaim(
                 event.id,
                 event.provider,
@@ -432,26 +496,55 @@ export class BillingService {
         }
         if (verification.status === "verified") {
           const verifiedEnd = verification.end;
-          await this.prisma.$transaction(async (tx) => {
-            await this.assertClaimHeld(tx, event.id, claim);
-            const row = await tx.subscription.findUnique({
-              where: {
-                provider_providerSubscriptionId: {
-                  provider: event.provider,
-                  providerSubscriptionId: result.snapshot.providerSubscriptionId,
-                },
-              },
-              select: {
-                organizationId: true,
-                status: true,
-                verifiedPaidThrough: true,
-                providerUpdatedAt: true,
-              },
-            });
-            if (row) {
-              await lockOrganization(tx, row.organizationId);
-              await tx.$queryRaw`SELECT id FROM organization WHERE id = ${row.organizationId} FOR UPDATE`;
-              const fresh = await tx.subscription.findUnique({
+          if (result.snapshot.organizationId === null) {
+            let fullAttribution: SnapshotAttribution;
+            try {
+              fullAttribution = await attributeSnapshot(
+                this.prisma,
+                event.provider,
+                result.snapshot,
+                this.provider,
+                verifyDeadline,
+              );
+            } catch {
+              await this.releaseClaim(
+                event.id,
+                event.provider,
+                event.providerEventId,
+                claim.lockedUntil,
+                claim.attempts,
+                this.clock.now(),
+              );
+              return outcome;
+            }
+            if (fullAttribution.organizationId === null) {
+              if (fullAttribution.retry) {
+                await this.releaseClaim(
+                  event.id,
+                  event.provider,
+                  event.providerEventId,
+                  claim.lockedUntil,
+                  claim.attempts,
+                  this.clock.now(),
+                );
+                return outcome;
+              }
+              if (fullAttribution.alert) {
+                await this.alerts.send(
+                  fullAttribution.alert.condition,
+                  fullAttribution.alert.subjectId,
+                  fullAttribution.alert.details,
+                );
+              }
+              await this.prisma.$transaction((tx) =>
+                this.markProcessed(tx, event.provider, event.providerEventId, claim),
+              );
+              processed = true;
+              return outcome;
+            }
+            await this.prisma.$transaction(async (tx) => {
+              await this.assertClaimHeld(tx, event.id, claim);
+              const row = await tx.subscription.findUnique({
                 where: {
                   provider_providerSubscriptionId: {
                     provider: event.provider,
@@ -465,27 +558,120 @@ export class BillingService {
                   providerUpdatedAt: true,
                 },
               });
-              if (
-                fresh &&
-                fresh.organizationId === row.organizationId &&
-                fresh.status === "canceled" &&
-                (fresh.verifiedPaidThrough === null ||
-                  verifiedEnd.getTime() > fresh.verifiedPaidThrough.getTime())
-              ) {
-                await tx.subscription.updateMany({
+              if (row) {
+                await lockOrganization(tx, row.organizationId);
+                await tx.$queryRaw`SELECT id FROM organization WHERE id = ${row.organizationId} FOR UPDATE`;
+                const fresh = await tx.subscription.findUnique({
                   where: {
-                    organizationId: fresh.organizationId,
+                    provider_providerSubscriptionId: {
+                      provider: event.provider,
+                      providerSubscriptionId: result.snapshot.providerSubscriptionId,
+                    },
+                  },
+                  select: {
+                    organizationId: true,
+                    status: true,
+                    verifiedPaidThrough: true,
+                    providerUpdatedAt: true,
+                  },
+                });
+                if (
+                  fresh &&
+                  fresh.organizationId === fullAttribution.organizationId &&
+                  fresh.status === "canceled"
+                ) {
+                  let canWriteVerifiedPaidThrough = true;
+                  if (fullAttribution.binding !== undefined) {
+                    canWriteVerifiedPaidThrough = await bindSnapshotIntent(
+                      tx,
+                      fullAttribution.binding,
+                    );
+                    if (canWriteVerifiedPaidThrough) {
+                      await completeSnapshotIntent(
+                        tx,
+                        event.provider,
+                        fresh.organizationId,
+                        result.snapshot.providerSubscriptionId,
+                      );
+                    }
+                  }
+                  if (
+                    canWriteVerifiedPaidThrough &&
+                    (fresh.verifiedPaidThrough === null ||
+                      verifiedEnd.getTime() > fresh.verifiedPaidThrough.getTime())
+                  ) {
+                    await tx.subscription.updateMany({
+                      where: {
+                        organizationId: fresh.organizationId,
+                        provider: event.provider,
+                        providerSubscriptionId: result.snapshot.providerSubscriptionId,
+                        status: "canceled",
+                        providerUpdatedAt: fresh.providerUpdatedAt,
+                      },
+                      data: { verifiedPaidThrough: verifiedEnd },
+                    });
+                  }
+                }
+              }
+              await this.markProcessed(tx, event.provider, event.providerEventId, claim);
+            });
+          } else {
+            await this.prisma.$transaction(async (tx) => {
+              await this.assertClaimHeld(tx, event.id, claim);
+              const row = await tx.subscription.findUnique({
+                where: {
+                  provider_providerSubscriptionId: {
                     provider: event.provider,
                     providerSubscriptionId: result.snapshot.providerSubscriptionId,
-                    status: "canceled",
-                    providerUpdatedAt: fresh.providerUpdatedAt,
                   },
-                  data: { verifiedPaidThrough: verifiedEnd },
+                },
+                select: {
+                  organizationId: true,
+                  status: true,
+                  verifiedPaidThrough: true,
+                  providerUpdatedAt: true,
+                },
+              });
+              if (row) {
+                await lockOrganization(tx, row.organizationId);
+                await tx.$queryRaw`SELECT id FROM organization WHERE id = ${row.organizationId} FOR UPDATE`;
+                const fresh = await tx.subscription.findUnique({
+                  where: {
+                    provider_providerSubscriptionId: {
+                      provider: event.provider,
+                      providerSubscriptionId: result.snapshot.providerSubscriptionId,
+                    },
+                  },
+                  select: {
+                    organizationId: true,
+                    status: true,
+                    verifiedPaidThrough: true,
+                    providerUpdatedAt: true,
+                  },
                 });
+                if (
+                  fresh &&
+                  fresh.organizationId === result.snapshot.organizationId &&
+                  fresh.status === "canceled" &&
+                  (fresh.verifiedPaidThrough === null ||
+                    verifiedEnd.getTime() > fresh.verifiedPaidThrough.getTime())
+                ) {
+                  await tx.subscription.updateMany({
+                    where: {
+                      organizationId: fresh.organizationId,
+                      provider: event.provider,
+                      providerSubscriptionId: result.snapshot.providerSubscriptionId,
+                      status: "canceled",
+                      providerUpdatedAt: fresh.providerUpdatedAt,
+                    },
+                    data: { verifiedPaidThrough: verifiedEnd },
+                  });
+                }
               }
-            }
-            await this.markProcessed(tx, event.provider, event.providerEventId, claim);
-          });
+              await this.markProcessed(tx, event.provider, event.providerEventId, claim);
+            });
+          }
+          processed = true;
         } else {
           await this.prisma.$transaction((tx) =>
             this.markProcessed(tx, event.provider, event.providerEventId, claim),
@@ -581,6 +767,61 @@ export class BillingService {
     );
   }
 
+  private async persistScanProgressAndBackoff(
+    eventId: string,
+    provider: string,
+    providerEventId: string,
+    claim: EventClaim,
+    cursor: PaidHistoryScanCursor,
+    now: Date,
+  ): Promise<void> {
+    const claimWhere = {
+      id: eventId,
+      processedAt: null,
+      failedAt: null,
+      lockedUntil: claim.lockedUntil,
+      attempts: claim.attempts,
+    };
+    if (claim.attempts >= EVENT_MAX_ATTEMPTS) {
+      const updated = await this.prisma.billingEvent.updateMany({
+        where: claimWhere,
+        data: {
+          verificationState: cursor as unknown as Prisma.InputJsonValue,
+          lockedUntil: null,
+          failedAt: now,
+          nextAttemptAt: null,
+        },
+      });
+      if (updated.count !== 1) throw new ClaimLostError();
+      this.logger.warn(
+        "Pending billing event scan progressed and dead-lettered for " +
+          provider +
+          "/" +
+          providerEventId +
+          " after " +
+          claim.attempts +
+          " attempts",
+      );
+      return;
+    }
+    const backoffMs = Math.min(
+      EVENT_RETRY_BASE_MS * 2 ** (claim.attempts - 1),
+      EVENT_RETRY_MAX_MS,
+    );
+    const updated = await this.prisma.billingEvent.updateMany({
+      where: claimWhere,
+      data: {
+        verificationState: cursor as unknown as Prisma.InputJsonValue,
+        lockedUntil: null,
+        nextAttemptAt: new Date(now.getTime() + backoffMs),
+      },
+    });
+    if (updated.count !== 1) throw new ClaimLostError();
+    this.logger.debug(
+      "Pending billing event scan progressed for " + provider + "/" + providerEventId,
+    );
+  }
+
   private async settleResultIn(
     tx: Prisma.TransactionClient,
     provider: string,
@@ -590,6 +831,7 @@ export class BillingService {
     deadlineMs?: number,
     eventDbId?: string,
     claim?: EventClaim,
+    preAttribution?: SnapshotAttribution,
   ): Promise<SettledResult> {
     if (claim !== undefined) {
       if (eventDbId === undefined) throw new ClaimLostError();
@@ -613,6 +855,7 @@ export class BillingService {
       false,
       verifiedPaidEnd,
       deadlineMs,
+      preAttribution,
     );
     const retryVerification =
       (settled.outcome === "applied" || settled.outcome === "stale") &&
@@ -739,18 +982,21 @@ export class BillingService {
     resolvePendingSeatLimit = false,
     verifiedPaidEnd: Date | null = null,
     deadlineMs?: number,
+    preAttribution?: SnapshotAttribution,
   ): Promise<TransactionResult> {
     let organizationId: string;
     let binding: SnapshotIntentBinding | undefined;
     if (s.organizationId === null) {
-      const attribution = await attributeSnapshot(
-        tx,
-        provider,
-        s,
-        this.provider,
-        deadlineMs,
-        { allowStoredMappingShortcut: s.status === "canceled" && !currentSnapshot },
-      );
+      const attribution =
+        preAttribution ??
+        (await attributeSnapshot(
+          tx,
+          provider,
+          s,
+          this.provider,
+          deadlineMs,
+          { allowStoredMappingShortcut: s.status === "canceled" && !currentSnapshot },
+        ));
       if (attribution.organizationId === null) {
         if (attribution.retry) {
           if (currentSnapshot) {

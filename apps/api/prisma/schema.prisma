@@ -292,18 +292,18 @@ model BillingCheckoutIntent {
 }
 
 model BillingEvent {
-  id              String    @id @default(cuid())
-  provider        String
-  providerEventId String    @map("provider_event_id")
-  type            String
-  payload         Json
-  receivedAt      DateTime  @default(now()) @map("received_at") @db.Timestamptz(3)
-  processedAt     DateTime? @map("processed_at") @db.Timestamptz(3)
-  lockedUntil     DateTime? @map("locked_until") @db.Timestamptz(3)
-  attempts        Int       @default(0)
-  nextAttemptAt   DateTime? @map("next_attempt_at") @db.Timestamptz(3)
-  failedAt        DateTime? @map("failed_at") @db.Timestamptz(3)
-  verificationState Json? @map("verification_state")
+  id                String    @id @default(cuid())
+  provider          String
+  providerEventId   String    @map("provider_event_id")
+  type              String
+  payload           Json
+  receivedAt        DateTime  @default(now()) @map("received_at") @db.Timestamptz(3)
+  processedAt       DateTime? @map("processed_at") @db.Timestamptz(3)
+  lockedUntil       DateTime? @map("locked_until") @db.Timestamptz(3)
+  attempts          Int       @default(0)
+  nextAttemptAt     DateTime? @map("next_attempt_at") @db.Timestamptz(3)
+  failedAt          DateTime? @map("failed_at") @db.Timestamptz(3)
+  verificationState Json?     @map("verification_state")
 
   @@unique([provider, providerEventId])
   @@index([processedAt, nextAttemptAt])

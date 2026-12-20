@@ -3,6 +3,7 @@
 // against the same fake, and a unique violation throws an error with code P2002.
 
 import "reflect-metadata";
+import { Prisma } from "@prisma/client";
 import { describe, expect, it, vi } from "vitest";
 import { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
 import type { ActorService, ActorWithOrganization } from "@factrove/api/dist/auth/actor.service.js";
@@ -11,7 +12,14 @@ import { BillingWebhookController } from "../src/billing/webhook.js";
 import type { BillingAlerts } from "../src/billing/alerts.js";
 import type { Clock } from "../src/billing/clock.js";
 import { BillingService } from "../src/billing/billing.service.js";
-import type { CheckoutTransaction, SubscriptionSnapshot, TransactionDetails, WebhookResult } from "../src/billing/provider/billing-provider.js";
+import type {
+  CheckoutTransaction,
+  PaidHistoryScanCursor,
+  PaidHistoryScanStepResult,
+  SubscriptionSnapshot,
+  TransactionDetails,
+  WebhookResult,
+} from "../src/billing/provider/billing-provider.js";
 import type { BillingProvider } from "../src/billing/provider/billing-provider.js";
 import { addDays, resolveState } from "../src/billing/plan-entitlements.js";
 
@@ -47,6 +55,7 @@ type EventRow = {
   processedAt: Date | null;
   lockedUntil: Date | null;
   attempts: number;
+  verificationState: unknown;
   nextAttemptAt: Date | null;
   failedAt: Date | null;
 };
@@ -125,7 +134,7 @@ function matchesEventWhere(row: EventRow, where: EventWhere): boolean {
 }
 
 function applyEventMutation(row: EventRow, data: EventMutation): void {
-  const { attempts: attemptsUpdate, ...rest } = data;
+  const { attempts: attemptsUpdate, verificationState, ...rest } = data;
   if (attemptsUpdate !== undefined) {
     if (typeof attemptsUpdate === "number") {
       row.attempts = attemptsUpdate;
@@ -134,6 +143,14 @@ function applyEventMutation(row: EventRow, data: EventMutation): void {
     }
   }
   Object.assign(row, rest);
+  if ("verificationState" in data) {
+    row.verificationState =
+      verificationState === Prisma.DbNull ||
+      verificationState === Prisma.JsonNull ||
+      verificationState === Prisma.AnyNull
+        ? null
+        : verificationState;
+  }
 }
 
 type CreateEventData = {
@@ -145,6 +162,7 @@ type CreateEventData = {
   processedAt?: Date | null;
   lockedUntil?: Date | null;
   attempts?: number;
+  verificationState?: unknown;
   nextAttemptAt?: Date | null;
   failedAt?: Date | null;
 };
@@ -165,6 +183,8 @@ class FakePrisma {
   findManyCalls = 0;
   queryRawReply: Array<{ id: string }> = [{ id: "x" }];
   now = new Date("2026-01-16T00:00:00Z");
+  findManyHook?: () => void;
+  transactionHook?: () => void;
 
   private eventKey(provider: string, providerEventId: string): string {
     return provider + "|" + providerEventId;
@@ -188,6 +208,7 @@ class FakePrisma {
         processedAt: data.processedAt ?? null,
         lockedUntil: data.lockedUntil ?? null,
         attempts: data.attempts ?? 0,
+        verificationState: data.verificationState ?? null,
         nextAttemptAt: data.nextAttemptAt ?? null,
         failedAt: data.failedAt ?? null,
       };
@@ -212,6 +233,7 @@ class FakePrisma {
       } else if (orderBy?.receivedAt === "desc") {
         rows = rows.sort((left, right) => right.receivedAt.getTime() - left.receivedAt.getTime());
       }
+      this.findManyHook?.();
       return take === undefined ? rows : rows.slice(0, take);
     },
     findUnique: async ({
@@ -219,7 +241,7 @@ class FakePrisma {
       select,
     }: {
       where: { id?: string; provider_providerEventId?: { provider: string; providerEventId: string } };
-      select?: { attempts?: boolean };
+      select?: { attempts?: boolean; verificationState?: boolean };
     }) => {
       let row: EventRow | undefined;
       if (where.id !== undefined) {
@@ -233,7 +255,12 @@ class FakePrisma {
         );
       }
       if (!row) return null;
-      if (select?.attempts) return { attempts: row.attempts };
+      if (select?.attempts || select?.verificationState) {
+        const selected: { attempts?: number; verificationState?: unknown } = {};
+        if (select.attempts) selected.attempts = row.attempts;
+        if (select.verificationState) selected.verificationState = row.verificationState;
+        return selected;
+      }
       return row;
     },
     update: async ({
@@ -413,6 +440,7 @@ class FakePrisma {
   }
 
   async $transaction<T>(callback: (tx: FakePrisma) => Promise<T>): Promise<T> {
+    this.transactionHook?.();
     return callback(this);
   }
 
@@ -553,6 +581,35 @@ function makeService() {
     provider as unknown as BillingProvider,
   );
   return { prisma, clock, sent, service, provider };
+}
+
+const EMPTY_PAID_HISTORY_SCAN_CURSOR: PaidHistoryScanCursor = {
+  nextAfter: null,
+  listComplete: false,
+  pendingTransactionIds: [],
+  latestEndIso: null,
+  pagesFetched: 0,
+};
+
+function installScanLastPaidPeriodEnd(
+  provider: FakeProvider,
+  reply: (cursor: PaidHistoryScanCursor | null) => PaidHistoryScanStepResult,
+): Array<{
+  providerSubscriptionId: string;
+  cursor: PaidHistoryScanCursor | null;
+}> {
+  const calls: Array<{
+    providerSubscriptionId: string;
+    cursor: PaidHistoryScanCursor | null;
+  }> = [];
+  (provider as unknown as Partial<BillingProvider>).scanLastPaidPeriodEnd = async (
+    providerSubscriptionId,
+    cursor,
+  ) => {
+    calls.push({ providerSubscriptionId, cursor });
+    return reply(cursor);
+  };
+  return calls;
 }
 
 function snapshot(over: Partial<SubscriptionSnapshot> = {}): SubscriptionSnapshot {
@@ -3076,6 +3133,170 @@ describe("BillingService durable webhook processing", () => {
     expect(event?.processedAt).toEqual(clock.now());
     expect(event?.lockedUntil).toBeNull();
     expect(event?.nextAttemptAt).toBeNull();
+  });
+
+  it("settles a canceled shortcut but alerts and skips paid-through on checkout conflict", async () => {
+    const { prisma, clock, sent, service, provider } = makeService();
+    prisma.organizations.add("org_1");
+    prisma.subscriptions.set("org_1", {
+      ...snapshot({ status: "active" }),
+      provider: "paddle",
+      providerUpdatedAt: new Date("2026-01-01T00:00:00Z"),
+    });
+    seedIntent(prisma);
+    provider.transactionIdsBySubscription.set("sub_1", ["txn_1"]);
+    provider.transactionDetails.set(
+      "txn_1",
+      transactionDetails({
+        items: [{ priceId: "pri_01hvteam_month_base_old", quantity: 1 }],
+      }),
+    );
+    provider.lastPaidPeriodEndReplies.set("sub_1", new Date("2026-02-15T00:00:00Z"));
+    const canceled = snapshot({
+      status: "canceled",
+      organizationId: null,
+      originTransactionId: null,
+      currentPeriodEnd: null,
+      occurredAt: new Date("2026-01-17T00:00:00Z"),
+    });
+    provider.storedEventResults.set(
+      "evt_cancel_conflict",
+      subscriptionResult(canceled, "subscription.canceled"),
+    );
+    await service.enqueueEvent("paddle", {
+      eventId: "evt_cancel_conflict",
+      type: "subscription.canceled",
+      payload: storedWebhookPayload("evt_cancel_conflict", "subscription.canceled"),
+    });
+    await service.processPendingEvents();
+
+    const subscription = prisma.subscriptions.get("org_1");
+    const event = prisma.events.get("paddle|evt_cancel_conflict");
+    expect(subscription?.status).toBe("canceled");
+    expect(subscription?.verifiedPaidThrough ?? null).toBeNull();
+    expect(event?.processedAt).toEqual(clock.now());
+    expect(event?.verificationState).toBeNull();
+    expect(provider.transactionIdListCalls).toEqual(["sub_1"]);
+    expect(sent).toEqual([
+      {
+        condition: "subscription.checkout_intent_mismatch",
+        subjectId: "sub_1",
+        details: { organizationId: "org_1" },
+      },
+    ]);
+  });
+
+  it("persists scan progress and normal backoff on retryable partial scans", async () => {
+    const { prisma, clock, service, provider } = makeService();
+    prisma.organizations.add("org_1");
+    prisma.subscriptions.set("org_1", {
+      ...snapshot({ status: "active" }),
+      provider: "paddle",
+      providerUpdatedAt: new Date("2026-01-01T00:00:00Z"),
+    });
+    const progressedCursor: PaidHistoryScanCursor = {
+      nextAfter: "txn_page_2",
+      listComplete: false,
+      pendingTransactionIds: ["txn_2"],
+      latestEndIso: "2026-02-15T00:00:00.000Z",
+      pagesFetched: 1,
+    };
+    const scanCalls = installScanLastPaidPeriodEnd(provider, () => ({
+      status: "partial",
+      cursor: progressedCursor,
+      retryableError: true,
+    }));
+    const canceled = snapshot({
+      status: "canceled",
+      currentPeriodEnd: null,
+      occurredAt: new Date("2026-01-17T00:00:00Z"),
+    });
+    provider.storedEventResults.set(
+      "evt_cancel_retryable",
+      subscriptionResult(canceled, "subscription.canceled"),
+    );
+    await service.enqueueEvent("paddle", {
+      eventId: "evt_cancel_retryable",
+      type: "subscription.canceled",
+      payload: storedWebhookPayload("evt_cancel_retryable", "subscription.canceled"),
+    });
+    await service.processPendingEvents();
+
+    const event = prisma.events.get("paddle|evt_cancel_retryable");
+    expect(scanCalls).toHaveLength(1);
+    expect(event?.verificationState).toEqual(progressedCursor);
+    expect(event?.attempts).toBe(1);
+    expect(event?.lockedUntil).toBeNull();
+    expect(event?.failedAt).toBeNull();
+    expect(event?.processedAt).toBeNull();
+    expect(event?.nextAttemptAt?.getTime()).toBe(clock.now().getTime() + 30_000);
+  });
+
+  it("does not refund attempts when a timeout scan makes no progress", async () => {
+    const { prisma, clock, service, provider } = makeService();
+    prisma.organizations.add("org_1");
+    prisma.subscriptions.set("org_1", {
+      ...snapshot({ status: "active" }),
+      provider: "paddle",
+      providerUpdatedAt: new Date("2026-01-01T00:00:00Z"),
+    });
+    installScanLastPaidPeriodEnd(provider, () => ({
+      status: "partial",
+      cursor: EMPTY_PAID_HISTORY_SCAN_CURSOR,
+    }));
+    const canceled = snapshot({
+      status: "canceled",
+      currentPeriodEnd: null,
+      occurredAt: new Date("2026-01-17T00:00:00Z"),
+    });
+    provider.storedEventResults.set(
+      "evt_cancel_no_progress",
+      subscriptionResult(canceled, "subscription.canceled"),
+    );
+    await service.enqueueEvent("paddle", {
+      eventId: "evt_cancel_no_progress",
+      type: "subscription.canceled",
+      payload: storedWebhookPayload("evt_cancel_no_progress", "subscription.canceled"),
+    });
+    await service.processPendingEvents();
+
+    const event = prisma.events.get("paddle|evt_cancel_no_progress");
+    expect(event?.verificationState).toBeNull();
+    expect(event?.attempts).toBe(1);
+    expect(event?.lockedUntil).toBeNull();
+    expect(event?.failedAt).toBeNull();
+    expect(event?.processedAt).toBeNull();
+    expect(event?.nextAttemptAt?.getTime()).toBe(clock.now().getTime() + 30_000);
+  });
+
+  it("attributes a non-canceled snapshot before opening the settle transaction", async () => {
+    const { prisma, service, provider } = makeService();
+    prisma.organizations.add("org_1");
+    seedIntent(prisma);
+    provider.transactionDetails.set("txn_1", transactionDetails());
+    const order: string[] = [];
+    prisma.transactionHook = () => order.push("transaction");
+    provider.listSubscriptionTransactionIds = async () => {
+      order.push("provider_listing");
+      return ["txn_1"];
+    };
+    provider.storedEventResults.set(
+      "evt_slow_attribution",
+      subscriptionResult(
+        snapshot({ organizationId: null, originTransactionId: null }),
+        "subscription.created",
+      ),
+    );
+    await service.enqueueEvent("paddle", {
+      eventId: "evt_slow_attribution",
+      type: "subscription.created",
+      payload: storedWebhookPayload("evt_slow_attribution", "subscription.created"),
+    });
+    await service.processPendingEvents();
+
+    expect(order).toEqual(["provider_listing", "transaction"]);
+    expect(prisma.subscriptions.get("org_1")?.providerSubscriptionId).toBe("sub_1");
+    expect(prisma.events.get("paddle|evt_slow_attribution")?.processedAt).not.toBeNull();
   });
 
   it("reserves settlement time in the paid-through verification deadline", async () => {

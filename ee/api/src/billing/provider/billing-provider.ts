@@ -84,7 +84,7 @@ export interface PaidHistoryScanCursor {
 
 export type PaidHistoryScanStepResult =
   | { status: "complete"; end: Date | null }
-  | { status: "partial"; cursor: PaidHistoryScanCursor };
+  | { status: "partial"; cursor: PaidHistoryScanCursor; retryableError?: boolean };
 
 export interface BillingProvider {
   readonly name: string; // 'paddle'
