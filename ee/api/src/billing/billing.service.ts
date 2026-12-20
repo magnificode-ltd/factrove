@@ -2,7 +2,7 @@
 // per webhook: record billing_event, apply or skip the snapshot, mark processed.
 // Alerts carry ids and counts only, never payload contents.
 
-import { Inject, Injectable } from "@nestjs/common";
+import { Inject, Injectable, Logger } from "@nestjs/common";
 import type { Prisma } from "@prisma/client";
 import { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
 import { BillingAlerts, type AlertDetails } from "./alerts.js";
@@ -34,6 +34,7 @@ class AttributionRetryError extends Error {
 }
 
 const UNMAPPED_REASONS = ["no_organization", "unknown_items", "invalid"] as const;
+const PENDING_EVENT_BATCH_SIZE = 50;
 const ACTIVE_STATUSES: readonly string[] = ["active", "trialing", "past_due"];
 const LIVE_STATUSES: readonly string[] = [...ACTIVE_STATUSES, "paused"];
 
@@ -43,12 +44,42 @@ function isUniqueViolation(error: unknown): boolean {
 
 @Injectable()
 export class BillingService {
+  private readonly logger = new Logger("BillingService");
+  private processingPendingEvents = false;
+
   constructor(
     @Inject(PrismaService) private readonly prisma: PrismaService,
     @Inject(CLOCK) private readonly clock: Clock,
     @Inject(BillingAlerts) private readonly alerts: BillingAlerts,
     @Inject(BILLING_PROVIDER) private readonly provider: BillingProvider | null = null,
   ) {}
+
+  async enqueueEvent(
+    provider: string,
+    event: { eventId: string; type: string; payload: unknown },
+  ): Promise<"queued" | "duplicate"> {
+    const existingEvent = await this.prisma.billingEvent.findUnique({
+      where: { provider_providerEventId: { provider, providerEventId: event.eventId } },
+    });
+    if (existingEvent !== null) {
+      return "duplicate";
+    }
+    try {
+      await this.prisma.billingEvent.create({
+        data: {
+          provider,
+          providerEventId: event.eventId,
+          type: event.type,
+          payload: event.payload as Prisma.InputJsonValue,
+          processedAt: null,
+        },
+      });
+      return "queued";
+    } catch (error) {
+      if (isUniqueViolation(error)) return "duplicate";
+      throw error;
+    }
+  }
 
   // Records the event and applies its snapshot in one transaction. A duplicate
   // (provider, providerEventId) changes nothing. Alerts fire only after commit.
@@ -75,35 +106,115 @@ export class BillingService {
             providerEventId: event.eventId,
             type: event.type,
             payload: event.payload as Prisma.InputJsonValue,
+            processedAt: null,
           },
         });
       } catch (error) {
         if (isUniqueViolation(error)) return { outcome: "duplicate" satisfies ApplyOutcome };
         throw error;
       }
-      if (result.kind === "ignored") {
-        await this.markProcessed(tx, provider, event.eventId);
-        const reason = result.reason ?? "invalid";
-        const alert =
-          result.type.startsWith("subscription.") &&
-          (UNMAPPED_REASONS as readonly string[]).includes(reason)
-            ? { condition: "webhook.unmapped", subjectId: event.eventId, details: {} }
-            : undefined;
-        return { outcome: ("ignored_" + reason) as ApplyOutcome, alert };
-      }
-      const settled = await this.applySnapshotIn(tx, provider, result.snapshot, false, false, verifiedPaidEnd);
-      if (
-        settled.outcome === "applied" ||
-        settled.outcome === "stale" ||
-        settled.outcome === "ignored_no_organization"
-      ) {
-        await this.markProcessed(tx, provider, event.eventId);
-      }
-      if (settled.outcome === "ignored_no_organization" && settled.alert === undefined) {
-        settled.alert = { condition: "webhook.unmapped", subjectId: event.eventId, details: {} };
-      }
-      return settled;
+      return this.settleResultIn(tx, provider, event.eventId, result, verifiedPaidEnd);
     });
+    return await this.settleAndAlert(settled);
+  }
+
+  async processStoredEvent(
+    provider: string,
+    eventId: string,
+    deadlineMs?: number,
+  ): Promise<ApplyOutcome> {
+    const event = await this.prisma.billingEvent.findUnique({
+      where: { provider_providerEventId: { provider, providerEventId: eventId } },
+    });
+    if (event === null || event.processedAt !== null) {
+      return "duplicate";
+    }
+    if (this.provider === null) {
+      throw new Error("Billing provider is not configured.");
+    }
+    const result = await this.provider.parseStoredEvent(event.payload);
+    const verifiedPaidEnd =
+      result.kind === "ignored"
+        ? null
+        : await this.verifyCanceledPaidThrough(
+            result.snapshot,
+            deadlineMs ?? Date.now() + 3000,
+          );
+    const settled = await this.prisma.$transaction((tx) =>
+      this.settleResultIn(tx, provider, eventId, result, verifiedPaidEnd, deadlineMs),
+    );
+    return await this.settleAndAlert(settled);
+  }
+
+  async processPendingEvents(deadlineMs?: number): Promise<void> {
+    if (this.provider === null || this.processingPendingEvents) {
+      return;
+    }
+    this.processingPendingEvents = true;
+    try {
+      const events = await this.prisma.billingEvent.findMany({
+        where: { processedAt: null },
+        orderBy: { receivedAt: "asc" },
+        take: PENDING_EVENT_BATCH_SIZE,
+      });
+      for (const event of events) {
+        if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
+          break;
+        }
+        try {
+          await this.processStoredEvent(event.provider, event.providerEventId, deadlineMs);
+        } catch {
+          this.logger.warn(
+            "Pending billing event failed for " + event.provider + "/" + event.providerEventId,
+          );
+        }
+      }
+    } finally {
+      this.processingPendingEvents = false;
+    }
+  }
+
+  private async settleResultIn(
+    tx: Prisma.TransactionClient,
+    provider: string,
+    eventId: string,
+    result: WebhookResult,
+    verifiedPaidEnd: Date | null,
+    deadlineMs?: number,
+  ): Promise<TransactionResult> {
+    if (result.kind === "ignored") {
+      await this.markProcessed(tx, provider, eventId);
+      const reason = result.reason ?? "invalid";
+      const alert =
+        result.type.startsWith("subscription.") &&
+        (UNMAPPED_REASONS as readonly string[]).includes(reason)
+          ? { condition: "webhook.unmapped", subjectId: eventId, details: {} }
+          : undefined;
+      return { outcome: ("ignored_" + reason) as ApplyOutcome, alert };
+    }
+    const settled = await this.applySnapshotIn(
+      tx,
+      provider,
+      result.snapshot,
+      false,
+      false,
+      verifiedPaidEnd,
+      deadlineMs,
+    );
+    if (
+      settled.outcome === "applied" ||
+      settled.outcome === "stale" ||
+      settled.outcome === "ignored_no_organization"
+    ) {
+      await this.markProcessed(tx, provider, eventId);
+    }
+    if (settled.outcome === "ignored_no_organization" && settled.alert === undefined) {
+      settled.alert = { condition: "webhook.unmapped", subjectId: eventId, details: {} };
+    }
+    return settled;
+  }
+
+  private async settleAndAlert(settled: TransactionResult): Promise<ApplyOutcome> {
     if (settled.alert) {
       await this.alerts.send(settled.alert.condition, settled.alert.subjectId, settled.alert.details);
     }
@@ -120,7 +231,15 @@ export class BillingService {
   ): Promise<ApplyOutcome> {
     const verifiedPaidEnd = await this.verifyCanceledPaidThrough(snapshot, deadlineMs);
     const settled = await this.prisma.$transaction((tx) =>
-      this.applySnapshotIn(tx, provider, snapshot, currentSnapshot, resolvePendingSeatLimit, verifiedPaidEnd),
+      this.applySnapshotIn(
+        tx,
+        provider,
+        snapshot,
+        currentSnapshot,
+        resolvePendingSeatLimit,
+        verifiedPaidEnd,
+        deadlineMs,
+      ),
     );
     if (settled.alert) {
       await this.alerts.send(settled.alert.condition, settled.alert.subjectId, settled.alert.details);
@@ -161,11 +280,12 @@ export class BillingService {
     currentSnapshot: boolean,
     resolvePendingSeatLimit = false,
     verifiedPaidEnd: Date | null = null,
+    deadlineMs?: number,
   ): Promise<TransactionResult> {
     let organizationId: string;
     let binding: SnapshotIntentBinding | undefined;
     if (s.organizationId === null) {
-      const attribution = await attributeSnapshot(tx, provider, s, this.provider);
+      const attribution = await attributeSnapshot(tx, provider, s, this.provider, deadlineMs);
       if (attribution.organizationId === null) {
         if (attribution.retry) {
           if (currentSnapshot) {
@@ -307,7 +427,10 @@ export class BillingService {
         }
         let confirmed: SubscriptionSnapshot | null;
         try {
-          confirmed = await this.provider.getSubscription(s.providerSubscriptionId);
+          confirmed = await this.provider.getSubscription(
+            s.providerSubscriptionId,
+            deadlineMs === undefined ? undefined : { deadline: deadlineMs },
+          );
         } catch {
           return { outcome: "ignored_other_subscription" };
         }
@@ -323,7 +446,7 @@ export class BillingService {
         if (confirmedOrganizationId === null) {
           let attribution;
           try {
-            attribution = await attributeSnapshot(tx, provider, confirmed, this.provider);
+            attribution = await attributeSnapshot(tx, provider, confirmed, this.provider, deadlineMs);
           } catch {
             return { outcome: "ignored_other_subscription" };
           }

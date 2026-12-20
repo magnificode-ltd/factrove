@@ -121,7 +121,10 @@ export async function attributeSnapshot(
   if (originTransactionId !== null && originTransactionId.length > 0) {
     transactionIds = [originTransactionId];
   } else if (provider !== null) {
-    transactionIds = await provider.listSubscriptionTransactionIds(snapshot.providerSubscriptionId, { deadline: deadlineMs });
+    transactionIds = await provider.listSubscriptionTransactionIds(
+      snapshot.providerSubscriptionId,
+      deadlineMs === undefined ? undefined : { deadline: deadlineMs },
+    );
   }
 
   let intent: IntentRow | null = null;
@@ -146,7 +149,10 @@ export async function attributeSnapshot(
     if (provider === null) {
       return { organizationId: null };
     }
-    const transaction = await provider.getTransactionDetails(intent.providerTransactionId);
+    const transaction = await provider.getTransactionDetails(
+      intent.providerTransactionId,
+      deadlineMs === undefined ? undefined : { deadline: deadlineMs },
+    );
     if (transaction === null) {
       return { organizationId: null };
     }

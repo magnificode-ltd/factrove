@@ -15,6 +15,7 @@ import type {
   SubscriptionSnapshot,
   TransactionDetails,
   TransactionItem,
+  WebhookEnvelope,
   WebhookResult,
 } from "../billing-provider.js";
 import { WebhookRejected } from "../billing-provider.js";
@@ -24,6 +25,7 @@ import {
   parseEvent,
   subscriptionRevisionTime,
   toSnapshot,
+  type PaddleEvent,
   type PriceCatalog,
 } from "./paddle.mapper.js";
 import { verifyPaddleSignature } from "./paddle-signature.js";
@@ -459,13 +461,15 @@ export class PaddleProvider implements BillingProvider {
     return { url: portalSessionUrl(url) };
   }
 
-  async getSubscription(providerSubscriptionId: string): Promise<SubscriptionSnapshot | null> {
+  async getSubscription(providerSubscriptionId: string, options?: ProviderListOptions): Promise<SubscriptionSnapshot | null> {
     const catalog = await this.ensureCatalog();
     let raw: Record<string, unknown>;
     try {
       raw = await this.request(
         "GET",
         `${this.baseUrl}/subscriptions/${encodeURIComponent(providerSubscriptionId)}`,
+        undefined,
+        options,
       );
     } catch (error) {
       if (error instanceof PaddleApiError && error.status === 404) {
@@ -491,12 +495,15 @@ export class PaddleProvider implements BillingProvider {
 
   async getCheckoutTransaction(
     providerTransactionId: string,
+    options?: ProviderListOptions,
   ): Promise<{ status: string; url: string | null; providerSubscriptionId: string | null } | null> {
     let raw: Record<string, unknown>;
     try {
       raw = await this.request(
         "GET",
         `${this.baseUrl}/transactions/${encodeURIComponent(providerTransactionId)}`,
+        undefined,
+        options,
       );
     } catch (error) {
       if (error instanceof PaddleApiError && error.status === 404) {
@@ -538,8 +545,9 @@ export class PaddleProvider implements BillingProvider {
 
   async getTransactionDetails(
     providerTransactionId: string,
+    options?: ProviderListOptions,
   ): Promise<TransactionDetails | null> {
-    const transaction = await this.fetchTransaction(providerTransactionId);
+    const transaction = await this.fetchTransaction(providerTransactionId, options);
     if (transaction === null) {
       return null;
     }
@@ -816,10 +824,10 @@ export class PaddleProvider implements BillingProvider {
     return { environment: this.config.environment, clientToken: this.config.clientToken };
   }
 
-  async parseWebhook(
+  private async verifiedEvent(
     rawBody: Uint8Array,
     headers: Record<string, string | string[] | undefined>,
-  ): Promise<WebhookResult> {
+  ): Promise<PaddleEvent> {
     let signature: string | undefined;
     for (const [key, value] of Object.entries(headers)) {
       if (key.toLowerCase() === "paddle-signature") {
@@ -846,6 +854,10 @@ export class PaddleProvider implements BillingProvider {
     if (event === null) {
       throw new WebhookRejected();
     }
+    return event;
+  }
+
+  private async mapEvent(event: PaddleEvent): Promise<WebhookResult> {
     if (!event.event_type.startsWith("subscription.")) {
       return { kind: "ignored", eventId: event.event_id, type: event.event_type };
     }
@@ -872,5 +884,28 @@ export class PaddleProvider implements BillingProvider {
       type: event.event_type,
       snapshot: result.snapshot,
     };
+  }
+
+  async verifyWebhookEnvelope(
+    rawBody: Uint8Array,
+    headers: Record<string, string | string[] | undefined>,
+  ): Promise<WebhookEnvelope> {
+    const event = await this.verifiedEvent(rawBody, headers);
+    return { eventId: event.event_id, type: event.event_type };
+  }
+
+  async parseStoredEvent(payload: unknown): Promise<WebhookResult> {
+    const event = parseEvent(payload);
+    if (event === null) {
+      throw new WebhookRejected();
+    }
+    return this.mapEvent(event);
+  }
+
+  async parseWebhook(
+    rawBody: Uint8Array,
+    headers: Record<string, string | string[] | undefined>,
+  ): Promise<WebhookResult> {
+    return this.mapEvent(await this.verifiedEvent(rawBody, headers));
   }
 }

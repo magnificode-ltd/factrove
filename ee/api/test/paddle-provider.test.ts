@@ -845,6 +845,28 @@ describe("getSubscription", () => {
   });
 });
 
+describe("point read deadlines", () => {
+  it("fails point reads past the deadline before fetching", async () => {
+    const deadline = 999;
+    const { fetchImpl, calls } = makeFetch([pricesRoute()]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl, () => 1_000);
+    await provider.loadCatalog();
+
+    await expect(provider.getSubscription("sub_1", { deadline })).rejects.toThrow(
+      "Paddle request deadline exceeded",
+    );
+    await expect(provider.getCheckoutTransaction("txn_1", { deadline })).rejects.toThrow(
+      "Paddle request deadline exceeded",
+    );
+    await expect(provider.getTransactionDetails("txn_1", { deadline })).rejects.toThrow(
+      "Paddle request deadline exceeded",
+    );
+    expect(calls.map((call) => call.url)).toEqual([
+      "https://sandbox-api.paddle.com/prices?status=active&per_page=200",
+    ]);
+  });
+});
+
 describe("listSubscriptions", () => {
   it("pages through subscriptions using the last id and configured base URL", async () => {
     const first = await signedSubscriptionData("subscription-created-team-yearly-3-seats.json");
@@ -1856,6 +1878,49 @@ describe("parseWebhook", () => {
     if (result.kind !== "subscription") return;
     expect(result.snapshot.organizationId).toBeNull();
     expect(result.snapshot.originTransactionId).toBe("txn_01hv7wptq8987qeep44cyrewp9");
+  });
+
+  it("verifies a signature and returns the envelope without loading the catalog", async () => {
+    const { fetchImpl, calls } = makeFetch([]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl, () => NOW_MS);
+    const body = await signedEventBody("subscription-created-team-yearly-3-seats.json");
+    const ts = String(NOW_MS / 1000);
+    const h1 = await sign(CONFIG.webhookSecret, ts, body);
+
+    const envelope = await provider.verifyWebhookEnvelope(body, {
+      "paddle-signature": header(ts, h1),
+    });
+
+    expect(envelope).toEqual({
+      eventId: "evt_01jf8k2m3n4p5q6r7s8t9v0w1",
+      type: "subscription.created",
+    });
+    expect(calls).toEqual([]);
+  });
+
+  it("maps a stored payload with the same rules as parseWebhook", async () => {
+    const event = fixture<Envelope>("subscription-created-team-yearly-3-seats.json");
+    event.data.updated_at = "2026-12-20T08:30:00Z";
+
+    const result = await providerWithCatalog().parseStoredEvent(event);
+
+    expect(result.kind).toBe("subscription");
+    if (result.kind !== "subscription") return;
+    expect(result.snapshot.originTransactionId).toBe("txn_01hv7wptq8987qeep44cyrewp9");
+    expect(result.snapshot.plan).toBe("team");
+  });
+
+  it("ignores non-subscription stored payloads and rejects malformed ones", async () => {
+    const provider = providerWithCatalog();
+    expect(
+      await provider.parseStoredEvent({
+        event_id: "evt_payment",
+        event_type: "transaction.completed",
+        occurred_at: "2026-12-20T08:30:00Z",
+        data: {},
+      }),
+    ).toEqual({ kind: "ignored", eventId: "evt_payment", type: "transaction.completed" });
+    await expect(provider.parseStoredEvent({})).rejects.toThrow(WebhookRejected);
   });
 });
 

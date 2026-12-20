@@ -8,6 +8,7 @@ import type { Prisma } from "@prisma/client";
 import { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
 import { EMAIL_SENDER, type EmailSender } from "@factrove/api/dist/mail/email-sender.js";
 import { BillingAlerts } from "./alerts.js";
+import { BillingService } from "./billing.service.js";
 import { BillingReconciliation, purgeStateFingerprint } from "./reconciliation.js";
 import { CLOCK, type Clock } from "./clock.js";
 import { LIFECYCLE_CONFIG, type LifecycleConfig } from "./lifecycle-config.js";
@@ -80,6 +81,7 @@ export class LifecycleJob {
     @Inject(ORG_PURGE) private readonly orgPurge: OrgPurge,
     @Inject(LIFECYCLE_CONFIG) private readonly config: LifecycleConfig,
     @Inject(BillingReconciliation) private readonly reconciliation: BillingReconciliation,
+    @Inject(BillingService) private readonly billing: BillingService,
   ) {}
 
   async run(): Promise<LifecycleSummary> {
@@ -111,6 +113,7 @@ export class LifecycleJob {
         const runStartedAt = Date.now();
         this.deadline = runStartedAt + this.config.runBudgetMs;
         await this.step("notices", () => this.sendNotices(summary), summary);
+        await this.step("events", () => this.billing.processPendingEvents(this.deadline), summary);
         await this.step("reconcile", () => this.reconcile(summary, runStartedAt), summary);
         await this.step("purge", () => this.purgeExpired(summary), summary);
         await this.step("retention", () => this.deleteOldEvents(summary), summary);

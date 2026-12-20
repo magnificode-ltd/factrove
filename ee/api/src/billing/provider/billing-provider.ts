@@ -35,6 +35,8 @@ export type WebhookResult =
   | { kind: "subscription"; eventId: string; type: string; snapshot: SubscriptionSnapshot }
   | { kind: "ignored"; eventId: string; type: string; reason?: "no_organization" | "unknown_items" | "invalid" };
 
+export type WebhookEnvelope = { eventId: string; type: string };
+
 export interface OfferedPrice {
   plan: PlanKey;
   interval: Interval;
@@ -78,15 +80,20 @@ export interface BillingProvider {
   previewPlanChange(i: { providerSubscriptionId: string; plan: PlanKey; interval: Interval; extraSeats: number }): Promise<PlanChangePreview>;
   changePlan(i: { providerSubscriptionId: string; plan: PlanKey; interval: Interval; extraSeats: number }): Promise<void>;
   createPortalSession(i: { providerCustomerId: string; providerSubscriptionId: string }): Promise<{ url: string }>;
+  verifyWebhookEnvelope(
+    rawBody: Uint8Array,
+    headers: Record<string, string | string[] | undefined>,
+  ): Promise<WebhookEnvelope>;
   parseWebhook(rawBody: Uint8Array, headers: Record<string, string | string[] | undefined>): Promise<WebhookResult>;
+  parseStoredEvent(payload: unknown): Promise<WebhookResult>;
   // Null when the subscription does not exist; reconciliation treats null as a failed check.
-  getSubscription(providerSubscriptionId: string): Promise<SubscriptionSnapshot | null>;
+  getSubscription(providerSubscriptionId: string, options?: ProviderListOptions): Promise<SubscriptionSnapshot | null>;
   // Null when the checkout transaction does not exist.
-  getCheckoutTransaction(providerTransactionId: string): Promise<CheckoutTransaction | null>;
+  getCheckoutTransaction(providerTransactionId: string, options?: ProviderListOptions): Promise<CheckoutTransaction | null>;
   // Cancels an open checkout transaction. The caller re-reads it to confirm the final status.
   cancelCheckoutTransaction?(providerTransactionId: string): Promise<void>;
   // Null when the transaction does not exist.
-  getTransactionDetails(providerTransactionId: string): Promise<TransactionDetails | null>;
+  getTransactionDetails(providerTransactionId: string, options?: ProviderListOptions): Promise<TransactionDetails | null>;
   // Null when the catalog cannot resolve the checkout items.
   expectedCheckoutItems(
     plan: PlanKey,

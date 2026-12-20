@@ -209,10 +209,10 @@ class FakeProvider implements BillingProvider {
     return { url: "https://example.com/portal" };
   }
 
-  async parseWebhook(
+  async verifyWebhookEnvelope(
     rawBody: Uint8Array,
     headers: Record<string, string | string[] | undefined>,
-  ): Promise<WebhookResult> {
+  ): Promise<{ eventId: string; type: string }> {
     const signature = headerValue(headers, "paddle-signature");
     if (!await verifyPaddleSignature(rawBody, signature, WEBHOOK_SECRET, clock.now().getTime())) {
       throw new WebhookRejected();
@@ -226,6 +226,19 @@ class FakeProvider implements BillingProvider {
     if (event.event_type !== "subscription.updated" && event.event_type !== "subscription.created") {
       throw new WebhookRejected();
     }
+    return { eventId: event.event_id, type: event.event_type };
+  }
+
+  async parseWebhook(
+    rawBody: Uint8Array,
+    headers: Record<string, string | string[] | undefined>,
+  ): Promise<WebhookResult> {
+    await this.verifyWebhookEnvelope(rawBody, headers);
+    return this.parseStoredEvent(JSON.parse(new TextDecoder().decode(rawBody)));
+  }
+
+  async parseStoredEvent(payload: unknown): Promise<WebhookResult> {
+    const event = payload as PaddleSubscriptionEvent;
     const baseItem = event.data.items.find((item) => item.price.custom_data?.item === "base");
     const plan = baseItem?.price.custom_data?.plan;
     if (baseItem === undefined || (plan !== "team" && plan !== "standard")) {
@@ -481,6 +494,20 @@ async function signWebhook(secret: string, ts: string, body: Uint8Array): Promis
   payload.set(body, tsBytes.length + 1);
   const signature = new Uint8Array(await crypto.subtle.sign("HMAC", key, payload));
   return Array.from(signature, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+async function waitForProcessedEvent(providerEventId: string, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const event = await prisma.billingEvent.findUnique({
+      where: { provider_providerEventId: { provider: "paddle", providerEventId } },
+    });
+    if (event?.processedAt != null) return event;
+    if (Date.now() > deadline) {
+      throw new Error(`event ${providerEventId} not processed in ${timeoutMs}ms`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
 }
 
 beforeAll(async () => {
@@ -816,7 +843,7 @@ describe("billing HTTP", () => {
     expect(applied.status).toBe(200);
     expect(await applied.json()).toEqual({});
 
-    const events = await prisma.billingEvent.findMany({
+    let events = await prisma.billingEvent.findMany({
       where: { provider: "paddle", providerEventId: fixture.event_id },
     });
     expect(events).toHaveLength(1);
@@ -824,6 +851,10 @@ describe("billing HTTP", () => {
       provider: "paddle",
       providerEventId: fixture.event_id,
       type: "subscription.updated",
+    });
+    await waitForProcessedEvent(fixture.event_id);
+    events = await prisma.billingEvent.findMany({
+      where: { provider: "paddle", providerEventId: fixture.event_id },
     });
     expect(events[0]?.processedAt).not.toBeNull();
     expect(events[0]?.payload).toMatchObject({
@@ -920,6 +951,7 @@ describe("billing HTTP", () => {
     );
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({});
+    await waitForProcessedEvent(fixture.event_id);
     expect(
       await prisma.subscription.findUnique({ where: { organizationId: "org_forged" } }),
     ).toBeNull();

@@ -72,7 +72,11 @@ async function verifyPaidThrough(
   }
   let verifiedEnd: Date | null;
   try {
-    verifiedEnd = await getLastPaidPeriodEnd.call(provider, providerSubscriptionId, { deadline });
+    verifiedEnd = await getLastPaidPeriodEnd.call(
+      provider,
+      providerSubscriptionId,
+      deadline === undefined ? undefined : { deadline },
+    );
   } catch {
     return null;
   }
@@ -128,6 +132,7 @@ export async function purgeStateFingerprint(
       providerSubscriptionId: true,
       status: true,
       providerUpdatedAt: true,
+      verifiedPaidThrough: true,
     },
   });
   const intents = await db.billingCheckoutIntent.findMany({
@@ -147,6 +152,7 @@ export async function purgeStateFingerprint(
         providerSubscriptionId: subscription.providerSubscriptionId,
         status: subscription.status,
         providerUpdatedAt: subscription.providerUpdatedAt.toISOString(),
+        verifiedPaidThrough: subscription.verifiedPaidThrough?.toISOString() ?? null,
       };
   const intentStates = intents
     .map((intent) => ({
@@ -222,7 +228,10 @@ export class BillingReconciliation {
       handledProviderSubscriptionIds.add(providerSubscriptionId);
       let snapshot: SubscriptionSnapshot | null;
       try {
-        snapshot = await this.provider.getSubscription(providerSubscriptionId);
+        snapshot = await this.provider.getSubscription(
+          providerSubscriptionId,
+          options.deadline === undefined ? undefined : { deadline: options.deadline },
+        );
       } catch {
         result.failed += 1;
         if (deadlinePassed()) {
@@ -294,7 +303,9 @@ export class BillingReconciliation {
       }
       let snapshots: SubscriptionSnapshot[];
       try {
-        snapshots = await this.provider.listSubscriptions({ deadline: options.deadline });
+        snapshots = await this.provider.listSubscriptions(
+          options.deadline === undefined ? undefined : { deadline: options.deadline },
+        );
       } catch {
         result.failed += 1;
         snapshots = [];
@@ -457,7 +468,10 @@ export class BillingReconciliation {
       }
       let transaction: CheckoutTransaction | null;
       try {
-        transaction = await this.provider.getCheckoutTransaction(intent.providerTransactionId);
+        transaction = await this.provider.getCheckoutTransaction(
+          intent.providerTransactionId,
+          options.deadline === undefined ? undefined : { deadline: options.deadline },
+        );
       } catch {
         result.failed += 1;
         continue;
@@ -571,7 +585,10 @@ export class BillingReconciliation {
     }
     let snapshot: SubscriptionSnapshot | null;
     try {
-      snapshot = await this.provider.getSubscription(row.providerSubscriptionId);
+      snapshot = await this.provider.getSubscription(
+        row.providerSubscriptionId,
+        deadline === undefined ? undefined : { deadline },
+      );
     } catch {
       return { ok: false };
     }
@@ -600,25 +617,21 @@ export class BillingReconciliation {
       if (verifiedEnd === null) {
         return { ok: false };
       }
-      try {
-        const persisted = await this.persistVerifiedPaidThrough(
-          organizationId,
-          verifiedEnd,
-          {
-            provider: row.provider,
-            providerSubscriptionId: row.providerSubscriptionId,
-            providerUpdatedAt: row.providerUpdatedAt,
-          },
-        );
-        if (!persisted) {
-          return { ok: false };
-        }
-      } catch {
+      const kept = await this.persistVerifiedPaidThrough(
+        organizationId,
+        verifiedEnd,
+        {
+          provider: row.provider,
+          providerSubscriptionId: row.providerSubscriptionId,
+          providerUpdatedAt: row.providerUpdatedAt,
+        },
+      ).catch(() => null);
+      if (kept === null) {
         return { ok: false };
       }
       snapshotDeferred = canceledPurgeDeferred(
         this.provider.name,
-        verifiedEnd,
+        kept,
         snapshot,
         row,
         now,
@@ -638,20 +651,50 @@ export class BillingReconciliation {
       providerSubscriptionId: string;
       providerUpdatedAt: Date;
     },
-  ): Promise<boolean> {
+  ): Promise<Date | null> {
     return await this.prisma.$transaction(async (tx) => {
       await lockOrganization(tx, organizationId);
-      const result = await tx.subscription.updateMany({
-        where: {
-          organizationId,
-          provider: expected.provider,
-          providerSubscriptionId: expected.providerSubscriptionId,
-          status: "canceled",
-          providerUpdatedAt: expected.providerUpdatedAt,
+      const row = await tx.subscription.findUnique({
+        where: { organizationId },
+        select: {
+          provider: true,
+          providerSubscriptionId: true,
+          status: true,
+          providerUpdatedAt: true,
+          verifiedPaidThrough: true,
         },
-        data: { verifiedPaidThrough },
       });
-      return result.count === 1;
+      if (
+        row === null ||
+        row.provider !== expected.provider ||
+        row.providerSubscriptionId !== expected.providerSubscriptionId ||
+        row.status !== "canceled" ||
+        row.providerUpdatedAt.getTime() !== expected.providerUpdatedAt.getTime()
+      ) {
+        return null;
+      }
+      const storedVerifiedPaidThrough = row.verifiedPaidThrough ?? null;
+      const kept =
+        storedVerifiedPaidThrough === null ||
+        verifiedPaidThrough.getTime() > storedVerifiedPaidThrough.getTime()
+          ? verifiedPaidThrough
+          : storedVerifiedPaidThrough;
+      if (storedVerifiedPaidThrough === null || kept.getTime() !== storedVerifiedPaidThrough.getTime()) {
+        const result = await tx.subscription.updateMany({
+          where: {
+            organizationId,
+            provider: expected.provider,
+            providerSubscriptionId: expected.providerSubscriptionId,
+            status: "canceled",
+            providerUpdatedAt: expected.providerUpdatedAt,
+          },
+          data: { verifiedPaidThrough: kept },
+        });
+        if (result.count !== 1) {
+          return null;
+        }
+      }
+      return kept;
     });
   }
 
@@ -703,7 +746,10 @@ export class BillingReconciliation {
           return false;
         }
         try {
-          boundSnapshot = await provider.getSubscription(intent.providerSubscriptionId);
+          boundSnapshot = await provider.getSubscription(
+            intent.providerSubscriptionId,
+            deadline === undefined ? undefined : { deadline },
+          );
         } catch {
           return false;
         }
@@ -730,7 +776,10 @@ export class BillingReconciliation {
         }
         let transaction: CheckoutTransaction | null;
         try {
-          transaction = await provider.getCheckoutTransaction(intent.providerTransactionId);
+          transaction = await provider.getCheckoutTransaction(
+            intent.providerTransactionId,
+            deadline === undefined ? undefined : { deadline },
+          );
         } catch {
           return false;
         }
@@ -757,7 +806,10 @@ export class BillingReconciliation {
               return false;
             }
             try {
-              transactionSnapshot = await provider.getSubscription(transaction.providerSubscriptionId);
+              transactionSnapshot = await provider.getSubscription(
+                transaction.providerSubscriptionId,
+                deadline === undefined ? undefined : { deadline },
+              );
             } catch {
               return false;
             }
@@ -800,7 +852,10 @@ export class BillingReconciliation {
       for (const customerId of customerIds) {
         let states: { providerSubscriptionId: string; status: string }[];
         try {
-          states = await provider.listCustomerSubscriptionStates(customerId, { deadline });
+          states = await provider.listCustomerSubscriptionStates(
+            customerId,
+            deadline === undefined ? undefined : { deadline },
+          );
         } catch {
           return false;
         }
@@ -842,7 +897,7 @@ export class BillingReconciliation {
           try {
             transactionIds = await provider.listSubscriptionTransactionIds(
               state.providerSubscriptionId,
-              { deadline },
+              deadline === undefined ? undefined : { deadline },
             );
           } catch {
             return false;
@@ -912,7 +967,10 @@ export class BillingReconciliation {
     }
     let confirmed: SubscriptionSnapshot | null;
     try {
-      confirmed = await provider.getSubscription(providerSubscriptionId);
+      confirmed = await provider.getSubscription(
+        providerSubscriptionId,
+        deadline === undefined ? undefined : { deadline },
+      );
     } catch {
       return null;
     }

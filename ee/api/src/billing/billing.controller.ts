@@ -579,6 +579,7 @@ export class BillingController {
     }
 
     const pending = await this.prisma.$transaction(async (tx) => {
+      await lockOrganization(tx, organizationId);
       await tx.$queryRaw`SELECT id FROM organization WHERE id = ${organizationId} FOR UPDATE`;
       const subscription = await tx.subscription.findUnique({
         where: { organizationId },

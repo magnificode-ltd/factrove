@@ -460,7 +460,7 @@ describe("PlanEntitlements", () => {
     await expect(pe.assert("org-1", "members.invite", db as unknown as Prisma.TransactionClient)).resolves.toBeUndefined();
   });
 
-  it("keeps a completed checkout intent reserved until its subscription row is present", async () => {
+  it("ignores a completed checkout intent during a grant", async () => {
     const intents = [{ status: "completed", plan: "standard", extraSeats: 0, providerSubscriptionId: "sub_1" }];
     const subscription = sub({
       provider: "grant",
@@ -472,7 +472,7 @@ describe("PlanEntitlements", () => {
       new FixedClock(at("2027-01-02T00:00:00Z")),
     );
     await expect(pe.get("org-1")).resolves.toMatchObject({
-      limits: { members: plans.standard.includedSeats },
+      limits: { members: seatCount("team", 5) },
     });
   });
 
@@ -491,6 +491,23 @@ describe("PlanEntitlements", () => {
     );
     await expect(pe.get("org-1")).resolves.toMatchObject({
       limits: { members: seatCount("team", 5) },
+    });
+  });
+
+  it("does not cap a canceled-mid-period Team subscription to an older completed checkout", async () => {
+    const intents = [{ status: "completed", plan: "standard", extraSeats: 0, providerSubscriptionId: "sub_old" }];
+    const subscription = sub({
+      status: "canceled",
+      providerSubscriptionId: "sub_current",
+      currentPeriodEnd: at("2027-12-13T00:00:00Z"),
+      verifiedPaidThrough: at("2027-12-13T00:00:00Z"),
+    });
+    const pe = new PlanEntitlements(
+      fakeDb({ createdAt: created, subscription, intents }) as unknown as PrismaService,
+      new FixedClock(at("2027-01-02T00:00:00Z")),
+    );
+    await expect(pe.get("org-1")).resolves.toMatchObject({
+      limits: { members: seatCount("team", 0) },
     });
   });
 

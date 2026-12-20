@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 import { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
 import type { ActorService, ActorWithOrganization } from "@factrove/api/dist/auth/actor.service.js";
 import { BillingController } from "../src/billing/billing.controller.js";
+import { BillingWebhookController } from "../src/billing/webhook.js";
 import type { BillingAlerts } from "../src/billing/alerts.js";
 import type { Clock } from "../src/billing/clock.js";
 import { BillingService } from "../src/billing/billing.service.js";
@@ -79,16 +80,45 @@ class FakePrisma {
   }
 
   readonly billingEvent = {
-    create: async ({ data }: { data: { provider: string; providerEventId: string; type: string; payload: unknown } }) => {
+    create: async ({
+      data,
+    }: {
+      data: {
+        provider: string;
+        providerEventId: string;
+        type: string;
+        payload: unknown;
+        processedAt?: Date | null;
+      };
+    }) => {
       const key = this.eventKey(data.provider, data.providerEventId);
       if (this.events.has(key)) {
         const error = new Error("Unique constraint failed");
         (error as { code?: unknown }).code = "P2002";
         throw error;
       }
-      const row: EventRow = { ...data, receivedAt: this.now, processedAt: null };
+      const row: EventRow = { ...data, receivedAt: this.now, processedAt: data.processedAt ?? null };
       this.events.set(key, row);
       return row;
+    },
+    findMany: async ({
+      where,
+      orderBy,
+      take,
+    }: {
+      where?: { processedAt?: Date | null };
+      orderBy?: { receivedAt?: "asc" | "desc" };
+      take?: number;
+    }) => {
+      let rows = [...this.events.values()].filter(
+        (row) => where?.processedAt === undefined || row.processedAt === where.processedAt,
+      );
+      if (orderBy?.receivedAt === "asc") {
+        rows = rows.sort((left, right) => left.receivedAt.getTime() - right.receivedAt.getTime());
+      } else if (orderBy?.receivedAt === "desc") {
+        rows = rows.sort((left, right) => right.receivedAt.getTime() - left.receivedAt.getTime());
+      }
+      return take === undefined ? rows : rows.slice(0, take);
     },
     findUnique: async ({
       where,
@@ -260,6 +290,44 @@ class FakeProvider {
   readonly lastPaidPeriodEndReplies = new Map<string, Date | Error | null>();
   readonly lastPaidPeriodEndCalls: Array<{ providerSubscriptionId: string; options?: { deadline?: number } }> = [];
   expectedItemsReply: { priceId: string; quantity: number }[] | null | undefined;
+  readonly storedEventResults = new Map<string, WebhookResult>();
+  readonly parseStoredEventCalls: string[] = [];
+  parseStoredEventHook?: (eventId: string) => Promise<void>;
+
+  async verifyWebhookEnvelope(rawBody: Uint8Array): Promise<{ eventId: string; type: string }> {
+    const event = JSON.parse(new TextDecoder().decode(rawBody)) as {
+      event_id?: unknown;
+      event_type?: unknown;
+    };
+    if (typeof event.event_id !== "string" || typeof event.event_type !== "string") {
+      throw new Error("invalid envelope");
+    }
+    return { eventId: event.event_id, type: event.event_type };
+  }
+
+  async parseStoredEvent(payload: unknown): Promise<WebhookResult> {
+    const event = payload as { event_id?: unknown; event_type?: unknown } | null;
+    if (
+      event === null ||
+      typeof event !== "object" ||
+      typeof event.event_id !== "string" ||
+      typeof event.event_type !== "string"
+    ) {
+      throw new Error("invalid stored event");
+    }
+    const eventId = event.event_id;
+    const type = event.event_type;
+    this.parseStoredEventCalls.push(eventId);
+    if (this.parseStoredEventHook !== undefined) {
+      await this.parseStoredEventHook(eventId);
+    }
+    const configured = this.storedEventResults.get(eventId);
+    if (configured !== undefined) {
+      return configured;
+    }
+    const result = subscriptionResult(snapshot(), type);
+    return { kind: "subscription", eventId, type, snapshot: result.snapshot };
+  }
 
   async getSubscription(providerSubscriptionId: string): Promise<SubscriptionSnapshot | null> {
     if (this.subscriptionFetchErrors.has(providerSubscriptionId)) {
@@ -355,6 +423,25 @@ function snapshot(over: Partial<SubscriptionSnapshot> = {}): SubscriptionSnapsho
 
 function subscriptionResult(s: SubscriptionSnapshot, type = "subscription.updated"): WebhookResult {
   return { kind: "subscription", eventId: "evt_1", type, snapshot: s };
+}
+
+function storedWebhookPayload(eventId: string, type = "subscription.updated"): unknown {
+  return { event_id: eventId, event_type: type, occurred_at: "2026-01-15T00:00:00Z", data: {} };
+}
+
+function webhookRequest(eventId: string, type = "subscription.updated") {
+  const rawBody = new TextEncoder().encode(JSON.stringify(storedWebhookPayload(eventId, type)));
+  return { body: rawBody, headers: { "paddle-signature": "test" } };
+}
+
+async function waitFor(condition: () => boolean, timeoutMs = 1000): Promise<void> {
+  const startedAt = Date.now();
+  while (!condition()) {
+    if (Date.now() - startedAt > timeoutMs) {
+      throw new Error("Timed out waiting for condition");
+    }
+    await new Promise<void>((resolve) => globalThis.setTimeout(resolve, 1));
+  }
 }
 
 function transactionDetails(over: Partial<TransactionDetails> = {}): TransactionDetails {
@@ -2665,5 +2752,126 @@ describe("BillingController.changeSubscription", () => {
       pendingSeatLimitAt,
     });
     expect(requests).toEqual([]);
+  });
+});
+
+
+describe("BillingService durable webhook processing", () => {
+  it("acknowledges concurrent duplicate deliveries and creates one event row", async () => {
+    const { prisma, service, provider } = makeService();
+    prisma.organizations.add("org_1");
+    const controller = new BillingWebhookController(
+      provider as unknown as BillingProvider,
+      service,
+    );
+    const request = webhookRequest("evt_concurrent");
+
+    const responses = await Promise.all([controller.receive(request), controller.receive(request)]);
+
+    expect(responses).toEqual([{}, {}]);
+    expect(prisma.events.size).toBe(1);
+    await waitFor(() => prisma.events.get("paddle|evt_concurrent")?.processedAt !== null);
+    expect(provider.parseStoredEventCalls).toEqual(["evt_concurrent"]);
+    expect(prisma.subscriptions.get("org_1")?.providerSubscriptionId).toBe("sub_1");
+  });
+
+  it("returns before processing finishes and processes the event afterwards", async () => {
+    const { prisma, service, provider } = makeService();
+    prisma.organizations.add("org_1");
+    let release!: () => void;
+    provider.parseStoredEventHook = () =>
+      new Promise<void>((resolve) => {
+        release = resolve;
+      });
+    const controller = new BillingWebhookController(
+      provider as unknown as BillingProvider,
+      service,
+    );
+
+    const response = await controller.receive(webhookRequest("evt_async"));
+
+    expect(response).toEqual({});
+    await waitFor(() => provider.parseStoredEventCalls.includes("evt_async"));
+    const event = prisma.events.get("paddle|evt_async");
+    expect(event?.processedAt).toBeNull();
+    expect(prisma.subscriptions.size).toBe(0);
+
+    release();
+    await waitFor(() => event?.processedAt !== null);
+    expect(prisma.subscriptions.get("org_1")?.providerSubscriptionId).toBe("sub_1");
+  });
+
+  it("retries failed pending events and leaves them unprocessed for the next run", async () => {
+    const { prisma, service, provider } = makeService();
+    prisma.organizations.add("org_1");
+    await service.enqueueEvent("paddle", {
+      eventId: "evt_retry",
+      type: "subscription.updated",
+      payload: storedWebhookPayload("evt_retry"),
+    });
+    let failed = false;
+    provider.parseStoredEventHook = async () => {
+      if (!failed) {
+        failed = true;
+        throw new Error("temporary provider failure");
+      }
+    };
+
+    await service.processPendingEvents();
+    const event = prisma.events.get("paddle|evt_retry");
+    expect(event?.processedAt).toBeNull();
+    expect(prisma.subscriptions.size).toBe(0);
+
+    provider.parseStoredEventHook = undefined;
+    await service.processPendingEvents();
+    expect(event?.processedAt).not.toBeNull();
+    expect(prisma.subscriptions.get("org_1")?.providerSubscriptionId).toBe("sub_1");
+  });
+
+  it("stops pending processing once the deadline has passed", async () => {
+    const { prisma, service } = makeService();
+    prisma.organizations.add("org_1");
+    await service.enqueueEvent("paddle", {
+      eventId: "evt_deadline",
+      type: "subscription.updated",
+      payload: storedWebhookPayload("evt_deadline"),
+    });
+
+    await service.processPendingEvents(Date.now() - 1);
+
+    expect(prisma.events.get("paddle|evt_deadline")?.processedAt).toBeNull();
+    expect(prisma.subscriptions.size).toBe(0);
+  });
+
+  it("does not process an already processed duplicate again", async () => {
+    const { prisma, service, provider } = makeService();
+    prisma.organizations.add("org_1");
+    const payload = storedWebhookPayload("evt_done");
+    await service.enqueueEvent("paddle", {
+      eventId: "evt_done",
+      type: "subscription.updated",
+      payload,
+    });
+    await service.processPendingEvents();
+
+    expect(prisma.events.get("paddle|evt_done")?.processedAt).not.toBeNull();
+    expect(provider.parseStoredEventCalls).toEqual(["evt_done"]);
+
+    expect(await service.enqueueEvent("paddle", {
+      eventId: "evt_done",
+      type: "subscription.updated",
+      payload,
+    })).toBe("duplicate");
+    expect(await service.processStoredEvent("paddle", "evt_done")).toBe("duplicate");
+    expect(provider.parseStoredEventCalls).toHaveLength(1);
+
+    const controller = new BillingWebhookController(
+      provider as unknown as BillingProvider,
+      service,
+    );
+    expect(await controller.receive(webhookRequest("evt_done"))).toEqual({});
+    await new Promise<void>((resolve) => globalThis.setTimeout(resolve, 1));
+    expect(provider.parseStoredEventCalls).toHaveLength(1);
+    expect(prisma.events.size).toBe(1);
   });
 });

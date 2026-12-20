@@ -122,16 +122,7 @@ function checkoutIntentSeatLimit(
   }
   let limit: number | null = null;
   for (const intent of intents) {
-    if (intent.status === "completed" && subscription !== null && subscription.provider !== "grant") {
-      const subscriptionId = subscription.providerSubscriptionId;
-      if (
-        intent.providerSubscriptionId === null ||
-        subscriptionId === undefined ||
-        subscriptionId === intent.providerSubscriptionId
-      ) {
-        continue;
-      }
-    } else if (intent.status !== "open" && intent.status !== "completed") {
+    if (intent.status !== "open") {
       continue;
     }
     if (!isPlanKey(intent.plan) || !Number.isSafeInteger(intent.extraSeats) || intent.extraSeats < 0) {

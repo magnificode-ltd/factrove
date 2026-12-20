@@ -105,7 +105,15 @@ class FakeProvider implements BillingProvider {
     return { url: "https://example.com/portal" };
   }
 
+  async verifyWebhookEnvelope(): Promise<{ eventId: string; type: string }> {
+    throw new WebhookRejected();
+  }
+
   async parseWebhook(): Promise<WebhookResult> {
+    throw new WebhookRejected();
+  }
+
+  async parseStoredEvent(): Promise<WebhookResult> {
     throw new WebhookRejected();
   }
 

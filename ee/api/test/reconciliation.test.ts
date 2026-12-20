@@ -1560,6 +1560,7 @@ describe("BillingReconciliation.confirmForPurge", () => {
     const { prisma, billing, reconciliation } = makeReconciliation(provider);
     prisma.subscriptions.set("org_1", subscriptionRow("org_1", "sub_1"));
     prisma.subscriptions.get("org_1")!.status = "canceled";
+    prisma.subscriptions.get("org_1")!.verifiedPaidThrough = new Date("2025-11-01T00:00:00Z");
     seedIntent(prisma, { organizationId: "org_1", providerSubscriptionId: "sub_1" });
     provider.replies.set("sub_1", snapshot({ providerSubscriptionId: "sub_1", status: "canceled", extraSeats: 2, currentPeriodEnd: new Date("2025-11-01T00:00:00Z"), occurredAt: new Date("2025-10-15T00:00:00Z") }));
 
@@ -1830,6 +1831,7 @@ describe("BillingReconciliation.confirmForPurgeWithFingerprint", () => {
     const { prisma, reconciliation } = makeReconciliation(provider);
     prisma.subscriptions.set("org_1", subscriptionRow("org_1", "sub_1"));
     prisma.subscriptions.get("org_1")!.status = "canceled";
+    prisma.subscriptions.get("org_1")!.verifiedPaidThrough = new Date("2025-11-01T00:00:00Z");
     seedIntent(prisma, { organizationId: "org_1", providerSubscriptionId: "sub_1" });
     provider.replies.set("sub_1", snapshot({ providerSubscriptionId: "sub_1", status: "canceled", extraSeats: 2, currentPeriodEnd: new Date("2025-11-01T00:00:00Z"), occurredAt: new Date("2025-10-15T00:00:00Z") }));
     const baseline = await purgeStateFingerprint(prisma.asService(), "org_1");
@@ -1925,6 +1927,7 @@ describe("BillingReconciliation.confirmForPurgeWithFingerprint", () => {
     const { prisma, reconciliation } = makeReconciliation(provider);
     prisma.subscriptions.set("org_1", subscriptionRow("org_1", "sub_1"));
     prisma.subscriptions.get("org_1")!.status = "canceled";
+    prisma.subscriptions.get("org_1")!.verifiedPaidThrough = new Date("2025-11-01T00:00:00Z");
     seedIntent(prisma, { organizationId: "org_1", providerSubscriptionId: "sub_1" });
     provider.replies.set(
       "sub_1",
@@ -1959,6 +1962,8 @@ describe("BillingReconciliation.confirmForPurgeWithFingerprint", () => {
     );
     provider.lastPaidPeriodEndReplies.set("sub_1", new Date("2025-11-01T00:00:00Z"));
 
+    expect((await reconciliation.confirmForPurgeWithFingerprint("org_1")).ok).toBe(false);
+    expect(row.verifiedPaidThrough).toEqual(new Date("2025-11-01T00:00:00Z"));
     expect((await reconciliation.confirmForPurgeWithFingerprint("org_1")).ok).toBe(true);
   });
 
@@ -2003,6 +2008,32 @@ describe("BillingReconciliation.confirmForPurgeWithFingerprint", () => {
     expect((await reconciliation.confirmForPurgeWithFingerprint("org_1")).ok).toBe(false);
   });
 
+  it("keeps a later stored paid-through date when the purge lookup returns an earlier date", async () => {
+    const provider = new FakeProvider();
+    const { prisma, reconciliation } = makeReconciliation(provider);
+    prisma.subscriptions.set("org_1", subscriptionRow("org_1", "sub_1"));
+    const row = prisma.subscriptions.get("org_1")!;
+    row.status = "canceled";
+    row.providerUpdatedAt = new Date("2026-01-01T00:00:00Z");
+    row.verifiedPaidThrough = new Date("2026-02-01T00:00:00Z");
+    seedIntent(prisma, { organizationId: "org_1", providerSubscriptionId: "sub_1" });
+    provider.replies.set(
+      "sub_1",
+      snapshot({
+        providerSubscriptionId: "sub_1",
+        status: "canceled",
+        currentPeriodEnd: new Date("2025-11-01T00:00:00Z"),
+        occurredAt: new Date("2025-10-15T00:00:00Z"),
+      }),
+    );
+    provider.lastPaidPeriodEndReplies.set("sub_1", new Date("2025-11-01T00:00:00Z"));
+
+    expect((await reconciliation.confirmForPurgeWithFingerprint("org_1")).ok).toBe(false);
+    expect(prisma.subscriptions.get("org_1")?.verifiedPaidThrough).toEqual(
+      new Date("2026-02-01T00:00:00Z"),
+    );
+  });
+
   it("defers a canceled subscription when paid period history cannot be verified", async () => {
     const provider = new FakeProvider();
     const { prisma, reconciliation } = makeReconciliation(provider);
@@ -2028,6 +2059,7 @@ describe("BillingReconciliation.confirmForPurgeWithFingerprint", () => {
     const { prisma, reconciliation } = makeReconciliation(provider);
     prisma.subscriptions.set("org_1", subscriptionRow("org_1", "sub_new"));
     prisma.subscriptions.get("org_1")!.status = "canceled";
+    prisma.subscriptions.get("org_1")!.verifiedPaidThrough = new Date("2025-11-01T00:00:00Z");
     seedIntent(prisma, {
       organizationId: "org_1",
       providerSubscriptionId: "sub_old",
