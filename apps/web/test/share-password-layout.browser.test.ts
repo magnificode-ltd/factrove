@@ -85,6 +85,83 @@ describe("share password layout", () => {
       await page.close();
     }
   }, 15_000);
+
+  it("paints the library share popover above later row actions", async () => {
+    const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    try {
+      await page.goto(`${pageOrigin}/share-stack.html`);
+      await page.getByRole("button", { name: "Sharing", exact: true }).first().click();
+      const region = page.getByRole("region", { name: "Public link" });
+      await region.waitFor();
+      const regionBox = await region.boundingBox();
+      if (!regionBox) {
+        throw new Error("share popover missing");
+      }
+      expect(await focusIsInside(page, "Public link")).toBe(true);
+
+      const covered = await coveredByPopover(page, regionBox, page.getByRole("button", { name: "Share", exact: true }));
+      await coveredByPopover(page, regionBox, page.getByRole("button", { name: "More actions" }));
+      expect(covered).toBeGreaterThan(0);
+
+      await page.getByRole("button", { name: "Sharing", exact: true }).first().click();
+      await region.waitFor({ state: "hidden" });
+      await page.getByRole("button", { name: "Sharing", exact: true }).first().click();
+      await region.waitFor();
+
+      await page.getByRole("button", { name: "Add password" }).click();
+      await page.locator('input[name="share-password"]').waitFor();
+      await page.keyboard.press("Escape");
+      expect(await page.locator('input[name="share-password"]').count()).toBe(0);
+      await region.waitFor();
+      expect(await isFocused(page, page.getByRole("button", { name: "Add password" }))).toBe(true);
+
+      await page.keyboard.press("Escape");
+      await region.waitFor({ state: "hidden" });
+      expect(await isFocused(page, page.getByRole("button", { name: "Sharing", exact: true }).first())).toBe(true);
+
+      await page.getByRole("button", { name: "Sharing", exact: true }).first().click();
+      await region.waitFor();
+      await page.getByRole("heading", { name: "My artifacts" }).click();
+      await region.waitFor({ state: "hidden" });
+
+      await page.getByRole("button", { name: "More actions" }).first().click();
+      const menu = page.getByRole("menu");
+      await menu.waitFor();
+      const menuBox = await menu.boundingBox();
+      if (!menuBox) {
+        throw new Error("row menu missing");
+      }
+      await coveredByPopover(page, menuBox, page.getByRole("button", { name: "Share", exact: true }));
+      expect(await menu.evaluate((element) => element.closest(".ft-card"))).toBeNull();
+      await menu.getByRole("menuitem", { name: "Rename" }).waitFor();
+    } finally {
+      await page.close();
+    }
+  }, 30_000);
+
+  it("keeps the share popover inside the viewport when the row is at the bottom", async () => {
+    const viewport = { width: 1280, height: 640 };
+    const page = await browser.newPage({ viewport });
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    try {
+      await page.goto(`${pageOrigin}/share-stack.html`);
+      const last = page.getByRole("button", { name: "Sharing", exact: true }).last();
+      await last.evaluate((element) => element.scrollIntoView({ block: "end" }));
+      await last.click();
+      const region = page.getByRole("region", { name: "Public link" });
+      await region.waitFor();
+      const box = await region.boundingBox();
+      if (!box) {
+        throw new Error("share popover missing");
+      }
+      expect(box.y).toBeGreaterThanOrEqual(0);
+      expect(box.y + box.height).toBeLessThanOrEqual(viewport.height + 1);
+      await coveredByPopover(page, box, page.getByRole("button", { name: "Share", exact: true }));
+    } finally {
+      await page.close();
+    }
+  }, 30_000);
 });
 
 async function openPopover(
@@ -106,6 +183,57 @@ async function copyIsClipped(page: Page): Promise<boolean> {
   return page.getByTestId("share-password-copy").evaluate((element) => {
     return element.scrollWidth > element.clientWidth + 1 || element.scrollHeight > element.clientHeight + 1;
   });
+}
+
+async function coveredByPopover(
+  page: Page,
+  popover: { x: number; y: number; width: number; height: number },
+  targets: ReturnType<Page["getByRole"]>
+): Promise<number> {
+  const count = await targets.count();
+  let overlapped = 0;
+  for (let index = 0; index < count; index += 1) {
+    const target = await targets.nth(index).boundingBox();
+    if (!target) {
+      continue;
+    }
+    const point = overlapCenter(popover, target);
+    if (!point) {
+      continue;
+    }
+    overlapped += 1;
+    const inPopover = await page.evaluate(({ x, y }) => {
+      const element = document.elementFromPoint(x, y);
+      return Boolean(element?.closest('[aria-label="Public link"], [role="menu"]'));
+    }, point);
+    expect(inPopover).toBe(true);
+  }
+  return overlapped;
+}
+
+async function isFocused(page: Page, locator: ReturnType<Page["getByRole"]>): Promise<boolean> {
+  return locator.evaluate((element) => element === document.activeElement);
+}
+
+async function focusIsInside(page: Page, label: string): Promise<boolean> {
+  return page.evaluate((name) => {
+    const active = document.activeElement;
+    return Boolean(active?.closest(`[aria-label="${name}"]`));
+  }, label);
+}
+
+function overlapCenter(
+  a: { x: number; y: number; width: number; height: number },
+  b: { x: number; y: number; width: number; height: number }
+): { x: number; y: number } | null {
+  const left = Math.max(a.x, b.x);
+  const top = Math.max(a.y, b.y);
+  const right = Math.min(a.x + a.width, b.x + b.width);
+  const bottom = Math.min(a.y + a.height, b.y + b.height);
+  if (right - left < 4 || bottom - top < 4) {
+    return null;
+  }
+  return { x: (left + right) / 2, y: (top + bottom) / 2 };
 }
 
 function overlaps(

@@ -112,7 +112,7 @@ describe("SignInGate", () => {
 });
 
 describe("signed-out viewer", () => {
-  it("uses the shared gate and leaves other viewer notices unchanged", () => {
+  it("uses the shared gate and a centered missing notice", () => {
     const signedOut = renderToStaticMarkup(<ViewerScreen state={{ status: "signed-out", message, returnTo }} />);
     expect(signedOut).toContain('data-testid="sign-in-gate"');
     expect(heading(signedOut)).toContain(message);
@@ -127,10 +127,17 @@ describe("signed-out viewer", () => {
     expect(ready).toContain("Back to library");
     expect(ready).toContain('href="/"');
 
-    const missing = renderToStaticMarkup(<ViewerScreen state={{ status: "missing", message: "Artifact not found" }} />);
+    const missing = renderToStaticMarkup(<ViewerScreen state={{ status: "missing", message: "Artifact was not found." }} />);
     expect(missing).not.toContain('data-testid="sign-in-gate"');
     expect(missing).toContain("Artifact not found");
-    expect(missing).toContain("Back to library");
+    expect(missing).toContain(
+      "This artifact may have been deleted, or it may belong to an organization you&#x27;re not signed in to."
+    );
+    expect(missing).toContain(">Back to library</a>");
+    expect(missing).toContain('href="/"');
     expect(missing).toContain('role="status"');
+    expect(missing).not.toContain('role="alert"');
+    expect(missing).not.toContain("Artifact was not found.");
+    expect(missing.match(/<h1\b/g)).toHaveLength(1);
   });
 });

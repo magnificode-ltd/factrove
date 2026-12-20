@@ -187,7 +187,7 @@ export class FoldersService {
         }
         throw error;
       }
-    });
+    }, (tx) => this.artifacts.lockMembership(tx, input));
   }
 
   async moveArtifact(actor: ActorWithOrganization, record: ArtifactRecord, folderId: string | null): Promise<ArtifactRecord> {
@@ -253,9 +253,14 @@ export class FoldersService {
     return readable ? folder.id : null;
   }
 
-  private async write<T>(organizationId: string, run: (tx: FolderTransaction) => Promise<T>): Promise<T> {
+  private async write<T>(
+    organizationId: string,
+    run: (tx: FolderTransaction) => Promise<T>,
+    before?: (tx: FolderTransaction) => Promise<void>,
+  ): Promise<T> {
     try {
       return await this.folders.transaction(async (tx) => {
+        await before?.(tx);
         await this.folders.lockOrganization(tx, organizationId);
         return run(tx);
       });
@@ -413,7 +418,7 @@ function canWriteFolder(actor: ActorWithOrganization, folder: FolderRecord): boo
 }
 
 function ownsLockedArtifact(actor: ActorWithOrganization, locked: ArtifactRecord): boolean {
-  if (locked.creatorUserId !== actor.user.id) {
+  if (locked.deletionClaim || locked.creatorUserId !== actor.user.id) {
     return false;
   }
   return actor.via !== "api-key" || locked.organizationId === actor.organization.id;

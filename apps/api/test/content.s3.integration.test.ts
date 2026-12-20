@@ -69,6 +69,8 @@ describe.skipIf(!enabled)("S3 content round trip", () => {
       trustedProxies: [],
       shareTokenKey: null,
       turnstileSecret: null,
+      mcpEnabled: false,
+      apiKeyRateLimitPerMinute: 100_000,
       emailTransport: "log",
       emailFromAddress: "library@example.com",
       emailFromName: "Factrove",
@@ -77,7 +79,7 @@ describe.skipIf(!enabled)("S3 content round trip", () => {
       brevoApiKey: null,
       smtp: null,
     };
-    const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
+    const moduleRef = await Test.createTestingModule({ imports: [AppModule.register()] })
       .overrideProvider(API_CONFIG)
       .useValue(config)
       .compile();

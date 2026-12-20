@@ -95,6 +95,8 @@ services:
       SMTP_PASSWORD: ${SMTP_PASSWORD:-}
       BREVO_API_KEY: ${BREVO_API_KEY:-}
       TURNSTILE_SECRET_KEY: ${TURNSTILE_SECRET_KEY:-}
+      FACTROVE_MCP_ENABLED: ${FACTROVE_MCP_ENABLED:-}
+      API_KEY_RATE_LIMIT_PER_MINUTE: ${API_KEY_RATE_LIMIT_PER_MINUTE:-}
       S3_BUCKET: ${S3_BUCKET:-factrove}
       S3_REGION: ${S3_REGION:-us-east-1}
       S3_ENDPOINT: http://garage:3900
@@ -132,6 +134,7 @@ services:
     environment:
       PORT: "3000"
       HOSTNAME: 0.0.0.0
+      WEB_ORIGIN: ${WEB_ORIGIN:-http://localhost:3000}
       BROWSER_API_URL: ${BROWSER_API_URL:-http://localhost:3001}
       INTERNAL_API_URL: http://api:3001
       SOURCE_CODE_URL: ${SOURCE_CODE_URL:-https://github.com/magnificode-ltd/factrove}

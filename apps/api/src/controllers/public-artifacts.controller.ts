@@ -41,6 +41,7 @@ export class PublicArtifactsController {
     @Param("token") token: string,
     @Query("ticket") ticket: unknown,
     @Query("format") format: unknown,
+    @Query("presentation") presentation: unknown,
     @Res({ passthrough: true }) response: HeaderResponse,
   ): Promise<StreamableFile> {
     const opened = await this.artifacts.openPublicContent(
@@ -50,7 +51,7 @@ export class PublicArtifactsController {
       ticket,
       parseContentFormat(format),
     );
-    return sendOpenedContent(response, opened, this.artifacts.framingOrigins());
+    return sendOpenedContent(response, opened, this.artifacts.framingOrigins(), presentation === "viewer");
   }
 
   @Get(":id/:token")

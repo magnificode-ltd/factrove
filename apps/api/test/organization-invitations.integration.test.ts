@@ -34,6 +34,8 @@ const config: ApiConfig = {
   trustedProxies: ["127.0.0.1"],
   shareTokenKey: null,
   turnstileSecret: null,
+  mcpEnabled: false,
+  apiKeyRateLimitPerMinute: 100_000,
   emailTransport: "log",
   emailFromAddress: "library@example.com",
   emailFromName: "Factrove",
@@ -933,7 +935,7 @@ async function createApp(appConfig: ApiConfig): Promise<INestApplication> {
     },
     async delete() {},
   };
-  const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
+  const moduleRef = await Test.createTestingModule({ imports: [AppModule.register()] })
     .overrideProvider(API_CONFIG)
     .useValue(appConfig)
     .overrideProvider(BLOB_STORE)

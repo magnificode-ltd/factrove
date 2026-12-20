@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { request as httpRequest } from "node:http";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import type { INestApplication } from "@nestjs/common";
+import { Logger, type INestApplication } from "@nestjs/common";
 import { Test } from "@nestjs/testing";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { CLIENT_IP_HEADER } from "../src/auth/client-ip.js";
@@ -37,6 +37,8 @@ const config: ApiConfig = {
   trustedProxies: [],
   shareTokenKey: null,
   turnstileSecret: null,
+  mcpEnabled: false,
+  apiKeyRateLimitPerMinute: 100_000,
   emailTransport: "log",
   emailFromAddress: "library@example.com",
   emailFromName: "Factrove",
@@ -71,7 +73,7 @@ describe("sign-in rate limit", () => {
       cwd: apiRoot,
       env: { ...process.env, DATABASE_URL: isolated.databaseUrl, NODE_ENV: "development" },
     });
-    const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
+    const moduleRef = await Test.createTestingModule({ imports: [AppModule.register()] })
       .overrideProvider(API_CONFIG)
       .useValue(config)
       .overrideProvider(BLOB_STORE)
@@ -157,6 +159,34 @@ describe("sign-in rate limit", () => {
     expect(absoluteOtherPeer.body).not.toContain(token);
     expect(absoluteOtherPeer.body).not.toContain(spoofed);
   });
+
+  it("logs a fixed reason when an auth URL is rejected", async () => {
+    const planted = "https://example.invalid/reset?token=sk_test_secretvalue&user=ada@example.com";
+    const lines = await captureLogs(async () => {
+      const callback = await postAuth(port, "127.0.0.9", { callbackURL: planted }, {
+        origin: "http://localhost:3000",
+      });
+      expect(callback).toBe(403);
+      const redirect = await postAuth(port, "127.0.0.9", { redirectTo: planted }, {
+        origin: "http://localhost:3000",
+      });
+      expect(redirect).toBe(403);
+      const origin = await postAuth(port, "127.0.0.9", {}, {
+        cookie: "better-auth.session_token=placeholder",
+        authorization: "Bearer unused",
+        referer: planted,
+      });
+      expect(origin).toBe(403);
+    });
+    const logged = lines.join("\n");
+    expect(logged).toContain("Rejected callback URL");
+    expect(logged).toContain("Rejected redirect URL");
+    expect(logged).toContain("Rejected origin");
+    expect(logged).not.toContain(planted);
+    expect(logged).not.toContain("sk_test_secretvalue");
+    expect(logged).not.toContain("ada@example.com");
+    expect(logged).not.toContain("example.invalid");
+  });
 });
 
 function publicView(
@@ -225,6 +255,86 @@ function publicViewAbsolute(
     request.on("error", reject);
     request.end();
   });
+}
+
+function postAuth(
+  port: number,
+  localAddress: string,
+  fields: { callbackURL?: string; redirectTo?: string },
+  headers: Record<string, string> = {},
+): Promise<number> {
+  const body = JSON.stringify({
+    email: "nobody-auth-log@example.com",
+    password: "incorrect-password-1",
+    ...fields,
+  });
+  return new Promise((resolve, reject) => {
+    const request = httpRequest(
+      {
+        host: "127.0.0.1",
+        port,
+        localAddress,
+        method: "POST",
+        path: "/api/auth/sign-in/email",
+        headers: {
+          "content-type": "application/json",
+          "content-length": Buffer.byteLength(body),
+          ...headers,
+        },
+      },
+      (response) => {
+        response.resume();
+        response.on("end", () => resolve(response.statusCode ?? 0));
+      },
+    );
+    request.on("error", reject);
+    request.end(body);
+  });
+}
+
+async function captureLogs(run: () => Promise<void>): Promise<string[]> {
+  const lines: string[] = [];
+  const methods = ["log", "error", "warn", "debug", "verbose", "fatal"] as const;
+  const originals = new Map<(typeof methods)[number], (...args: unknown[]) => unknown>();
+  for (const method of methods) {
+    const original = Logger.prototype[method] as (...args: unknown[]) => unknown;
+    originals.set(method, original);
+    Logger.prototype[method] = function (message: unknown, ...rest: unknown[]) {
+      lines.push(String(message));
+      for (const extra of rest) {
+        if (typeof extra === "string" || typeof extra === "number") {
+          lines.push(String(extra));
+        }
+      }
+      return original.apply(this, [message, ...rest]);
+    } as typeof Logger.prototype.log;
+  }
+  const stdout = process.stdout.write.bind(process.stdout);
+  const stderr = process.stderr.write.bind(process.stderr);
+  const record = (chunk: unknown) => {
+    lines.push(typeof chunk === "string" ? chunk : Buffer.from(chunk as Uint8Array).toString("utf8"));
+  };
+  process.stdout.write = ((chunk: string | Uint8Array, ...args: unknown[]) => {
+    record(chunk);
+    return stdout(chunk as never, ...(args as never[]));
+  }) as typeof process.stdout.write;
+  process.stderr.write = ((chunk: string | Uint8Array, ...args: unknown[]) => {
+    record(chunk);
+    return stderr(chunk as never, ...(args as never[]));
+  }) as typeof process.stderr.write;
+  try {
+    await run();
+  } finally {
+    for (const method of methods) {
+      const original = originals.get(method);
+      if (original) {
+        Logger.prototype[method] = original as typeof Logger.prototype.log;
+      }
+    }
+    process.stdout.write = stdout as typeof process.stdout.write;
+    process.stderr.write = stderr as typeof process.stderr.write;
+  }
+  return lines;
 }
 
 function postSignIn(port: number, localAddress: string, attempt: number): Promise<number> {

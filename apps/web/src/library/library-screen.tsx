@@ -12,6 +12,7 @@ import { cn } from "@/lib/utils";
 import { gettingStartedCopy } from "@/library/getting-started";
 import { GettingStarted, OrganizationEmpty } from "@/library/getting-started-card";
 import type { LibraryModel } from "@/library/load-library";
+import { PendingDeletions } from "@/library/pending-deletions";
 import { cliApiOrigin } from "@/public-config";
 
 function contextLabel(context: ContextEnvelope): string {
@@ -101,6 +102,13 @@ function LibraryBody({ state, now }: { state: LibraryModel; now: number }) {
       </Card>
     );
   }
+  if (state.status === "suspended") {
+    return (
+      <Alert variant="destructive" className="mt-10 max-w-2xl bg-white">
+        <AlertDescription className="text-base text-destructive">Access to this organization is suspended.</AlertDescription>
+      </Alert>
+    );
+  }
   if (state.status === "unavailable") {
     return (
       <Alert variant="destructive" className="mt-10 max-w-2xl bg-white">
@@ -121,19 +129,26 @@ function LibraryBody({ state, now }: { state: LibraryModel; now: number }) {
   }
   if (state.status === "empty") {
     const copy = gettingStartedCopy({ apiOrigin: cliApiOrigin() });
-    if (state.view === "mine") {
-      return <GettingStarted copy={copy} />;
-    }
-    return (
+    const empty = state.view === "mine" ? (
+      <GettingStarted copy={copy} />
+    ) : (
       <OrganizationEmpty
         organizationName={state.context.organization?.name ?? "this organization"}
         copy={copy}
       />
     );
+    return (
+      <>
+        <PendingDeletions items={state.pending ?? []} />
+        {empty}
+      </>
+    );
   }
 
   return (
-    <ul className="mt-10 grid list-none gap-3 p-0">
+    <>
+      <PendingDeletions items={state.pending ?? []} />
+      <ul className="mt-10 grid list-none gap-3 p-0">
       {state.items.map((artifact) => (
         <ArtifactCard
           key={artifact.id}
@@ -144,5 +159,6 @@ function LibraryBody({ state, now }: { state: LibraryModel; now: number }) {
         />
       ))}
     </ul>
+    </>
   );
 }

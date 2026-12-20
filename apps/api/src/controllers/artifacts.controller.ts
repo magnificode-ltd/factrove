@@ -2,6 +2,7 @@ import type { IncomingHttpHeaders } from "node:http";
 import { Body, CanActivate, Controller, Delete, Get, HttpCode, Inject, Injectable, Param, Patch, Post, Put, Query, Req, Res, StreamableFile, UploadedFile, UseGuards, UseInterceptors, type ExecutionContext, type NestInterceptor } from "@nestjs/common";
 import {
   artifactDtoSchema,
+  artifactListStateSchema,
   artifactTypeSchema,
   artifactViewSchema,
   ARTIFACT_TYPE_MESSAGE,
@@ -120,8 +121,15 @@ export class ArtifactsController {
     @Query("view") view: unknown,
     @Query("type") type: unknown,
     @Query("folder") folder: unknown,
+    @Query("state") state: unknown,
   ): Promise<ArtifactListEnvelope> {
-    const records = await this.artifacts.list(request, parseView(view), parseArtifactType(type), parseFolderFilter(folder));
+    const records = await this.artifacts.list(
+      request,
+      parseView(view),
+      parseArtifactType(type),
+      parseListState(state),
+      parseFolderFilter(folder),
+    );
     return { items: records };
   }
 
@@ -131,11 +139,12 @@ export class ArtifactsController {
     @Param("id") id: string,
     @Query("format") format: unknown,
     @Query("access") access: unknown,
+    @Query("presentation") presentation: unknown,
     @Res({ passthrough: true }) response: HeaderResponse,
   ): Promise<StreamableFile> {
     const requested = parseContentFormat(format);
     const opened = await this.artifacts.openContent(request, parseArtifactId(id), requested, access);
-    return sendOpenedContent(response, opened, this.artifacts.framingOrigins());
+    return sendOpenedContent(response, opened, this.artifacts.framingOrigins(), presentation === "viewer");
   }
 
   @Get(":id/share")
@@ -203,6 +212,17 @@ function parseFolderFilter(value: unknown): "root" | string | undefined {
   const parsed = artifactDtoSchema.shape.id.safeParse(value);
   if (!parsed.success) {
     throw new ApiErrorException(400, "INVALID_REQUEST", "folder must be root or a UUID.");
+  }
+  return parsed.data;
+}
+
+function parseListState(value: unknown): "deletion_pending" | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  const parsed = artifactListStateSchema.safeParse(value);
+  if (!parsed.success) {
+    throw new ApiErrorException(400, "INVALID_REQUEST", "state must be deletion_pending.");
   }
   return parsed.data;
 }

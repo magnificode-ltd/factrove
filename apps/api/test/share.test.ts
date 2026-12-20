@@ -1,7 +1,7 @@
 import type { IncomingMessage } from "node:http";
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { contentSecurityPolicy } from "../src/rendering/html-policy.js";
+import { contentSecurityPolicy, viewerHtmlContentSecurityPolicy } from "../src/rendering/html-policy.js";
 import { assignClientIpForPublicPath, isPublicApiPath } from "../src/sharing/public-api-path.js";
 import { browserOrigins } from "../src/sharing/public-origin.js";
 import { PublicViewLimiter, rateLimitKey } from "../src/sharing/public-view-limit.js";
@@ -40,10 +40,16 @@ describe("public base URL links", () => {
       "https://library.example.com",
       "http://localhost:3000",
     ]);
-    const policy = contentSecurityPolicy(browserOrigins("http://localhost:3000", "https://library.example.com"));
-    expect(policy).toContain("sandbox allow-scripts");
+    const ancestors = browserOrigins("http://localhost:3000", "https://library.example.com");
+    const policy = contentSecurityPolicy(ancestors);
+    expect(policy).toContain("sandbox allow-scripts;");
+    expect(policy).not.toContain("allow-popups");
     expect(policy).not.toContain("allow-same-origin");
     expect(policy).toContain("frame-ancestors https://library.example.com http://localhost:3000");
+    const viewer = viewerHtmlContentSecurityPolicy(ancestors);
+    expect(viewer).toContain("sandbox allow-scripts allow-popups;");
+    expect(viewer).not.toContain("allow-popups-to-escape-sandbox");
+    expect(viewer).toContain("frame-ancestors https://library.example.com http://localhost:3000");
     expect(policy).not.toContain("*");
   });
 });

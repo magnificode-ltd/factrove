@@ -1,7 +1,7 @@
 import "reflect-metadata";
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import { loadEnvFile } from "node:process";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -10,6 +10,7 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { ARTIFACT_TYPES } from "@factrove/contracts";
 import type { CreateArtifactInput } from "../src/database/types/artifact-record.js";
 import { ArtifactsRepository } from "../src/database/repositories/artifacts.repository.js";
+import { purgeOrganizationContent } from "../src/organizations/purge.js";
 import { PrismaService } from "../src/database/prisma.service.js";
 import {
   localOrganizationFixture,
@@ -65,6 +66,13 @@ describe("Better Auth schema generation", () => {
     expect(after).toContain("model Member");
     expect(after).toContain("model Invitation");
     expect(after).toContain("model Artifact");
+    expect(after).toContain("model Subscription");
+    expect(after).toContain("model BillingEvent");
+    expect(after).toContain("model BillingNotice");
+    expect(after).toContain("model BillingGrantRun");
+    expect(after).toMatch(/subscription\s+Subscription\?/);
+    expect(after).toMatch(/billingNotices\s+BillingNotice\[\]/);
+    expect(after).not.toMatch(/billingEvents/);
     expect(after).not.toMatch(/userId\s+String\s+@unique/);
     expect(after).not.toMatch(/@@unique\(\[userId\]\)/);
   });
@@ -112,6 +120,7 @@ describe("PostgreSQL artifact persistence", () => {
   beforeEach(async () => {
     await prisma.artifact.deleteMany();
     await prisma.folder.deleteMany();
+    await prisma.memberRemovalAudit.deleteMany();
     await prisma.apikey.deleteMany();
     await prisma.member.deleteMany();
     await prisma.invitation.deleteMany();
@@ -141,6 +150,11 @@ describe("PostgreSQL artifact persistence", () => {
       "20261129150000_add_artifact_type",
       "20261205120000_check_artifact_mime_type",
       "20261206120000_add_folder",
+      "20261213150000_add_billing_tables",
+      "20261213150000_member_removal_audit",
+      "20261213170000_artifact_deletion_claim",
+      "20261213180000_artifact_deletion_claim_recovery",
+      "20261213190000_artifact_deletion_audit_link",
     ]);
   });
 
@@ -239,11 +253,17 @@ describe("PostgreSQL artifact persistence", () => {
       "account",
       "apikey",
       "artifact",
+      "artifact_deletion_audit",
+      "billing_event",
+      "billing_grant_run",
+      "billing_notice",
       "folder",
       "invitation",
       "member",
+      "member_removal_audit",
       "organization",
       "session",
+      "subscription",
       "user",
       "verification",
     ]);
@@ -743,5 +763,211 @@ describe("PostgreSQL artifact persistence", () => {
         localOrganizationFixture.id,
       ),
     ).rejects.toThrow(/invalid input value for enum/);
+  });
+
+  it("leaves the access tables empty on a fresh database", async () => {
+    expect(await prisma.subscription.count()).toBe(0);
+    expect(await prisma.billingEvent.count()).toBe(0);
+    expect(await prisma.billingNotice.count()).toBe(0);
+    expect(await prisma.billingGrantRun.count()).toBe(0);
+  });
+
+  it("claims every row of the organization and deletes the object before the row", async () => {
+    const first = await repository.create(artifactInput());
+    const second = await repository.create(artifactInput());
+    const order: string[] = [];
+    const deps = {
+      claimOrganizationArtifacts: (organizationId: string) =>
+        repository.claimOrganizationForPurge(organizationId, randomUUID()),
+      completeDeletion: async (id: string) => {
+        const claim = await repository.readDeletionClaim(id);
+        if (!claim) {
+          return "missing";
+        }
+        order.push("object:" + id);
+        const removed = await repository.finishDeletion({
+          id,
+          token: claim.token,
+          contentRevision: claim.contentRevision,
+          objectKey: claim.objectKey,
+          caller: null,
+        });
+        order.push("row:" + id);
+        return removed ? "deleted" : "conflict";
+      },
+    };
+
+    const result = await purgeOrganizationContent(deps, first.organizationId);
+
+    expect([...result.deletedArtifactIds].sort()).toEqual([first.id, second.id].sort());
+    expect(result.keptArtifactIds).toEqual([]);
+    expect(await repository.findById(first.id)).toBeNull();
+    expect(await repository.findById(second.id)).toBeNull();
+    for (const id of [first.id, second.id]) {
+      expect(order.indexOf("object:" + id)).toBeLessThan(order.indexOf("row:" + id));
+    }
+  });
+
+  it("does not claim or delete an artifact that left the organization before the purge", async () => {
+    const created = await repository.create(artifactInput());
+    const calls: string[] = [];
+    await prisma.organization.create({
+      data: { id: "purge-other-org", name: "Purge Other", slug: "purge-other", createdAt: new Date() },
+    });
+    await prisma.artifact.update({
+      where: { id: created.id },
+      data: { organizationId: "purge-other-org" },
+    });
+
+    const result = await purgeOrganizationContent({
+      claimOrganizationArtifacts: (organizationId: string) =>
+        repository.claimOrganizationForPurge(organizationId, randomUUID()),
+      completeDeletion: async (id: string) => {
+        calls.push(id);
+        return "missing";
+      },
+    }, created.organizationId);
+
+    expect(result).toEqual({ deletedArtifactIds: [], keptArtifactIds: [] });
+    expect(calls).toEqual([]);
+    const remaining = await repository.findById(created.id);
+    expect(remaining?.organizationId).toBe("purge-other-org");
+    expect(remaining?.deletionClaim).toBeNull();
+  });
+
+  it("keeps a claimed row when the storage delete fails and a later purge finishes it, and a claimed row stays in its organization", async () => {
+    const created = await repository.create(artifactInput());
+
+    const first = await purgeOrganizationContent({
+      claimOrganizationArtifacts: (organizationId: string) =>
+        repository.claimOrganizationForPurge(organizationId, randomUUID()),
+      completeDeletion: async () => "failed",
+    }, created.organizationId);
+
+    expect(first.keptArtifactIds).toEqual([created.id]);
+    const kept = await repository.findById(created.id);
+    expect(kept).not.toBeNull();
+    expect(kept?.deletionClaim).not.toBeNull();
+    expect(kept?.accessType).toBe("private");
+
+    const deps = {
+      claimOrganizationArtifacts: (organizationId: string) =>
+        repository.claimOrganizationForPurge(organizationId, randomUUID()),
+      completeDeletion: async (id: string) => {
+        const claim = await repository.readDeletionClaim(id);
+        if (!claim) {
+          return "missing";
+        }
+        const removed = await repository.finishDeletion({
+          id,
+          token: claim.token,
+          contentRevision: claim.contentRevision,
+          objectKey: claim.objectKey,
+          caller: null,
+        });
+        return removed ? "deleted" : "conflict";
+      },
+    };
+    const second = await purgeOrganizationContent(deps, created.organizationId);
+
+    expect(second.deletedArtifactIds).toEqual([created.id]);
+    expect(await repository.findById(created.id)).toBeNull();
+  });
+});
+
+describe("billing tables on an existing database", () => {
+  const databaseName = "factrove_test_billing_existing";
+
+  it("adds empty access tables and keeps existing rows", async () => {
+    loadEnvFile(fileURLToPath(new URL("../.env", import.meta.url)));
+    const baseUrl = process.env.DATABASE_URL;
+    if (!baseUrl) {
+      throw new Error("DATABASE_URL is required. Point apps/api/.env at the local PostgreSQL server.");
+    }
+
+    const admin = new Client({ connectionString: withDatabase(baseUrl, "postgres") });
+    await admin.connect();
+    try {
+      await admin.query(`DROP DATABASE IF EXISTS ${databaseName} WITH (FORCE)`);
+      await admin.query(`CREATE DATABASE ${databaseName}`);
+    } finally {
+      await admin.end();
+    }
+
+    const client = new Client({ connectionString: withDatabase(baseUrl, databaseName) });
+    await client.connect();
+    try {
+      const migrationsRoot = fileURLToPath(new URL("../prisma/migrations", import.meta.url));
+      const names = (await readdir(migrationsRoot, { withFileTypes: true }))
+        .filter((entry) => entry.isDirectory())
+        .map((entry) => entry.name)
+        .sort();
+      const billingMigration = "20261213150000_add_billing_tables";
+      expect(names).toContain(billingMigration);
+      for (const name of names) {
+        if (name === billingMigration) {
+          continue;
+        }
+        const sql = await readFile(fileURLToPath(new URL(`../prisma/migrations/${name}/migration.sql`, import.meta.url)), "utf8");
+        await client.query(sql);
+      }
+
+      await client.query(
+        `INSERT INTO "user" ("id", "name", "email", "emailVerified", "createdAt", "updatedAt")
+         VALUES ('billing-existing-user', 'Existing', 'billing-existing@example.com', true, NOW(), NOW())`,
+      );
+      await client.query(
+        `INSERT INTO "organization" ("id", "name", "slug", "createdAt")
+         VALUES ('billing-existing-org', 'Existing', 'billing-existing', NOW())`,
+      );
+      await client.query(
+        `INSERT INTO "artifact" (
+           "id", "creator_user_id", "organization_id", "access_type", "type", "mime_type",
+           "size_bytes", "object_key", "content_revision", "created_at", "updated_at"
+         )
+         VALUES (
+           '00000000-0000-4000-8000-000000000099', 'billing-existing-user', 'billing-existing-org',
+           'private', 'tech_spec', 'text/markdown', 12, '00000000-0000-4000-8000-000000000099/content.md',
+           2, NOW(), NOW()
+         )`,
+      );
+
+      const billingSql = await readFile(
+        fileURLToPath(new URL(`../prisma/migrations/${billingMigration}/migration.sql`, import.meta.url)),
+        "utf8",
+      );
+      await client.query(billingSql);
+
+      const artifact = await client.query<{ object_key: string; mime_type: string; type: string }>(
+        `SELECT "object_key", "mime_type", "type"::text AS type FROM "artifact" WHERE "id" = '00000000-0000-4000-8000-000000000099'`,
+      );
+      expect(artifact.rows).toEqual([
+        {
+          object_key: "00000000-0000-4000-8000-000000000099/content.md",
+          mime_type: "text/markdown",
+          type: "tech_spec",
+        },
+      ]);
+      for (const table of ["subscription", "billing_event", "billing_notice", "billing_grant_run"]) {
+        const count = await client.query<{ count: string }>(`SELECT COUNT(*)::text AS count FROM "${table}"`);
+        expect(count.rows[0]?.count).toBe("0");
+      }
+      const statuses = await client.query<{ enumlabel: string }>(
+        `SELECT e.enumlabel FROM pg_enum e
+         JOIN pg_type t ON t.oid = e.enumtypid
+         WHERE t.typname = 'subscription_status'
+         ORDER BY e.enumsortorder`,
+      );
+      expect(statuses.rows.map((row) => row.enumlabel)).toEqual(["trialing", "active", "past_due", "paused", "canceled"]);
+    } finally {
+      await client.end();
+      const cleanup = new Client({ connectionString: withDatabase(baseUrl, "postgres") });
+      await cleanup.connect();
+      try {
+        await cleanup.query(`DROP DATABASE IF EXISTS ${databaseName} WITH (FORCE)`);
+      } finally {
+        await cleanup.end();
+      }
+    }
   });
 });

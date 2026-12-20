@@ -12,5 +12,8 @@ export default async function ArtifactPage({ params }: { params: Promise<{ id: s
   if (state.status === "setup-required") {
     redirect((await pendingInvitationPath()) ?? "/onboarding");
   }
+  if (state.status === "suspended" && state.redirectTo) {
+    redirect(state.redirectTo);
+  }
   return <ViewerScreen state={state} />;
 }

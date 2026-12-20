@@ -46,7 +46,9 @@ https://app.factrove.app/share/{id}/{token}
 
 The token is 32 bytes of base64url. The API stores AES-256-GCM ciphertext bound to the artifact id, plus a SHA-256 hash. The encryption key comes from `SHARE_TOKEN_KEY` when that is set, otherwise from `BETTER_AUTH_SECRET`. Rotating that input revokes existing public links. Sharing again mints a new token.
 
-An invalid id, an invalid token, an unshared artifact, and a revoked token all return the same `404 ARTIFACT_NOT_FOUND` body. Those responses do not say whether the artifact exists.
+An invalid id, an invalid token, an unshared artifact, and a revoked token all return the same `404 ARTIFACT_NOT_FOUND` body. Those responses do not say whether the artifact exists. The share page shows the same case as `This link isn't available`, and says the link may be wrong, or the owner may have stopped sharing or deleted the artifact. A `/share` URL whose id or token has the wrong shape shows that notice too, and it is still HTTP 404. The notice does not link to the library.
+
+A public link to a suspended organization answers `403 ACCESS_SUSPENDED` and shows the organization's share notice, or `This link isn't available right now.`, before any password prompt. No artifact data is returned, and the notice does not link to the library.
 
 ## Password-protected links
 
@@ -71,7 +73,7 @@ factrove share "$artifact_id" --remove-password
 
 ## Opening a protected link
 
-The public page loads `GET /api/v1/public/artifacts/{id}/{token}` without cookies. If the link has a password and the visitor has no grant, the API returns `401 PASSWORD_REQUIRED` and the page shows a password form. A dead link is still 404, so the form does not confirm that an old URL once existed.
+The public page loads `GET /api/v1/public/artifacts/{id}/{token}` without cookies. If the link has a password and the visitor has no grant, the API returns `401 PASSWORD_REQUIRED` and the page shows a password form. A dead link is still 404 and shows the same `This link isn't available` notice, so the form does not confirm that an old URL once existed.
 
 `POST /api/v1/public/artifacts/{id}/{token}/unlock` with `{ "password": "..." }`:
 
@@ -122,4 +124,4 @@ factrove share "$artifact_id" --password
 
 ## What visitors see
 
-The public JSON is the filename, name, `mimeType`, `storedFormat`, size, upload time, content URL, and `passwordProtected`. `name` is null when the artifact has no library name. It omits the creator, organization, access type, and share URL. HTML uses the same sandboxed iframe policy as a signed-in viewer. Inline scripts and styles run. Network requests, external scripts and styles, forms, and nested frames do not. See [Prepare an artifact](/concepts#prepare-an-artifact). A Markdown artifact's public `contentUrl` includes `format=html`, and the share page frames that rendered HTML with `sandbox` and without `allow-scripts`. `format=markdown` on the public content URL returns the stored Markdown. It does not convert stored HTML. Password grants and tickets work the same way as they do for HTML.
+The public JSON is the filename, name, `mimeType`, `storedFormat`, size, upload time, content URL, and `passwordProtected`. `name` is null when the artifact has no library name. It omits the creator, organization, access type, and share URL. HTML uses the same sandboxed iframe policy as a signed-in viewer, including the same link rules. Inline scripts and styles run. Network requests, external scripts and styles, forms, and nested frames do not. See [Prepare an artifact](/concepts#prepare-an-artifact). A Markdown artifact's public `contentUrl` includes `format=html`, and the share page frames that rendered HTML with `sandbox="allow-popups allow-popups-to-escape-sandbox"` and without `allow-scripts`. `format=markdown` on the public content URL returns the stored Markdown. It does not convert stored HTML. Password grants and tickets work the same way as they do for HTML. A ready share shows an HTML or Markdown badge beside the name, the same badge as the signed-in viewer. The share page does not offer View raw or Download.

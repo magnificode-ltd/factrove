@@ -1,10 +1,12 @@
 import type { IncomingHttpHeaders, IncomingMessage, ServerResponse } from "node:http";
-import type { INestApplication } from "@nestjs/common";
+import { Logger, type INestApplication } from "@nestjs/common";
 import { toNodeHandler } from "better-auth/node";
 import { AuthService } from "./auth/auth.service.js";
 import { assignClientIp } from "./auth/client-ip.js";
 import { rejectCookieAuthenticatedWrite } from "./auth/cookie-origin.js";
+import { apiKeyRequestLogLine, apiKeyRequestRoute, matchedHttpRoute, readApiKeyAccess } from "./auth/api-key-request-log.js";
 import { ApiExceptionFilter } from "./controllers/api-exception.filter.js";
+import { isMcpPath, mountMcp } from "./mcp/mcp-http.js";
 import { API_CONFIG, type ApiConfig } from "./services/api-config.js";
 import { assignClientIpForPublicPath, isPublicApiPath, isPublicUnlockPath, requestPath } from "./sharing/public-api-path.js";
 import { browserOrigins } from "./sharing/public-origin.js";
@@ -13,11 +15,14 @@ type HeaderResponse = {
   setHeader(name: string, value: string): void;
 };
 
+const apiKeyRequestLogger = new Logger("ApiKeyRequest");
 const CREDENTIALED_METHODS = "GET,HEAD,POST,PUT,PATCH,DELETE,OPTIONS";
 const PUBLIC_METHODS = "GET,HEAD,OPTIONS";
 // Only the password unlock route under /api/v1/public accepts a write, still without credentials.
 const PUBLIC_UNLOCK_METHODS = "POST,OPTIONS";
 const CREDENTIALED_HEADERS = "Content-Type,Accept,Authorization";
+// Streamable HTTP sends MCP-Protocol-Version after initialize. Only /mcp needs it.
+const MCP_CREDENTIALED_HEADERS = `${CREDENTIALED_HEADERS},MCP-Protocol-Version`;
 const PUBLIC_HEADERS = "Content-Type,Accept,X-Factrove-Share-Grant";
 const PUBLIC_EXPOSED_HEADERS = "Retry-After";
 
@@ -30,6 +35,22 @@ export function configureHttpApp(app: INestApplication): void {
   // absolute-form target cannot keep a spoofed x-factrove-client-ip.
   app.use((request: IncomingMessage, _response: ServerResponse, next: () => void) => {
     assignClientIp(request, config.trustedProxies);
+    next();
+  });
+  app.use((request: IncomingMessage, response: ServerResponse, next: () => void) => {
+    const started = performance.now();
+    response.on("finish", () => {
+      const access = readApiKeyAccess(request);
+      if (!access) {
+        return;
+      }
+      apiKeyRequestLogger.log(apiKeyRequestLogLine({
+        ...access,
+        route: apiKeyRequestRoute(request, matchedHttpRoute(request)),
+        statusCode: response.statusCode,
+        durationMs: Math.max(0, Math.round(performance.now() - started)),
+      }));
+    });
     next();
   });
   app.use((request: IncomingMessage, response: ServerResponse, next: () => void) => {
@@ -78,6 +99,8 @@ export function configureHttpApp(app: INestApplication): void {
     response.setHeader("Cache-Control", "no-store");
     next();
   });
+  // After CORS and the cookie-origin check. The handler ends /mcp itself.
+  mountMcp(app);
 }
 
 function applyCors(request: IncomingMessage, response: ServerResponse, origins: readonly string[]): boolean {
@@ -102,11 +125,18 @@ function applyCors(request: IncomingMessage, response: ServerResponse, origins: 
   }
   if (allowed) {
     response.setHeader("Access-Control-Allow-Methods", allowedMethods(publicApi, requestPath(request)));
-    response.setHeader("Access-Control-Allow-Headers", publicApi ? PUBLIC_HEADERS : CREDENTIALED_HEADERS);
+    response.setHeader("Access-Control-Allow-Headers", allowedHeaders(publicApi, requestPath(request)));
   }
   response.statusCode = 204;
   response.end();
   return true;
+}
+
+function allowedHeaders(publicApi: boolean, path: string): string {
+  if (publicApi) {
+    return PUBLIC_HEADERS;
+  }
+  return isMcpPath(path) ? MCP_CREDENTIALED_HEADERS : CREDENTIALED_HEADERS;
 }
 
 function allowedMethods(publicApi: boolean, path: string): string {
