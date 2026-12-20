@@ -341,6 +341,21 @@ class FakePrisma {
       }
       return null;
     },
+    findFirst: async ({
+      where,
+    }: {
+      where: { provider?: string; providerSubscriptionId?: string | null };
+    }) => {
+      for (const subscription of this.subscriptions.values()) {
+        if (
+          subscription.provider === where.provider &&
+          subscription.providerSubscriptionId === where.providerSubscriptionId
+        ) {
+          return subscription;
+        }
+      }
+      return null;
+    },
     upsert: async ({
       where,
       create,
@@ -411,6 +426,7 @@ type SentAlert = { condition: string; subjectId: string; details: Record<string,
 class FakeProvider {
   readonly name = "paddle";
   readonly transactionIdsBySubscription = new Map<string, string[]>();
+  readonly transactionIdListCalls: string[] = [];
   readonly subscriptionSnapshots = new Map<string, SubscriptionSnapshot>();
   readonly subscriptionFetchErrors = new Set<string>();
   readonly transactionDetails = new Map<string, TransactionDetails | Error | null>();
@@ -468,6 +484,7 @@ class FakeProvider {
   }
 
   async listSubscriptionTransactionIds(providerSubscriptionId: string): Promise<string[]> {
+    this.transactionIdListCalls.push(providerSubscriptionId);
     const ids = this.transactionIdsBySubscription.get(providerSubscriptionId);
     if (ids === undefined) {
       throw new Error("provider unavailable");
@@ -1910,6 +1927,7 @@ describe("BillingService checkout intent attribution", () => {
 
     expect(outcome).toBe("applied");
     expect(sent).toEqual([]);
+    expect(provider.transactionIdListCalls).toEqual([]);
     expect(prisma.subscriptions.get("org_1")?.status).toBe("past_due");
   });
 });
@@ -2955,8 +2973,10 @@ describe("BillingService durable webhook processing", () => {
     const startedAt = Date.now();
     const nowSpy = vi.spyOn(Date, "now");
     nowSpy.mockReturnValue(startedAt);
+    let settledBeforeVerification = false;
     provider.getLastPaidPeriodEndHook = async () => {
-      nowSpy.mockReturnValue(startedAt + 46_000);
+      settledBeforeVerification = prisma.subscriptions.get("org_1")?.status === "canceled";
+      nowSpy.mockReturnValue(startedAt + 59_000);
       throw new Error("verification deadline exceeded");
     };
     try {
@@ -2972,6 +2992,7 @@ describe("BillingService durable webhook processing", () => {
 
     const subscription = prisma.subscriptions.get("org_1");
     const event = prisma.events.get("paddle|evt_cancel_timeout");
+    expect(settledBeforeVerification).toBe(true);
     expect(subscription?.status).toBe("canceled");
     expect(subscription?.verifiedPaidThrough ?? null).toBeNull();
     expect(event?.processedAt).toBeNull();
@@ -3002,6 +3023,10 @@ describe("BillingService durable webhook processing", () => {
     );
     const verifiedEnd = new Date("2026-02-15T00:00:00Z");
     provider.lastPaidPeriodEndReplies.set("sub_1", verifiedEnd);
+    let settledBeforeVerification = false;
+    provider.getLastPaidPeriodEndHook = async () => {
+      settledBeforeVerification = prisma.subscriptions.get("org_1")?.status === "canceled";
+    };
     await service.enqueueEvent("paddle", {
       eventId: "evt_cancel_verified",
       type: "subscription.canceled",
@@ -3010,6 +3035,7 @@ describe("BillingService durable webhook processing", () => {
     await service.processPendingEvents();
 
     const event = prisma.events.get("paddle|evt_cancel_verified");
+    expect(settledBeforeVerification).toBe(true);
     expect(prisma.subscriptions.get("org_1")).toMatchObject({
       status: "canceled",
       verifiedPaidThrough: verifiedEnd,
@@ -3017,6 +3043,40 @@ describe("BillingService durable webhook processing", () => {
     expect(event?.processedAt).toEqual(clock.now());
     expect(event?.nextAttemptAt).toBeNull();
     expect(event?.failedAt).toBeNull();
+  });
+
+  it("marks a canceled event processed when paid-history scan is empty", async () => {
+    const { prisma, clock, service, provider } = makeService();
+    prisma.organizations.add("org_1");
+    prisma.subscriptions.set("org_1", {
+      ...snapshot({ status: "active" }),
+      provider: "paddle",
+      providerUpdatedAt: new Date("2026-01-01T00:00:00Z"),
+    });
+    const canceled = snapshot({
+      status: "canceled",
+      currentPeriodEnd: null,
+      occurredAt: new Date("2026-01-17T00:00:00Z"),
+    });
+    provider.storedEventResults.set(
+      "evt_cancel_empty",
+      subscriptionResult(canceled, "subscription.canceled"),
+    );
+    await service.enqueueEvent("paddle", {
+      eventId: "evt_cancel_empty",
+      type: "subscription.canceled",
+      payload: storedWebhookPayload("evt_cancel_empty", "subscription.canceled"),
+    });
+    await service.processPendingEvents();
+
+    const event = prisma.events.get("paddle|evt_cancel_empty");
+    expect(prisma.subscriptions.get("org_1")).toMatchObject({
+      status: "canceled",
+      verifiedPaidThrough: null,
+    });
+    expect(event?.processedAt).toEqual(clock.now());
+    expect(event?.lockedUntil).toBeNull();
+    expect(event?.nextAttemptAt).toBeNull();
   });
 
   it("reserves settlement time in the paid-through verification deadline", async () => {
@@ -3048,7 +3108,7 @@ describe("BillingService durable webhook processing", () => {
 
     expect(provider.lastPaidPeriodEndCalls).toHaveLength(1);
     const deadline = provider.lastPaidPeriodEndCalls[0]?.options?.deadline;
-    expect(deadline).toBeLessThanOrEqual(fixedNow + 45_000 - 15_000);
+    expect(deadline).toBe(fixedNow + 58_000);
   });
 
   it("retries failed pending events after backoff and leaves them unprocessed for the next run", async () => {

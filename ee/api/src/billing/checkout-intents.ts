@@ -116,15 +116,31 @@ export async function attributeSnapshot(
     return { organizationId: bound.organizationId };
   }
 
+  const storedSubscriptionMapping = () =>
+    db.subscription.findFirst({
+      where: {
+        provider: providerName,
+        providerSubscriptionId: snapshot.providerSubscriptionId,
+      },
+      select: { organizationId: true },
+    });
+
   let transactionIds: string[] = [];
   const originTransactionId = snapshot.originTransactionId ?? null;
-  if (originTransactionId !== null && originTransactionId.length > 0) {
+  const hasOriginTransactionId = originTransactionId !== null && originTransactionId.length > 0;
+  if (hasOriginTransactionId) {
     transactionIds = [originTransactionId];
-  } else if (provider !== null) {
-    transactionIds = await provider.listSubscriptionTransactionIds(
-      snapshot.providerSubscriptionId,
-      deadlineMs === undefined ? undefined : { deadline: deadlineMs },
-    );
+  } else {
+    const storedSubscription = await storedSubscriptionMapping();
+    if (storedSubscription !== null) {
+      return { organizationId: storedSubscription.organizationId };
+    }
+    if (provider !== null) {
+      transactionIds = await provider.listSubscriptionTransactionIds(
+        snapshot.providerSubscriptionId,
+        deadlineMs === undefined ? undefined : { deadline: deadlineMs },
+      );
+    }
   }
 
   let intent: IntentRow | null = null;
@@ -202,19 +218,13 @@ export async function attributeSnapshot(
     };
   }
 
-  // Rows created before checkout intents still attribute by their stored subscription row.
-  const existing = await db.subscription.findUnique({
-    where: {
-      provider_providerSubscriptionId: {
-        provider: providerName,
-        providerSubscriptionId: snapshot.providerSubscriptionId,
-      },
-    },
-    select: { organizationId: true },
-  });
-  if (existing !== null) {
-    return { organizationId: existing.organizationId };
+  if (hasOriginTransactionId) {
+    const storedSubscription = await storedSubscriptionMapping();
+    if (storedSubscription !== null) {
+      return { organizationId: storedSubscription.organizationId };
+    }
   }
+
   return { organizationId: null };
 }
 

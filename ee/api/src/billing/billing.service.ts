@@ -26,6 +26,10 @@ export type ApplyOutcome =
 type AlertSpec = { condition: string; subjectId: string; details: AlertDetails };
 type TransactionResult = { outcome: ApplyOutcome; alert?: AlertSpec };
 type SettledResult = TransactionResult & { processed: boolean };
+type PaidThroughVerification =
+  | { status: "verified"; end: Date }
+  | { status: "empty" }
+  | { status: "failed" };
 
 class AttributionRetryError extends Error {
   constructor() {
@@ -280,12 +284,7 @@ export class BillingService {
         deadlineMs ?? Number.POSITIVE_INFINITY,
         Date.now() + EVENT_ATTEMPT_BUDGET_MS,
       );
-      const verifyDeadline = attemptDeadline - EVENT_SETTLE_RESERVE_MS;
       const result = await this.provider!.parseStoredEvent(event.payload);
-      const verifiedPaidEnd =
-        result.kind === "ignored"
-          ? null
-          : await this.verifyCanceledPaidThrough(result.snapshot, verifyDeadline);
       if (
         Date.now() >=
         attemptDeadline + EVENT_SETTLE_RESERVE_MS - EVENT_SETTLE_SAFETY_MARGIN_MS
@@ -298,14 +297,76 @@ export class BillingService {
           event.provider,
           event.providerEventId,
           result,
-          verifiedPaidEnd,
+          null,
           attemptDeadline,
           event.id,
           claim,
         ),
       );
       const outcome = await this.settleAndAlert(settled);
-      if (!settled.processed) {
+      let processed = settled.processed;
+      if (
+        result.kind === "subscription" &&
+        result.snapshot.status === "canceled" &&
+        (settled.outcome === "applied" || settled.outcome === "stale") &&
+        typeof this.provider?.getLastPaidPeriodEnd === "function"
+      ) {
+        const verifyDeadline = Math.min(
+          deadlineMs ?? Number.POSITIVE_INFINITY,
+          attemptDeadline + EVENT_SETTLE_RESERVE_MS - 2_000,
+        );
+        const verification = await this.verifyCanceledPaidThroughStatus(
+          result.snapshot,
+          verifyDeadline,
+        );
+        if (verification.status === "failed") {
+          await this.releaseClaim(event.id, event.provider, event.providerEventId, claim.lockedUntil, claim.attempts, this.clock.now());
+          return outcome;
+        }
+        if (verification.status === "verified") {
+          await this.prisma.$transaction(async (tx) => {
+            await this.assertClaimHeld(tx, event.id, claim);
+            const row = await tx.subscription.findUnique({
+              where: {
+                provider_providerSubscriptionId: {
+                  provider: event.provider,
+                  providerSubscriptionId: result.snapshot.providerSubscriptionId,
+                },
+              },
+              select: {
+                organizationId: true,
+                status: true,
+                verifiedPaidThrough: true,
+                providerUpdatedAt: true,
+              },
+            });
+            if (
+              row &&
+              row.status === "canceled" &&
+              (row.verifiedPaidThrough === null ||
+                verification.end.getTime() > row.verifiedPaidThrough.getTime())
+            ) {
+              await tx.subscription.updateMany({
+                where: {
+                  organizationId: row.organizationId,
+                  provider: event.provider,
+                  providerSubscriptionId: result.snapshot.providerSubscriptionId,
+                  status: "canceled",
+                  providerUpdatedAt: row.providerUpdatedAt,
+                },
+                data: { verifiedPaidThrough: verification.end },
+              });
+            }
+            await this.markProcessed(tx, event.provider, event.providerEventId, claim);
+          });
+        } else {
+          await this.prisma.$transaction((tx) =>
+            this.markProcessed(tx, event.provider, event.providerEventId, claim),
+          );
+        }
+        processed = true;
+      }
+      if (!processed) {
         await this.releaseClaim(event.id, event.provider, event.providerEventId, claim.lockedUntil, claim.attempts, this.clock.now());
       }
       return outcome;
@@ -377,8 +438,7 @@ export class BillingService {
   ): Promise<SettledResult> {
     if (claim !== undefined) {
       if (eventDbId === undefined) throw new ClaimLostError();
-      const held = await tx.$queryRaw<Array<{ id: string }>>`SELECT id FROM billing_event WHERE id = ${eventDbId} AND processed_at IS NULL AND failed_at IS NULL AND locked_until = ${claim.lockedUntil} AND attempts = ${claim.attempts} FOR UPDATE`;
-      if (held.length !== 1) throw new ClaimLostError();
+      await this.assertClaimHeld(tx, eventDbId, claim);
     }
     if (result.kind === "ignored") {
       await this.markProcessed(tx, provider, eventId, claim);
@@ -449,6 +509,44 @@ export class BillingService {
       await this.alerts.send(settled.alert.condition, settled.alert.subjectId, settled.alert.details);
     }
     return settled.outcome;
+  }
+
+  private async assertClaimHeld(
+    tx: Prisma.TransactionClient,
+    eventDbId: string,
+    claim: EventClaim,
+  ): Promise<void> {
+    const held = await tx.$queryRaw<Array<{ id: string }>>`SELECT id FROM billing_event WHERE id = ${eventDbId} AND processed_at IS NULL AND failed_at IS NULL AND locked_until = ${claim.lockedUntil} AND attempts = ${claim.attempts} FOR UPDATE`;
+    if (held.length !== 1) throw new ClaimLostError();
+  }
+
+  private async verifyCanceledPaidThroughStatus(
+    snapshot: SubscriptionSnapshot,
+    deadline?: number,
+  ): Promise<PaidThroughVerification> {
+    if (snapshot.status !== "canceled") {
+      return { status: "empty" };
+    }
+    const provider = this.provider;
+    const getLastPaidPeriodEnd = provider?.getLastPaidPeriodEnd;
+    if (provider === null || typeof getLastPaidPeriodEnd !== "function") {
+      return { status: "empty" };
+    }
+    try {
+      const verifiedEnd =
+        deadline === undefined
+          ? await getLastPaidPeriodEnd.call(provider, snapshot.providerSubscriptionId)
+          : await getLastPaidPeriodEnd.call(provider, snapshot.providerSubscriptionId, { deadline });
+      if (verifiedEnd === null) {
+        return { status: "empty" };
+      }
+      if (!(verifiedEnd instanceof Date) || !Number.isFinite(verifiedEnd.getTime())) {
+        return { status: "failed" };
+      }
+      return { status: "verified", end: verifiedEnd };
+    } catch {
+      return { status: "failed" };
+    }
   }
 
   private async verifyCanceledPaidThrough(
