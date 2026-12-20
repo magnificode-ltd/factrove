@@ -6,6 +6,7 @@ import { describe, expect, it } from "vitest";
 import { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
 import type { BillingAlerts } from "../src/billing/alerts.js";
 import { BillingService, type ApplyOutcome } from "../src/billing/billing.service.js";
+import { completeSnapshotIntent } from "../src/billing/checkout-intents.js";
 import type { Clock } from "../src/billing/clock.js";
 import {
   BillingReconciliation,
@@ -275,6 +276,14 @@ class FakeBilling {
         status: snapshot.status,
         providerUpdatedAt: snapshot.occurredAt,
       });
+    }
+    if (snapshot.organizationId !== null) {
+      await completeSnapshotIntent(
+        this.prisma as unknown as Parameters<typeof completeSnapshotIntent>[0],
+        provider,
+        snapshot.organizationId,
+        snapshot.providerSubscriptionId,
+      );
     }
     return this.outcomes.get(snapshot.organizationId) ?? "applied";
   }

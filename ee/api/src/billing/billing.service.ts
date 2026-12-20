@@ -6,7 +6,7 @@ import { Inject, Injectable, Logger } from "@nestjs/common";
 import type { Prisma } from "@prisma/client";
 import { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
 import { BillingAlerts, type AlertDetails } from "./alerts.js";
-import { attributeSnapshot, bindSnapshotIntent, type SnapshotIntentBinding } from "./checkout-intents.js";
+import { attributeSnapshot, bindSnapshotIntent, completeSnapshotIntent, type SnapshotIntentBinding } from "./checkout-intents.js";
 import { CLOCK, type Clock } from "./clock.js";
 import { lockOrganization } from "./purge-port.js";
 import { isPlanKey, seatCount } from "./plans.js";
@@ -25,6 +25,7 @@ export type ApplyOutcome =
 
 type AlertSpec = { condition: string; subjectId: string; details: AlertDetails };
 type TransactionResult = { outcome: ApplyOutcome; alert?: AlertSpec };
+type SettledResult = TransactionResult & { processed: boolean };
 
 class AttributionRetryError extends Error {
   constructor() {
@@ -35,6 +36,10 @@ class AttributionRetryError extends Error {
 
 const UNMAPPED_REASONS = ["no_organization", "unknown_items", "invalid"] as const;
 const PENDING_EVENT_BATCH_SIZE = 50;
+const EVENT_CLAIM_LEASE_MS = 60_000;
+const EVENT_RETRY_BASE_MS = 30_000;
+const EVENT_RETRY_MAX_MS = 60 * 60 * 1000;
+const EVENT_MAX_ATTEMPTS = 12;
 const ACTIVE_STATUSES: readonly string[] = ["active", "trialing", "past_due"];
 const LIVE_STATUSES: readonly string[] = [...ACTIVE_STATUSES, "paused"];
 
@@ -42,10 +47,13 @@ function isUniqueViolation(error: unknown): boolean {
   return error instanceof Error && (error as { code?: unknown }).code === "P2002";
 }
 
+type EventClaim = { lockedUntil: Date; attempts: number };
+
 @Injectable()
 export class BillingService {
   private readonly logger = new Logger("BillingService");
   private processingPendingEvents = false;
+  private rerunRequested = false;
 
   constructor(
     @Inject(PrismaService) private readonly prisma: PrismaService,
@@ -126,52 +134,193 @@ export class BillingService {
     const event = await this.prisma.billingEvent.findUnique({
       where: { provider_providerEventId: { provider, providerEventId: eventId } },
     });
-    if (event === null || event.processedAt !== null) {
+    if (event === null || event.processedAt !== null || event.failedAt !== null) {
       return "duplicate";
     }
     if (this.provider === null) {
       throw new Error("Billing provider is not configured.");
     }
-    const result = await this.provider.parseStoredEvent(event.payload);
-    const verifiedPaidEnd =
-      result.kind === "ignored"
-        ? null
-        : await this.verifyCanceledPaidThrough(
-            result.snapshot,
-            deadlineMs ?? Date.now() + 3000,
-          );
-    const settled = await this.prisma.$transaction((tx) =>
-      this.settleResultIn(tx, provider, eventId, result, verifiedPaidEnd, deadlineMs),
-    );
-    return await this.settleAndAlert(settled);
+    const claim = await this.claimEvent(event, this.clock.now());
+    if (claim === null) {
+      return "duplicate";
+    }
+    return await this.processClaimedEvent(event, claim, deadlineMs);
   }
 
   async processPendingEvents(deadlineMs?: number): Promise<void> {
-    if (this.provider === null || this.processingPendingEvents) {
+    if (this.provider === null) {
+      return;
+    }
+    if (this.processingPendingEvents) {
+      this.rerunRequested = true;
       return;
     }
     this.processingPendingEvents = true;
     try {
-      const events = await this.prisma.billingEvent.findMany({
-        where: { processedAt: null },
-        orderBy: { receivedAt: "asc" },
-        take: PENDING_EVENT_BATCH_SIZE,
-      });
-      for (const event of events) {
-        if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
+      while (true) {
+        if (this.deadlinePassed(deadlineMs)) {
           break;
         }
-        try {
-          await this.processStoredEvent(event.provider, event.providerEventId, deadlineMs);
-        } catch {
-          this.logger.warn(
-            "Pending billing event failed for " + event.provider + "/" + event.providerEventId,
-          );
+        this.rerunRequested = false;
+        const claimed = await this.drainPendingBatch(deadlineMs);
+        if (this.rerunRequested || claimed >= PENDING_EVENT_BATCH_SIZE) {
+          continue;
         }
+        break;
       }
     } finally {
       this.processingPendingEvents = false;
+      this.rerunRequested = false;
     }
+  }
+
+  private deadlinePassed(deadlineMs?: number): boolean {
+    return deadlineMs !== undefined && Date.now() >= deadlineMs;
+  }
+
+  private async drainPendingBatch(deadlineMs?: number): Promise<number> {
+    const now = this.clock.now();
+    const dueWhere = {
+      processedAt: null,
+      failedAt: null,
+      AND: [
+        { OR: [{ lockedUntil: null }, { lockedUntil: { lt: now } }] },
+        { OR: [{ nextAttemptAt: null }, { nextAttemptAt: { lte: now } }] },
+      ],
+    } satisfies Prisma.BillingEventWhereInput;
+    const events = await this.prisma.billingEvent.findMany({
+      where: dueWhere,
+      orderBy: { receivedAt: "asc" },
+      take: PENDING_EVENT_BATCH_SIZE,
+    });
+    let claimed = 0;
+    for (const event of events) {
+      if (this.deadlinePassed(deadlineMs)) {
+        break;
+      }
+      const claim = await this.claimEvent(event, this.clock.now());
+      if (claim === null) {
+        continue;
+      }
+      claimed += 1;
+      try {
+        await this.processClaimedEvent(event, claim, deadlineMs);
+      } catch {
+        this.logger.warn(
+          "Pending billing event failed for " + event.provider + "/" + event.providerEventId,
+        );
+      }
+    }
+    return claimed;
+  }
+
+  private async claimEvent(
+    event: { id: string; attempts: number },
+    now: Date,
+  ): Promise<EventClaim | null> {
+    const lockedUntil = new Date(now.getTime() + EVENT_CLAIM_LEASE_MS);
+    const claimed = await this.prisma.billingEvent.updateMany({
+      where: {
+        id: event.id,
+        processedAt: null,
+        failedAt: null,
+        AND: [
+          { OR: [{ lockedUntil: null }, { lockedUntil: { lt: now } }] },
+          { OR: [{ nextAttemptAt: null }, { nextAttemptAt: { lte: now } }] },
+        ],
+      },
+      data: {
+        lockedUntil,
+        attempts: { increment: 1 },
+      },
+    });
+    if (claimed.count !== 1) {
+      return null;
+    }
+    const current = await this.prisma.billingEvent.findUnique({
+      where: { id: event.id },
+      select: { attempts: true },
+    });
+    return { lockedUntil, attempts: current?.attempts ?? event.attempts + 1 };
+  }
+
+  private async processClaimedEvent(
+    event: { id: string; provider: string; providerEventId: string; payload: unknown },
+    claim: EventClaim,
+    deadlineMs?: number,
+  ): Promise<ApplyOutcome> {
+    try {
+      const result = await this.provider!.parseStoredEvent(event.payload);
+      const verifiedPaidEnd =
+        result.kind === "ignored"
+          ? null
+          : await this.verifyCanceledPaidThrough(
+              result.snapshot,
+              deadlineMs ?? Date.now() + 3000,
+            );
+      const settled = await this.prisma.$transaction((tx) =>
+        this.settleResultIn(
+          tx,
+          event.provider,
+          event.providerEventId,
+          result,
+          verifiedPaidEnd,
+          deadlineMs,
+        ),
+      );
+      const outcome = await this.settleAndAlert(settled);
+      if (!settled.processed) {
+        await this.releaseClaim(event.id, event.provider, event.providerEventId, claim.lockedUntil, claim.attempts, this.clock.now());
+      }
+      return outcome;
+    } catch (error) {
+      try {
+        await this.releaseClaim(event.id, event.provider, event.providerEventId, claim.lockedUntil, claim.attempts, this.clock.now());
+      } catch {
+        this.logger.warn(
+          "Pending billing event lease release failed for " + event.provider + "/" + event.providerEventId,
+        );
+      }
+      throw error;
+    }
+  }
+
+  private async releaseClaim(
+    eventId: string,
+    provider: string,
+    providerEventId: string,
+    lockedUntil: Date,
+    attempts: number,
+    now: Date,
+  ): Promise<void> {
+    if (attempts >= EVENT_MAX_ATTEMPTS) {
+      await this.prisma.billingEvent.updateMany({
+        where: {
+          id: eventId,
+          processedAt: null,
+          failedAt: null,
+          lockedUntil: { equals: lockedUntil },
+        },
+        data: { lockedUntil: null, failedAt: now, nextAttemptAt: null },
+      });
+      this.logger.warn(
+        "Pending billing event " + provider + "/" + providerEventId + " dead-lettered after " + attempts + " attempts",
+      );
+      return;
+    }
+    const backoffMs = Math.min(EVENT_RETRY_BASE_MS * 2 ** (attempts - 1), EVENT_RETRY_MAX_MS);
+    await this.prisma.billingEvent.updateMany({
+      where: {
+        id: eventId,
+        processedAt: null,
+        failedAt: null,
+        lockedUntil: { equals: lockedUntil },
+      },
+      data: {
+        lockedUntil: null,
+        nextAttemptAt: new Date(now.getTime() + backoffMs),
+      },
+    });
   }
 
   private async settleResultIn(
@@ -181,7 +330,7 @@ export class BillingService {
     result: WebhookResult,
     verifiedPaidEnd: Date | null,
     deadlineMs?: number,
-  ): Promise<TransactionResult> {
+  ): Promise<SettledResult> {
     if (result.kind === "ignored") {
       await this.markProcessed(tx, provider, eventId);
       const reason = result.reason ?? "invalid";
@@ -190,7 +339,7 @@ export class BillingService {
         (UNMAPPED_REASONS as readonly string[]).includes(reason)
           ? { condition: "webhook.unmapped", subjectId: eventId, details: {} }
           : undefined;
-      return { outcome: ("ignored_" + reason) as ApplyOutcome, alert };
+      return { outcome: ("ignored_" + reason) as ApplyOutcome, alert, processed: true };
     }
     const settled = await this.applySnapshotIn(
       tx,
@@ -201,17 +350,17 @@ export class BillingService {
       verifiedPaidEnd,
       deadlineMs,
     );
-    if (
+    const processed =
       settled.outcome === "applied" ||
       settled.outcome === "stale" ||
-      settled.outcome === "ignored_no_organization"
-    ) {
+      settled.outcome === "ignored_no_organization";
+    if (processed) {
       await this.markProcessed(tx, provider, eventId);
     }
     if (settled.outcome === "ignored_no_organization" && settled.alert === undefined) {
       settled.alert = { condition: "webhook.unmapped", subjectId: eventId, details: {} };
     }
-    return settled;
+    return { ...settled, processed };
   }
 
   private async settleAndAlert(settled: TransactionResult): Promise<ApplyOutcome> {
@@ -400,6 +549,9 @@ export class BillingService {
           data: { verifiedPaidThrough: verifiedPaidEnd },
         });
       }
+      if (row.providerSubscriptionId === s.providerSubscriptionId) {
+        await completeSnapshotIntent(tx, provider, organizationId, s.providerSubscriptionId);
+      }
       return { outcome: "stale" };
     }
     if (
@@ -571,13 +723,14 @@ export class BillingService {
       create: { organizationId, ...data },
       update: data,
     });
+    await completeSnapshotIntent(tx, provider, organizationId, s.providerSubscriptionId);
     return { outcome: "applied" };
   }
 
   private async markProcessed(tx: Prisma.TransactionClient, provider: string, providerEventId: string): Promise<void> {
     await tx.billingEvent.update({
       where: { provider_providerEventId: { provider, providerEventId } },
-      data: { processedAt: this.clock.now() },
+      data: { processedAt: this.clock.now(), lockedUntil: null },
     });
   }
 }

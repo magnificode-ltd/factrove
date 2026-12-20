@@ -54,3 +54,18 @@ CREATE UNIQUE INDEX "billing_checkout_intent_provider_provider_subscription_id_k
 
 -- AddForeignKey
 ALTER TABLE "billing_checkout_intent" ADD CONSTRAINT "billing_checkout_intent_organization_id_fkey" FOREIGN KEY ("organization_id") REFERENCES "organization"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+
+-- AlterTable
+ALTER TABLE "billing_event" ADD COLUMN "locked_until" TIMESTAMPTZ(3);
+
+-- AlterTable
+ALTER TABLE "billing_event" ADD COLUMN "attempts" INTEGER NOT NULL DEFAULT 0;
+
+-- AlterTable
+ALTER TABLE "billing_event" ADD COLUMN "next_attempt_at" TIMESTAMPTZ(3);
+
+-- AlterTable
+ALTER TABLE "billing_event" ADD COLUMN "failed_at" TIMESTAMPTZ(3);
+
+-- CreateIndex
+CREATE INDEX "billing_event_processed_at_next_attempt_at_idx" ON "billing_event"("processed_at", "next_attempt_at");

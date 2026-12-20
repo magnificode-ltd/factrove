@@ -8,6 +8,7 @@ import { BILLING_ALERT_EMAIL, BillingAlerts, readAlertEmail } from "./alerts.js"
 import { BillingController } from "./billing.controller.js";
 import { BillingWebhookController } from "./webhook.js";
 import { BillingService } from "./billing.service.js";
+import { BillingEventDrainer } from "./event-drainer.js";
 import { BillingReconciliation } from "./reconciliation.js";
 import { CLOCK, SystemClock } from "./clock.js";
 import { LIFECYCLE_CONFIG, readLifecycleConfig } from "./lifecycle-config.js";
@@ -40,6 +41,7 @@ const readEnv = (): EnvLike => (globalThis as { process?: { env: EnvLike } }).pr
       },
     },
     BillingService,
+    BillingEventDrainer,
     BillingReconciliation,
     { provide: CLOCK, useClass: SystemClock },
     { provide: BILLING_ALERT_EMAIL, useFactory: () => readAlertEmail(readEnv()) },

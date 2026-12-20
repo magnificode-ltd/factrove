@@ -38,27 +38,106 @@ type SubscriptionRow = {
 };
 
 type EventRow = {
+  id: string;
   provider: string;
   providerEventId: string;
   type: string;
   payload: unknown;
   receivedAt: Date;
   processedAt: Date | null;
+  lockedUntil: Date | null;
+  attempts: number;
+  nextAttemptAt: Date | null;
+  failedAt: Date | null;
 };
 
-type IntentRow = {
-  id: string;
-  organizationId: string;
+type EventWhere = {
+  id?: string;
+  provider_providerEventId?: { provider: string; providerEventId: string };
+  processedAt?: Date | null;
+  failedAt?: Date | null;
+  lockedUntil?: Date | null | { lt?: Date; equals?: Date };
+  nextAttemptAt?: Date | null | { lte?: Date };
+  AND?: EventWhere[];
+  OR?: EventWhere[];
+};
+
+type EventMutation = Omit<Partial<EventRow>, "attempts"> & {
+  attempts?: number | { increment: number };
+};
+
+function dateFilterMatches(
+  value: Date | null,
+  filter: Date | null | { lt?: Date; lte?: Date; equals?: Date },
+): boolean {
+  if (filter === null) return value === null;
+  if (filter instanceof Date) return value !== null && value.getTime() === filter.getTime();
+  if (filter.equals !== undefined) {
+    return value !== null && value.getTime() === filter.equals.getTime();
+  }
+  if (filter.lt !== undefined && (value === null || value.getTime() >= filter.lt.getTime())) {
+    return false;
+  }
+  if (filter.lte !== undefined && (value === null || value.getTime() > filter.lte.getTime())) {
+    return false;
+  }
+  return value !== null;
+}
+
+function matchesEventWhere(row: EventRow, where: EventWhere): boolean {
+  if (where.AND !== undefined && !where.AND.every((part) => matchesEventWhere(row, part))) {
+    return false;
+  }
+  if (where.OR !== undefined && !where.OR.some((part) => matchesEventWhere(row, part))) {
+    return false;
+  }
+  if (where.id !== undefined && row.id !== where.id) return false;
+  if (where.provider_providerEventId !== undefined) {
+    if (
+      row.provider !== where.provider_providerEventId.provider ||
+      row.providerEventId !== where.provider_providerEventId.providerEventId
+    ) {
+      return false;
+    }
+  }
+  if ("processedAt" in where && !dateFilterMatches(row.processedAt, where.processedAt ?? null)) {
+    return false;
+  }
+  if ("failedAt" in where && !dateFilterMatches(row.failedAt, where.failedAt ?? null)) {
+    return false;
+  }
+  if ("lockedUntil" in where && !dateFilterMatches(row.lockedUntil, where.lockedUntil ?? null)) {
+    return false;
+  }
+  if ("nextAttemptAt" in where && !dateFilterMatches(row.nextAttemptAt, where.nextAttemptAt ?? null)) {
+    return false;
+  }
+  return true;
+}
+
+function applyEventMutation(row: EventRow, data: EventMutation): void {
+  const { attempts: attemptsUpdate, ...rest } = data;
+  if (attemptsUpdate !== undefined) {
+    if (typeof attemptsUpdate === "number") {
+      row.attempts = attemptsUpdate;
+    } else {
+      row.attempts += attemptsUpdate.increment;
+    }
+  }
+  Object.assign(row, rest);
+}
+
+type CreateEventData = {
+  id?: string;
   provider: string;
-  providerTransactionId: string;
-  providerCustomerId: string | null;
-  providerSubscriptionId: string | null;
-  plan: string;
-  interval: string;
-  extraSeats: number;
-  expectedItems?: { priceId: string; quantity: number }[] | null;
-  status: string;
-  createdAt?: Date;
+  providerEventId: string;
+  type: string;
+  payload: unknown;
+  processedAt?: Date | null;
+  lockedUntil?: Date | null;
+  attempts?: number;
+  nextAttemptAt?: Date | null;
+  failedAt?: Date | null;
 };
 
 class FixedClock implements Clock {
@@ -80,24 +159,26 @@ class FakePrisma {
   }
 
   readonly billingEvent = {
-    create: async ({
-      data,
-    }: {
-      data: {
-        provider: string;
-        providerEventId: string;
-        type: string;
-        payload: unknown;
-        processedAt?: Date | null;
-      };
-    }) => {
+    create: async ({ data }: { data: CreateEventData }) => {
       const key = this.eventKey(data.provider, data.providerEventId);
       if (this.events.has(key)) {
         const error = new Error("Unique constraint failed");
         (error as { code?: unknown }).code = "P2002";
         throw error;
       }
-      const row: EventRow = { ...data, receivedAt: this.now, processedAt: data.processedAt ?? null };
+      const row: EventRow = {
+        id: data.id ?? `event_${this.events.size + 1}`,
+        provider: data.provider,
+        providerEventId: data.providerEventId,
+        type: data.type,
+        payload: data.payload,
+        receivedAt: this.now,
+        processedAt: data.processedAt ?? null,
+        lockedUntil: data.lockedUntil ?? null,
+        attempts: data.attempts ?? 0,
+        nextAttemptAt: data.nextAttemptAt ?? null,
+        failedAt: data.failedAt ?? null,
+      };
       this.events.set(key, row);
       return row;
     },
@@ -106,12 +187,12 @@ class FakePrisma {
       orderBy,
       take,
     }: {
-      where?: { processedAt?: Date | null };
+      where?: EventWhere;
       orderBy?: { receivedAt?: "asc" | "desc" };
       take?: number;
     }) => {
       let rows = [...this.events.values()].filter(
-        (row) => where?.processedAt === undefined || row.processedAt === where.processedAt,
+        (row) => where === undefined || matchesEventWhere(row, where),
       );
       if (orderBy?.receivedAt === "asc") {
         rows = rows.sort((left, right) => left.receivedAt.getTime() - right.receivedAt.getTime());
@@ -122,27 +203,54 @@ class FakePrisma {
     },
     findUnique: async ({
       where,
+      select,
     }: {
-      where: { provider_providerEventId: { provider: string; providerEventId: string } };
+      where: { id?: string; provider_providerEventId?: { provider: string; providerEventId: string } };
+      select?: { attempts?: boolean };
     }) => {
-      const key = this.eventKey(
-        where.provider_providerEventId.provider,
-        where.provider_providerEventId.providerEventId,
-      );
-      return this.events.get(key) ?? null;
+      let row: EventRow | undefined;
+      if (where.id !== undefined) {
+        row = [...this.events.values()].find((candidate) => candidate.id === where.id);
+      } else if (where.provider_providerEventId !== undefined) {
+        row = this.events.get(
+          this.eventKey(
+            where.provider_providerEventId.provider,
+            where.provider_providerEventId.providerEventId,
+          ),
+        );
+      }
+      if (!row) return null;
+      if (select?.attempts) return { attempts: row.attempts };
+      return row;
     },
     update: async ({
       where,
       data,
     }: {
       where: { provider_providerEventId: { provider: string; providerEventId: string } };
-      data: Partial<EventRow>;
+      data: EventMutation;
     }) => {
       const key = this.eventKey(where.provider_providerEventId.provider, where.provider_providerEventId.providerEventId);
       const row = this.events.get(key);
       if (!row) throw new Error("not found");
-      Object.assign(row, data);
+      applyEventMutation(row, data);
       return row;
+    },
+    updateMany: async ({
+      where,
+      data,
+    }: {
+      where: EventWhere;
+      data: EventMutation;
+    }) => {
+      let count = 0;
+      for (const row of this.events.values()) {
+        if (matchesEventWhere(row, where)) {
+          applyEventMutation(row, data);
+          count += 1;
+        }
+      }
+      return { count };
     },
   };
 
@@ -2801,8 +2909,8 @@ describe("BillingService durable webhook processing", () => {
     expect(prisma.subscriptions.get("org_1")?.providerSubscriptionId).toBe("sub_1");
   });
 
-  it("retries failed pending events and leaves them unprocessed for the next run", async () => {
-    const { prisma, service, provider } = makeService();
+  it("retries failed pending events after backoff and leaves them unprocessed for the next run", async () => {
+    const { prisma, clock, service, provider } = makeService();
     prisma.organizations.add("org_1");
     await service.enqueueEvent("paddle", {
       eventId: "evt_retry",
@@ -2820,9 +2928,14 @@ describe("BillingService durable webhook processing", () => {
     await service.processPendingEvents();
     const event = prisma.events.get("paddle|evt_retry");
     expect(event?.processedAt).toBeNull();
+    expect(event?.nextAttemptAt).not.toBeNull();
     expect(prisma.subscriptions.size).toBe(0);
 
     provider.parseStoredEventHook = undefined;
+    await service.processPendingEvents();
+    expect(event?.processedAt).toBeNull();
+
+    clock.current = event?.nextAttemptAt ?? clock.current;
     await service.processPendingEvents();
     expect(event?.processedAt).not.toBeNull();
     expect(prisma.subscriptions.get("org_1")?.providerSubscriptionId).toBe("sub_1");
@@ -2873,5 +2986,190 @@ describe("BillingService durable webhook processing", () => {
     await new Promise<void>((resolve) => globalThis.setTimeout(resolve, 1));
     expect(provider.parseStoredEventCalls).toHaveLength(1);
     expect(prisma.events.size).toBe(1);
+  });
+});
+
+describe("BillingService event claims and self-healing drains", () => {
+  it("claims a pending event only once across concurrent drains", async () => {
+    const { prisma, service, provider } = makeService();
+    prisma.organizations.add("org_1");
+    await service.enqueueEvent("paddle", {
+      eventId: "evt_shared",
+      type: "subscription.updated",
+      payload: storedWebhookPayload("evt_shared"),
+    });
+    let release!: () => void;
+    provider.parseStoredEventHook = async (eventId) => {
+      if (eventId === "evt_shared") {
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+      }
+    };
+    const alerts = { send: async () => true } as unknown as BillingAlerts;
+    const replica = new BillingService(
+      prisma.asService(),
+      new FixedClock(),
+      alerts,
+      provider as unknown as BillingProvider,
+    );
+
+    const drain = service.processPendingEvents();
+    await waitFor(() => provider.parseStoredEventCalls.includes("evt_shared"));
+    await replica.processPendingEvents();
+    expect(provider.parseStoredEventCalls).toEqual(["evt_shared"]);
+
+    release();
+    await drain;
+    expect(provider.parseStoredEventCalls).toEqual(["evt_shared"]);
+    expect(prisma.events.get("paddle|evt_shared")?.processedAt).not.toBeNull();
+    expect(prisma.events.get("paddle|evt_shared")?.attempts).toBe(1);
+  });
+
+  it("claims an expired lease again but not an unexpired lease", async () => {
+    const { prisma, clock, service, provider } = makeService();
+    prisma.organizations.add("org_1");
+    await service.enqueueEvent("paddle", {
+      eventId: "evt_lease",
+      type: "subscription.updated",
+      payload: storedWebhookPayload("evt_lease"),
+    });
+    const event = prisma.events.get("paddle|evt_lease")!;
+    const liveLease = new Date(clock.now().getTime() + 60_000);
+    event.lockedUntil = liveLease;
+    event.attempts = 1;
+
+    await service.processPendingEvents();
+    expect(provider.parseStoredEventCalls).toEqual([]);
+    expect(event.attempts).toBe(1);
+
+    clock.current = new Date(liveLease.getTime() + 1);
+    await service.processPendingEvents();
+    expect(provider.parseStoredEventCalls).toEqual(["evt_lease"]);
+    expect(event.processedAt).not.toBeNull();
+    expect(event.lockedUntil).toBeNull();
+    expect(event.attempts).toBe(2);
+  });
+
+  it("reruns the drain when a wake-up arrives during an active drain", async () => {
+    const { prisma, service, provider } = makeService();
+    prisma.organizations.add("org_1");
+    await service.enqueueEvent("paddle", {
+      eventId: "evt_first",
+      type: "subscription.updated",
+      payload: storedWebhookPayload("evt_first"),
+    });
+    let release!: () => void;
+    provider.parseStoredEventHook = async (eventId) => {
+      if (eventId === "evt_first") {
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+      }
+    };
+
+    const drain = service.processPendingEvents();
+    await waitFor(() => provider.parseStoredEventCalls.includes("evt_first"));
+    await service.enqueueEvent("paddle", {
+      eventId: "evt_wakeup",
+      type: "subscription.updated",
+      payload: storedWebhookPayload("evt_wakeup"),
+    });
+    await service.processPendingEvents();
+    release();
+    await drain;
+
+    expect(provider.parseStoredEventCalls).toEqual(["evt_first", "evt_wakeup"]);
+    expect(prisma.events.get("paddle|evt_first")?.processedAt).not.toBeNull();
+    expect(prisma.events.get("paddle|evt_wakeup")?.processedAt).not.toBeNull();
+  });
+
+  it("backs off failures and dead-letters an event after the maximum attempts", async () => {
+    const { prisma, clock, service, provider } = makeService();
+    await service.enqueueEvent("paddle", {
+      eventId: "evt_backoff",
+      type: "subscription.updated",
+      payload: storedWebhookPayload("evt_backoff"),
+    });
+    provider.parseStoredEventHook = async () => {
+      throw new Error("provider unavailable");
+    };
+
+    await service.processPendingEvents();
+    const event = prisma.events.get("paddle|evt_backoff")!;
+    expect(event.attempts).toBe(1);
+    expect(event.lockedUntil).toBeNull();
+    expect(event.failedAt).toBeNull();
+    expect(event.nextAttemptAt?.getTime()).toBe(clock.now().getTime() + 30_000);
+
+    await service.processPendingEvents();
+    expect(provider.parseStoredEventCalls).toHaveLength(1);
+
+    const delays: number[] = [];
+    for (let attempt = 2; attempt <= 12; attempt += 1) {
+      clock.current = event.nextAttemptAt ?? clock.current;
+      await service.processPendingEvents();
+      expect(event.attempts).toBe(attempt);
+      if (attempt < 12) {
+        expect(event.lockedUntil).toBeNull();
+        expect(event.failedAt).toBeNull();
+        const delay = Math.min(30_000 * 2 ** (attempt - 1), 3_600_000);
+        expect(event.nextAttemptAt?.getTime()).toBe(clock.now().getTime() + delay);
+        delays.push(delay);
+      } else {
+        expect(event.failedAt).toEqual(clock.now());
+        expect(event.lockedUntil).toBeNull();
+        expect(event.nextAttemptAt).toBeNull();
+      }
+    }
+    expect(delays.slice(0, 3)).toEqual([60_000, 120_000, 240_000]);
+    expect(delays.at(-1)).toBe(3_600_000);
+    expect(provider.parseStoredEventCalls).toHaveLength(12);
+
+    await service.processPendingEvents();
+    expect(provider.parseStoredEventCalls).toHaveLength(12);
+    expect(event.failedAt).not.toBeNull();
+  });
+
+  it("does not let a failing or terminal oldest event block newer due events", async () => {
+    const { prisma, clock, service, provider } = makeService();
+    prisma.organizations.add("org_1");
+    prisma.now = new Date("2026-01-16T00:00:00Z");
+    await service.enqueueEvent("paddle", {
+      eventId: "evt_old",
+      type: "subscription.updated",
+      payload: storedWebhookPayload("evt_old"),
+    });
+    prisma.now = new Date("2026-01-16T00:05:00Z");
+    await service.enqueueEvent("paddle", {
+      eventId: "evt_new",
+      type: "subscription.updated",
+      payload: storedWebhookPayload("evt_new"),
+    });
+    provider.parseStoredEventHook = async (eventId) => {
+      if (eventId === "evt_old") {
+        throw new Error("oldest event fails");
+      }
+    };
+
+    await service.processPendingEvents();
+    expect(provider.parseStoredEventCalls).toEqual(["evt_old", "evt_new"]);
+    expect(prisma.events.get("paddle|evt_old")?.processedAt).toBeNull();
+    expect(prisma.events.get("paddle|evt_new")?.processedAt).not.toBeNull();
+
+    const oldEvent = prisma.events.get("paddle|evt_old")!;
+    oldEvent.failedAt = clock.now();
+    oldEvent.attempts = 12;
+    provider.parseStoredEventHook = undefined;
+    prisma.now = new Date("2026-01-16T00:10:00Z");
+    await service.enqueueEvent("paddle", {
+      eventId: "evt_newer",
+      type: "subscription.updated",
+      payload: storedWebhookPayload("evt_newer"),
+    });
+
+    await service.processPendingEvents();
+    expect(provider.parseStoredEventCalls).toEqual(["evt_old", "evt_new", "evt_newer"]);
+    expect(prisma.events.get("paddle|evt_newer")?.processedAt).not.toBeNull();
   });
 });

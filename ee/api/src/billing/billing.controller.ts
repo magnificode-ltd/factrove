@@ -724,23 +724,26 @@ export class BillingController {
         !pending.retry &&
         isDefinitiveProviderRejection(error)
       ) {
-        await this.prisma.subscription
-          .updateMany({
-            where: {
-              organizationId,
-              pendingSeatLimit: pending.pendingSeatLimit,
-              pendingSeatLimitAt: pending.pendingSeatLimitAt,
-              pendingPlan: pending.pendingPlan,
-              pendingInterval: pending.pendingInterval,
-              pendingExtraSeats: pending.pendingExtraSeats,
-            },
-            data: {
-              pendingSeatLimit: null,
-              pendingSeatLimitAt: null,
-              pendingPlan: null,
-              pendingInterval: null,
-              pendingExtraSeats: null,
-            },
+        await this.prisma
+          .$transaction(async (tx) => {
+            await lockOrganization(tx, organizationId);
+            await tx.subscription.updateMany({
+              where: {
+                organizationId,
+                pendingSeatLimit: pending.pendingSeatLimit,
+                pendingSeatLimitAt: pending.pendingSeatLimitAt,
+                pendingPlan: pending.pendingPlan,
+                pendingInterval: pending.pendingInterval,
+                pendingExtraSeats: pending.pendingExtraSeats,
+              },
+              data: {
+                pendingSeatLimit: null,
+                pendingSeatLimitAt: null,
+                pendingPlan: null,
+                pendingInterval: null,
+                pendingExtraSeats: null,
+              },
+            });
           })
           .catch(() => undefined);
       }

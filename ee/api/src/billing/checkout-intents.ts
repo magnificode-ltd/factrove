@@ -218,8 +218,9 @@ export async function attributeSnapshot(
   return { organizationId: null };
 }
 
-// Completes an intent resolved by attributeSnapshot. The caller must hold the organization lock;
-// this recheck prevents a stale resolution from overwriting an intent already bound elsewhere.
+// Records an intent resolved by attributeSnapshot without marking it settled. The caller must hold
+// the organization lock; this recheck prevents a stale resolution from overwriting an intent already
+// bound elsewhere. Completion happens only after the subscription row has been applied.
 export async function bindSnapshotIntent(
   db: Pick<Prisma.TransactionClient, "billingCheckoutIntent">,
   binding: SnapshotIntentBinding,
@@ -241,8 +242,46 @@ export async function bindSnapshotIntent(
     where: { id: binding.intentId },
     data: {
       providerSubscriptionId: binding.providerSubscriptionId,
-      status: "completed",
     },
+  });
+  return true;
+}
+
+// Marks the intent bound to this subscription completed once its subscription row has been applied.
+// The caller must hold the organization lock so the binding cannot race with checkout or attribution.
+export async function completeSnapshotIntent(
+  db: Pick<Prisma.TransactionClient, "billingCheckoutIntent">,
+  provider: string,
+  organizationId: string,
+  providerSubscriptionId: string,
+): Promise<boolean> {
+  const intent = await db.billingCheckoutIntent.findUnique({
+    where: {
+      provider_providerSubscriptionId: {
+        provider,
+        providerSubscriptionId,
+      },
+    },
+    select: {
+      id: true,
+      organizationId: true,
+      providerSubscriptionId: true,
+      status: true,
+    },
+  });
+  if (
+    intent === null ||
+    intent.organizationId !== organizationId ||
+    intent.providerSubscriptionId !== providerSubscriptionId
+  ) {
+    return false;
+  }
+  if (intent.status === "completed") {
+    return true;
+  }
+  await db.billingCheckoutIntent.update({
+    where: { id: intent.id },
+    data: { status: "completed" },
   });
   return true;
 }
