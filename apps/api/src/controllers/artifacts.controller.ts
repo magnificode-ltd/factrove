@@ -120,8 +120,8 @@ export class ArtifactsController {
     @Req() request: HeaderRequest,
     @Query("view") view: unknown,
     @Query("type") type: unknown,
-    @Query("state") state: unknown,
     @Query("folder") folder: unknown,
+    @Query("state") state: unknown,
   ): Promise<ArtifactListEnvelope> {
     const records = await this.artifacts.list(
       request,

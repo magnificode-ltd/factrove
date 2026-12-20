@@ -58,7 +58,7 @@ export class FoldersService {
   async create(request: HeaderSource, readBody: () => unknown): Promise<FolderDto> {
     const actor = await this.actors.requireCurrentOrganization(request);
     const input = readCreateFolder(readBody());
-    const record = await this.write(actor.organization.id, async (tx) => {
+    const record = await this.write(actor.user.id, actor.organization.id, async (tx) => {
       const count = await this.folders.countByOrganization(tx, actor.organization.id);
       if (count >= MAX_FOLDERS_PER_ORGANIZATION) {
         throw folderLimit();
@@ -99,7 +99,7 @@ export class FoldersService {
     const actor = await this.actors.requireCurrentOrganization(request);
     const name = readRenameFolder(readBody());
     const existing = await this.requireWritable(actor, id);
-    const record = await this.write(existing.organizationId, async (tx) => {
+    const record = await this.write(actor.user.id, existing.organizationId, async (tx) => {
       const locked = await this.requireLockedWritable(tx, actor, id);
       if (locked.name === name) {
         return locked;
@@ -117,7 +117,7 @@ export class FoldersService {
     const actor = await this.actors.requireCurrentOrganization(request);
     const parentId = readMoveFolder(readBody());
     const existing = await this.requireWritable(actor, id);
-    const record = await this.write(existing.organizationId, async (tx) => {
+    const record = await this.write(actor.user.id, existing.organizationId, async (tx) => {
       const locked = await this.requireLockedWritable(tx, actor, id);
       if (locked.parentId === parentId) {
         return locked;
@@ -147,7 +147,7 @@ export class FoldersService {
   async delete(request: HeaderSource, id: string): Promise<void> {
     const actor = await this.actors.requireCurrentOrganization(request);
     const existing = await this.requireWritable(actor, id);
-    await this.write(existing.organizationId, async (tx) => {
+    await this.write(actor.user.id, existing.organizationId, async (tx) => {
       const locked = await this.requireLockedWritable(tx, actor, id);
       const children = await this.folders.lockChildIds(tx, locked.id);
       const filed = await this.artifacts.countByFolder(tx, locked.id);
@@ -177,7 +177,7 @@ export class FoldersService {
       return this.artifacts.create(input);
     }
     const folderId = input.folderId;
-    return this.write(input.organizationId, async (tx) => {
+    return this.write(input.creatorUserId, input.organizationId, async (tx) => {
       const folder = await this.folders.lockById(tx, folderId);
       await this.assertPlacement(actor, input, folder);
       try {
@@ -188,11 +188,11 @@ export class FoldersService {
         }
         throw error;
       }
-    });
+    }, (tx) => this.artifacts.lockMembership(tx, input));
   }
 
   async moveArtifact(actor: ActorWithOrganization, record: ArtifactRecord, folderId: string | null): Promise<ArtifactRecord> {
-    return this.write(record.organizationId, async (tx) => {
+    return this.write(actor.user.id, record.organizationId, async (tx) => {
       const locked = await this.artifacts.lockById(tx, record.id);
       if (!locked || !ownsLockedArtifact(actor, locked)) {
         throw artifactNotFound();
@@ -254,9 +254,19 @@ export class FoldersService {
     return readable ? folder.id : null;
   }
 
-  private async write<T>(organizationId: string, run: (tx: FolderTransaction) => Promise<T>): Promise<T> {
+  private async write<T>(
+    userId: string,
+    organizationId: string,
+    run: (tx: FolderTransaction) => Promise<T>,
+    before?: (tx: FolderTransaction) => Promise<void>,
+  ): Promise<T> {
     try {
       return await this.folders.transaction(async (tx) => {
+        // Lock order: the user, the organization, the membership and API key, then the
+        // organization advisory lock, then folders and artifacts. Uploads, member removal, and
+        // shares lock the user and organization rows before anything else.
+        await before?.(tx);
+        await this.folders.lockOwners(tx, userId, organizationId);
         await this.folders.lockOrganization(tx, organizationId);
         return run(tx);
       });
@@ -401,7 +411,7 @@ function canWriteFolder(actor: ActorWithOrganization, folder: FolderRecord): boo
 }
 
 function ownsLockedArtifact(actor: ActorWithOrganization, locked: ArtifactRecord): boolean {
-  if (locked.creatorUserId !== actor.user.id) {
+  if (locked.deletionClaim || locked.creatorUserId !== actor.user.id) {
     return false;
   }
   return actor.via !== "api-key" || locked.organizationId === actor.organization.id;

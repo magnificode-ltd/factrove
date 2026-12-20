@@ -26,6 +26,14 @@ export class FoldersRepository {
     return this.prisma.$transaction(run, { timeout: 10_000 });
   }
 
+  // Shares the user row, then the organization row. A folder or artifact insert takes a key-share
+  // lock on both, and an upload, a member removal, and a share take them for update first. Taking
+  // them before the advisory lock keeps one order across all of those paths.
+  async lockOwners(tx: FolderTransaction, userId: string, organizationId: string): Promise<void> {
+    await tx.$queryRaw`SELECT id FROM "user" WHERE id = ${userId} FOR SHARE`;
+    await tx.$queryRaw`SELECT id FROM organization WHERE id = ${organizationId} FOR SHARE`;
+  }
+
   // Serializes folder writes for one organization without locking the organization row.
   async lockOrganization(tx: FolderTransaction, organizationId: string): Promise<void> {
     await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${organizationId}, 0))`;

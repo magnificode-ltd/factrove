@@ -546,9 +546,10 @@ export class ArtifactsService {
     const actor = await this.actors.requireCurrentOrganization(request);
     const folderId = readMoveArtifact(readBody());
     const record = await this.artifacts.findById(id);
-    if (!record || !this.ownsInKeyOrganization(actor, record)) {
+    if (!record || record.deletionClaim || !this.ownsInKeyOrganization(actor, record)) {
       throw artifactNotFound();
     }
+    await this.actors.ensureOrganizationAccessById(record.organizationId);
     const updated = await this.folders.moveArtifact(actor, record, folderId);
     return this.toDto(updated, this.grantIssuer(request, actor));
   }

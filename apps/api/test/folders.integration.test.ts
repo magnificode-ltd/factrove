@@ -444,7 +444,7 @@ describe("artifact folders", () => {
 });
 
 async function createApp(appConfig: ApiConfig, store: BlobStore): Promise<INestApplication> {
-  const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
+  const moduleRef = await Test.createTestingModule({ imports: [AppModule.register()] })
     .overrideProvider(API_CONFIG)
     .useValue(appConfig)
     .overrideProvider(BLOB_STORE)
