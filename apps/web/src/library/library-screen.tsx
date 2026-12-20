@@ -133,12 +133,12 @@ function LibraryBody({ state, now }: { state: LibraryModel; now: number }) {
     );
   }
   if (state.status === "empty" || state.status === "ready") {
-    const copy = gettingStartedCopy({ apiOrigin: cliApiOrigin() });
     const selection = state.folder ?? "all";
     const folders = state.folders ?? [];
     const returnTo = libraryHref(state.view, selection);
     let list = null;
     if (state.status === "empty") {
+      const copy = gettingStartedCopy({ apiOrigin: cliApiOrigin() });
       list = state.view === "mine" ? (
         <GettingStarted copy={copy} />
       ) : (
