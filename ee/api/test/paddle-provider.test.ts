@@ -1953,4 +1953,9 @@ describe("PaddleApiError", () => {
       expect(apiError.message).not.toContain(CONFIG.apiKey);
     }
   });
+
+
+  it("sanitizes unsafe multiline provider error codes", () => {
+    expect(new PaddleApiError(400, "bad\ncode").code).toBe("unknown");
+  });
 });

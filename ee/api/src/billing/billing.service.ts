@@ -3,14 +3,14 @@
 // Alerts carry ids and counts only, never payload contents.
 
 import { Inject, Injectable, Logger } from "@nestjs/common";
-import type { Prisma } from "@prisma/client";
+import { Prisma } from "@prisma/client";
 import { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
 import { BillingAlerts, type AlertDetails } from "./alerts.js";
 import { attributeSnapshot, bindSnapshotIntent, completeSnapshotIntent, type SnapshotIntentBinding } from "./checkout-intents.js";
 import { CLOCK, type Clock } from "./clock.js";
 import { lockOrganization } from "./purge-port.js";
 import { isPlanKey, seatCount } from "./plans.js";
-import { BILLING_PROVIDER, type BillingProvider, type SubscriptionSnapshot, type WebhookResult } from "./provider/billing-provider.js";
+import { BILLING_PROVIDER, type BillingProvider, type PaidHistoryScanCursor, type PaidHistoryScanStepResult, type SubscriptionSnapshot, type WebhookResult } from "./provider/billing-provider.js";
 
 export type ApplyOutcome =
   | "applied"
@@ -61,7 +61,43 @@ function isUniqueViolation(error: unknown): boolean {
   return error instanceof Error && (error as { code?: unknown }).code === "P2002";
 }
 
-type EventClaim = { lockedUntil: Date; attempts: number };
+function parsePaidHistoryScanCursor(value: unknown): PaidHistoryScanCursor | null {
+  let parsed: unknown = value;
+  if (typeof parsed === "string") {
+    try {
+      parsed = JSON.parse(parsed);
+    } catch {
+      return null;
+    }
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return null;
+  }
+  const record = parsed as Record<string, unknown>;
+  const { nextAfter, listComplete, pendingTransactionIds, latestEndIso, pagesFetched } = record;
+  if (nextAfter !== null && typeof nextAfter !== "string") return null;
+  if (typeof listComplete !== "boolean") return null;
+  if (
+    !Array.isArray(pendingTransactionIds) ||
+    pendingTransactionIds.some((id) => typeof id !== "string")
+  ) {
+    return null;
+  }
+  if (latestEndIso !== null && typeof latestEndIso !== "string") return null;
+  if (latestEndIso !== null && !Number.isFinite(new Date(latestEndIso).getTime())) return null;
+  if (typeof pagesFetched !== "number" || !Number.isInteger(pagesFetched) || pagesFetched < 0) {
+    return null;
+  }
+  return {
+    nextAfter,
+    listComplete,
+    pendingTransactionIds: pendingTransactionIds as string[],
+    latestEndIso,
+    pagesFetched,
+  };
+}
+
+type EventClaim = { lockedUntil: Date; attempts: number; leaseDeadlineMs: number };
 
 @Injectable()
 export class BillingService {
@@ -248,6 +284,7 @@ export class BillingService {
     event: { id: string; attempts: number },
     now: Date,
   ): Promise<EventClaim | null> {
+    const leaseDeadlineMs = Date.now() + EVENT_CLAIM_LEASE_MS;
     const lockedUntil = new Date(now.getTime() + EVENT_CLAIM_LEASE_MS);
     const claimed = await this.prisma.billingEvent.updateMany({
       where: {
@@ -271,11 +308,17 @@ export class BillingService {
       where: { id: event.id },
       select: { attempts: true },
     });
-    return { lockedUntil, attempts: current?.attempts ?? event.attempts + 1 };
+    return { lockedUntil, attempts: current?.attempts ?? event.attempts + 1, leaseDeadlineMs };
   }
 
   private async processClaimedEvent(
-    event: { id: string; provider: string; providerEventId: string; payload: unknown },
+    event: {
+      id: string;
+      provider: string;
+      providerEventId: string;
+      payload: unknown;
+      verificationState?: unknown;
+    },
     claim: EventClaim,
     deadlineMs?: number,
   ): Promise<ApplyOutcome> {
@@ -309,21 +352,86 @@ export class BillingService {
         result.kind === "subscription" &&
         result.snapshot.status === "canceled" &&
         (settled.outcome === "applied" || settled.outcome === "stale") &&
-        typeof this.provider?.getLastPaidPeriodEnd === "function"
+        (typeof this.provider?.scanLastPaidPeriodEnd === "function" ||
+          typeof this.provider?.getLastPaidPeriodEnd === "function")
       ) {
         const verifyDeadline = Math.min(
           deadlineMs ?? Number.POSITIVE_INFINITY,
-          attemptDeadline + EVENT_SETTLE_RESERVE_MS - 2_000,
+          claim.leaseDeadlineMs - 2_000,
+          Date.now() +
+            Math.max(
+              0,
+              claim.lockedUntil.getTime() - this.clock.now().getTime() - 2_000,
+            ),
         );
-        const verification = await this.verifyCanceledPaidThroughStatus(
-          result.snapshot,
-          verifyDeadline,
-        );
+        const previousCursor = parsePaidHistoryScanCursor(event.verificationState);
+        let verification: PaidThroughVerification;
+        const provider = this.provider;
+        const scanLastPaidPeriodEnd = provider?.scanLastPaidPeriodEnd;
+        if (provider !== null && typeof scanLastPaidPeriodEnd === "function") {
+          let scanResult: PaidHistoryScanStepResult | null = null;
+          try {
+            scanResult = await scanLastPaidPeriodEnd.call(
+              provider,
+              result.snapshot.providerSubscriptionId,
+              previousCursor,
+              { deadline: verifyDeadline },
+            );
+          } catch {
+            scanResult = null;
+          }
+          if (scanResult === null) {
+            verification = { status: "failed" };
+          } else if (scanResult.status === "partial") {
+            if (JSON.stringify(scanResult.cursor) !== JSON.stringify(previousCursor)) {
+              await this.persistScanProgressAndReleaseClaim(
+                event.id,
+                event.provider,
+                event.providerEventId,
+                claim,
+                scanResult.cursor,
+              );
+            } else {
+              await this.releaseClaim(
+                event.id,
+                event.provider,
+                event.providerEventId,
+                claim.lockedUntil,
+                claim.attempts,
+                this.clock.now(),
+              );
+            }
+            return outcome;
+          } else if (scanResult.end === null) {
+            verification = { status: "empty" };
+          } else if (
+            scanResult.end instanceof Date &&
+            Number.isFinite(scanResult.end.getTime())
+          ) {
+            verification = { status: "verified", end: scanResult.end };
+          } else {
+            verification = { status: "failed" };
+          }
+        } else {
+          verification = await this.verifyCanceledPaidThroughStatus(
+            result.snapshot,
+            verifyDeadline,
+          );
+        }
+
         if (verification.status === "failed") {
-          await this.releaseClaim(event.id, event.provider, event.providerEventId, claim.lockedUntil, claim.attempts, this.clock.now());
+          await this.releaseClaim(
+            event.id,
+            event.provider,
+            event.providerEventId,
+            claim.lockedUntil,
+            claim.attempts,
+            this.clock.now(),
+          );
           return outcome;
         }
         if (verification.status === "verified") {
+          const verifiedEnd = verification.end;
           await this.prisma.$transaction(async (tx) => {
             await this.assertClaimHeld(tx, event.id, claim);
             const row = await tx.subscription.findUnique({
@@ -340,22 +448,41 @@ export class BillingService {
                 providerUpdatedAt: true,
               },
             });
-            if (
-              row &&
-              row.status === "canceled" &&
-              (row.verifiedPaidThrough === null ||
-                verification.end.getTime() > row.verifiedPaidThrough.getTime())
-            ) {
-              await tx.subscription.updateMany({
+            if (row) {
+              await lockOrganization(tx, row.organizationId);
+              await tx.$queryRaw`SELECT id FROM organization WHERE id = ${row.organizationId} FOR UPDATE`;
+              const fresh = await tx.subscription.findUnique({
                 where: {
-                  organizationId: row.organizationId,
-                  provider: event.provider,
-                  providerSubscriptionId: result.snapshot.providerSubscriptionId,
-                  status: "canceled",
-                  providerUpdatedAt: row.providerUpdatedAt,
+                  provider_providerSubscriptionId: {
+                    provider: event.provider,
+                    providerSubscriptionId: result.snapshot.providerSubscriptionId,
+                  },
                 },
-                data: { verifiedPaidThrough: verification.end },
+                select: {
+                  organizationId: true,
+                  status: true,
+                  verifiedPaidThrough: true,
+                  providerUpdatedAt: true,
+                },
               });
+              if (
+                fresh &&
+                fresh.organizationId === row.organizationId &&
+                fresh.status === "canceled" &&
+                (fresh.verifiedPaidThrough === null ||
+                  verifiedEnd.getTime() > fresh.verifiedPaidThrough.getTime())
+              ) {
+                await tx.subscription.updateMany({
+                  where: {
+                    organizationId: fresh.organizationId,
+                    provider: event.provider,
+                    providerSubscriptionId: result.snapshot.providerSubscriptionId,
+                    status: "canceled",
+                    providerUpdatedAt: fresh.providerUpdatedAt,
+                  },
+                  data: { verifiedPaidThrough: verifiedEnd },
+                });
+              }
             }
             await this.markProcessed(tx, event.provider, event.providerEventId, claim);
           });
@@ -426,6 +553,34 @@ export class BillingService {
     });
   }
 
+  private async persistScanProgressAndReleaseClaim(
+    eventId: string,
+    provider: string,
+    providerEventId: string,
+    claim: EventClaim,
+    cursor: PaidHistoryScanCursor,
+  ): Promise<void> {
+    const updated = await this.prisma.billingEvent.updateMany({
+      where: {
+        id: eventId,
+        processedAt: null,
+        failedAt: null,
+        lockedUntil: claim.lockedUntil,
+        attempts: claim.attempts,
+      },
+      data: {
+        verificationState: cursor as unknown as Prisma.InputJsonValue,
+        lockedUntil: null,
+        nextAttemptAt: this.clock.now(),
+        attempts: Math.max(0, claim.attempts - 1),
+      },
+    });
+    if (updated.count !== 1) throw new ClaimLostError();
+    this.logger.debug(
+      "Pending billing event scan progressed for " + provider + "/" + providerEventId,
+    );
+  }
+
   private async settleResultIn(
     tx: Prisma.TransactionClient,
     provider: string,
@@ -463,7 +618,8 @@ export class BillingService {
       (settled.outcome === "applied" || settled.outcome === "stale") &&
       result.snapshot.status === "canceled" &&
       verifiedPaidEnd === null &&
-      typeof this.provider?.getLastPaidPeriodEnd === "function";
+      (typeof this.provider?.getLastPaidPeriodEnd === "function" ||
+        typeof this.provider?.scanLastPaidPeriodEnd === "function");
     const processed =
       !retryVerification &&
       (settled.outcome === "applied" ||
@@ -587,7 +743,14 @@ export class BillingService {
     let organizationId: string;
     let binding: SnapshotIntentBinding | undefined;
     if (s.organizationId === null) {
-      const attribution = await attributeSnapshot(tx, provider, s, this.provider, deadlineMs);
+      const attribution = await attributeSnapshot(
+        tx,
+        provider,
+        s,
+        this.provider,
+        deadlineMs,
+        { allowStoredMappingShortcut: s.status === "canceled" && !currentSnapshot },
+      );
       if (attribution.organizationId === null) {
         if (attribution.retry) {
           if (currentSnapshot) {
@@ -896,14 +1059,14 @@ export class BillingService {
           lockedUntil: claim.lockedUntil,
           attempts: claim.attempts,
         },
-        data: { processedAt: this.clock.now(), lockedUntil: null },
+        data: { processedAt: this.clock.now(), lockedUntil: null, verificationState: Prisma.DbNull },
       });
       if (updated.count !== 1) throw new ClaimLostError();
       return;
     }
     await tx.billingEvent.update({
       where: { provider_providerEventId: { provider, providerEventId } },
-      data: { processedAt: this.clock.now(), lockedUntil: null },
+      data: { processedAt: this.clock.now(), lockedUntil: null, verificationState: Prisma.DbNull },
     });
   }
 }

@@ -303,6 +303,7 @@ model BillingEvent {
   attempts        Int       @default(0)
   nextAttemptAt   DateTime? @map("next_attempt_at") @db.Timestamptz(3)
   failedAt        DateTime? @map("failed_at") @db.Timestamptz(3)
+  verificationState Json? @map("verification_state")
 
   @@unique([provider, providerEventId])
   @@index([processedAt, nextAttemptAt])

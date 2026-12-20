@@ -69,3 +69,5 @@ ALTER TABLE "billing_event" ADD COLUMN "failed_at" TIMESTAMPTZ(3);
 
 -- CreateIndex
 CREATE INDEX "billing_event_processed_at_next_attempt_at_idx" ON "billing_event"("processed_at", "next_attempt_at");
+
+ALTER TABLE "billing_event" ADD COLUMN "verification_state" JSONB;

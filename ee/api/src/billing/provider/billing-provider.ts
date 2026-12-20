@@ -74,6 +74,18 @@ export interface CheckoutSessionResult {
   items: TransactionItem[];
 }
 
+export interface PaidHistoryScanCursor {
+  nextAfter: string | null;
+  listComplete: boolean;
+  pendingTransactionIds: string[];
+  latestEndIso: string | null;
+  pagesFetched: number;
+}
+
+export type PaidHistoryScanStepResult =
+  | { status: "complete"; end: Date | null }
+  | { status: "partial"; cursor: PaidHistoryScanCursor };
+
 export interface BillingProvider {
   readonly name: string; // 'paddle'
   createCheckoutSession(i: { organizationId: string; email: string; plan: PlanKey; interval: Interval; extraSeats: number }): Promise<CheckoutSessionResult>;
@@ -104,6 +116,7 @@ export interface BillingProvider {
   listSubscriptionTransactionIds(providerSubscriptionId: string, options?: ProviderListOptions): Promise<string[]>;
   // Latest paid billing period end, or null when none can be determined; throws when the history cannot be verified.
   getLastPaidPeriodEnd?(providerSubscriptionId: string, options?: ProviderListOptions): Promise<Date | null>;
+  scanLastPaidPeriodEnd?(providerSubscriptionId: string, cursor: PaidHistoryScanCursor | null, options?: ProviderListOptions): Promise<PaidHistoryScanStepResult>;
   // Lists subscription snapshots so reconciliation can restore missing local rows.
   listSubscriptions?(options?: ProviderListOptions): Promise<SubscriptionSnapshot[]>;
   // Lists a customer's subscription snapshots, paged; throws when the list is incomplete.

@@ -93,6 +93,7 @@ export async function attributeSnapshot(
   snapshot: SubscriptionSnapshot,
   provider: BillingProvider | null,
   deadlineMs?: number,
+  options?: { allowStoredMappingShortcut?: boolean },
 ): Promise<SnapshotAttribution> {
   if (snapshot.organizationId !== null) {
     return { organizationId: snapshot.organizationId };
@@ -117,30 +118,36 @@ export async function attributeSnapshot(
   }
 
   const storedSubscriptionMapping = () =>
-    db.subscription.findFirst({
+    db.subscription.findUnique({
       where: {
-        provider: providerName,
-        providerSubscriptionId: snapshot.providerSubscriptionId,
+        provider_providerSubscriptionId: {
+          provider: providerName,
+          providerSubscriptionId: snapshot.providerSubscriptionId,
+        },
       },
       select: { organizationId: true },
     });
+
+  if (
+    options?.allowStoredMappingShortcut === true &&
+    snapshot.status === "canceled"
+  ) {
+    const storedSubscription = await storedSubscriptionMapping();
+    if (storedSubscription !== null) {
+      return { organizationId: storedSubscription.organizationId };
+    }
+  }
 
   let transactionIds: string[] = [];
   const originTransactionId = snapshot.originTransactionId ?? null;
   const hasOriginTransactionId = originTransactionId !== null && originTransactionId.length > 0;
   if (hasOriginTransactionId) {
     transactionIds = [originTransactionId];
-  } else {
-    const storedSubscription = await storedSubscriptionMapping();
-    if (storedSubscription !== null) {
-      return { organizationId: storedSubscription.organizationId };
-    }
-    if (provider !== null) {
-      transactionIds = await provider.listSubscriptionTransactionIds(
-        snapshot.providerSubscriptionId,
-        deadlineMs === undefined ? undefined : { deadline: deadlineMs },
-      );
-    }
+  } else if (provider !== null) {
+    transactionIds = await provider.listSubscriptionTransactionIds(
+      snapshot.providerSubscriptionId,
+      deadlineMs === undefined ? undefined : { deadline: deadlineMs },
+    );
   }
 
   let intent: IntentRow | null = null;
@@ -218,11 +225,9 @@ export async function attributeSnapshot(
     };
   }
 
-  if (hasOriginTransactionId) {
-    const storedSubscription = await storedSubscriptionMapping();
-    if (storedSubscription !== null) {
-      return { organizationId: storedSubscription.organizationId };
-    }
+  const storedSubscription = await storedSubscriptionMapping();
+  if (storedSubscription !== null) {
+    return { organizationId: storedSubscription.organizationId };
   }
 
   return { organizationId: null };

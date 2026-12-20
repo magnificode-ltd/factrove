@@ -1927,7 +1927,6 @@ describe("BillingService checkout intent attribution", () => {
 
     expect(outcome).toBe("applied");
     expect(sent).toEqual([]);
-    expect(provider.transactionIdListCalls).toEqual([]);
     expect(prisma.subscriptions.get("org_1")?.status).toBe("past_due");
   });
 });

@@ -10,6 +10,8 @@ import type {
   CustomerSubscriptionState,
   Interval,
   OfferedPrice,
+  PaidHistoryScanCursor,
+  PaidHistoryScanStepResult,
   PlanChangePreview,
   ProviderListOptions,
   SubscriptionSnapshot,
@@ -43,6 +45,7 @@ export type PaddleFetch = (
   init?: {
     method?: string;
     headers?: Record<string, string>;
+    redirect?: "manual" | "error" | "follow";
     body?: string;
     signal?: AbortSignal;
   },
@@ -86,12 +89,16 @@ export function readPaddleConfig(env: Record<string, string | undefined>): Paddl
 // only: the response body can name customers or echo request contents, and the key
 // must never appear, so neither reaches the message.
 export class PaddleApiError extends Error {
+  readonly code: string;
+
   constructor(
     readonly status: number,
-    readonly code: string,
+    code: string,
   ) {
-    super(`Paddle API request failed (status ${status}, code ${code})`);
+    const sanitizedCode = /^[A-Za-z0-9_.-]{1,64}$/.test(code) ? code : "unknown";
+    super(`Paddle API request failed (status ${status}, code ${sanitizedCode})`);
     this.name = "PaddleApiError";
+    this.code = sanitizedCode;
   }
 }
 
@@ -120,6 +127,21 @@ function cursorAfter(url: string): string | null {
   } catch {
     return null;
   }
+}
+
+function isDeadlineOrAbortError(error: unknown): boolean {
+  const candidate =
+    typeof error === "object" && error !== null
+      ? (error as { name?: unknown; message?: unknown })
+      : null;
+  const name = typeof candidate?.name === "string" ? candidate.name : "";
+  const message =
+    typeof candidate?.message === "string"
+      ? candidate.message
+      : typeof error === "string"
+        ? error
+        : "";
+  return name === "AbortError" || /deadline|abort/i.test(message);
 }
 
 function subscriptionPortalUrl(url: string | null, subscriptionId: string): string | null {
@@ -207,10 +229,33 @@ export class PaddleProvider implements BillingProvider {
       }
       const pagination = asRecord(asRecord(page?.meta)?.pagination);
       const next = stringField(pagination, "next");
-      url = pagination?.has_more === true && next !== null ? next : null;
+      if (pagination?.has_more === true && next !== null) {
+        this.validateApiUrl(next);
+        url = next;
+      } else {
+        url = null;
+      }
     }
     this.catalog = buildPriceCatalog(prices, OFFERED);
     return this.catalog;
+  }
+
+  private validateApiUrl(url: string): void {
+    try {
+      const parsed = new URL(url);
+      const base = new URL(this.baseUrl);
+      if (
+        parsed.protocol !== "https:" ||
+        parsed.origin !== base.origin ||
+        parsed.username !== "" ||
+        parsed.password !== ""
+      ) {
+        throw new PaddleApiError(200, "invalid_api_url");
+      }
+    } catch (error) {
+      if (error instanceof PaddleApiError) throw error;
+      throw new PaddleApiError(200, "invalid_api_url");
+    }
   }
 
   private async request(
@@ -219,6 +264,7 @@ export class PaddleProvider implements BillingProvider {
     body?: unknown,
     options?: ProviderListOptions,
   ): Promise<Record<string, unknown>> {
+    this.validateApiUrl(url);
     const controller = new AbortController();
     const deadline = options?.deadline;
     const remainingMs = deadline === undefined ? REQUEST_TIMEOUT_MS : deadline - this.clock();
@@ -237,6 +283,7 @@ export class PaddleProvider implements BillingProvider {
           Authorization: `Bearer ${this.config.apiKey}`,
           "Content-Type": "application/json",
         },
+        redirect: "error",
         body: body === undefined ? undefined : JSON.stringify(body),
         signal: controller.signal,
       });
@@ -259,7 +306,7 @@ export class PaddleProvider implements BillingProvider {
     try {
       const parsed = asRecord(await response.json());
       const errorCode = stringField(asRecord(parsed?.error), "code");
-      if (errorCode !== null) {
+      if (errorCode !== null && /^[A-Za-z0-9_.-]{1,64}$/.test(errorCode)) {
         code = errorCode;
       }
     } catch {
@@ -610,6 +657,7 @@ export class PaddleProvider implements BillingProvider {
       if (next === null) {
         throw new PaddleApiError(200, "incomplete_transaction_list");
       }
+      this.validateApiUrl(next);
       const nextCursor = cursorAfter(next);
       if (nextCursor === null || nextCursor === cursorAfter(url)) {
         throw new PaddleApiError(200, "incomplete_transaction_list");
@@ -657,6 +705,139 @@ export class PaddleProvider implements BillingProvider {
       }
     }
     return latestEnd;
+  }
+
+  async scanLastPaidPeriodEnd(
+    providerSubscriptionId: string,
+    cursor: PaidHistoryScanCursor | null,
+    options?: ProviderListOptions,
+  ): Promise<PaidHistoryScanStepResult> {
+    const scanCursor: PaidHistoryScanCursor =
+      cursor === null
+        ? {
+            nextAfter: null,
+            listComplete: false,
+            pendingTransactionIds: [],
+            latestEndIso: null,
+            pagesFetched: 0,
+          }
+        : {
+            nextAfter: cursor.nextAfter,
+            listComplete: cursor.listComplete,
+            pendingTransactionIds: [...cursor.pendingTransactionIds],
+            latestEndIso: cursor.latestEndIso,
+            pagesFetched: cursor.pagesFetched,
+          };
+    const deadlineReached = () =>
+      options?.deadline !== undefined && this.clock() >= options.deadline;
+    let latestEndMs =
+      scanCursor.latestEndIso === null ? null : Date.parse(scanCursor.latestEndIso);
+    if (latestEndMs !== null && !Number.isFinite(latestEndMs)) {
+      throw new PaddleApiError(200, "invalid_billing_period_end");
+    }
+
+    while (true) {
+      while (scanCursor.pendingTransactionIds.length > 0) {
+        if (deadlineReached()) {
+          return { status: "partial", cursor: scanCursor };
+        }
+        const transactionId = scanCursor.pendingTransactionIds[0];
+        let transaction: Record<string, unknown> | null;
+        try {
+          transaction = await this.fetchTransaction(transactionId, options);
+        } catch (error) {
+          if (deadlineReached() || isDeadlineOrAbortError(error)) {
+            return { status: "partial", cursor: scanCursor };
+          }
+          throw error;
+        }
+        if (transaction === null) {
+          throw new PaddleApiError(200, "missing_transaction");
+        }
+        const status = stringField(transaction, "status");
+        if (status === null) {
+          throw new PaddleApiError(200, "missing_transaction_status");
+        }
+        if (
+          (status === "completed" || status === "paid") &&
+          stringField(transaction, "subscription_id") === providerSubscriptionId
+        ) {
+          const billingPeriod = asRecord(transaction.billing_period);
+          const endsAt = stringField(billingPeriod, "ends_at");
+          if (endsAt === null) {
+            throw new PaddleApiError(200, "missing_billing_period_end");
+          }
+          const parsedEnd = new Date(endsAt);
+          if (!Number.isFinite(parsedEnd.getTime())) {
+            throw new PaddleApiError(200, "invalid_billing_period_end");
+          }
+          if (latestEndMs === null || parsedEnd.getTime() > latestEndMs) {
+            latestEndMs = parsedEnd.getTime();
+            scanCursor.latestEndIso = parsedEnd.toISOString();
+          }
+        }
+        scanCursor.pendingTransactionIds.shift();
+      }
+
+      if (scanCursor.listComplete) {
+        return {
+          status: "complete",
+          end: latestEndMs === null ? null : new Date(latestEndMs),
+        };
+      }
+      if (scanCursor.pagesFetched >= MAX_TRANSACTION_LIST_PAGES) {
+        throw new PaddleApiError(200, "incomplete_transaction_list");
+      }
+      if (deadlineReached()) {
+        return { status: "partial", cursor: scanCursor };
+      }
+
+      const url =
+        this.baseUrl +
+        "/transactions?subscription_id=" +
+        encodeURIComponent(providerSubscriptionId) +
+        "&per_page=30" +
+        (scanCursor.nextAfter ? "&after=" + encodeURIComponent(scanCursor.nextAfter) : "");
+      let raw: Record<string, unknown>;
+      try {
+        raw = await this.request("GET", url, undefined, options);
+      } catch (error) {
+        if (deadlineReached() || isDeadlineOrAbortError(error)) {
+          return { status: "partial", cursor: scanCursor };
+        }
+        throw error;
+      }
+
+      const entities = raw.data;
+      if (!Array.isArray(entities)) {
+        throw new PaddleApiError(200, "invalid_transaction_list");
+      }
+      for (const entity of entities) {
+        const id = stringField(asRecord(entity), "id");
+        if (id === null) {
+          throw new PaddleApiError(200, "missing_transaction_id");
+        }
+        scanCursor.pendingTransactionIds.push(id);
+      }
+      scanCursor.pagesFetched += 1;
+
+      const pagination = requirePagination(raw, "incomplete_transaction_list");
+      if (!pagination.has_more) {
+        scanCursor.listComplete = true;
+        scanCursor.nextAfter = null;
+        continue;
+      }
+      const next = stringField(pagination, "next");
+      if (next === null) {
+        throw new PaddleApiError(200, "incomplete_transaction_list");
+      }
+      this.validateApiUrl(next);
+      const nextCursor = cursorAfter(next);
+      if (nextCursor === null || nextCursor === cursorAfter(url)) {
+        throw new PaddleApiError(200, "incomplete_transaction_list");
+      }
+      scanCursor.nextAfter = nextCursor;
+    }
   }
 
   async listSubscriptions(options?: ProviderListOptions): Promise<SubscriptionSnapshot[]> {
