@@ -3,7 +3,7 @@
 // against the same fake, and a unique violation throws an error with code P2002.
 
 import "reflect-metadata";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
 import type { ActorService, ActorWithOrganization } from "@factrove/api/dist/auth/actor.service.js";
 import { BillingController } from "../src/billing/billing.controller.js";
@@ -420,6 +420,10 @@ class FakeProvider {
   readonly storedEventResults = new Map<string, WebhookResult>();
   readonly parseStoredEventCalls: string[] = [];
   parseStoredEventHook?: (eventId: string) => Promise<void>;
+  getLastPaidPeriodEndHook?: (
+    providerSubscriptionId: string,
+    options?: { deadline?: number },
+  ) => Promise<void>;
 
   async verifyWebhookEnvelope(rawBody: Uint8Array): Promise<{ eventId: string; type: string }> {
     const event = JSON.parse(new TextDecoder().decode(rawBody)) as {
@@ -476,6 +480,9 @@ class FakeProvider {
     options?: { deadline?: number },
   ): Promise<Date | null> {
     this.lastPaidPeriodEndCalls.push({ providerSubscriptionId, options });
+    if (this.getLastPaidPeriodEndHook !== undefined) {
+      await this.getLastPaidPeriodEndHook(providerSubscriptionId, options);
+    }
     const reply = this.lastPaidPeriodEndReplies.get(providerSubscriptionId);
     if (reply instanceof Error) {
       throw reply;
@@ -2926,6 +2933,122 @@ describe("BillingService durable webhook processing", () => {
     release();
     await waitFor(() => event?.processedAt !== null);
     expect(prisma.subscriptions.get("org_1")?.providerSubscriptionId).toBe("sub_1");
+  });
+
+  it("settles a canceled event and retries when paid-through verification exceeds its deadline", async () => {
+    const { prisma, clock, service, provider } = makeService();
+    prisma.organizations.add("org_1");
+    prisma.subscriptions.set("org_1", {
+      ...snapshot({ status: "active" }),
+      provider: "paddle",
+      providerUpdatedAt: new Date("2026-01-01T00:00:00Z"),
+    });
+    const canceled = snapshot({
+      status: "canceled",
+      currentPeriodEnd: null,
+      occurredAt: new Date("2026-01-17T00:00:00Z"),
+    });
+    provider.storedEventResults.set(
+      "evt_cancel_timeout",
+      subscriptionResult(canceled, "subscription.canceled"),
+    );
+    const startedAt = Date.now();
+    const nowSpy = vi.spyOn(Date, "now");
+    nowSpy.mockReturnValue(startedAt);
+    provider.getLastPaidPeriodEndHook = async () => {
+      nowSpy.mockReturnValue(startedAt + 46_000);
+      throw new Error("verification deadline exceeded");
+    };
+    try {
+      await service.enqueueEvent("paddle", {
+        eventId: "evt_cancel_timeout",
+        type: "subscription.canceled",
+        payload: storedWebhookPayload("evt_cancel_timeout", "subscription.canceled"),
+      });
+      await service.processPendingEvents();
+    } finally {
+      nowSpy.mockRestore();
+    }
+
+    const subscription = prisma.subscriptions.get("org_1");
+    const event = prisma.events.get("paddle|evt_cancel_timeout");
+    expect(subscription?.status).toBe("canceled");
+    expect(subscription?.verifiedPaidThrough ?? null).toBeNull();
+    expect(event?.processedAt).toBeNull();
+    expect(event?.failedAt).toBeNull();
+    expect(event?.lockedUntil).toBeNull();
+    expect(event?.nextAttemptAt?.getTime()).toBe(clock.now().getTime() + 30_000);
+
+    provider.getLastPaidPeriodEndHook = undefined;
+    const verifiedEnd = new Date("2026-02-15T00:00:00Z");
+    provider.lastPaidPeriodEndReplies.set("sub_1", verifiedEnd);
+    clock.current = event?.nextAttemptAt ?? clock.current;
+    await service.processPendingEvents();
+    expect(event?.processedAt).toEqual(clock.now());
+    expect(prisma.subscriptions.get("org_1")?.verifiedPaidThrough).toEqual(verifiedEnd);
+  });
+
+  it("marks a canceled event processed when paid-through verification succeeds", async () => {
+    const { prisma, clock, service, provider } = makeService();
+    prisma.organizations.add("org_1");
+    const canceled = snapshot({
+      status: "canceled",
+      currentPeriodEnd: null,
+      occurredAt: new Date("2026-01-17T00:00:00Z"),
+    });
+    provider.storedEventResults.set(
+      "evt_cancel_verified",
+      subscriptionResult(canceled, "subscription.canceled"),
+    );
+    const verifiedEnd = new Date("2026-02-15T00:00:00Z");
+    provider.lastPaidPeriodEndReplies.set("sub_1", verifiedEnd);
+    await service.enqueueEvent("paddle", {
+      eventId: "evt_cancel_verified",
+      type: "subscription.canceled",
+      payload: storedWebhookPayload("evt_cancel_verified", "subscription.canceled"),
+    });
+    await service.processPendingEvents();
+
+    const event = prisma.events.get("paddle|evt_cancel_verified");
+    expect(prisma.subscriptions.get("org_1")).toMatchObject({
+      status: "canceled",
+      verifiedPaidThrough: verifiedEnd,
+    });
+    expect(event?.processedAt).toEqual(clock.now());
+    expect(event?.nextAttemptAt).toBeNull();
+    expect(event?.failedAt).toBeNull();
+  });
+
+  it("reserves settlement time in the paid-through verification deadline", async () => {
+    const { prisma, service, provider } = makeService();
+    prisma.organizations.add("org_1");
+    const canceled = snapshot({
+      status: "canceled",
+      currentPeriodEnd: null,
+      occurredAt: new Date("2026-01-17T00:00:00Z"),
+    });
+    provider.storedEventResults.set(
+      "evt_cancel_deadline",
+      subscriptionResult(canceled, "subscription.canceled"),
+    );
+    provider.lastPaidPeriodEndReplies.set("sub_1", new Date("2026-02-15T00:00:00Z"));
+    const fixedNow = Date.now();
+    const nowSpy = vi.spyOn(Date, "now");
+    nowSpy.mockReturnValue(fixedNow);
+    try {
+      await service.enqueueEvent("paddle", {
+        eventId: "evt_cancel_deadline",
+        type: "subscription.canceled",
+        payload: storedWebhookPayload("evt_cancel_deadline", "subscription.canceled"),
+      });
+      await service.processPendingEvents();
+    } finally {
+      nowSpy.mockRestore();
+    }
+
+    expect(provider.lastPaidPeriodEndCalls).toHaveLength(1);
+    const deadline = provider.lastPaidPeriodEndCalls[0]?.options?.deadline;
+    expect(deadline).toBeLessThanOrEqual(fixedNow + 45_000 - 15_000);
   });
 
   it("retries failed pending events after backoff and leaves them unprocessed for the next run", async () => {

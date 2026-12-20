@@ -45,6 +45,8 @@ const UNMAPPED_REASONS = ["no_organization", "unknown_items", "invalid"] as cons
 const PENDING_EVENT_BATCH_SIZE = 50;
 const EVENT_CLAIM_LEASE_MS = 60_000;
 const EVENT_ATTEMPT_BUDGET_MS = 45_000;
+const EVENT_SETTLE_RESERVE_MS = 15_000;
+const EVENT_SETTLE_SAFETY_MARGIN_MS = 1_000;
 const EVENT_RETRY_BASE_MS = 30_000;
 const EVENT_RETRY_MAX_MS = 60 * 60 * 1000;
 const EVENT_MAX_ATTEMPTS = 12;
@@ -278,13 +280,17 @@ export class BillingService {
         deadlineMs ?? Number.POSITIVE_INFINITY,
         Date.now() + EVENT_ATTEMPT_BUDGET_MS,
       );
+      const verifyDeadline = attemptDeadline - EVENT_SETTLE_RESERVE_MS;
       const result = await this.provider!.parseStoredEvent(event.payload);
       const verifiedPaidEnd =
         result.kind === "ignored"
           ? null
-          : await this.verifyCanceledPaidThrough(result.snapshot, attemptDeadline);
-      if (Date.now() >= attemptDeadline) {
-        throw new Error("Billing event attempt budget exceeded.");
+          : await this.verifyCanceledPaidThrough(result.snapshot, verifyDeadline);
+      if (
+        Date.now() >=
+        attemptDeadline + EVENT_SETTLE_RESERVE_MS - EVENT_SETTLE_SAFETY_MARGIN_MS
+      ) {
+        throw new Error("Billing event claim lease is at risk.");
       }
       const settled = await this.prisma.$transaction((tx) =>
         this.settleResultIn(
@@ -393,10 +399,16 @@ export class BillingService {
       verifiedPaidEnd,
       deadlineMs,
     );
+    const retryVerification =
+      (settled.outcome === "applied" || settled.outcome === "stale") &&
+      result.snapshot.status === "canceled" &&
+      verifiedPaidEnd === null &&
+      typeof this.provider?.getLastPaidPeriodEnd === "function";
     const processed =
-      settled.outcome === "applied" ||
-      settled.outcome === "stale" ||
-      settled.outcome === "ignored_no_organization";
+      !retryVerification &&
+      (settled.outcome === "applied" ||
+        settled.outcome === "stale" ||
+        settled.outcome === "ignored_no_organization");
     if (processed) {
       await this.markProcessed(tx, provider, eventId, claim);
     }
