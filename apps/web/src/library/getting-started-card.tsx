@@ -9,7 +9,7 @@ const textLink =
 
 export function GettingStarted({ copy }: { copy: GettingStartedCopy }) {
   return (
-    <Card role="status" className="mt-10 w-full max-w-3xl bg-white">
+    <Card role="status" className="w-full max-w-3xl bg-white">
       <CardContent className="flex flex-col items-start gap-5">
         <CliTerminal command={copy.uploadCommand} className="max-w-xl" />
         <div>
@@ -95,7 +95,7 @@ export function OrganizationEmpty({
   copy: GettingStartedCopy;
 }) {
   return (
-    <Card role="status" className="mt-10 w-full max-w-2xl bg-white">
+    <Card role="status" className="w-full max-w-2xl bg-white">
       <CardContent className="flex flex-col items-start gap-4">
         <p className="text-lg leading-relaxed">No organization-shared artifacts for {organizationName}.</p>
         <p className="text-base leading-relaxed">

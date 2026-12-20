@@ -511,6 +511,7 @@
   align-items: center;
   row-gap: 0.15rem;
   min-width: 0;
+  overflow-x: auto;
 }
 
 .ft-meta-part {

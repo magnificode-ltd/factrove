@@ -117,13 +117,13 @@ describe("artifact row menu", () => {
     expect(rows[1]?.querySelector("code")?.textContent).toBe(sharedId.slice(0, 8));
 
     await openMenu(rows[0] ?? container);
-    expect(itemNames()).toEqual(["Rename", "Change type", "Copy ID", "Share with Local Organization", "Delete"]);
+    expect(itemNames()).toEqual(["Rename", "Change type", "Move to folder", "Copy ID", "Share with Local Organization", "Delete"]);
 
     await act(async () => {
       document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     });
     await openMenu(rows[1] ?? container);
-    expect(itemNames()).toEqual(["Rename", "Change type", "Copy ID", "Delete"]);
+    expect(itemNames()).toEqual(["Rename", "Change type", "Move to folder", "Copy ID", "Delete"]);
   });
 
   it("keeps type, format, access, time, and size together on the meta line", () => {
@@ -234,6 +234,6 @@ describe("artifact row menu", () => {
       <ArtifactCard artifact={artifact(privateId, "private", "Library notes")} now={now} canShare organization={null} />
     );
     await openMenu(container);
-    expect(itemNames()).toEqual(["Rename", "Change type", "Copy ID", "Delete"]);
+    expect(itemNames()).toEqual(["Rename", "Change type", "Move to folder", "Copy ID", "Delete"]);
   });
 });

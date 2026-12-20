@@ -95,6 +95,11 @@ describe("format badge", () => {
     expect(type).toContain(">Tech spec</span>");
     expect(type).not.toContain("ft-format");
     expect(type).not.toContain("data-variant");
+    // Badge and label text must not wrap inside the meta row.
+    expect(format).toContain("whitespace-nowrap");
+    expect(access).toContain("whitespace-nowrap");
+    expect(type).toContain("whitespace-nowrap");
+    expect(format).not.toContain("flex-wrap");
     expect(html.indexOf('class="ft-artifact-title')).toBeLessThan(html.indexOf('data-testid="artifact-format"'));
     expect(html.indexOf(">Launch notes</a>")).toBeLessThan(html.indexOf('class="ft-artifact-meta'));
     expect(html.indexOf('class="ft-artifact-meta')).toBeLessThan(html.indexOf('data-testid="artifact-format"'));

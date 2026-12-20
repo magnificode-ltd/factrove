@@ -68,6 +68,7 @@ describe("library requests", () => {
     const fetchImpl = stubFetch(async (url) => {
       urls.push(url);
       if (url.endsWith("/context")) return jsonResponse(context);
+      if (url.includes("/folders?")) return jsonResponse({ items: [] });
       if (url.includes("state=deletion_pending")) return jsonResponse({ items: [] });
       if (url.endsWith("view=org")) return jsonResponse({ items: [artifact(sharedId, "org_shared"), artifact(otherId, "org_shared", "other-user")] });
       return jsonResponse({
@@ -82,6 +83,9 @@ describe("library requests", () => {
 
     expect(urls).toContain("http://localhost:3001/api/v1/artifacts?view=mine");
     expect(urls).toContain("http://localhost:3001/api/v1/artifacts?view=org");
+    expect(urls).toContain("http://localhost:3001/api/v1/folders?view=mine");
+    expect(urls).toContain("http://localhost:3001/api/v1/folders?view=org");
+    expect(urls.some((url) => url.includes("/artifacts?") && url.includes("folder="))).toBe(false);
     expect(urls.some((url) => url.includes("view=private"))).toBe(false);
     expect(mine.status).toBe("ready");
     expect(ignored.status).toBe("ready");
@@ -152,6 +156,7 @@ describe("library requests", () => {
   it("shows an empty mine list and a no-organization state without inventing artifacts", async () => {
     const fetchImpl = stubFetch(async (url) => {
       if (url.endsWith("/context")) return jsonResponse(noOrganization);
+      if (url.includes("/folders?")) return jsonResponse({ items: [] });
       if (url.includes("view=org")) return jsonResponse({ items: [artifact(otherId, "org_shared", "other-user")] });
       return jsonResponse({ items: [] });
     });
