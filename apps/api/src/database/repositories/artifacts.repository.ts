@@ -50,6 +50,7 @@ const ARTIFACT_RETURNING = Prisma.sql`
     share_token AS "shareToken",
     share_token_hash AS "shareTokenHash",
     share_password_hash AS "sharePasswordHash",
+    folder_id::text AS "folderId",
     deletion_claim AS "deletionClaim"
 `;
 
@@ -644,6 +645,7 @@ export class ArtifactsRepository {
         share_token AS "shareToken",
         share_token_hash AS "shareTokenHash",
         share_password_hash AS "sharePasswordHash",
+        folder_id::text AS "folderId",
         deletion_claim AS "deletionClaim"
       FROM artifact
       WHERE id = ${id}::uuid
