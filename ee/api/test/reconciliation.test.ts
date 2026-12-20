@@ -228,6 +228,10 @@ class FakePrisma {
     return 0;
   }
 
+  async $queryRaw<T>(): Promise<T> {
+    return [{ id: "x" }] as unknown as T;
+  }
+
   async $transaction<T>(callback: (tx: FakePrisma) => Promise<T>): Promise<T> {
     return callback(this);
   }

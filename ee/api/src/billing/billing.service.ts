@@ -34,9 +34,17 @@ class AttributionRetryError extends Error {
   }
 }
 
+class ClaimLostError extends Error {
+  constructor() {
+    super("Billing event claim is no longer held.");
+    this.name = "ClaimLostError";
+  }
+}
+
 const UNMAPPED_REASONS = ["no_organization", "unknown_items", "invalid"] as const;
 const PENDING_EVENT_BATCH_SIZE = 50;
 const EVENT_CLAIM_LEASE_MS = 60_000;
+const EVENT_ATTEMPT_BUDGET_MS = 45_000;
 const EVENT_RETRY_BASE_MS = 30_000;
 const EVENT_RETRY_MAX_MS = 60 * 60 * 1000;
 const EVENT_MAX_ATTEMPTS = 12;
@@ -174,6 +182,24 @@ export class BillingService {
     }
   }
 
+  async requeueFailedEvent(provider: string, providerEventId: string): Promise<boolean> {
+    const r = await this.prisma.billingEvent.updateMany({
+      where: {
+        provider,
+        providerEventId,
+        processedAt: null,
+        failedAt: { not: null },
+      },
+      data: {
+        failedAt: null,
+        attempts: 0,
+        nextAttemptAt: null,
+        lockedUntil: null,
+      },
+    });
+    return r.count === 1;
+  }
+
   private deadlinePassed(deadlineMs?: number): boolean {
     return deadlineMs !== undefined && Date.now() >= deadlineMs;
   }
@@ -193,7 +219,6 @@ export class BillingService {
       orderBy: { receivedAt: "asc" },
       take: PENDING_EVENT_BATCH_SIZE,
     });
-    let claimed = 0;
     for (const event of events) {
       if (this.deadlinePassed(deadlineMs)) {
         break;
@@ -202,7 +227,6 @@ export class BillingService {
       if (claim === null) {
         continue;
       }
-      claimed += 1;
       try {
         await this.processClaimedEvent(event, claim, deadlineMs);
       } catch {
@@ -211,7 +235,7 @@ export class BillingService {
         );
       }
     }
-    return claimed;
+    return events.length;
   }
 
   private async claimEvent(
@@ -250,14 +274,18 @@ export class BillingService {
     deadlineMs?: number,
   ): Promise<ApplyOutcome> {
     try {
+      const attemptDeadline = Math.min(
+        deadlineMs ?? Number.POSITIVE_INFINITY,
+        Date.now() + EVENT_ATTEMPT_BUDGET_MS,
+      );
       const result = await this.provider!.parseStoredEvent(event.payload);
       const verifiedPaidEnd =
         result.kind === "ignored"
           ? null
-          : await this.verifyCanceledPaidThrough(
-              result.snapshot,
-              deadlineMs ?? Date.now() + 3000,
-            );
+          : await this.verifyCanceledPaidThrough(result.snapshot, attemptDeadline);
+      if (Date.now() >= attemptDeadline) {
+        throw new Error("Billing event attempt budget exceeded.");
+      }
       const settled = await this.prisma.$transaction((tx) =>
         this.settleResultIn(
           tx,
@@ -265,7 +293,9 @@ export class BillingService {
           event.providerEventId,
           result,
           verifiedPaidEnd,
-          deadlineMs,
+          attemptDeadline,
+          event.id,
+          claim,
         ),
       );
       const outcome = await this.settleAndAlert(settled);
@@ -274,6 +304,12 @@ export class BillingService {
       }
       return outcome;
     } catch (error) {
+      if (error instanceof ClaimLostError) {
+        this.logger.warn(
+          "Pending billing event claim lost for " + event.provider + "/" + event.providerEventId,
+        );
+        throw error;
+      }
       try {
         await this.releaseClaim(event.id, event.provider, event.providerEventId, claim.lockedUntil, claim.attempts, this.clock.now());
       } catch {
@@ -330,9 +366,16 @@ export class BillingService {
     result: WebhookResult,
     verifiedPaidEnd: Date | null,
     deadlineMs?: number,
+    eventDbId?: string,
+    claim?: EventClaim,
   ): Promise<SettledResult> {
+    if (claim !== undefined) {
+      if (eventDbId === undefined) throw new ClaimLostError();
+      const held = await tx.$queryRaw<Array<{ id: string }>>`SELECT id FROM billing_event WHERE id = ${eventDbId} AND processed_at IS NULL AND failed_at IS NULL AND locked_until = ${claim.lockedUntil} AND attempts = ${claim.attempts} FOR UPDATE`;
+      if (held.length !== 1) throw new ClaimLostError();
+    }
     if (result.kind === "ignored") {
-      await this.markProcessed(tx, provider, eventId);
+      await this.markProcessed(tx, provider, eventId, claim);
       const reason = result.reason ?? "invalid";
       const alert =
         result.type.startsWith("subscription.") &&
@@ -355,7 +398,7 @@ export class BillingService {
       settled.outcome === "stale" ||
       settled.outcome === "ignored_no_organization";
     if (processed) {
-      await this.markProcessed(tx, provider, eventId);
+      await this.markProcessed(tx, provider, eventId, claim);
     }
     if (settled.outcome === "ignored_no_organization" && settled.alert === undefined) {
       settled.alert = { condition: "webhook.unmapped", subjectId: eventId, details: {} };
@@ -451,6 +494,7 @@ export class BillingService {
     }
     // Same lock the purge takes, so a subscription change and a purge never interleave.
     await lockOrganization(tx, organizationId);
+    await tx.$queryRaw`SELECT id FROM organization WHERE id = ${organizationId} FOR UPDATE`;
     if (binding !== undefined && !(await bindSnapshotIntent(tx, binding))) {
       return { outcome: "ignored_no_organization" };
     }
@@ -727,7 +771,26 @@ export class BillingService {
     return { outcome: "applied" };
   }
 
-  private async markProcessed(tx: Prisma.TransactionClient, provider: string, providerEventId: string): Promise<void> {
+  private async markProcessed(
+    tx: Prisma.TransactionClient,
+    provider: string,
+    providerEventId: string,
+    claim?: EventClaim,
+  ): Promise<void> {
+    if (claim !== undefined) {
+      const updated = await tx.billingEvent.updateMany({
+        where: {
+          provider,
+          providerEventId,
+          processedAt: null,
+          lockedUntil: claim.lockedUntil,
+          attempts: claim.attempts,
+        },
+        data: { processedAt: this.clock.now(), lockedUntil: null },
+      });
+      if (updated.count !== 1) throw new ClaimLostError();
+      return;
+    }
     await tx.billingEvent.update({
       where: { provider_providerEventId: { provider, providerEventId } },
       data: { processedAt: this.clock.now(), lockedUntil: null },

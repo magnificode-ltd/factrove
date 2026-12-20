@@ -51,13 +51,18 @@ type EventRow = {
   failedAt: Date | null;
 };
 
+type DateFilter = Date | null | { lt?: Date; lte?: Date; equals?: Date; not?: null };
+
 type EventWhere = {
   id?: string;
+  provider?: string;
+  providerEventId?: string;
   provider_providerEventId?: { provider: string; providerEventId: string };
-  processedAt?: Date | null;
-  failedAt?: Date | null;
-  lockedUntil?: Date | null | { lt?: Date; equals?: Date };
-  nextAttemptAt?: Date | null | { lte?: Date };
+  processedAt?: DateFilter;
+  failedAt?: DateFilter;
+  lockedUntil?: DateFilter;
+  nextAttemptAt?: DateFilter;
+  attempts?: number;
   AND?: EventWhere[];
   OR?: EventWhere[];
 };
@@ -68,7 +73,7 @@ type EventMutation = Omit<Partial<EventRow>, "attempts"> & {
 
 function dateFilterMatches(
   value: Date | null,
-  filter: Date | null | { lt?: Date; lte?: Date; equals?: Date },
+  filter: DateFilter,
 ): boolean {
   if (filter === null) return value === null;
   if (filter instanceof Date) return value !== null && value.getTime() === filter.getTime();
@@ -81,6 +86,7 @@ function dateFilterMatches(
   if (filter.lte !== undefined && (value === null || value.getTime() > filter.lte.getTime())) {
     return false;
   }
+  if (filter.not === null) return value !== null;
   return value !== null;
 }
 
@@ -92,6 +98,9 @@ function matchesEventWhere(row: EventRow, where: EventWhere): boolean {
     return false;
   }
   if (where.id !== undefined && row.id !== where.id) return false;
+  if (where.provider !== undefined && row.provider !== where.provider) return false;
+  if (where.providerEventId !== undefined && row.providerEventId !== where.providerEventId) return false;
+  if (where.attempts !== undefined && row.attempts !== where.attempts) return false;
   if (where.provider_providerEventId !== undefined) {
     if (
       row.provider !== where.provider_providerEventId.provider ||
@@ -152,6 +161,9 @@ class FakePrisma {
   readonly events = new Map<string, EventRow>();
   readonly intents = new Map<string, IntentRow>();
   readonly organizations = new Set<string>();
+  readonly rawSql: string[] = [];
+  findManyCalls = 0;
+  queryRawReply: Array<{ id: string }> = [{ id: "x" }];
   now = new Date("2026-01-16T00:00:00Z");
 
   private eventKey(provider: string, providerEventId: string): string {
@@ -191,6 +203,7 @@ class FakePrisma {
       orderBy?: { receivedAt?: "asc" | "desc" };
       take?: number;
     }) => {
+      this.findManyCalls += 1;
       let rows = [...this.events.values()].filter(
         (row) => where === undefined || matchesEventWhere(row, where),
       );
@@ -374,8 +387,14 @@ class FakePrisma {
   };
 
   // lockOrganization() calls this; the fake does not need real locking.
-  async $executeRaw(): Promise<number> {
+  async $executeRaw(strings: TemplateStringsArray): Promise<number> {
+    this.rawSql.push(strings.join(""));
     return 0;
+  }
+
+  async $queryRaw<T>(strings: TemplateStringsArray): Promise<T> {
+    this.rawSql.push(strings.join(""));
+    return this.queryRawReply as unknown as T;
   }
 
   async $transaction<T>(callback: (tx: FakePrisma) => Promise<T>): Promise<T> {
@@ -3171,5 +3190,123 @@ describe("BillingService event claims and self-healing drains", () => {
     await service.processPendingEvents();
     expect(provider.parseStoredEventCalls).toEqual(["evt_old", "evt_new", "evt_newer"]);
     expect(prisma.events.get("paddle|evt_newer")?.processedAt).not.toBeNull();
+  });
+
+  it("does not write or mark processed when the claim is lost", async () => {
+    const { prisma, service, provider } = makeService();
+    prisma.organizations.add("org_1");
+    await service.enqueueEvent("paddle", {
+      eventId: "evt_lost",
+      type: "subscription.updated",
+      payload: storedWebhookPayload("evt_lost"),
+    });
+    provider.parseStoredEventHook = async () => {
+      const event = prisma.events.get("paddle|evt_lost");
+      if (event) event.attempts += 1;
+    };
+    prisma.queryRawReply = [];
+
+    await expect(service.processStoredEvent("paddle", "evt_lost")).rejects.toThrow(
+      "claim is no longer held",
+    );
+    const event = prisma.events.get("paddle|evt_lost")!;
+    expect(event.processedAt).toBeNull();
+    expect(event.failedAt).toBeNull();
+    expect(event.lockedUntil).not.toBeNull();
+    expect(prisma.subscriptions.size).toBe(0);
+  });
+
+  it("locks the organization row after the advisory lock", async () => {
+    const { prisma, service } = makeService();
+    prisma.organizations.add("org_1");
+
+    await service.applySnapshot("paddle", snapshot());
+
+    expect(prisma.rawSql).toHaveLength(2);
+    expect(prisma.rawSql[0]).toContain("pg_advisory_xact_lock");
+    expect(prisma.rawSql[1]).toContain("SELECT id FROM organization");
+    expect(prisma.rawSql[1]).toContain("FOR UPDATE");
+  });
+
+  it("requeues only dead-lettered events", async () => {
+    const { prisma, clock, service } = makeService();
+    await service.enqueueEvent("paddle", {
+      eventId: "evt_failed",
+      type: "subscription.updated",
+      payload: storedWebhookPayload("evt_failed"),
+    });
+    await service.enqueueEvent("paddle", {
+      eventId: "evt_pending",
+      type: "subscription.updated",
+      payload: storedWebhookPayload("evt_pending"),
+    });
+    await service.enqueueEvent("paddle", {
+      eventId: "evt_done",
+      type: "subscription.updated",
+      payload: storedWebhookPayload("evt_done"),
+    });
+    const failed = prisma.events.get("paddle|evt_failed")!;
+    failed.failedAt = clock.now();
+    failed.attempts = 12;
+    failed.nextAttemptAt = new Date(clock.now().getTime() + 60_000);
+    failed.lockedUntil = new Date(clock.now().getTime() + 60_000);
+    const pending = prisma.events.get("paddle|evt_pending")!;
+    pending.attempts = 3;
+    pending.nextAttemptAt = new Date(clock.now().getTime() + 30_000);
+    pending.lockedUntil = new Date(clock.now().getTime() + 60_000);
+    const done = prisma.events.get("paddle|evt_done")!;
+    done.processedAt = clock.now();
+    done.failedAt = clock.now();
+    done.attempts = 2;
+
+    expect(await service.requeueFailedEvent("paddle", "evt_failed")).toBe(true);
+    expect(failed.failedAt).toBeNull();
+    expect(failed.attempts).toBe(0);
+    expect(failed.nextAttemptAt).toBeNull();
+    expect(failed.lockedUntil).toBeNull();
+    expect(pending.failedAt).toBeNull();
+    expect(pending.attempts).toBe(3);
+    expect(pending.nextAttemptAt).not.toBeNull();
+    expect(pending.lockedUntil).not.toBeNull();
+    expect(done.processedAt).not.toBeNull();
+    expect(done.failedAt).not.toBeNull();
+    expect(done.attempts).toBe(2);
+
+    expect(await service.requeueFailedEvent("paddle", "evt_failed")).toBe(false);
+    expect(await service.requeueFailedEvent("paddle", "evt_pending")).toBe(false);
+    expect(await service.requeueFailedEvent("paddle", "evt_done")).toBe(false);
+    expect(await service.requeueFailedEvent("other", "evt_failed")).toBe(false);
+  });
+
+  it("continues draining when a full batch yields fewer claims", async () => {
+    const { prisma, clock, service, provider } = makeService();
+    prisma.organizations.add("org_1");
+    for (let i = 0; i < 50; i += 1) {
+      await service.enqueueEvent("paddle", {
+        eventId: `evt_batch_${i}`,
+        type: "subscription.updated",
+        payload: storedWebhookPayload(`evt_batch_${i}`),
+      });
+    }
+    provider.parseStoredEventHook = async (eventId) => {
+      if (eventId !== "evt_batch_0") return;
+      const lockedUntil = new Date(clock.now().getTime() + 60_000);
+      for (let i = 1; i < 50; i += 1) {
+        const event = prisma.events.get(`paddle|evt_batch_${i}`)!;
+        event.lockedUntil = lockedUntil;
+        event.attempts = 1;
+      }
+    };
+
+    await service.processPendingEvents();
+
+    expect(prisma.findManyCalls).toBe(2);
+    expect(provider.parseStoredEventCalls).toEqual(["evt_batch_0"]);
+    expect(prisma.events.get("paddle|evt_batch_0")?.processedAt).not.toBeNull();
+    for (let i = 1; i < 50; i += 1) {
+      const event = prisma.events.get(`paddle|evt_batch_${i}`)!;
+      expect(event.processedAt).toBeNull();
+      expect(event.attempts).toBe(1);
+    }
   });
 });
