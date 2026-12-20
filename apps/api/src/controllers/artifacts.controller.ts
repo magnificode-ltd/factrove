@@ -101,6 +101,13 @@ export class ArtifactsController {
     await this.artifacts.deleteArtifact(request, parseArtifactId(id));
   }
 
+  // Creator only. Changes folder_id and leaves the stored object alone.
+  @Patch(":id/folder")
+  async move(@Req() request: JsonRequest, @Param("id") id: string): Promise<ArtifactEnvelope> {
+    const artifact = await this.artifacts.move(request, parseArtifactId(id), () => jsonBody(request));
+    return { artifact: artifactDtoSchema.parse(artifact) };
+  }
+
   // Owner only. private -> org_shared in the caller's current organization. Share columns stay put.
   @Patch(":id")
   async shareWithOrganization(@Req() request: JsonRequest, @Param("id") id: string): Promise<ArtifactEnvelope> {
@@ -113,9 +120,16 @@ export class ArtifactsController {
     @Req() request: HeaderRequest,
     @Query("view") view: unknown,
     @Query("type") type: unknown,
+    @Query("folder") folder: unknown,
     @Query("state") state: unknown,
   ): Promise<ArtifactListEnvelope> {
-    const records = await this.artifacts.list(request, parseView(view), parseArtifactType(type), parseListState(state));
+    const records = await this.artifacts.list(
+      request,
+      parseView(view),
+      parseArtifactType(type),
+      parseListState(state),
+      parseFolderFilter(folder),
+    );
     return { items: records };
   }
 
@@ -186,6 +200,20 @@ function parseArtifactType(value: unknown): ArtifactType | undefined {
     throw new ApiErrorException(400, "INVALID_REQUEST", ARTIFACT_TYPE_MESSAGE);
   }
   return parsed.data;
+}
+
+function parseFolderFilter(value: unknown): "root" | string | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (value === "root") {
+    return "root";
+  }
+  const parsed = artifactDtoSchema.shape.id.safeParse(value);
+  if (!parsed.success) {
+    throw new ApiErrorException(400, "INVALID_REQUEST", "folder must be root or a UUID.");
+  }
+  return parsed.data.toLowerCase();
 }
 
 function parseListState(value: unknown): "deletion_pending" | undefined {

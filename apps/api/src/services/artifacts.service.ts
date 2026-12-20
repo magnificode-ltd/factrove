@@ -34,6 +34,7 @@ import {
 import { Prisma } from "@prisma/client";
 import { ArtifactMembershipError, ArtifactsRepository, PrismaService, type ArtifactRecord } from "../database/index.js";
 import { ENTITLEMENTS, type Entitlements } from "../entitlements/entitlements.js";
+import { FoldersService, readMoveArtifact } from "./folders.service.js";
 import { convertHtmlToMarkdown } from "../rendering/convert-html-to-markdown.js";
 import { HtmlConversionError, readBoundedHtml } from "../rendering/html-to-markdown.js";
 import { ActorService, type Actor, type ActorWithOrganization, type HeaderSource } from "../auth/actor.service.js";
@@ -112,6 +113,7 @@ export class ArtifactsService {
     @Inject(PublicViewLimiter) private readonly publicViews: PublicViewLimiter,
     @Inject(PasswordAttemptLimiter) private readonly passwordAttempts: PasswordAttemptLimiter,
     @Inject(ShareTicketLedger) private readonly tickets: ShareTicketLedger,
+    @Inject(FoldersService) private readonly folders: FoldersService,
     @Inject(ENTITLEMENTS) private readonly entitlements: Entitlements,
   ) {}
 
@@ -133,6 +135,14 @@ export class ArtifactsService {
     const mimeType = requiredMimeType(upload.filename);
     const submittedName = readSubmittedName(fields);
     const name = submittedName === undefined ? artifactNameFromFilename(upload.filename) : submittedName;
+    const folderId = readSubmittedFolderId(fields);
+    if (folderId) {
+      await this.folders.assertCanFile(actor, {
+        organizationId: actor.organization.id,
+        creatorUserId: actor.user.id,
+        accessType,
+      }, folderId);
+    }
 
     const id = randomUUID();
     const objectKey = immutableContentKey(id, randomUUID(), mimeType);
@@ -151,7 +161,7 @@ export class ArtifactsService {
       if (!actor.membershipId) {
         throw new ArtifactMembershipError();
       }
-      const record = await this.artifacts.create({
+      const record = await this.folders.insertArtifact(actor, {
         id,
         creatorUserId: actor.user.id,
         organizationId: actor.organization.id,
@@ -160,6 +170,7 @@ export class ArtifactsService {
         mimeType,
         sizeBytes: upload.bytes.byteLength,
         name,
+        folderId,
         objectKey,
         uploadedAt: new Date(),
         membership: { memberId: actor.membershipId, apiKeyId: actor.apiKey?.id ?? null },
@@ -180,6 +191,9 @@ export class ArtifactsService {
     assertNoIdentityFields(fields);
     if (Object.hasOwn(fields, "accessType")) {
       throw new ApiErrorException(400, "INVALID_REQUEST", "accessType cannot be changed when replacing content.");
+    }
+    if (Object.hasOwn(fields, "folderId") || Object.hasOwn(fields, "folder_id")) {
+      throw new ApiErrorException(400, "INVALID_REQUEST", "folderId cannot be changed when replacing content.");
     }
     const upload = readUpload(file);
     if (!upload) {
@@ -476,12 +490,17 @@ export class ArtifactsService {
     view: ArtifactView,
     type?: ArtifactType,
     state?: "deletion_pending",
+    folder?: "root" | string,
   ): Promise<ArtifactDto[]> {
     const actor = await this.actors.requireCurrentOrganization(request);
     if (state === "deletion_pending") {
       await this.requireDeletionListOwner(actor);
       const records = await this.artifacts.listPendingDeletions(actor.organization.id, type);
       return records.map((record) => this.toDto(record, null));
+    }
+    const requestedFolder = folder === undefined || folder === "root" ? folder : folder.toLowerCase();
+    if (requestedFolder !== undefined && requestedFolder !== "root") {
+      await this.folders.findReadable(actor, requestedFolder);
     }
     const records = await this.artifacts.list({
       view,
@@ -504,9 +523,35 @@ export class ArtifactsService {
         }
       });
     }
-    return records
-      .filter((record) => !suspendedOrganizations.has(record.organizationId))
-      .map((record) => this.toDto(record, null));
+    const visibleRecords = records.filter((record) => !suspendedOrganizations.has(record.organizationId));
+    const folderIds = visibleRecords.flatMap((record) => record.folderId === null ? [] : [record.folderId]);
+    const byId = await this.folders.foldersById(folderIds);
+    const cache = new Map<string, boolean>();
+    const items: ArtifactDto[] = [];
+    for (const record of visibleRecords) {
+      const visible = await this.folders.visibleFolderId(actor, record, byId.get(record.folderId ?? "") ?? null, cache);
+      if (requestedFolder === "root" && visible !== null) {
+        continue;
+      }
+      if (requestedFolder !== undefined && requestedFolder !== "root" && visible?.toLowerCase() !== requestedFolder) {
+        continue;
+      }
+      items.push(this.toDto(record, null, visible));
+    }
+    return items;
+  }
+
+  // Creator only. Changes folder_id and leaves the object key, bytes, and share columns alone.
+  async move(request: HeaderSource, id: string, readBody: () => unknown): Promise<ArtifactDto> {
+    const actor = await this.actors.requireCurrentOrganization(request);
+    const folderId = readMoveArtifact(readBody());
+    const record = await this.artifacts.findById(id);
+    if (!record || record.deletionClaim || !this.ownsInKeyOrganization(actor, record)) {
+      throw artifactNotFound();
+    }
+    await this.actors.ensureOrganizationAccessById(record.organizationId);
+    const updated = await this.folders.moveArtifact(actor, record, folderId);
+    return this.toDto(updated, this.grantIssuer(request, actor));
   }
 
   async shareState(request: HeaderSource, id: string): Promise<ShareState> {
@@ -769,7 +814,19 @@ export class ArtifactsService {
   async getById(request: HeaderSource, id: string): Promise<ArtifactDto> {
     const actor = await this.actors.resolve(request);
     const record = await this.requireReadable(request, id, undefined, undefined);
-    return this.toDto(record, this.grantIssuer(request, actor));
+    const folder = record.folderId === null
+      ? null
+      : (await this.folders.foldersById([record.folderId])).get(record.folderId) ?? null;
+    const organization = actor?.organizationStatus === "ready" ? actor.organization : null;
+    const visible = actor && organization
+      ? await this.folders.visibleFolderId(
+        { ...actor, organization, organizationStatus: "ready" },
+        record,
+        folder,
+        new Map(),
+      )
+      : record.folderId;
+    return this.toDto(record, this.grantIssuer(request, actor), visible);
   }
 
   async openContent(
@@ -1073,7 +1130,7 @@ export class ArtifactsService {
     return membership !== null;
   }
 
-  private toDto(record: ArtifactRecord, issuer: ContentGrantIssuer | null): ArtifactDto {
+  private toDto(record: ArtifactRecord, issuer: ContentGrantIssuer | null, visibleFolderId?: string | null): ArtifactDto {
     if (record.uploadedAt === null || !isStoredMimeType(record.mimeType)) {
       throw new ApiErrorException(500, "INTERNAL_ERROR", "An unexpected error occurred.");
     }
@@ -1099,6 +1156,7 @@ export class ArtifactsService {
       creatorUserId: record.creatorUserId,
       organizationId: record.organizationId,
       accessType: record.accessType,
+      folderId: visibleFolderId === undefined ? record.folderId : visibleFolderId,
       type: artifactType.data,
       filename: publicFilename(record.id, mimeType),
       name: record.name,
@@ -1471,6 +1529,20 @@ function readSubmittedType(fields: Record<string, unknown>): ArtifactType | unde
   const parsed = artifactTypeSchema.safeParse(fields.type);
   if (!parsed.success) {
     throw new ApiErrorException(400, "INVALID_REQUEST", ARTIFACT_TYPE_MESSAGE);
+  }
+  return parsed.data;
+}
+
+function readSubmittedFolderId(fields: Record<string, unknown>): string | null {
+  if (Object.hasOwn(fields, "folder_id")) {
+    throw new ApiErrorException(400, "INVALID_REQUEST", "folderId must be a UUID.");
+  }
+  if (!Object.hasOwn(fields, "folderId")) {
+    return null;
+  }
+  const parsed = artifactDtoSchema.shape.id.safeParse(fields.folderId);
+  if (!parsed.success) {
+    throw new ApiErrorException(400, "INVALID_REQUEST", "folderId must be a UUID.");
   }
   return parsed.data;
 }

@@ -4,6 +4,7 @@ import { ServicesModule } from "../services/services.module.js";
 import { ArtifactsController } from "./artifacts.controller.js";
 import { ContextController } from "./context.controller.js";
 import { EntitlementsController } from "./entitlements.controller.js";
+import { FoldersController } from "./folders.controller.js";
 import { OnboardingController } from "./onboarding.controller.js";
 import { OrganizationController } from "./organization.controller.js";
 import { PublicArtifactsController } from "./public-artifacts.controller.js";
@@ -14,6 +15,7 @@ import { PublicArtifactsController } from "./public-artifacts.controller.js";
     ContextController,
     EntitlementsController,
     ArtifactsController,
+    FoldersController,
     OnboardingController,
     OrganizationController,
     PublicArtifactsController,

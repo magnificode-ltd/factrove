@@ -6,6 +6,7 @@ export type ArtifactRecord = {
   organizationId: string;
   accessType: AccessType;
   type: ArtifactType;
+  folderId: string | null;
   name: string | null;
   mimeType: string;
   sizeBytes: number;
@@ -30,6 +31,7 @@ export type CreateArtifactInput = {
   mimeType: string;
   sizeBytes: number;
   name?: string | null;
+  folderId?: string | null;
   objectKey?: string;
   uploadedAt?: Date | null;
   // Product uploads set this. The insert then locks the user, the organization,
