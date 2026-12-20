@@ -9,7 +9,7 @@ import { BillingAlerts, type AlertDetails } from "./alerts.js";
 import { attributeSnapshot, bindSnapshotIntent, type SnapshotIntentBinding } from "./checkout-intents.js";
 import { CLOCK, type Clock } from "./clock.js";
 import { lockOrganization } from "./purge-port.js";
-import { seatCount } from "./plans.js";
+import { isPlanKey, seatCount } from "./plans.js";
 import { BILLING_PROVIDER, type BillingProvider, type SubscriptionSnapshot, type WebhookResult } from "./provider/billing-provider.js";
 
 export type ApplyOutcome =
@@ -125,6 +125,7 @@ export class BillingService {
   ): Promise<TransactionResult> {
     let organizationId: string;
     let binding: SnapshotIntentBinding | undefined;
+    let confirmedState = false;
     if (s.organizationId === null) {
       const attribution = await attributeSnapshot(tx, provider, s, this.provider);
       if (attribution.organizationId === null) {
@@ -164,19 +165,40 @@ export class BillingService {
       (row.providerSubscriptionId === null || row.providerSubscriptionId === s.providerSubscriptionId) &&
       s.occurredAt <= row.providerUpdatedAt
     ) {
-      if (
-        resolvePendingSeatLimit &&
-        row.pendingSeatLimit !== null &&
-        row.pendingSeatLimit !== undefined &&
-        (s.status === "canceled" || seatCount(s.plan, s.extraSeats) <= row.pendingSeatLimit)
-      ) {
-        await tx.subscription.update({
-          where: { organizationId },
-          data: {
-            pendingSeatLimit: null,
-            pendingSeatLimitAt: null,
-          },
-        });
+      if (resolvePendingSeatLimit && row.pendingSeatLimit !== null) {
+        const storedSeats =
+          isPlanKey(row.plan) ? seatCount(row.plan, row.extraSeats) : row.pendingSeatLimit;
+        const storedGuardsLowerLimit = row.pendingSeatLimit < storedSeats;
+        const storedSettled =
+          row.status === "canceled" ||
+          (storedGuardsLowerLimit && storedSeats <= row.pendingSeatLimit) ||
+          (!storedGuardsLowerLimit &&
+            row.pendingSeatLimitAt !== null &&
+            row.providerUpdatedAt > row.pendingSeatLimitAt &&
+            storedSeats >= row.pendingSeatLimit);
+        if (storedSettled) {
+          await tx.subscription.upsert({
+            where: { organizationId },
+            create: {
+              organizationId,
+              plan: s.plan,
+              interval: s.interval,
+              status: s.status,
+              extraSeats: s.extraSeats,
+              currentPeriodEnd: s.currentPeriodEnd,
+              cancelAtPeriodEnd: s.cancelAtPeriodEnd,
+              provider,
+              providerCustomerId: s.providerCustomerId,
+              providerSubscriptionId: s.providerSubscriptionId,
+              providerUpdatedAt: s.occurredAt,
+              pausedAt: s.status !== "paused" ? null : s.occurredAt,
+              deletesAt: null,
+              pendingSeatLimit: null,
+              pendingSeatLimitAt: null,
+            },
+            update: { pendingSeatLimit: null, pendingSeatLimitAt: null },
+          });
+        }
       }
       return { outcome: "stale" };
     }
@@ -242,6 +264,7 @@ export class BillingService {
           return { outcome: "ignored_other_subscription" };
         }
         s = confirmed;
+        confirmedState = true;
       }
     }
     const currentPeriodEnd =
@@ -266,9 +289,33 @@ export class BillingService {
     const pendingSeatLimit = row?.pendingSeatLimit ?? null;
     const pendingSeatLimitAt = row?.pendingSeatLimitAt ?? null;
     const seats = seatCount(s.plan, s.extraSeats);
+    const rowSeats =
+      row !== null && isPlanKey(row.plan)
+        ? seatCount(row.plan, row.extraSeats)
+        : pendingSeatLimit ?? seats;
+    const guardsLowerLimit = pendingSeatLimit !== null && pendingSeatLimit < rowSeats;
+    const reflectsChange =
+      row !== null &&
+      (
+        seats !== rowSeats ||
+        s.plan !== row.plan ||
+        s.interval !== row.interval ||
+        s.extraSeats !== row.extraSeats
+      );
     const clearPending =
       pendingSeatLimit !== null &&
-      (s.status === "canceled" || seats <= pendingSeatLimit);
+      (currentSnapshot || confirmedState || resolvePendingSeatLimit) &&
+      (
+        s.status === "canceled" ||
+        (
+          pendingSeatLimitAt === null
+            ? seats <= pendingSeatLimit
+            : (resolvePendingSeatLimit ? this.clock.now() : s.occurredAt) > pendingSeatLimitAt &&
+              (guardsLowerLimit
+                ? seats <= pendingSeatLimit
+                : seats >= pendingSeatLimit && reflectsChange)
+        )
+      );
     const data = {
       plan: s.plan,
       interval: s.interval,

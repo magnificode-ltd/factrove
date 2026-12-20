@@ -353,6 +353,49 @@ describe("BillingService.recordAndApply", () => {
     expect(row?.pendingSeatLimitAt).toBeNull();
   });
 
+  it("clears the pending seat limit for an applied upgrade snapshot", async () => {
+    const { prisma, service } = makeService();
+    prisma.organizations.add("org_1");
+    prisma.subscriptions.set("org_1", {
+      ...snapshot({ plan: "standard", extraSeats: 0 }),
+      provider: "paddle",
+      providerUpdatedAt: new Date("2026-01-15T00:00:00Z"),
+      pendingSeatLimit: 1,
+      pendingSeatLimitAt: new Date("2026-01-16T00:00:00Z"),
+    });
+    const outcome = await service.applySnapshot(
+      "paddle",
+      snapshot({ plan: "team", extraSeats: 5, occurredAt: new Date("2026-01-17T00:00:00Z") }),
+    );
+    expect(outcome).toBe("applied");
+    const row = prisma.subscriptions.get("org_1");
+    expect(row?.pendingSeatLimit).toBeNull();
+    expect(row?.pendingSeatLimitAt).toBeNull();
+  });
+
+  it("keeps a pending downgrade reservation for a stale snapshot", async () => {
+    const { prisma, service } = makeService();
+    prisma.organizations.add("org_1");
+    const pendingSeatLimitAt = new Date("2026-01-16T00:00:00Z");
+    prisma.subscriptions.set("org_1", {
+      ...snapshot({ extraSeats: 5 }),
+      provider: "paddle",
+      providerUpdatedAt: new Date("2026-01-20T00:00:00Z"),
+      pendingSeatLimit: 12,
+      pendingSeatLimitAt,
+    });
+    const outcome = await service.applySnapshot(
+      "paddle",
+      snapshot({ extraSeats: 2, occurredAt: new Date("2026-01-15T00:00:00Z") }),
+      true,
+      true,
+    );
+    expect(outcome).toBe("stale");
+    const row = prisma.subscriptions.get("org_1");
+    expect(row?.pendingSeatLimit).toBe(12);
+    expect(row?.pendingSeatLimitAt).toEqual(pendingSeatLimitAt);
+  });
+
   it("clears the pending seat limit when an applied snapshot cancels the subscription", async () => {
     const { prisma, service } = makeService();
     prisma.organizations.add("org_1");
@@ -1244,6 +1287,7 @@ describe("BillingController.createCheckoutSession", () => {
     failCheckout?: boolean;
     failTransactionLookup?: boolean;
     failSubscriptionLookup?: boolean;
+    cancelTransaction?: (providerTransactionId: string) => Promise<void> | void;
     intents?: IntentRow[];
     transactions?: Record<string, CheckoutTransaction | null>;
     subscriptionSnapshots?: Record<string, SubscriptionSnapshot | null>;
@@ -1255,6 +1299,9 @@ describe("BillingController.createCheckoutSession", () => {
   ) {
     const checkoutRequests: unknown[] = [];
     const intentRequests: unknown[] = [];
+    const cancelRequests: string[] = [];
+    const providerCalls: string[] = [];
+    const transactions = options.transactions ?? {};
     const intentQueries: Array<{ organizationId: string; provider: string; status: string[] }> = [];
     const intents = new Map<string, IntentRow & { createdAt: Date }>();
     for (const intent of options.intents ?? []) {
@@ -1339,11 +1386,24 @@ describe("BillingController.createCheckoutSession", () => {
     const prisma = rawPrisma as unknown as PrismaService;
     const provider = {
       name: "paddle",
+      async cancelCheckoutTransaction(providerTransactionId: string): Promise<void> {
+        cancelRequests.push(providerTransactionId);
+        providerCalls.push(`cancel:${providerTransactionId}`);
+        if (options.cancelTransaction !== undefined) {
+          await options.cancelTransaction(providerTransactionId);
+        } else {
+          const transaction = transactions[providerTransactionId];
+          if (transaction !== null && transaction !== undefined) {
+            transactions[providerTransactionId] = { ...transaction, status: "canceled" };
+          }
+        }
+      },
       async getCheckoutTransaction(providerTransactionId: string): Promise<CheckoutTransaction | null> {
+        providerCalls.push(`get:${providerTransactionId}`);
         if (options.failTransactionLookup === true) {
           throw new Error("provider lookup failed");
         }
-        return options.transactions?.[providerTransactionId] ?? null;
+        return transactions[providerTransactionId] ?? null;
       },
       async getSubscription(providerSubscriptionId: string): Promise<SubscriptionSnapshot | null> {
         if (options.failSubscriptionLookup === true) {
@@ -1358,6 +1418,7 @@ describe("BillingController.createCheckoutSession", () => {
         interval: string;
         extraSeats: number;
       }) {
+        providerCalls.push("create");
         checkoutRequests.push(input);
         if (options.failCheckout === true) {
           throw new Error("provider checkout failed");
@@ -1381,6 +1442,8 @@ describe("BillingController.createCheckoutSession", () => {
       controller: new BillingController(actors, prisma, provider, new FixedClock()),
       checkoutRequests,
       intentRequests,
+      cancelRequests,
+      providerCalls,
       intentQueries,
       intents,
     };
@@ -1556,19 +1619,52 @@ describe("BillingController.createCheckoutSession", () => {
     expect(checkoutRequests).toHaveLength(1);
   });
 
-  it("returns 409 instead of creating a checkout with different terms than a payable intent", async () => {
-    const { controller, checkoutRequests, intents } = setup(null, {
-      intents: [openIntent({ plan: "standard" })],
+  it("cancels and closes a different payable checkout before creating a replacement", async () => {
+    const { controller, checkoutRequests, intentRequests, intents, cancelRequests, providerCalls } =
+      setup(null, {
+        intents: [openIntent({ plan: "standard" })],
+        transactions: {
+          txn_open: { status: "draft", url: "https://example.com/checkout", providerSubscriptionId: null },
+        },
+      });
+    await expect(controller.createCheckoutSession(request)).resolves.toEqual({
+      url: "https://example.com/checkout",
+    });
+    expect(cancelRequests).toEqual(["txn_open"]);
+    expect(providerCalls).toEqual(["get:txn_open", "cancel:txn_open", "get:txn_open", "create"]);
+    expect(intents.get("intent_1")?.status).toBe("closed");
+    expect(checkoutRequests).toHaveLength(1);
+    expect(intentRequests).toHaveLength(1);
+  });
+
+  it("closes an open checkout intent only after confirmed cancellation", async () => {
+    const { controller, intents, cancelRequests, providerCalls } = setup(null, {
+      intents: [openIntent()],
       transactions: {
-        txn_open: { status: "draft", url: "https://example.com/checkout", providerSubscriptionId: null },
+        txn_open: { status: "ready", url: "https://example.com/checkout", providerSubscriptionId: null },
       },
     });
-    await expect(controller.createCheckoutSession(request)).rejects.toMatchObject({
-      status: 409,
-      code: "SUBSCRIPTION_EXISTS",
-      message: "The organization already has an active subscription.",
+    await expect(controller.cancelCheckoutSession({ headers: {} })).resolves.toBeUndefined();
+    expect(cancelRequests).toEqual(["txn_open"]);
+    expect(providerCalls).toEqual(["cancel:txn_open", "get:txn_open"]);
+    expect(intents.get("intent_1")?.status).toBe("closed");
+  });
+
+  it("keeps an open checkout intent open when cancellation is not confirmed", async () => {
+    const { controller, intents, cancelRequests, providerCalls } = setup(null, {
+      intents: [openIntent()],
+      transactions: {
+        txn_open: { status: "ready", url: "https://example.com/checkout", providerSubscriptionId: null },
+      },
+      cancelTransaction: () => undefined,
     });
-    expect(checkoutRequests).toEqual([]);
+    await expect(controller.cancelCheckoutSession({ headers: {} })).rejects.toMatchObject({
+      status: 502,
+      code: "PROVIDER_ERROR",
+      message: "Billing provider request failed. Try again.",
+    });
+    expect(cancelRequests).toEqual(["txn_open"]);
+    expect(providerCalls).toEqual(["cancel:txn_open", "get:txn_open"]);
     expect(intents.get("intent_1")?.status).toBe("open");
   });
 
@@ -1673,7 +1769,15 @@ describe("BillingController.changeSubscription", () => {
     pendingSeatLimitAt: Date | null;
   };
 
-  function setup(options: { row: Row; lockedRow?: Row; used?: number; changeError?: unknown }) {
+  function setup(options: {
+    row: Row;
+    lockedRow?: Row;
+    used?: number;
+    changeError?: unknown;
+    subscriptionSnapshot?: SubscriptionSnapshot | null;
+    subscriptionError?: unknown;
+    now?: Date;
+  }) {
     const requests: unknown[] = [];
     const lockQueries: string[] = [];
     const subscriptions = new Map<string, Row>([["org_1", options.row]]);
@@ -1739,12 +1843,18 @@ describe("BillingController.changeSubscription", () => {
         requests.push(input);
         if (options.changeError !== undefined) throw options.changeError;
       },
+      async getSubscription(): Promise<SubscriptionSnapshot | null> {
+        if (options.subscriptionError !== undefined) throw options.subscriptionError;
+        return options.subscriptionSnapshot ?? null;
+      },
     } as unknown as BillingProvider;
+    const clock = new FixedClock();
+    if (options.now !== undefined) clock.current = options.now;
     const controller = new BillingController(
       actors,
       rawPrisma as unknown as PrismaService,
       provider,
-      new FixedClock(),
+      clock,
     );
     return { controller, requests, subscriptions, lockQueries };
   }
@@ -1784,6 +1894,39 @@ describe("BillingController.changeSubscription", () => {
     ]);
   });
 
+  it("records a pending seat limit for an upgrade", async () => {
+    const { controller, requests, subscriptions } = setup({
+      row: {
+        organizationId: "org_1",
+        provider: "paddle",
+        providerSubscriptionId: "sub_1",
+        providerCustomerId: "ct_1",
+        plan: "standard",
+        extraSeats: 0,
+        pendingSeatLimit: null,
+        pendingSeatLimitAt: null,
+      },
+    });
+    await expect(
+      controller.changeSubscription({
+        ...request,
+        body: { plan: "team", interval: "month", extraSeats: 5 },
+      }),
+    ).resolves.toEqual({ status: "pending" });
+    expect(subscriptions.get("org_1")).toMatchObject({
+      pendingSeatLimit: 1,
+      pendingSeatLimitAt: new Date("2026-01-16T00:00:00Z"),
+    });
+    expect(requests).toEqual([
+      {
+        providerSubscriptionId: "sub_1",
+        plan: "team",
+        interval: "month",
+        extraSeats: 5,
+      },
+    ]);
+  });
+
   it("re-reads the subscription row under the organization lock", async () => {
     const { controller, requests, subscriptions, lockQueries } = setup({
       row: {
@@ -1818,8 +1961,8 @@ describe("BillingController.changeSubscription", () => {
       },
     ]);
     expect(subscriptions.get("org_1")).toMatchObject({
-      pendingSeatLimit: null,
-      pendingSeatLimitAt: null,
+      pendingSeatLimit: 1,
+      pendingSeatLimitAt: new Date("2026-01-16T00:00:00Z"),
     });
   });
 
@@ -1957,5 +2100,99 @@ describe("BillingController.changeSubscription", () => {
       pendingSeatLimitAt: null,
     });
     expect(requests).toHaveLength(1);
+  });
+
+  it("allows an identical retry after the recovery window when the provider still shows the original terms", async () => {
+    const pendingSeatLimitAt = new Date("2026-01-16T00:00:00Z");
+    const retryAt = new Date("2026-01-16T00:15:01Z");
+    const { controller, requests, subscriptions } = setup({
+      now: retryAt,
+      subscriptionSnapshot: snapshot({
+        plan: "team",
+        extraSeats: 20,
+        occurredAt: pendingSeatLimitAt,
+      }),
+      row: {
+        organizationId: "org_1",
+        provider: "paddle",
+        providerSubscriptionId: "sub_1",
+        providerCustomerId: "ct_1",
+        plan: "team",
+        extraSeats: 20,
+        pendingSeatLimit: 1,
+        pendingSeatLimitAt,
+      },
+    });
+    await expect(controller.changeSubscription(request)).resolves.toEqual({ status: "pending" });
+    expect(requests).toEqual([
+      {
+        providerSubscriptionId: "sub_1",
+        plan: "standard",
+        interval: "month",
+        extraSeats: 0,
+      },
+    ]);
+    expect(subscriptions.get("org_1")).toMatchObject({
+      pendingSeatLimit: 1,
+      pendingSeatLimitAt: retryAt,
+    });
+  });
+
+  it("rejects a recent pending marker even when the provider still shows the original terms", async () => {
+    const pendingSeatLimitAt = new Date("2026-01-16T00:00:00Z");
+    const { controller, requests, subscriptions } = setup({
+      subscriptionSnapshot: snapshot({
+        plan: "team",
+        extraSeats: 20,
+        occurredAt: pendingSeatLimitAt,
+      }),
+      row: {
+        organizationId: "org_1",
+        provider: "paddle",
+        providerSubscriptionId: "sub_1",
+        providerCustomerId: "ct_1",
+        plan: "team",
+        extraSeats: 20,
+        pendingSeatLimit: 1,
+        pendingSeatLimitAt,
+      },
+    });
+    await expect(controller.changeSubscription(request)).rejects.toMatchObject({
+      status: 409,
+      code: "PLAN_CHANGE_IN_PROGRESS",
+      message: "A previous subscription change is still being applied.",
+    });
+    expect(subscriptions.get("org_1")).toMatchObject({
+      pendingSeatLimit: 1,
+      pendingSeatLimitAt,
+    });
+    expect(requests).toEqual([]);
+  });
+
+  it("rejects with PLAN_CHANGE_IN_PROGRESS when the provider subscription read fails", async () => {
+    const pendingSeatLimitAt = new Date("2026-01-16T00:00:00Z");
+    const { controller, requests, subscriptions } = setup({
+      subscriptionError: new Error("provider read timed out"),
+      row: {
+        organizationId: "org_1",
+        provider: "paddle",
+        providerSubscriptionId: "sub_1",
+        providerCustomerId: "ct_1",
+        plan: "team",
+        extraSeats: 20,
+        pendingSeatLimit: 1,
+        pendingSeatLimitAt,
+      },
+    });
+    await expect(controller.changeSubscription(request)).rejects.toMatchObject({
+      status: 409,
+      code: "PLAN_CHANGE_IN_PROGRESS",
+      message: "A previous subscription change is still being applied.",
+    });
+    expect(subscriptions.get("org_1")).toMatchObject({
+      pendingSeatLimit: 1,
+      pendingSeatLimitAt,
+    });
+    expect(requests).toEqual([]);
   });
 });

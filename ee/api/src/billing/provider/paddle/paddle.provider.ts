@@ -11,6 +11,7 @@ import type {
   Interval,
   OfferedPrice,
   PlanChangePreview,
+  ProviderListOptions,
   SubscriptionSnapshot,
   TransactionDetails,
   TransactionItem,
@@ -210,12 +211,25 @@ export class PaddleProvider implements BillingProvider {
     return this.catalog;
   }
 
-  private async request(method: string, url: string, body?: unknown): Promise<Record<string, unknown>> {
+  private async request(
+    method: string,
+    url: string,
+    body?: unknown,
+    options?: ProviderListOptions,
+  ): Promise<Record<string, unknown>> {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-    let response: { ok: boolean; status: number; json(): Promise<unknown> };
+    const deadline = options?.deadline;
+    const remainingMs = deadline === undefined ? REQUEST_TIMEOUT_MS : deadline - this.clock();
+    if (remainingMs <= 0) {
+      controller.abort();
+      throw new Error("Paddle request deadline exceeded");
+    }
+    const timer = setTimeout(
+      () => controller.abort(),
+      Math.min(REQUEST_TIMEOUT_MS, remainingMs),
+    );
     try {
-      response = await this.fetchImpl(url, {
+      const response = await this.fetchImpl(url, {
         method,
         headers: {
           Authorization: `Bearer ${this.config.apiKey}`,
@@ -224,13 +238,13 @@ export class PaddleProvider implements BillingProvider {
         body: body === undefined ? undefined : JSON.stringify(body),
         signal: controller.signal,
       });
+      if (!response.ok) {
+        throw await this.toApiError(response);
+      }
+      return asRecord(await response.json()) ?? {};
     } finally {
       clearTimeout(timer);
     }
-    if (!response.ok) {
-      throw await this.toApiError(response);
-    }
-    return asRecord(await response.json()) ?? {};
   }
 
   // Reads only the error code from a failure body; detail fields can quote request
@@ -467,6 +481,14 @@ export class PaddleProvider implements BillingProvider {
     return result.ok ? result.snapshot : null;
   }
 
+  async cancelCheckoutTransaction(providerTransactionId: string): Promise<void> {
+    await this.request(
+      "PATCH",
+      `${this.baseUrl}/transactions/${encodeURIComponent(providerTransactionId)}`,
+      { status: "canceled" },
+    );
+  }
+
   async getCheckoutTransaction(
     providerTransactionId: string,
   ): Promise<{ status: string; url: string | null; providerSubscriptionId: string | null } | null> {
@@ -494,22 +516,33 @@ export class PaddleProvider implements BillingProvider {
     };
   }
 
-  async getTransactionDetails(
+  private async fetchTransaction(
     providerTransactionId: string,
-  ): Promise<TransactionDetails | null> {
-    let raw: Record<string, unknown>;
+    options?: ProviderListOptions,
+  ): Promise<Record<string, unknown> | null> {
     try {
-      raw = await this.request(
+      const raw = await this.request(
         "GET",
         `${this.baseUrl}/transactions/${encodeURIComponent(providerTransactionId)}`,
+        undefined,
+        options,
       );
+      return unwrapData(raw);
     } catch (error) {
       if (error instanceof PaddleApiError && error.status === 404) {
         return null;
       }
       throw error;
     }
-    const transaction = unwrapData(raw);
+  }
+
+  async getTransactionDetails(
+    providerTransactionId: string,
+  ): Promise<TransactionDetails | null> {
+    const transaction = await this.fetchTransaction(providerTransactionId);
+    if (transaction === null) {
+      return null;
+    }
     const status = stringField(transaction, "status");
     if (status === null) {
       throw new PaddleApiError(200, "missing_transaction_status");
@@ -537,14 +570,23 @@ export class PaddleProvider implements BillingProvider {
     };
   }
 
-  async listSubscriptionTransactionIds(providerSubscriptionId: string): Promise<string[]> {
+  async listSubscriptionTransactionIds(
+    providerSubscriptionId: string,
+    options?: ProviderListOptions,
+  ): Promise<string[]> {
     const ids: string[] = [];
     let url =
       this.baseUrl +
       "/transactions?subscription_id=" + encodeURIComponent(providerSubscriptionId) + "&per_page=30";
     for (let page = 0; page < MAX_TRANSACTION_LIST_PAGES; page += 1) {
-      const raw = await this.request("GET", url);
-      const entities = Array.isArray(raw.data) ? raw.data : [];
+      if (options?.deadline !== undefined && this.clock() >= options.deadline) {
+        throw new PaddleApiError(200, "incomplete_transaction_list");
+      }
+      const raw = await this.request("GET", url, undefined, options);
+      const entities = raw.data;
+      if (!Array.isArray(entities)) {
+        throw new PaddleApiError(200, "invalid_transaction_list");
+      }
       for (const entity of entities) {
         const id = stringField(asRecord(entity), "id");
         if (id === null) {
@@ -569,7 +611,47 @@ export class PaddleProvider implements BillingProvider {
     throw new PaddleApiError(200, "incomplete_transaction_list");
   }
 
-  async listSubscriptions(): Promise<SubscriptionSnapshot[]> {
+  async getLastPaidPeriodEnd(
+    providerSubscriptionId: string,
+    options?: ProviderListOptions,
+  ): Promise<Date | null> {
+    const transactionIds = await this.listSubscriptionTransactionIds(providerSubscriptionId, options);
+    let latestEnd: Date | null = null;
+    for (const transactionId of transactionIds) {
+      if (options?.deadline !== undefined && this.clock() >= options.deadline) {
+        throw new PaddleApiError(200, "incomplete_transaction_list");
+      }
+      const transaction = await this.fetchTransaction(transactionId, options);
+      if (transaction === null) {
+        throw new PaddleApiError(200, "missing_transaction");
+      }
+      const status = stringField(transaction, "status");
+      if (status === null) {
+        throw new PaddleApiError(200, "missing_transaction_status");
+      }
+      if (status !== "completed" && status !== "paid" && status !== "billed") {
+        continue;
+      }
+      if (stringField(transaction, "subscription_id") !== providerSubscriptionId) {
+        continue;
+      }
+      const billingPeriod = asRecord(transaction.billing_period);
+      const endsAt = stringField(billingPeriod, "ends_at");
+      if (endsAt === null) {
+        throw new PaddleApiError(200, "missing_billing_period_end");
+      }
+      const parsedEnd = new Date(endsAt);
+      if (!Number.isFinite(parsedEnd.getTime())) {
+        throw new PaddleApiError(200, "invalid_billing_period_end");
+      }
+      if (latestEnd === null || parsedEnd.getTime() > latestEnd.getTime()) {
+        latestEnd = parsedEnd;
+      }
+    }
+    return latestEnd;
+  }
+
+  async listSubscriptions(options?: ProviderListOptions): Promise<SubscriptionSnapshot[]> {
     const catalog = await this.ensureCatalog();
     const snapshots: SubscriptionSnapshot[] = [];
     let after: string | null = null;
@@ -578,7 +660,10 @@ export class PaddleProvider implements BillingProvider {
         this.baseUrl +
         "/subscriptions?per_page=200&order_by=id[ASC]" +
         (after === null ? "" : `&after=${encodeURIComponent(after)}`);
-      const raw = await this.request("GET", url);
+      if (options?.deadline !== undefined && this.clock() >= options.deadline) {
+        throw new PaddleApiError(200, "incomplete_subscription_list");
+      }
+      const raw = await this.request("GET", url, undefined, options);
       const entities = Array.isArray(raw.data) ? raw.data : [];
       for (const entity of entities) {
         const occurredAt = subscriptionRevisionTime(entity);
@@ -604,7 +689,10 @@ export class PaddleProvider implements BillingProvider {
     return snapshots;
   }
 
-  async listSubscriptionsByCustomer(providerCustomerId: string): Promise<SubscriptionSnapshot[]> {
+  async listSubscriptionsByCustomer(
+    providerCustomerId: string,
+    options?: ProviderListOptions,
+  ): Promise<SubscriptionSnapshot[]> {
     const catalog = await this.ensureCatalog();
     const snapshots: SubscriptionSnapshot[] = [];
     let after: string | null = null;
@@ -614,7 +702,10 @@ export class PaddleProvider implements BillingProvider {
         "/subscriptions?customer_id=" + encodeURIComponent(providerCustomerId) +
         "&per_page=200&order_by=id[ASC]" +
         (after === null ? "" : `&after=${encodeURIComponent(after)}`);
-      const raw = await this.request("GET", url);
+      if (options?.deadline !== undefined && this.clock() >= options.deadline) {
+        throw new PaddleApiError(200, "incomplete_subscription_list");
+      }
+      const raw = await this.request("GET", url, undefined, options);
       const entities = Array.isArray(raw.data) ? raw.data : [];
       for (const entity of entities) {
         const occurredAt = subscriptionRevisionTime(entity);
@@ -646,16 +737,20 @@ export class PaddleProvider implements BillingProvider {
 
   async listCustomerSubscriptionStates(
     providerCustomerId: string,
+    options?: ProviderListOptions,
   ): Promise<CustomerSubscriptionState[]> {
     const states: CustomerSubscriptionState[] = [];
     let after: string | null = null;
     for (let page = 0; page < MAX_SUBSCRIPTION_LIST_PAGES; page += 1) {
+      if (options?.deadline !== undefined && this.clock() >= options.deadline) {
+        throw new PaddleApiError(200, "incomplete_subscription_list");
+      }
       const url =
         this.baseUrl +
         "/subscriptions?customer_id=" + encodeURIComponent(providerCustomerId) +
         "&per_page=200&order_by=id[ASC]" +
         (after === null ? "" : `&after=${encodeURIComponent(after)}`);
-      const raw = await this.request("GET", url);
+      const raw = await this.request("GET", url, undefined, options);
       if (!Array.isArray(raw.data)) {
         throw new PaddleApiError(200, "invalid_subscription_list");
       }

@@ -1,5 +1,5 @@
 import type { Prisma } from "@prisma/client";
-import { Controller, Get, HttpCode, Inject, Post, Put, Req } from "@nestjs/common";
+import { Controller, Delete, Get, HttpCode, Inject, Post, Put, Req } from "@nestjs/common";
 import {
   billingRedirectResponseSchema,
   billingSubscriptionResponseSchema,
@@ -44,6 +44,8 @@ type CheckoutOutcome =
   | { result: "subscription_exists" }
   | { result: "provider_error" };
 
+type CancelCheckoutOutcome = "canceled" | "subscription_exists" | "provider_error";
+
 type BillingErrorCode =
   | ApiErrorCode
   | "BILLING_NOT_CONFIGURED"
@@ -59,6 +61,7 @@ const NOT_CONFIGURED_MESSAGE = "Billing is not configured.";
 const SUBSCRIPTION_EXISTS_MESSAGE = "The organization already has an active subscription.";
 const SUBSCRIPTION_NOT_FOUND_MESSAGE = "No active subscription was found.";
 const PREVIOUS_PLAN_CHANGE_MESSAGE = "A previous subscription change is still being applied.";
+const PLAN_CHANGE_RECOVERY_WINDOW_MS = 15 * 60 * 1000;
 const SEATS_FULL_MESSAGE = "This change does not include enough seats for the organization.";
 const PROVIDER_ERROR_MESSAGE = "Billing provider request failed. Try again.";
 
@@ -80,6 +83,32 @@ function isDefinitiveProviderRejection(error: unknown): boolean {
   }
   const status = (error as { status?: unknown }).status;
   return typeof status === "number" && status >= 400 && status < 500 && status !== 408;
+}
+
+async function cancelProviderCheckout(
+  provider: BillingProvider,
+  providerTransactionId: string,
+): Promise<CancelCheckoutOutcome> {
+  if (typeof provider.cancelCheckoutTransaction === "function") {
+    await provider.cancelCheckoutTransaction(providerTransactionId).catch(() => undefined);
+  }
+  let transaction: CheckoutTransaction | null;
+  try {
+    transaction = await provider.getCheckoutTransaction(providerTransactionId);
+  } catch {
+    return "provider_error";
+  }
+  if (transaction === null || transaction.status === "canceled") {
+    return "canceled";
+  }
+  if (
+    transaction.status === "paid" ||
+    transaction.status === "completed" ||
+    transaction.status === "billed"
+  ) {
+    return "subscription_exists";
+  }
+  return "provider_error";
 }
 
 function checkedChange(plan: string, interval: "month" | "year", extraSeats: number): ChangeRequest {
@@ -281,13 +310,32 @@ export class BillingController {
           ) {
             return { result: "subscription_exists" };
           }
-          if (transaction.status === "draft" || transaction.status === "ready") {
-            if (
-              intent.plan !== change.plan ||
-              intent.interval !== change.interval ||
-              intent.extraSeats !== change.extraSeats ||
-              transaction.url === null
-            ) {
+          const sameTerms =
+            intent.plan === change.plan &&
+            intent.interval === change.interval &&
+            intent.extraSeats === change.extraSeats;
+          if (!sameTerms) {
+            const cancellation = await cancelProviderCheckout(
+              provider,
+              intent.providerTransactionId,
+            );
+            if (cancellation === "subscription_exists") {
+              return { result: "subscription_exists" };
+            }
+            if (cancellation === "provider_error") {
+              return { result: "provider_error" };
+            }
+            await tx.billingCheckoutIntent.update({
+              where: { id: intent.id },
+              data: { status: "closed" },
+            });
+            continue;
+          }
+          if (
+            transaction.status === "draft" ||
+            transaction.status === "ready"
+          ) {
+            if (transaction.url === null) {
               return { result: "subscription_exists" };
             }
             return { result: "redirect", url: transaction.url };
@@ -336,6 +384,48 @@ export class BillingController {
     try {
       return billingRedirectResponseSchema.parse({ url: outcome.url });
     } catch {
+      throw providerError();
+    }
+  }
+
+  @Delete("billing/checkout-sessions")
+  @HttpCode(204)
+  async cancelCheckoutSession(@Req() request: JsonRequest): Promise<void> {
+    const owner = await this.requireOwnerSession(request);
+    const provider = this.configuredProvider();
+    const organizationId = owner.actor.organization.id;
+    const outcome = await this.prisma.$transaction(
+      async (tx): Promise<CancelCheckoutOutcome> => {
+        await lockOrganization(tx, organizationId);
+        await tx.$queryRaw`SELECT id FROM organization WHERE id = ${organizationId} FOR UPDATE`;
+        const openIntents = await tx.billingCheckoutIntent.findMany({
+          where: { organizationId, provider: provider.name, status: "open" },
+          select: { id: true, providerTransactionId: true },
+        });
+        for (const intent of openIntents) {
+          const cancellation = await cancelProviderCheckout(
+            provider,
+            intent.providerTransactionId,
+          );
+          if (cancellation === "subscription_exists") {
+            return "subscription_exists";
+          }
+          if (cancellation === "provider_error") {
+            return "provider_error";
+          }
+          await tx.billingCheckoutIntent.update({
+            where: { id: intent.id },
+            data: { status: "closed" },
+          });
+        }
+        return "canceled";
+      },
+      { maxWait: 10_000, timeout: 60_000 },
+    );
+    if (outcome === "subscription_exists") {
+      throw billingError(409, "SUBSCRIPTION_EXISTS", SUBSCRIPTION_EXISTS_MESSAGE);
+    }
+    if (outcome === "provider_error") {
       throw providerError();
     }
   }
@@ -398,6 +488,71 @@ export class BillingController {
     const change = checkedChange(parsed.data.plan, parsed.data.interval, parsed.data.extraSeats);
     const organizationId = owner.actor.organization.id;
     const requestedSeats = seatCount(change.plan, change.extraSeats);
+
+    const storedSubscription = await this.prisma.subscription.findUnique({
+      where: { organizationId },
+      select: {
+        provider: true,
+        providerSubscriptionId: true,
+        plan: true,
+        extraSeats: true,
+        pendingSeatLimit: true,
+        pendingSeatLimitAt: true,
+      },
+    });
+    if (
+      storedSubscription === null ||
+      storedSubscription.provider === "grant" ||
+      storedSubscription.providerSubscriptionId === null
+    ) {
+      throw billingError(404, "SUBSCRIPTION_NOT_FOUND", SUBSCRIPTION_NOT_FOUND_MESSAGE);
+    }
+
+    let pendingMarker: { pendingSeatLimit: number; pendingSeatLimitAt: Date } | null = null;
+    let pendingOutcome: "settled" | "retryable" | null = null;
+    if (
+      storedSubscription.pendingSeatLimit !== null &&
+      storedSubscription.pendingSeatLimit !== undefined
+    ) {
+      if (
+        storedSubscription.pendingSeatLimitAt === null ||
+        storedSubscription.pendingSeatLimitAt === undefined
+      ) {
+        throw billingError(409, "PLAN_CHANGE_IN_PROGRESS", PREVIOUS_PLAN_CHANGE_MESSAGE);
+      }
+      pendingMarker = {
+        pendingSeatLimit: storedSubscription.pendingSeatLimit,
+        pendingSeatLimitAt: storedSubscription.pendingSeatLimitAt,
+      };
+      let snapshot: SubscriptionSnapshot | null;
+      try {
+        snapshot = await provider.getSubscription(storedSubscription.providerSubscriptionId);
+      } catch {
+        throw billingError(409, "PLAN_CHANGE_IN_PROGRESS", PREVIOUS_PLAN_CHANGE_MESSAGE);
+      }
+      if (snapshot === null) {
+        throw billingError(409, "PLAN_CHANGE_IN_PROGRESS", PREVIOUS_PLAN_CHANGE_MESSAGE);
+      }
+      const termsDiffer =
+        snapshot.plan !== storedSubscription.plan ||
+        snapshot.extraSeats !== storedSubscription.extraSeats;
+      if (
+        snapshot.status === "canceled" ||
+        (snapshot.occurredAt.getTime() > pendingMarker.pendingSeatLimitAt.getTime() &&
+          termsDiffer)
+      ) {
+        pendingOutcome = "settled";
+      } else if (
+        !termsDiffer &&
+        this.clock.now().getTime() - pendingMarker.pendingSeatLimitAt.getTime() >
+          PLAN_CHANGE_RECOVERY_WINDOW_MS
+      ) {
+        pendingOutcome = "retryable";
+      } else {
+        throw billingError(409, "PLAN_CHANGE_IN_PROGRESS", PREVIOUS_PLAN_CHANGE_MESSAGE);
+      }
+    }
+
     const pending = await this.prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM organization WHERE id = ${organizationId} FOR UPDATE`;
       const subscription = await tx.subscription.findUnique({
@@ -422,24 +577,68 @@ export class BillingController {
         subscription.pendingSeatLimit !== null &&
         subscription.pendingSeatLimit !== undefined
       ) {
-        throw billingError(409, "PLAN_CHANGE_IN_PROGRESS", PREVIOUS_PLAN_CHANGE_MESSAGE);
+        if (pendingMarker === null || pendingOutcome === null) {
+          throw billingError(409, "PLAN_CHANGE_IN_PROGRESS", PREVIOUS_PLAN_CHANGE_MESSAGE);
+        }
+        if (
+          subscription.pendingSeatLimit !== pendingMarker.pendingSeatLimit ||
+          subscription.pendingSeatLimitAt === null ||
+          subscription.pendingSeatLimitAt === undefined ||
+          subscription.pendingSeatLimitAt.getTime() !==
+            pendingMarker.pendingSeatLimitAt.getTime()
+        ) {
+          throw billingError(409, "PLAN_CHANGE_IN_PROGRESS", PREVIOUS_PLAN_CHANGE_MESSAGE);
+        }
+        if (pendingOutcome === "settled") {
+          const cleared = await tx.subscription.updateMany({
+            where: {
+              organizationId,
+              pendingSeatLimit: pendingMarker.pendingSeatLimit,
+              pendingSeatLimitAt: pendingMarker.pendingSeatLimitAt,
+            },
+            data: {
+              pendingSeatLimit: null,
+              pendingSeatLimitAt: null,
+            },
+          });
+          if (cleared.count !== 1) {
+            throw billingError(409, "PLAN_CHANGE_IN_PROGRESS", PREVIOUS_PLAN_CHANGE_MESSAGE);
+          }
+        }
       }
       const currentSeats = isPlanKey(subscription.plan)
         ? seatCount(subscription.plan, subscription.extraSeats)
         : requestedSeats;
       await this.assertSeatCapacity(organizationId, change.plan, change.extraSeats, tx);
-      const pendingSeatLimitAt = requestedSeats < currentSeats ? this.clock.now() : null;
-      if (pendingSeatLimitAt !== null) {
+      const pendingSeatLimitAt = this.clock.now();
+      const pendingSeatLimit = Math.min(currentSeats, requestedSeats);
+      if (pendingOutcome === "retryable" && pendingMarker !== null) {
+        const replaced = await tx.subscription.updateMany({
+          where: {
+            organizationId,
+            pendingSeatLimit: pendingMarker.pendingSeatLimit,
+            pendingSeatLimitAt: pendingMarker.pendingSeatLimitAt,
+          },
+          data: {
+            pendingSeatLimit,
+            pendingSeatLimitAt,
+          },
+        });
+        if (replaced.count !== 1) {
+          throw billingError(409, "PLAN_CHANGE_IN_PROGRESS", PREVIOUS_PLAN_CHANGE_MESSAGE);
+        }
+      } else {
         await tx.subscription.update({
           where: { organizationId },
           data: {
-            pendingSeatLimit: requestedSeats,
+            pendingSeatLimit,
             pendingSeatLimitAt,
           },
         });
       }
       return {
         providerSubscriptionId: subscription.providerSubscriptionId,
+        pendingSeatLimit,
         pendingSeatLimitAt,
       };
     });
@@ -460,7 +659,7 @@ export class BillingController {
           .updateMany({
             where: {
               organizationId,
-              pendingSeatLimit: requestedSeats,
+              pendingSeatLimit: pending.pendingSeatLimit,
               pendingSeatLimitAt: pending.pendingSeatLimitAt,
             },
             data: {

@@ -60,46 +60,48 @@ type ReconciliationOptions = { deadline?: number };
 
 export type PurgeConfirmation = { ok: boolean; fingerprint?: string };
 
-function canceledPurgeDeferred(
+async function canceledPurgeDeferred(
+  provider: BillingProvider,
   snapshot: SubscriptionSnapshot,
-  providerName: string,
   storedRow: PurgeSubscriptionRow | null,
   now: Date,
-): boolean {
+): Promise<boolean> {
   if (snapshot.status !== "canceled") {
     return false;
   }
-  const storedMatches =
-    storedRow !== null &&
-    storedRow.provider === providerName &&
-    storedRow.providerSubscriptionId === snapshot.providerSubscriptionId &&
-    storedRow.status === snapshot.status;
-  const stored = storedMatches ? storedRow : null;
-  let endsAt = snapshot.currentPeriodEnd;
-  if (endsAt === null) {
-    const storedEnd =
-      stored !== null && stored.currentPeriodEnd instanceof Date ? stored.currentPeriodEnd : null;
-    const storedUpdatedAt = stored === null ? null : stored.providerUpdatedAt;
-    const storedEndTime = storedEnd instanceof Date ? storedEnd.getTime() : Number.NaN;
-    const storedUpdatedAtTime =
-      storedUpdatedAt instanceof Date ? storedUpdatedAt.getTime() : Number.NaN;
-    const snapshotTime =
-      snapshot.occurredAt instanceof Date ? snapshot.occurredAt.getTime() : Number.NaN;
-    endsAt =
-      Number.isFinite(storedEndTime) &&
-      Number.isFinite(storedUpdatedAtTime) &&
-      Number.isFinite(snapshotTime) &&
-      storedUpdatedAtTime <= storedEndTime &&
-      snapshotTime <= storedEndTime
-        ? storedEnd
-        : null;
-  }
-  if (endsAt === null || !Number.isFinite(endsAt.getTime())) {
+  const getLastPaidPeriodEnd = provider.getLastPaidPeriodEnd;
+  if (typeof getLastPaidPeriodEnd !== "function") {
     return true;
   }
-  const graceEndsAt = addDays(endsAt, DELETE_AFTER_DAYS);
+  let verifiedEnd: Date | null;
+  try {
+    verifiedEnd = await getLastPaidPeriodEnd.call(provider, snapshot.providerSubscriptionId);
+  } catch {
+    return true;
+  }
+  if (!(verifiedEnd instanceof Date) || !Number.isFinite(verifiedEnd.getTime())) {
+    return true;
+  }
+  let endsAtTime = verifiedEnd.getTime();
+  if (snapshot.currentPeriodEnd !== null) {
+    if (
+      !(snapshot.currentPeriodEnd instanceof Date) ||
+      !Number.isFinite(snapshot.currentPeriodEnd.getTime())
+    ) {
+      return true;
+    }
+    endsAtTime = Math.max(endsAtTime, snapshot.currentPeriodEnd.getTime());
+  }
+  const graceEndsAt = addDays(new Date(endsAtTime), DELETE_AFTER_DAYS);
+  const storedMatches =
+    storedRow !== null &&
+    storedRow.provider === provider.name &&
+    storedRow.providerSubscriptionId === snapshot.providerSubscriptionId &&
+    storedRow.status === snapshot.status;
   const storedDeletesAt =
-    stored !== null && stored.deletesAt instanceof Date ? stored.deletesAt : null;
+    storedRow !== null && storedMatches && storedRow.deletesAt instanceof Date
+      ? storedRow.deletesAt
+      : null;
   const deletionAt =
     storedDeletesAt !== null &&
     Number.isFinite(storedDeletesAt.getTime()) &&
@@ -197,7 +199,9 @@ export class BillingReconciliation {
     );
     const day = Math.floor(this.clock.now().getTime() / DAY_MS);
     const startOffset =
-      rows.length === 0 ? 0 : ((day % rows.length) + rows.length) % rows.length;
+      rows.length === 0
+        ? 0
+        : (((day * RECONCILIATION_TRACKED_ROW_BATCH_SIZE) % rows.length) + rows.length) % rows.length;
     const rotatedRows = [...rows.slice(startOffset), ...rows.slice(0, startOffset)];
     const trackedRows = rotatedRows.slice(0, RECONCILIATION_TRACKED_ROW_BATCH_SIZE);
     if (trackedRows.length < rows.length) {
@@ -281,7 +285,7 @@ export class BillingReconciliation {
       }
       let snapshots: SubscriptionSnapshot[];
       try {
-        snapshots = await this.provider.listSubscriptions();
+        snapshots = await this.provider.listSubscriptions({ deadline: options.deadline });
       } catch {
         result.failed += 1;
         snapshots = [];
@@ -422,6 +426,49 @@ export class BillingReconciliation {
         }
       }
     }
+    if (deadlinePassed()) {
+      return stop();
+    }
+    let openIntents: Array<{ id: string; providerTransactionId: string }>;
+    try {
+      openIntents = await this.prisma.billingCheckoutIntent.findMany({
+        where: { provider: this.provider.name, status: "open" },
+        select: { id: true, providerTransactionId: true },
+      });
+    } catch {
+      result.failed += 1;
+      openIntents = [];
+    }
+    for (const intent of openIntents) {
+      if (deadlinePassed()) {
+        return stop();
+      }
+      let transaction: CheckoutTransaction | null;
+      try {
+        transaction = await this.provider.getCheckoutTransaction(intent.providerTransactionId);
+      } catch {
+        result.failed += 1;
+        continue;
+      }
+      if (deadlinePassed()) {
+        return stop();
+      }
+      if (transaction === null || transaction.status !== "canceled") {
+        continue;
+      }
+      try {
+        await this.prisma.billingCheckoutIntent.update({
+          where: { id: intent.id },
+          data: { status: "closed" },
+        });
+        result.repaired += 1;
+      } catch {
+        result.failed += 1;
+      }
+      if (deadlinePassed()) {
+        return stop();
+      }
+    }
     return finish();
   }
 
@@ -521,11 +568,13 @@ export class BillingReconciliation {
       return { ok: false };
     }
     const now = this.clock.now();
-    const snapshotDeferred =
+    let snapshotDeferred =
       LIVE_ACCESS_STATUSES.includes(snapshot.status) ||
       (snapshot.status === "paused" &&
-        now.getTime() < addDays(snapshot.pausedAt ?? snapshot.occurredAt, DELETE_AFTER_DAYS).getTime()) ||
-      canceledPurgeDeferred(snapshot, this.provider.name, row, now);
+        now.getTime() < addDays(snapshot.pausedAt ?? snapshot.occurredAt, DELETE_AFTER_DAYS).getTime());
+    if (!snapshotDeferred) {
+      snapshotDeferred = await canceledPurgeDeferred(this.provider, snapshot, row, now);
+    }
     if (snapshotDeferred) {
       return { ok: false };
     }
@@ -580,10 +629,16 @@ export class BillingReconciliation {
         } catch {
           return false;
         }
+        if (boundSnapshot === null || boundSnapshot.status !== "canceled") {
+          return false;
+        }
         if (
-          boundSnapshot === null ||
-          boundSnapshot.status !== "canceled" ||
-          canceledPurgeDeferred(boundSnapshot, provider.name, storedSubscriptionRow, this.clock.now())
+          await canceledPurgeDeferred(
+            provider,
+            boundSnapshot,
+            storedSubscriptionRow,
+            this.clock.now(),
+          )
         ) {
           return false;
         }
@@ -621,10 +676,16 @@ export class BillingReconciliation {
               return false;
             }
           }
+          if (transactionSnapshot === null || transactionSnapshot.status !== "canceled") {
+            return false;
+          }
           if (
-            transactionSnapshot === null ||
-            transactionSnapshot.status !== "canceled" ||
-            canceledPurgeDeferred(transactionSnapshot, provider.name, storedSubscriptionRow, this.clock.now())
+            await canceledPurgeDeferred(
+              provider,
+              transactionSnapshot,
+              storedSubscriptionRow,
+              this.clock.now(),
+            )
           ) {
             return false;
           }

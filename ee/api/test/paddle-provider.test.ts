@@ -902,6 +902,43 @@ describe("listSubscriptions", () => {
     });
   });
 
+  it("stops pagination when the deadline passes between pages", async () => {
+    const deadline = 2_000;
+    let nowMs = 1_000;
+    const first = await signedSubscriptionData("subscription-created-team-yearly-3-seats.json");
+    first.id = "sub_1";
+    first.updated_at = "2026-12-20T08:30:00Z";
+    const firstUrl =
+      "https://sandbox-api.paddle.com/subscriptions?per_page=200&order_by=id[ASC]";
+    const { fetchImpl, calls } = makeFetch([
+      pricesRoute(),
+      (call) => {
+        if (call.url !== firstUrl) {
+          return undefined;
+        }
+        nowMs = deadline;
+        return {
+          status: 200,
+          body: {
+            data: [first],
+            meta: {
+              pagination: {
+                has_more: true,
+                next: firstUrl + "&after=sub_1",
+              },
+            },
+          },
+        };
+      },
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl, () => nowMs);
+
+    await expect(provider.listSubscriptions({ deadline })).rejects.toThrow(
+      new PaddleApiError(200, "incomplete_subscription_list"),
+    );
+    expect(calls.filter((call) => call.url.includes("/subscriptions?"))).toHaveLength(1);
+  });
+
   it("keeps subscriptions whose custom_data organization binding differs", async () => {
     const valid = await signedSubscriptionData("subscription-created-team-yearly-3-seats.json");
     valid.id = "sub_valid";
@@ -1487,6 +1524,17 @@ describe("listSubscriptionTransactionIds", () => {
 
     expect(ids).toEqual(["txn_1", "txn_2", "txn_3"]);
     expect(calls.map((call) => call.url)).toEqual([firstUrl, nextUrl]);
+  });
+
+  it("stops before the first page request when the deadline has passed", async () => {
+    const deadline = 999;
+    const { fetchImpl, calls } = makeFetch([]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl, () => 1_000);
+
+    await expect(
+      provider.listSubscriptionTransactionIds("sub_1", { deadline }),
+    ).rejects.toThrow(new PaddleApiError(200, "incomplete_transaction_list"));
+    expect(calls).toHaveLength(0);
   });
 
   it("fails when pagination is incomplete", async () => {

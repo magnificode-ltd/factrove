@@ -8,6 +8,7 @@ export const BILLING_PROVIDER = Symbol("BILLING_PROVIDER");
 
 export type Interval = "month" | "year";
 export type SubStatus = "trialing" | "active" | "past_due" | "paused" | "canceled";
+export type ProviderListOptions = { deadline?: number };
 
 export interface SubscriptionSnapshot {
   providerSubscriptionId: string;
@@ -82,6 +83,8 @@ export interface BillingProvider {
   getSubscription(providerSubscriptionId: string): Promise<SubscriptionSnapshot | null>;
   // Null when the checkout transaction does not exist.
   getCheckoutTransaction(providerTransactionId: string): Promise<CheckoutTransaction | null>;
+  // Cancels an open checkout transaction. The caller re-reads it to confirm the final status.
+  cancelCheckoutTransaction?(providerTransactionId: string): Promise<void>;
   // Null when the transaction does not exist.
   getTransactionDetails(providerTransactionId: string): Promise<TransactionDetails | null>;
   // Null when the catalog cannot resolve the checkout items.
@@ -91,13 +94,15 @@ export interface BillingProvider {
     extraSeats: number,
   ): Promise<TransactionItem[] | null>;
   // All transaction ids for a subscription, following pagination; throws when the list is incomplete.
-  listSubscriptionTransactionIds(providerSubscriptionId: string): Promise<string[]>;
+  listSubscriptionTransactionIds(providerSubscriptionId: string, options?: ProviderListOptions): Promise<string[]>;
+  // Latest paid billing period end, or null when none can be determined; throws when the history cannot be verified.
+  getLastPaidPeriodEnd?(providerSubscriptionId: string, options?: ProviderListOptions): Promise<Date | null>;
   // Lists subscription snapshots so reconciliation can restore missing local rows.
-  listSubscriptions?(): Promise<SubscriptionSnapshot[]>;
+  listSubscriptions?(options?: ProviderListOptions): Promise<SubscriptionSnapshot[]>;
   // Lists a customer's subscription snapshots, paged; throws when the list is incomplete.
-  listSubscriptionsByCustomer?(providerCustomerId: string): Promise<SubscriptionSnapshot[]>;
+  listSubscriptionsByCustomer?(providerCustomerId: string, options?: ProviderListOptions): Promise<SubscriptionSnapshot[]>;
   // Lists a customer's subscription ids and statuses without catalog mapping, paged; throws when incomplete.
-  listCustomerSubscriptionStates?(providerCustomerId: string): Promise<CustomerSubscriptionState[]>;
+  listCustomerSubscriptionStates?(providerCustomerId: string, options?: ProviderListOptions): Promise<CustomerSubscriptionState[]>;
   // The catalog the adapter matched at startup; prices are not in code.
   listOfferedPrices(): Promise<OfferedPrice[]>;
   clientConfig(): { environment: "sandbox" | "production"; clientToken: string };
