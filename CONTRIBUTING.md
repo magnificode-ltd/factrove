@@ -2,7 +2,7 @@
 
 Factrove is not accepting outside pull requests yet. Issues, bug reports, and ideas are welcome.
 
-Factrove is licensed under AGPL-3.0-or-later. See [LICENSE](LICENSE). The copyright line is in the How to Apply These Terms appendix. The [contributor license agreement](CLA.md) will apply once contributions open. You keep the copyright in your work. The agreement gives Magnificode LTD a license to use and relicense contributions, including under proprietary terms.
+Factrove is licensed under AGPL-3.0-or-later, except the `ee/` directory, which is under [ee/LICENSE](ee/LICENSE). See [LICENSE](LICENSE). The copyright line is in the How to Apply These Terms appendix. The [contributor license agreement](CLA.md) will apply once contributions open. You keep the copyright in your work. The agreement gives Magnificode LTD a license to use and relicense contributions, including under proprietary terms.
 
 If you run a modified version as a network service, you must offer its source to the people who use it. The web app shows a Source code link for that purpose, and `SOURCE_CODE_URL` points a fork at its own repository. The web UI components derived from shadcn/ui are MIT. That copyright and permission notice is in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [apps/web/src/components/ui/LICENSE](apps/web/src/components/ui/LICENSE).
 
@@ -44,6 +44,7 @@ From this repository, `pnpm factrove` runs the CLI in the checkout. That is the 
 | `apps/cli` | Standalone NestJS command-line application |
 | `packages/contracts` | Zod schemas and TypeScript types for the HTTP API |
 | `packages/api-client` | Framework-neutral HTTP client used by web and CLI |
+| `ee` | Cloud-only code under `ee/LICENSE`, not a pnpm workspace package, off unless `FACTROVE_EE` is set. `pnpm test` type-checks and tests `ee/api` with `scripts/ee-api-test.mjs` |
 | `fixtures` | Sample files for development and verification |
 | `scripts` | Repository tooling |
 | `docs` | Product and architecture documentation |
@@ -80,6 +81,8 @@ apps/api/
 │   ├── auth/
 │   │   ├── create-auth.ts            # Email/password sessions and the API key plugin
 │   │   ├── api-key-plugin.ts         # @better-auth/api-key options
+│   │   ├── api-key-rate-limit.ts     # Per-key request limit
+│   │   ├── api-key-request-log.ts    # One log line per API-key request
 │   │   └── actor.service.ts          # Session or API-key caller
 │   ├── mail/
 │   │   ├── email-sender.ts           # EmailSender and the log transport
@@ -347,6 +350,8 @@ pnpm lint
 pnpm test
 pnpm e2e
 ```
+
+Pull requests and pushes to `main` run `pnpm lint`, `pnpm typecheck`, and `pnpm test` ([.github/workflows/test.yml](.github/workflows/test.yml)). `pnpm typecheck` builds `@factrove/contracts` and `@factrove/api-client` first, because those packages export compiled declarations. `pnpm test` includes the script tests and `pnpm docs:check`. That run starts PostgreSQL and Garage with `pnpm infra:up`, copies `apps/api/.env.example` to `apps/api/.env`, and sets `DATABASE_URL` and `S3_INTEGRATION=1` so the API integration tests use those services. The browser tests inside `pnpm test` need Playwright Chromium, installed the same way as for `pnpm e2e`.
 
 `pnpm e2e` checks that Docker is running and that Playwright Chromium is installed, builds the API and CLI, then starts Compose project `factrove-e2e`. That project has its own volumes. PostgreSQL is published on `127.0.0.1:5433`, Garage on `127.0.0.1:3910`, the web app on `127.0.0.1:3100`, and the API on `127.0.0.1:3101`. The dev project from `pnpm infra:up` keeps its volumes and ports. The script sets the Garage endpoint and credentials for the API and the S3 integration tests, removes `AWS_*` and `S3_*` overrides from those processes, and requires the effective endpoint to be loopback HTTP before any S3 call. `S3_INTEGRATION=1` does the same inside the integration tests. The default `pnpm test` still skips those files unless `S3_INTEGRATION=1`. When `pnpm e2e` exits, it restores `apps/web/next-env.d.ts` if Next.js rewrote it and removes the `factrove-e2e` project. Set `FACTROVE_E2E_SCREENSHOTS` to a directory to save screenshots of the password-protected link flow there. The script reads it from its own process environment, not from an `.env` file.
 

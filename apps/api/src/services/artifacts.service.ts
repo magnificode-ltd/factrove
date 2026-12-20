@@ -32,7 +32,8 @@ import {
   type StoredMimeType,
 } from "@factrove/contracts";
 import { Prisma } from "@prisma/client";
-import { ArtifactsRepository, PrismaService, type ArtifactRecord } from "../database/index.js";
+import { ArtifactMembershipError, ArtifactsRepository, PrismaService, type ArtifactRecord } from "../database/index.js";
+import { ENTITLEMENTS, type Entitlements } from "../entitlements/entitlements.js";
 import { FoldersService, readMoveArtifact } from "./folders.service.js";
 import { convertHtmlToMarkdown } from "../rendering/convert-html-to-markdown.js";
 import { HtmlConversionError, readBoundedHtml } from "../rendering/html-to-markdown.js";
@@ -113,6 +114,7 @@ export class ArtifactsService {
     @Inject(PasswordAttemptLimiter) private readonly passwordAttempts: PasswordAttemptLimiter,
     @Inject(ShareTicketLedger) private readonly tickets: ShareTicketLedger,
     @Inject(FoldersService) private readonly folders: FoldersService,
+    @Inject(ENTITLEMENTS) private readonly entitlements: Entitlements,
   ) {}
 
   async upload(request: HeaderSource, file: unknown, body: unknown): Promise<ArtifactDto> {
@@ -156,6 +158,9 @@ export class ArtifactsService {
     }
 
     try {
+      if (!actor.membershipId) {
+        throw new ArtifactMembershipError();
+      }
       const record = await this.folders.insertArtifact(actor, {
         id,
         creatorUserId: actor.user.id,
@@ -168,10 +173,14 @@ export class ArtifactsService {
         folderId,
         objectKey,
         uploadedAt: new Date(),
+        membership: { memberId: actor.membershipId, apiKeyId: actor.apiKey?.id ?? null },
       });
       return this.toDto(record, null);
     } catch (error) {
       await this.deleteOrphan(id, objectKey);
+      if (error instanceof ArtifactMembershipError) {
+        throw new ApiErrorException(403, "FORBIDDEN", "You are no longer a member of this organization.");
+      }
       throw error;
     }
   }
@@ -209,13 +218,17 @@ export class ArtifactsService {
   async shareWithOrganization(request: HeaderSource, id: string, readBody: () => unknown): Promise<ArtifactDto> {
     const actor = await this.actors.requireCurrentOrganization(request);
     const record = await this.artifacts.findById(id);
-    if (!record || !this.ownsInKeyOrganization(actor, record)) {
+    if (!record || record.deletionClaim || !this.ownsInKeyOrganization(actor, record)) {
       throw artifactNotFound();
     }
+    await this.actors.ensureOrganizationAccessById(record.organizationId);
     const confirmed = readShareWithOrganizationBody(readBody());
     const issuer = this.grantIssuer(request, actor);
     if (record.accessType === "org_shared") {
       return this.toDto(record, issuer);
+    }
+    if (confirmed.organizationId !== actor.organization.id) {
+      throw new ApiErrorException(409, "ORGANIZATION_CHANGED", ORGANIZATION_CHANGED_MESSAGE);
     }
     const outcome = await this.artifacts.shareWithOrganization({
       id: record.id,
@@ -240,6 +253,12 @@ export class ArtifactsService {
     if (outcome.outcome === "organization-changed") {
       throw new ApiErrorException(409, "ORGANIZATION_CHANGED", ORGANIZATION_CHANGED_MESSAGE);
     }
+    if (outcome.outcome === "already") {
+      if (outcome.record.organizationId !== record.organizationId) {
+        throw new ApiErrorException(409, "ORGANIZATION_CHANGED", ORGANIZATION_CHANGED_MESSAGE);
+      }
+      return this.toDto(outcome.record, issuer);
+    }
     return this.toDto(outcome.record, issuer);
   }
 
@@ -247,7 +266,7 @@ export class ArtifactsService {
   async rename(request: HeaderSource, id: string, readBody: () => unknown): Promise<ArtifactDto> {
     const record = await this.requireOwner(request, id);
     const name = readRenameName(readBody());
-    const updated = await this.artifacts.rename(record.id, name);
+    const updated = await this.artifacts.rename(record.id, name, ownerOf(record));
     if (!updated) {
       throw artifactNotFound();
     }
@@ -256,7 +275,7 @@ export class ArtifactsService {
   }
 
   // Owner only. The type changes. Content, name, access, organization, and share columns do not.
-  // The write still has to match the creator, and for an API key the organization, that were read.
+  // The write must match the creator and the organization that were read and checked.
   // A re-home that lands first is 404 and leaves the type unchanged.
   async updateType(request: HeaderSource, id: string, readBody: () => unknown): Promise<ArtifactDto> {
     const actor = await this.actors.requireCurrentOrganization(request);
@@ -266,7 +285,7 @@ export class ArtifactsService {
       id: record.id,
       type,
       creatorUserId: record.creatorUserId,
-      ...(actor.via === "api-key" ? { organizationId: actor.organization.id } : {}),
+      organizationId: record.organizationId,
     });
     if (!updated) {
       throw artifactNotFound();
@@ -274,58 +293,211 @@ export class ArtifactsService {
     return this.toDto(updated, this.grantIssuer(request, actor));
   }
 
-  // Owner only. The object for the revision that was read is removed first, then the row
-  // is deleted only while that creator, revision, and object key are still current.
-  // A replace that commits in between leaves its row. This request reads that row and tries again.
-  // A missing object still allows the conditional row delete. A storage error keeps the row.
-  // The object may already be gone when that error is reported. Retry DELETE.
-  async deleteArtifact(request: HeaderSource, id: string): Promise<void> {
+  // Claims the row, or resumes a claim that is already there, then deletes
+  // that revision's object and the row. A claim is never cleared.
+  attachDeletionAudit(db: Prisma.TransactionClient, ids: readonly string[], auditId: string): Promise<void> {
+    return this.artifacts.attachDeletionAudit(db, ids, auditId);
+  }
+
+  claimArtifactsForRemoval(
+    db: Prisma.TransactionClient,
+    input: {
+      ids: readonly string[];
+      token: string;
+      fromUserId: string;
+      toUserId: string;
+      organizationId: string;
+      auditId: string;
+    },
+  ): Promise<number> {
+    return this.artifacts.claimArtifactsForRemoval(db, input);
+  }
+
+  claimOrganizationForPurge(organizationId: string): Promise<string[]> {
+    return this.artifacts.claimOrganizationForPurge(organizationId, randomUUID());
+  }
+
+  async deleteArtifact(request: HeaderSource, id: string, audit?: { auditId: string }): Promise<void> {
     const actor = await this.actors.requireCurrentOrganization(request);
-    let record = await this.artifacts.findById(id);
-    if (!record || !this.ownsInKeyOrganization(actor, record)) {
+    const caller = { userId: actor.user.id, organizationId: actor.organization.id };
+    // Eligibility is decided before any later absence can become success.
+    // A row in another organization, or one this caller cannot delete, is 404.
+    const allowed = await this.artifacts.callerMayDelete(id, caller);
+    if (!allowed) {
       throw artifactNotFound();
     }
+    const outcome = await this.completeDeletion(id, audit?.auditId, actor);
+    if (outcome === "deleted") {
+      return;
+    }
+    const presence = await this.rowPresence(id);
+    if (presence === "gone") {
+      return;
+    }
+    if (outcome === "missing" && presence === "present") {
+      throw artifactNotFound();
+    }
+    if (outcome === "conflict" && presence === "present") {
+      throw new ApiErrorException(
+        409,
+        "CONTENT_CONFLICT",
+        "Another replace finished first. Delete again to remove the current artifact.",
+      );
+    }
+    if (outcome === "failed") {
+      throw new ApiErrorException(503, "STORAGE_UNAVAILABLE", "Object storage is unavailable.");
+    }
+    throw new Error("Unable to reconcile artifact deletion.");
+  }
+
+  // Resumes a claimed deletion, or claims the row when the caller is the creator
+  // in their active organization. "deleted" means the row is gone, including when
+  // another finisher removed it first. "failed" leaves the claim in place.
+  // "missing" means this caller cannot delete the row.
+  async completeDeletion(
+    id: string,
+    auditId: string | undefined,
+    actor: ActorWithOrganization | null,
+  ): Promise<"deleted" | "failed" | "missing" | "conflict"> {
+    let record = await this.artifacts.findById(id);
+    if (!record) {
+      if (auditId) {
+        await this.artifacts.noteDeleted(auditId, id);
+      }
+      return "deleted";
+    }
+    const caller = actor === null ? null : { userId: actor.user.id, organizationId: actor.organization.id };
     for (let attempt = 0; attempt < DELETE_REPLACE_ATTEMPTS; attempt += 1) {
-      try {
-        await this.blobs.delete(storedObjectKey(record.id, record.objectKey));
-      } catch (error) {
-        if (!(error instanceof BlobNotFoundError)) {
-          throw error;
+      let claim = await this.artifacts.readDeletionClaim(record.id);
+      if (!claim) {
+        if (!caller) {
+          return this.deletedIfGone(id, auditId, "missing");
+        }
+        const token = randomUUID();
+        const claimed = await this.artifacts.claimDeletion({
+          id: record.id,
+          token,
+          creatorUserId: caller.userId,
+          organizationId: caller.organizationId,
+          contentRevision: record.contentRevision,
+          objectKey: record.objectKey,
+          ...(auditId === undefined ? {} : { auditId }),
+        });
+        claim = await this.artifacts.readDeletionClaim(record.id);
+        if (!claimed && !claim) {
+          const current = await this.artifacts.findById(record.id);
+          if (!current) {
+            if (auditId) {
+              await this.artifacts.noteDeleted(auditId, id);
+            }
+            return "deleted";
+          }
+          if (current.contentRevision !== record.contentRevision || current.objectKey !== record.objectKey) {
+            record = current;
+            continue;
+          }
+          return this.deletedIfGone(id, auditId, "missing");
         }
       }
-      const removed = await this.artifacts.deleteIfUnchanged({
+      if (!claim) {
+        const current = await this.artifacts.findById(record.id);
+        if (!current) {
+          if (auditId) {
+            await this.artifacts.noteDeleted(auditId, id);
+          }
+          return "deleted";
+        }
+        return this.deletedIfGone(id, auditId, "missing");
+      }
+      if (caller && !(await this.artifacts.callerMayFinishDeletion(record.id, claim.token, caller))) {
+        const current = await this.artifacts.findById(record.id);
+        if (!current) {
+          if (auditId) {
+            await this.artifacts.noteDeleted(auditId, id);
+          }
+          return "deleted";
+        }
+        return this.deletedIfGone(id, auditId, "missing");
+      }
+      const objectKey = storedObjectKey(record.id, claim.objectKey);
+      try {
+        await this.blobs.delete(objectKey);
+      } catch (error) {
+        if (!(error instanceof BlobNotFoundError)) {
+          return this.deletedIfGone(id, auditId, "failed");
+        }
+      }
+      const removed = await this.artifacts.finishDeletion({
         id: record.id,
-        creatorUserId: record.creatorUserId,
-        contentRevision: record.contentRevision,
-        objectKey: record.objectKey,
-        ...(actor.via === "api-key" ? { organizationId: actor.organization.id } : {}),
+        token: claim.token,
+        contentRevision: claim.contentRevision,
+        objectKey: claim.objectKey,
+        caller,
+        ...(auditId === undefined ? {} : { alsoAuditId: auditId }),
       });
       if (removed) {
-        return;
+        return "deleted";
       }
       const current = await this.artifacts.findById(record.id);
       if (!current) {
-        return;
+        if (auditId) {
+          await this.artifacts.noteDeleted(auditId, id);
+        }
+        return "deleted";
       }
-      if (!this.ownsInKeyOrganization(actor, current)) {
-        throw artifactNotFound();
+      if (!current.deletionClaim && (current.contentRevision !== record.contentRevision || current.objectKey !== record.objectKey)) {
+        record = current;
+        continue;
+      }
+      if (caller && !(await this.artifacts.callerMayFinishDeletion(current.id, claim.token, caller))) {
+        return this.deletedIfGone(id, auditId, "missing");
       }
       record = current;
     }
-    throw new ApiErrorException(
-      409,
-      "CONTENT_CONFLICT",
-      "Another replace finished first. Delete again to remove the current artifact.",
-    );
+    return this.deletedIfGone(id, auditId, "conflict");
+  }
+
+  // Confirmed absence is success. A read that fails does not say the row is gone.
+  private async deletedIfGone(
+    id: string,
+    auditId: string | undefined,
+    otherwise: "failed" | "missing" | "conflict",
+  ): Promise<"deleted" | "failed" | "missing" | "conflict"> {
+    const presence = await this.rowPresence(id);
+    if (presence === "gone") {
+      if (auditId) {
+        await this.artifacts.noteDeleted(auditId, id);
+      }
+      return "deleted";
+    }
+    if (presence === "unknown" && otherwise === "failed") {
+      return "failed";
+    }
+    return otherwise;
+  }
+
+  private async rowPresence(id: string): Promise<"present" | "gone" | "unknown"> {
+    try {
+      const current = await this.artifacts.findById(id);
+      return current ? "present" : "gone";
+    } catch {
+      return "unknown";
+    }
   }
 
   async list(
     request: HeaderSource,
     view: ArtifactView,
     type?: ArtifactType,
+    state?: "deletion_pending",
     folder?: "root" | string,
   ): Promise<ArtifactDto[]> {
     const actor = await this.actors.requireCurrentOrganization(request);
+    if (state === "deletion_pending") {
+      await this.requireDeletionListOwner(actor);
+      const records = await this.artifacts.listPendingDeletions(actor.organization.id, type);
+      return records.map((record) => this.toDto(record, null));
+    }
     const requestedFolder = folder === undefined || folder === "root" ? folder : folder.toLowerCase();
     if (requestedFolder !== undefined && requestedFolder !== "root") {
       await this.folders.findReadable(actor, requestedFolder);
@@ -337,11 +509,26 @@ export class ArtifactsService {
       organizationId: actor.organization.id,
       mineOrganizationId: actor.via === "api-key" ? actor.organization.id : undefined,
     });
-    const folderIds = records.flatMap((record) => record.folderId === null ? [] : [record.folderId]);
+    const otherOrganizationIds = [
+      ...new Set(records.map((record) => record.organizationId)),
+    ].filter((id) => id !== actor.organization.id);
+    const suspendedOrganizations = new Set<string>();
+    if (otherOrganizationIds.length > 0) {
+      const statuses = await Promise.all(
+        otherOrganizationIds.map((id) => this.actors.organizationAccess(id)),
+      );
+      otherOrganizationIds.forEach((id, index) => {
+        if (statuses[index]?.status === "suspended") {
+          suspendedOrganizations.add(id);
+        }
+      });
+    }
+    const visibleRecords = records.filter((record) => !suspendedOrganizations.has(record.organizationId));
+    const folderIds = visibleRecords.flatMap((record) => record.folderId === null ? [] : [record.folderId]);
     const byId = await this.folders.foldersById(folderIds);
     const cache = new Map<string, boolean>();
     const items: ArtifactDto[] = [];
-    for (const record of records) {
+    for (const record of visibleRecords) {
       const visible = await this.folders.visibleFolderId(actor, record, byId.get(record.folderId ?? "") ?? null, cache);
       if (requestedFolder === "root" && visible !== null) {
         continue;
@@ -373,6 +560,9 @@ export class ArtifactsService {
   async createShare(request: HeaderSource, id: string, readBody: () => unknown): Promise<ShareState> {
     const owned = await this.requireOwner(request, id);
     const input = readCreateShareInput(readBody());
+    if (input.password !== undefined) {
+      await this.entitlements.assert(owned.organizationId, "share.password");
+    }
     const passwordHash = input.password === undefined ? undefined : await hashSharePassword(input.password);
     return this.toShareState(await this.ensureShare(request, owned, passwordHash));
   }
@@ -382,8 +572,15 @@ export class ArtifactsService {
     if (!this.readShareToken(record) || !record.shareTokenHash || !record.sharePasswordHash) {
       return this.toShareState(record);
     }
-    const updated = await this.artifacts.clearSharePassword(record.id, record.shareTokenHash);
-    return this.toShareState(updated ?? (await this.requireOwner(request, id)));
+    const updated = await this.artifacts.clearSharePassword(record.id, record.shareTokenHash, ownerOf(record));
+    if (updated) {
+      return this.toShareState(updated);
+    }
+    const current = await this.artifacts.findOwned(record.id, ownerOf(record));
+    if (!current) {
+      throw artifactNotFound();
+    }
+    return this.toShareState(current);
   }
 
   private async ensureShare(
@@ -395,14 +592,14 @@ export class ArtifactsService {
       if (passwordHash === undefined) {
         return record;
       }
-      const updated = await this.artifacts.setSharePassword(record.id, record.shareTokenHash, passwordHash);
+      const updated = await this.artifacts.setSharePassword(record.id, record.shareTokenHash, passwordHash, ownerOf(record));
       if (!updated) {
-        throw new ApiErrorException(500, "INTERNAL_ERROR", "An unexpected error occurred.");
+        throw artifactNotFound();
       }
       return updated;
     }
     if (record.shareTokenHash) {
-      await this.artifacts.clearShare(record.id);
+      await this.artifacts.clearShare(record.id, ownerOf(record));
     }
     const token = createShareToken();
     let saved: ArtifactRecord | null;
@@ -412,6 +609,7 @@ export class ArtifactsService {
         encryptShareToken(token, this.shareKey(), record.id),
         hashShareToken(token),
         passwordHash ?? null,
+        ownerOf(record),
       );
     } catch (error) {
       const code = typeof error === "object" && error !== null && "code" in error ? String(error.code) : "unknown";
@@ -419,14 +617,17 @@ export class ArtifactsService {
       throw new ApiErrorException(500, "INTERNAL_ERROR", "An unexpected error occurred.");
     }
     if (!saved?.shareToken) {
-      const current = await this.requireOwner(request, record.id);
+      const current = await this.artifacts.findOwned(record.id, ownerOf(record));
+      if (!current) {
+        throw artifactNotFound();
+      }
       if (current.shareToken && current.shareTokenHash) {
         if (passwordHash === undefined) {
           return current;
         }
-        const updated = await this.artifacts.setSharePassword(current.id, current.shareTokenHash, passwordHash);
+        const updated = await this.artifacts.setSharePassword(current.id, current.shareTokenHash, passwordHash, ownerOf(current));
         if (!updated) {
-          throw new ApiErrorException(500, "INTERNAL_ERROR", "An unexpected error occurred.");
+          throw artifactNotFound();
         }
         return updated;
       }
@@ -440,12 +641,20 @@ export class ArtifactsService {
     if (!record.shareTokenHash) {
       return { shared: false, shareUrl: null, passwordProtected: false };
     }
-    return this.toShareState(await this.artifacts.clearShare(record.id));
+    const cleared = await this.artifacts.clearShare(record.id, ownerOf(record));
+    if (!cleared) {
+      throw artifactNotFound();
+    }
+    return this.toShareState(cleared);
   }
 
   async openPublic(id: string, token: string, clientIp: string | null, grant: unknown): Promise<PublicArtifact> {
     this.chargePublicView(clientIp, "view");
     const record = await this.findPublic(id, token);
+    const notice = await this.actors.publicShareNotice(record.organizationId);
+    if (notice !== null) {
+      throw new ApiErrorException(403, "ACCESS_SUSPENDED", notice);
+    }
     const scope = this.grantScope(record);
     if (scope && !shareGrantAllows(grant, scope, this.grantKey())) {
       throw passwordRequired();
@@ -479,6 +688,10 @@ export class ArtifactsService {
   ): Promise<OpenedArtifactContent> {
     this.chargePublicView(clientIp, "content");
     const record = await this.findPublic(id, token);
+    const notice = await this.actors.publicShareNotice(record.organizationId);
+    if (notice !== null) {
+      throw new ApiErrorException(403, "ACCESS_SUSPENDED", notice);
+    }
     const scope = this.grantScope(record);
     if (scope) {
       const redeemable = readShareTicket(ticket, scope, this.grantKey());
@@ -520,6 +733,17 @@ export class ArtifactsService {
         this.passwordAttempts.refundClient(clientCharge);
       }
       throw error;
+    }
+    let notice: string | null;
+    try {
+      notice = await this.actors.publicShareNotice(record.organizationId);
+    } catch (error) {
+      this.passwordAttempts.refundClient(clientCharge);
+      throw error;
+    }
+    if (notice !== null) {
+      this.passwordAttempts.refundClient(clientCharge);
+      throw new ApiErrorException(403, "ACCESS_SUSPENDED", notice);
     }
     const scope = this.grantScope(record);
     if (!scope || !record.sharePasswordHash || !record.shareTokenHash) {
@@ -717,26 +941,48 @@ export class ArtifactsService {
     const actor = await this.actors.resolve(request);
     if (actor) {
       this.actors.ensureCurrentOrganization(actor);
+      await this.actors.ensureOrganizationAccess(request, actor);
     }
     const record = await this.artifacts.findById(id);
-    if (!record) {
+    if (!record || record.deletionClaim) {
       throw artifactNotFound();
     }
     if (await this.grantCanRead(request, accessToken, record, format)) {
+      await this.actors.ensureOrganizationAccessById(record.organizationId);
       return record;
     }
     if (!actor || !(await this.canRead(actor, record))) {
       throw artifactNotFound();
     }
+    await this.actors.ensureOrganizationAccessById(record.organizationId);
     return record;
+  }
+
+  findArtifact(id: string): Promise<ArtifactRecord | null> {
+    return this.artifacts.findById(id);
+  }
+
+  noteDeleted(auditId: string, artifactId: string): Promise<void> {
+    return this.artifacts.noteDeleted(auditId, artifactId);
+  }
+
+  private async requireDeletionListOwner(actor: ActorWithOrganization): Promise<void> {
+    const membership = await this.prisma.member.findFirst({
+      where: { userId: actor.user.id, organizationId: actor.organization.id },
+      select: { role: true },
+    });
+    if (membership?.role !== "owner") {
+      throw new ApiErrorException(403, "FORBIDDEN", "Only an owner can list pending deletions.");
+    }
   }
 
   private async requireOwner(request: HeaderSource, id: string): Promise<ArtifactRecord> {
     const actor = await this.actors.requireCurrentOrganization(request);
     const record = await this.artifacts.findById(id);
-    if (!record || !this.ownsInKeyOrganization(actor, record)) {
+    if (!record || record.deletionClaim || !this.ownsInKeyOrganization(actor, record)) {
       throw artifactNotFound();
     }
+    await this.actors.ensureOrganizationAccessById(record.organizationId);
     return record;
   }
 
@@ -849,6 +1095,8 @@ export class ArtifactsService {
       organizationStatus: "setup-required",
       via: "session",
       sessionId: issuer.sessionId,
+      apiKey: null,
+      membershipId: null,
     }, record);
   }
 
@@ -958,7 +1206,7 @@ export class ArtifactsService {
       throw error;
     }
 
-    let committed = false;
+    let committed: ArtifactRecord | boolean | null = false;
     try {
       committed = await this.artifacts.commitContent({
         id: record.id,
@@ -967,6 +1215,8 @@ export class ArtifactsService {
         mimeType,
         sizeBytes: bytes.byteLength,
         uploadedAt,
+        creatorUserId: record.creatorUserId,
+        organizationId: record.organizationId,
         ...(name === undefined ? {} : { name }),
         ...(type === undefined ? {} : { type }),
       });
@@ -974,7 +1224,7 @@ export class ArtifactsService {
       const visible = await this.visibleObjectKey(record.id);
       if (visible === newKey && previousKey !== newKey) {
         await this.deleteStoredQuietly(previousKey);
-        const landed = await this.artifacts.findById(record.id);
+        const landed = await this.artifacts.findOwned(record.id, ownerOf(record));
         if (landed?.objectKey === newKey) {
           return landed;
         }
@@ -982,7 +1232,8 @@ export class ArtifactsService {
       throw error;
     }
 
-    const current = await this.artifacts.findById(record.id);
+    const written = committed && typeof committed === "object" ? committed : null;
+    const current = written ?? await this.artifacts.findOwned(record.id, ownerOf(record));
     if (committed && current) {
       if (previousKey !== newKey && current.objectKey !== previousKey) {
         await this.deleteStoredQuietly(previousKey);
@@ -1113,6 +1364,10 @@ function markdownRenderError(error: unknown): ApiErrorException | undefined {
     return new ApiErrorException(422, "CONTENT_TOO_COMPLEX", error.message);
   }
   return undefined;
+}
+
+function ownerOf(record: ArtifactRecord): { creatorUserId: string; organizationId: string } {
+  return { creatorUserId: record.creatorUserId, organizationId: record.organizationId };
 }
 
 function artifactNotFound(): ApiErrorException {

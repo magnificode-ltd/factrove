@@ -1,9 +1,10 @@
 import type { IncomingHttpHeaders, IncomingMessage, ServerResponse } from "node:http";
-import type { INestApplication } from "@nestjs/common";
+import { Logger, type INestApplication } from "@nestjs/common";
 import { toNodeHandler } from "better-auth/node";
 import { AuthService } from "./auth/auth.service.js";
 import { assignClientIp } from "./auth/client-ip.js";
 import { rejectCookieAuthenticatedWrite } from "./auth/cookie-origin.js";
+import { apiKeyRequestLogLine, apiKeyRequestRoute, matchedHttpRoute, readApiKeyAccess } from "./auth/api-key-request-log.js";
 import { ApiExceptionFilter } from "./controllers/api-exception.filter.js";
 import { isMcpPath, mountMcp } from "./mcp/mcp-http.js";
 import { API_CONFIG, type ApiConfig } from "./services/api-config.js";
@@ -14,6 +15,7 @@ type HeaderResponse = {
   setHeader(name: string, value: string): void;
 };
 
+const apiKeyRequestLogger = new Logger("ApiKeyRequest");
 const CREDENTIALED_METHODS = "GET,HEAD,POST,PUT,PATCH,DELETE,OPTIONS";
 const PUBLIC_METHODS = "GET,HEAD,OPTIONS";
 // Only the password unlock route under /api/v1/public accepts a write, still without credentials.
@@ -33,6 +35,22 @@ export function configureHttpApp(app: INestApplication): void {
   // absolute-form target cannot keep a spoofed x-factrove-client-ip.
   app.use((request: IncomingMessage, _response: ServerResponse, next: () => void) => {
     assignClientIp(request, config.trustedProxies);
+    next();
+  });
+  app.use((request: IncomingMessage, response: ServerResponse, next: () => void) => {
+    const started = performance.now();
+    response.on("finish", () => {
+      const access = readApiKeyAccess(request);
+      if (!access) {
+        return;
+      }
+      apiKeyRequestLogger.log(apiKeyRequestLogLine({
+        ...access,
+        route: apiKeyRequestRoute(request, matchedHttpRoute(request)),
+        statusCode: response.statusCode,
+        durationMs: Math.max(0, Math.round(performance.now() - started)),
+      }));
+    });
     next();
   });
   app.use((request: IncomingMessage, response: ServerResponse, next: () => void) => {

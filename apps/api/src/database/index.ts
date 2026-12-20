@@ -1,6 +1,6 @@
 export { DatabaseModule } from "./database.module.js";
 export { PrismaService } from "./prisma.service.js";
-export { ArtifactsRepository } from "./repositories/artifacts.repository.js";
+export { ArtifactMembershipError, ArtifactsRepository } from "./repositories/artifacts.repository.js";
 export { FoldersRepository } from "./repositories/folders.repository.js";
 export type { FolderTransaction } from "./repositories/folders.repository.js";
 export { OrganizationsRepository } from "./repositories/organizations.repository.js";

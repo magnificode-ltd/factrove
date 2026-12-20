@@ -36,6 +36,7 @@ const config: ApiConfig = {
   shareTokenKey: null,
   turnstileSecret: null,
   mcpEnabled: false,
+  apiKeyRateLimitPerMinute: 100_000,
   emailTransport: "log",
   emailFromAddress: "support@example.com",
   emailFromName: "Factrove",
@@ -420,7 +421,7 @@ describe("organization-owned API keys", () => {
     expect(revokedUpload.status).toBe(401);
   });
 
-  it("ignores an update that tries to change createdByUserId", async () => {
+  it("rejects an API key update and leaves the stored key unchanged", async () => {
     const owner = await signUp(baseUrl, {
       email: "owner-meta@example.com",
       password: "owner-meta-password",
@@ -463,7 +464,8 @@ describe("organization-owned API keys", () => {
       keyId: memberKey.id,
       metadata: { createdByUserId: owner.userId, createdByMemberId: "forged-member" },
     });
-    expect(forged.status).not.toBe(200);
+    expect(forged.status).toBe(403);
+    expect(await forged.text()).toContain("This organization action is not available.");
     expect(readKeyMetadata((await prisma.apikey.findUniqueOrThrow({ where: { id: memberKey.id } })).metadata)).toEqual({
       createdByUserId: member.userId,
       createdByMemberId: memberRow.id,
@@ -474,9 +476,9 @@ describe("organization-owned API keys", () => {
       name: "renamed",
       metadata: { createdByUserId: owner.userId, createdByMemberId: "forged-member", note: "no" },
     });
-    expect(renamed.status).toBe(200);
+    expect(renamed.status).toBe(403);
     const stored = await prisma.apikey.findUniqueOrThrow({ where: { id: memberKey.id } });
-    expect(stored.name).toBe("renamed");
+    expect(stored.name).toBe("member");
     expect(readKeyMetadata(stored.metadata)).toEqual({
       createdByUserId: member.userId,
       createdByMemberId: memberRow.id,
@@ -930,7 +932,7 @@ async function createApp(appConfig: ApiConfig): Promise<INestApplication> {
       objects.delete(objectKey);
     },
   };
-  const moduleRef = await Test.createTestingModule({ imports: [AppModule] })
+  const moduleRef = await Test.createTestingModule({ imports: [AppModule.register()] })
     .overrideProvider(API_CONFIG)
     .useValue(appConfig)
     .overrideProvider(BLOB_STORE)

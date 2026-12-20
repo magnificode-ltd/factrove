@@ -3,6 +3,7 @@ import type { ArtifactDto, ContextEnvelope, ShareState } from "@factrove/contrac
 import { unavailableMessage } from "@/api/errors";
 import { artifactReturnPath } from "@/auth/return-path";
 import { isOrganizationSetupRequired } from "@/library/load-library";
+import { isAccessSuspended, suspendedRedirectPath } from "@/organization/access";
 
 export type ViewerModel =
   | {
@@ -15,6 +16,7 @@ export type ViewerModel =
   | { status: "missing"; message: string }
   | { status: "signed-out"; message: string; returnTo: string }
   | { status: "setup-required" }
+  | { status: "suspended"; redirectTo: string | null }
   | { status: "unavailable"; message: string };
 
 export async function loadArtifact(client: FactroveClient, id: string): Promise<ViewerModel> {
@@ -23,6 +25,9 @@ export async function loadArtifact(client: FactroveClient, id: string): Promise<
 
   if (isSetupRequired(contextResult) || isSetupRequired(artifactResult)) {
     return { status: "setup-required" };
+  }
+  if (isSuspended(contextResult) || isSuspended(artifactResult)) {
+    return { status: "suspended", redirectTo: await suspendedRedirectPath(client, `/artifacts/${id}`) };
   }
   if (artifactResult.status === "fulfilled") {
     const artifact = artifactResult.value.artifact;
@@ -54,6 +59,10 @@ export async function loadArtifact(client: FactroveClient, id: string): Promise<
 
 function isSetupRequired(result: PromiseSettledResult<unknown>): boolean {
   return result.status === "rejected" && isOrganizationSetupRequired(result.reason);
+}
+
+function isSuspended(result: PromiseSettledResult<unknown>): boolean {
+  return result.status === "rejected" && isAccessSuspended(result.reason);
 }
 
 function isUnauthenticated(result: PromiseSettledResult<unknown>): boolean {

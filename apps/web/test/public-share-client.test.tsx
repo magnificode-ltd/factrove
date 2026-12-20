@@ -9,6 +9,7 @@ Reflect.set(globalThis, "IS_REACT_ACT_ENVIRONMENT", true);
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createPublicBrowserClient } from "../src/api/client";
+import { viewerContentUrl } from "../src/components/artifact-frame";
 import { PublicShareLoader } from "../src/share/public-share-loader";
 import { readShareGrant, saveShareGrant } from "../src/share/share-grant-store";
 
@@ -56,8 +57,13 @@ describe("public share page", () => {
     expect(calls[0]?.credentials).toBe("omit");
     expect(calls[0]?.cookie).toBeNull();
     expect(calls[0]?.url).toBe(`http://localhost:3001/api/v1/public/artifacts/${id}/${token}`);
-    expect(container.textContent).toContain("This artifact does not exist.");
+    expect(container.textContent).toContain("This link isn't available");
+    expect(container.textContent).toContain(
+      "The link may be wrong, or the owner may have stopped sharing or deleted the artifact."
+    );
+    expect(container.textContent).not.toContain("This artifact does not exist.");
     expect(container.textContent).not.toContain("Back to library");
+    expect(container.querySelector('[data-testid="not-found-notice"] a')).toBeNull();
   });
 
   it("strips cookies from a caller-supplied fetch", async () => {
@@ -197,6 +203,7 @@ describe("password-protected public share page", () => {
     expect(container.querySelector("iframe")).toBeNull();
     expect(container.textContent).not.toContain("secret-plan.html");
     expect(container.textContent).not.toContain("Secret plan");
+    expect(container.textContent).not.toContain("This link isn't available");
     expect(container.textContent).not.toContain("This artifact does not exist.");
     expect(frameRequests).toHaveLength(0);
 
@@ -205,7 +212,13 @@ describe("password-protected public share page", () => {
     const missing = await render(async () =>
       json({ error: { code: "ARTIFACT_NOT_FOUND", message: "Artifact was not found." } }, 404)
     );
-    expect(missing.container.textContent).toContain("This artifact does not exist.");
+    expect(missing.container.textContent).toContain("This link isn't available");
+    expect(missing.container.textContent).toContain(
+      "The link may be wrong, or the owner may have stopped sharing or deleted the artifact."
+    );
+    expect(missing.container.textContent).not.toContain("This artifact does not exist.");
+    expect(missing.container.textContent).not.toContain("Back to library");
+    expect(missing.container.querySelector('[data-testid="not-found-notice"] a')).toBeNull();
     expect(missing.container.querySelector('input[name="password"]')).toBeNull();
   });
 
@@ -240,7 +253,11 @@ describe("password-protected public share page", () => {
     expect(container.textContent).not.toContain("secret-plan.html");
     expect(container.textContent).toContain("Unlocked with password");
     expect(container.querySelector('[data-testid="share-content"]')).not.toBeNull();
-    expect(frameRequests).toEqual([{ url: unlockedArtifact.contentUrl, credentials: "omit" }]);
+    expect(frameRequests).toEqual([
+      { url: viewerContentUrl(unlockedArtifact.contentUrl), credentials: "omit" },
+    ]);
+    expect(frameRequests[0]?.url).toContain("presentation=viewer");
+    expect(frameRequests[0]?.url).toContain("ticket=");
     for (const call of [...api.calls, ...frameRequests]) {
       expect(call.url).not.toContain(grant.token);
       expect(call.url).not.toContain("correct");

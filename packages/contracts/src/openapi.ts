@@ -41,6 +41,12 @@ export function buildOpenApiDocument(options?: { version?: string }): OpenApiDoc
 
   const paths: Record<string, Record<string, unknown>> = {};
   for (const operation of httpOperations) {
+    // Unpublished operations stay out of the reference. Their schemaName
+    // references never reach the built document, so no Billing schema enters
+    // components.schemas.
+    if (operation.published === false) {
+      continue;
+    }
     const pathItem = paths[operation.path] ?? {};
     pathItem[operation.method] = operationToPathItem(operation);
     paths[operation.path] = pathItem;
@@ -98,7 +104,7 @@ export function buildOpenApiDocument(options?: { version?: string }): OpenApiDoc
       headers: {
         RetryAfter: {
           description:
-            "Seconds to wait before retrying. The API sets this when an `ApiErrorException` includes `retryAfterSeconds`: every password-throttle 429 RATE_LIMITED, and 503 UNLOCK_UNAVAILABLE. Public-view 429, Markdown 503 CONVERSION_UNAVAILABLE, and Markdown 503 RENDER_UNAVAILABLE do not set it.",
+            "Seconds to wait before retrying. The API sets this when an `ApiErrorException` includes `retryAfterSeconds`: every password-throttle 429 RATE_LIMITED, every API-key 429 RATE_LIMITED, and 503 UNLOCK_UNAVAILABLE. Public-view 429, Markdown 503 CONVERSION_UNAVAILABLE, and Markdown 503 RENDER_UNAVAILABLE do not set it.",
           schema: { type: "integer", minimum: 1 }
         }
       },

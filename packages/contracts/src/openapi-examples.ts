@@ -103,6 +103,8 @@ const ERROR_BODIES: Record<string, { code: string; message: string }> = {
   FOLDER_NOT_EMPTY: { code: "FOLDER_NOT_EMPTY", message: "This folder is not empty." },
   FOLDER_NAME_TAKEN: { code: "FOLDER_NAME_TAKEN", message: "A folder with that name already exists here." },
   FOLDER_LIMIT: { code: "FOLDER_LIMIT", message: "This organization already has 200 folders." },
+  MEMBER_NOT_FOUND: { code: "MEMBER_NOT_FOUND", message: "Member was not found." },
+  MEMBER_CHANGED: { code: "MEMBER_CHANGED", message: "That member changed. Refresh and try again." },
 };
 
 const REQUEST_EXAMPLES: Record<string, unknown> = {
@@ -125,6 +127,12 @@ const REQUEST_EXAMPLES: Record<string, unknown> = {
   MoveFolderRequest: { parentId: null },
   MoveArtifactRequest: { folderId: null },
   PublicUnlockRequest: { password: "example-link-password" },
+  RemoveMemberRequest: {
+    artifacts: "transfer",
+    recipientMemberId: "member_example",
+    privateArtifacts: "keep_private",
+    version: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  },
 };
 
 const FOLDER_ID = "22222222-2222-4222-8222-222222222222";
@@ -240,16 +248,32 @@ function successExample(operationId: string, schemaName: string | undefined): un
       name: "cli",
       start: "ftrv_example1",
       key: "ftrv_example_key_shown_once",
+      expiresAt: "2026-06-12T00:00:00.000Z",
     };
   }
   if (schemaName === "ListApiKeysResponse") {
     return {
-      apiKeys: [{ id: "key_example", name: "cli", start: "ftrv_example1" }],
+      apiKeys: [{ id: "key_example", name: "cli", start: "ftrv_example1", expiresAt: "2026-06-12T00:00:00.000Z" }],
       total: 1,
     };
   }
   if (schemaName === "DeleteApiKeyResponse") {
     return { success: true };
+  }
+  if (schemaName === "MemberRemovalPreview") {
+    return {
+      member: { id: "member_example", name: "Bea Member" },
+      artifacts: { total: 2, private: 1, orgShared: 1, withPublicLink: 1, deleting: 0 },
+      version: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    };
+  }
+  if (schemaName === "MemberRemovalResult") {
+    if (operationId === "removeOrganizationMember") {
+      return {
+        removed: true,
+        artifacts: { action: "transfer", count: 2, recipientMemberId: "member_owner" },
+      };
+    }
   }
   return undefined;
 }
@@ -402,7 +426,7 @@ function createKeySamples(): CodeSample[] {
         `curl -sS -b "$jar" -X POST "$api/api/auth/api-key/create" \\`,
         `  -H "Content-Type: application/json" \\`,
         `  -H "Origin: $origin" \\`,
-        `  -d '{"name":"cli"}'`,
+        `  -d '{"name":"cli","expiresIn":7776000}'`,
       ].join("\n"),
     },
     {
@@ -413,7 +437,7 @@ function createKeySamples(): CodeSample[] {
         `  method: "POST",`,
         `  credentials: "include",`,
         `  headers: { "Content-Type": "application/json" },`,
-        `  body: JSON.stringify({ name: "cli" }),`,
+        `  body: JSON.stringify({ name: "cli", expiresIn: 7776000 }),`,
         `});`,
       ].join("\n"),
     },

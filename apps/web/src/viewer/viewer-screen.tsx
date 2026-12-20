@@ -6,6 +6,7 @@ import { ArtifactFrame, artifactAllowsScripts, CONTENT_LOAD_FAILURE } from "@/co
 import { ViewerBar } from "@/components/chrome";
 import { CopyButton } from "@/components/copy-button";
 import { FormatBadge } from "@/components/format-badge";
+import { NotFoundNotice, signedInArtifactNotFound } from "@/components/not-found-notice";
 import { ShareControl } from "@/components/share-control";
 import { SignInGate } from "@/components/sign-in-gate";
 import { accessLabel, artifactLabel, artifactTypeLabel, formatBytes, formatRelativeTime, formatUploadedAt, isEmbeddableContentUrl } from "@/format";
@@ -23,15 +24,24 @@ export function ViewerScreen({ state }: { state: ViewerModel }) {
   if (state.status === "setup-required") {
     return null;
   }
+  if (state.status === "suspended") {
+    return (
+      <div className="flex h-full items-center px-6 sm:px-10">
+        <p role="alert" className="text-lg text-destructive">
+          Access to this organization is suspended.
+        </p>
+      </div>
+    );
+  }
   if (state.status === "signed-out") {
     return <SignInGate message={state.message} returnTo={state.returnTo} />;
   }
   const title =
     state.status === "ready"
       ? artifactLabel({ ...state.artifact, name })
-      : state.status === "missing"
-        ? "Artifact not found"
-        : "Artifact unavailable";
+      : state.status === "unavailable"
+        ? "Artifact unavailable"
+        : undefined;
   return (
     <div className="flex h-dvh flex-col overflow-hidden bg-background">
       <ViewerBar
@@ -58,7 +68,18 @@ export function ViewerScreen({ state }: { state: ViewerModel }) {
         }
       />
       <main className="min-h-0 flex-1 bg-white">
-        {state.status === "ready" ? <ReadyArtifact state={state} /> : <ViewerNotice state={state} />}
+        {state.status === "ready" ? (
+          <ReadyArtifact state={state} />
+        ) : state.status === "missing" ? (
+          <NotFoundNotice
+            heading={signedInArtifactNotFound.heading}
+            body={signedInArtifactNotFound.body}
+            statusLine={signedInArtifactNotFound.statusLine}
+            action={{ href: signedInArtifactNotFound.libraryHref, label: signedInArtifactNotFound.libraryLabel }}
+          />
+        ) : (
+          <ViewerNotice state={state} />
+        )}
       </main>
     </div>
   );
@@ -161,6 +182,10 @@ function ViewerTools({
         artifactId={artifact.id}
         name={name}
         artifactType={artifactType}
+        contentUrl={artifact.contentUrl}
+        filename={artifact.filename}
+        mimeType={artifact.mimeType}
+        storedFormat={artifact.storedFormat}
         owner={state.owner === true}
         organization={organization}
         showOrgShare={showOrgShare}
@@ -196,12 +221,11 @@ function ReadyArtifact({ state }: { state: Extract<ViewerModel, { status: "ready
   );
 }
 
-function ViewerNotice({ state }: { state: Exclude<ViewerModel, { status: "ready" | "signed-out" | "setup-required" }> }) {
-  const calm = state.status === "missing";
+function ViewerNotice({ state }: { state: Extract<ViewerModel, { status: "unavailable" }> }) {
   return (
     <div className="flex h-full items-center px-6 sm:px-10">
       <div className="max-w-xl">
-        <p role={calm ? "status" : "alert"} className={calm ? "text-lg" : "text-lg text-destructive"}>
+        <p role="alert" className="text-lg text-destructive">
           {state.message}
         </p>
       </div>

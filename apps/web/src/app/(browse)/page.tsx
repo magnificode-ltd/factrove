@@ -20,6 +20,9 @@ export default async function HomePage({
   if (state.status === "setup-required") {
     redirect((await pendingInvitationPath()) ?? "/onboarding");
   }
+  if (state.status === "suspended" && state.redirectTo) {
+    redirect(state.redirectTo);
+  }
   if (
     (state.status === "ready" || state.status === "empty" || state.status === "no-organization") &&
     state.context.organization === null

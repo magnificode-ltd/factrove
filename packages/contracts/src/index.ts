@@ -54,6 +54,78 @@ export {
   type OrganizationMemberList
 } from "./members.js";
 
+export {
+  REMOVE_MEMBER_REQUEST_MESSAGE,
+  memberRemovalPreviewSchema,
+  memberRemovalResultSchema,
+  removeMemberRequestSchema,
+  type MemberRemovalPreview,
+  type MemberRemovalResult,
+  type RemoveMemberRequest
+} from "./member-removal.js";
+
+export {
+  ENTITLEMENT_ACTIONS,
+  ENTITLEMENT_BANNER_TEXT_MAX_LENGTH,
+  ENTITLEMENT_FEATURES,
+  ENTITLEMENT_LIMITS,
+  ENTITLEMENT_PATH_MAX_LENGTH,
+  ENTITLEMENT_SHARE_NOTICE_MAX_LENGTH,
+  entitlementActionSchema,
+  entitlementBannerSchema,
+  entitlementBillingSchema,
+  entitlementFeatureSchema,
+  entitlementFeaturesSchema,
+  entitlementLimitSchema,
+  entitlementLimitsSchema,
+  entitlementStatusSchema,
+  entitlementSuspensionSchema,
+  entitlementsSchema,
+  isSameOriginPath,
+  type EntitlementAction,
+  type EntitlementBanner,
+  type EntitlementBilling,
+  type EntitlementFeature,
+  type EntitlementFeatures,
+  type EntitlementLimit,
+  type EntitlementLimits,
+  type EntitlementStatus,
+  type EntitlementSuspension,
+  type EntitlementsResponse
+} from "./entitlements.js";
+
+export {
+  billingChangeRequestSchema,
+  billingIntervalSchema,
+  billingPlanKeySchema,
+  billingPriceSchema,
+  billingRedirectResponseSchema,
+  billingSubscriptionResponseSchema,
+  billingSubscriptionSchema,
+  billingSubscriptionStatusSchema,
+  changeSubscriptionRequestSchema,
+  changeSubscriptionResponseSchema,
+  checkoutConfigResponseSchema,
+  createCheckoutSessionRequestSchema,
+  offeredPlanSchema,
+  offeredPlansResponseSchema,
+  planChangePreviewRequestSchema,
+  planChangePreviewResponseSchema,
+  type BillingChangeRequest,
+  type BillingInterval,
+  type BillingPlanKey,
+  type BillingPrice,
+  type BillingRedirectResponse,
+  type BillingSubscription,
+  type BillingSubscriptionResponse,
+  type BillingSubscriptionStatus,
+  type ChangeSubscriptionResponse,
+  type CheckoutConfigResponse,
+  type OfferedPlan,
+  type OfferedPlansResponse,
+  type PlanChangePreviewResponse
+} from "./billing.js";
+
 export { invitationReturnPath, safeNextPath } from "./return-path.js";
 
 export {
@@ -95,6 +167,7 @@ export const artifactTypeSchema = z.enum(ARTIFACT_TYPES);
 export const DEFAULT_ARTIFACT_TYPE = "general" satisfies z.infer<typeof artifactTypeSchema>;
 export const ARTIFACT_TYPE_MESSAGE = `type must be ${ARTIFACT_TYPES.join(" or ")}.`;
 export const artifactViewSchema = z.enum(["mine", "org"]);
+export const artifactListStateSchema = z.enum(["deletion_pending"]);
 export const contentFormatSchema = z.enum(["html", "markdown"]);
 export const storedFormatSchema = contentFormatSchema;
 export const storedMimeTypeSchema = z.enum(["text/html", "text/markdown"]);
@@ -111,6 +184,16 @@ export const AUTH_PASSWORD_MAX_LENGTH = 128;
 // @better-auth/api-key defaults. factroveApiKey passes these through.
 export const API_KEY_NAME_MIN_LENGTH = 1;
 export const API_KEY_NAME_MAX_LENGTH = 32;
+// Seconds. Create omits expiresIn for 90 days. null means the key does not expire.
+export const API_KEY_EXPIRES_IN_30_DAYS = 30 * 24 * 60 * 60;
+export const API_KEY_EXPIRES_IN_90_DAYS = 90 * 24 * 60 * 60;
+export const API_KEY_EXPIRES_IN_365_DAYS = 365 * 24 * 60 * 60;
+export const API_KEY_EXPIRES_IN_CHOICES = [
+  API_KEY_EXPIRES_IN_30_DAYS,
+  API_KEY_EXPIRES_IN_90_DAYS,
+  API_KEY_EXPIRES_IN_365_DAYS
+] as const;
+export const API_KEY_DEFAULT_EXPIRES_IN_SECONDS = API_KEY_EXPIRES_IN_90_DAYS;
 
 export const SHARE_PASSWORD_MIN_LENGTH = 10;
 export const SHARE_PASSWORD_MAX_LENGTH = 128;

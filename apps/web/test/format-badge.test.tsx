@@ -100,8 +100,10 @@ describe("format badge", () => {
     expect(metaBadge).toContain("whitespace-nowrap");
     expect(metaBadge).not.toContain("flex-wrap");
     expect(html.indexOf('class="ft-artifact-title')).toBeLessThan(html.indexOf('data-testid="artifact-format"'));
-    expect(html.indexOf('data-testid="artifact-format"')).toBeLessThan(html.indexOf('class="ft-artifact-meta'));
-    expect(html.indexOf(">Launch notes</a>")).toBeLessThan(html.indexOf('data-testid="artifact-format"'));
+    expect(html.indexOf(">Launch notes</a>")).toBeLessThan(html.indexOf('class="ft-artifact-meta'));
+    expect(html.indexOf('class="ft-artifact-meta')).toBeLessThan(html.indexOf('data-testid="artifact-format"'));
+    expect(html.indexOf('data-testid="artifact-type"')).toBeLessThan(html.indexOf('data-testid="artifact-format"'));
+    expect(html.indexOf('data-testid="artifact-format"')).toBeLessThan(html.indexOf('data-testid="artifact-access"'));
   });
 
   it("shows the badge in My artifacts, Organization artifacts, and the viewer header", () => {

@@ -1,14 +1,14 @@
-import type { Metadata } from "next";
+import { connection } from "next/server";
 import { notFound } from "next/navigation";
 import { PublicShareLoader } from "@/share/public-share-loader";
+import { shareMetadata } from "@/site-metadata";
 
 export const dynamic = "force-dynamic";
 
-export const metadata: Metadata = {
-  referrer: "no-referrer",
-  robots: { index: false, follow: false },
-  title: "Shared artifact"
-};
+export async function generateMetadata() {
+  await connection();
+  return shareMetadata();
+}
 
 const ARTIFACT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SHARE_TOKEN = /^[A-Za-z0-9_-]{43}$/;

@@ -1,6 +1,21 @@
 import { z } from "zod";
 import { ARTIFACT_NAME_MESSAGE, artifactNameValueSchema } from "./artifact-name.js";
 import {
+  billingRedirectResponseSchema,
+  billingSubscriptionResponseSchema,
+  changeSubscriptionRequestSchema,
+  changeSubscriptionResponseSchema,
+  checkoutConfigResponseSchema,
+  createCheckoutSessionRequestSchema,
+  offeredPlansResponseSchema,
+  planChangePreviewRequestSchema,
+  planChangePreviewResponseSchema
+} from "./billing.js";
+import {
+  API_KEY_DEFAULT_EXPIRES_IN_SECONDS,
+  API_KEY_EXPIRES_IN_30_DAYS,
+  API_KEY_EXPIRES_IN_365_DAYS,
+  API_KEY_EXPIRES_IN_90_DAYS,
   API_KEY_NAME_MAX_LENGTH,
   API_KEY_NAME_MIN_LENGTH,
   AUTH_PASSWORD_MAX_LENGTH,
@@ -11,6 +26,7 @@ import {
   artifactEnvelopeSchema,
   artifactFolderQuerySchema,
   artifactListEnvelopeSchema,
+  artifactListStateSchema,
   artifactViewSchema,
   contentFormatSchema,
   contextEnvelopeSchema,
@@ -51,11 +67,24 @@ import {
   invitationListSchema,
   invitationPreviewSchema,
   invitationTokenRequestSchema,
-  organizationMemberListSchema
+  entitlementsSchema,
+  organizationMemberListSchema,
+  REMOVE_MEMBER_REQUEST_MESSAGE,
+  memberRemovalPreviewSchema,
+  memberRemovalResultSchema,
+  removeMemberRequestSchema
 } from "./index.js";
 
 export const createApiKeyRequestSchema = z.object({
-  name: z.string().min(API_KEY_NAME_MIN_LENGTH).max(API_KEY_NAME_MAX_LENGTH)
+  name: z.string().min(API_KEY_NAME_MIN_LENGTH).max(API_KEY_NAME_MAX_LENGTH),
+  expiresIn: z.union([
+    z.literal(API_KEY_EXPIRES_IN_30_DAYS),
+    z.literal(API_KEY_EXPIRES_IN_90_DAYS),
+    z.literal(API_KEY_EXPIRES_IN_365_DAYS),
+    z.null()
+  ]).optional().describe(
+    `Lifetime in seconds. Omit it for ${API_KEY_DEFAULT_EXPIRES_IN_SECONDS} (90 days). 2592000 is 30 days, 7776000 is 90 days, and 31536000 is 365 days. null does not expire. Any other value is rejected.`
+  )
 });
 
 export const deleteApiKeyRequestSchema = z.object({
@@ -67,7 +96,8 @@ export const createApiKeyResponseSchema = z
     id: z.string(),
     name: z.string().optional(),
     key: z.string(),
-    start: z.string().nullable().optional()
+    start: z.string().nullable().optional(),
+    expiresAt: z.string().nullable().optional()
   })
   .passthrough();
 
@@ -78,7 +108,8 @@ export const listApiKeysResponseSchema = z
         .object({
           id: z.string(),
           name: z.string().optional(),
-          start: z.string().nullable().optional()
+          start: z.string().nullable().optional(),
+          expiresAt: z.string().nullable().optional()
         })
         .passthrough()
     ),
@@ -164,6 +195,7 @@ export type HttpOperation = {
   summary: string;
   description: string;
   security: HttpSecurity;
+  published?: boolean;
   pathParameters?: readonly PathParameter[];
   queryParameters?: readonly QueryParameter[];
   headerParameters?: readonly HeaderParameter[];
@@ -192,6 +224,12 @@ const shareTokenParam: PathParameter = {
 const invitationIdParam: PathParameter = {
   name: "id",
   description: "Invitation id. This is not the secret in the email link.",
+  schema: z.string().min(1).max(200)
+};
+
+const memberIdParam: PathParameter = {
+  name: "id",
+  description: "Membership id in the caller's current organization.",
   schema: z.string().min(1).max(200)
 };
 
@@ -241,7 +279,7 @@ const ownerShareReadErrors = {
 const ownerShareWriteErrors = {
   ...ownerShareReadErrors,
   "403": {
-    description: "No organization membership is `ORGANIZATION_SETUP_REQUIRED`. A cookie write from an origin that is not allowed is `FORBIDDEN`.",
+    description: "No organization membership is `ORGANIZATION_SETUP_REQUIRED`. A cookie write from an origin that is not allowed is `FORBIDDEN`. A suspended organization is 403 `ACCESS_SUSPENDED`, and 503 `ACCESS_CHECK_UNAVAILABLE` when access cannot be checked.",
     schemaName: "ApiError"
   }
 } as const;
@@ -285,7 +323,11 @@ export const namedSchemas: Record<string, z.ZodType> = {
   InvitationList: invitationListSchema,
   OrganizationMemberList: organizationMemberListSchema,
   InvitationTokenRequest: invitationTokenRequestSchema,
-  InvitationPreview: invitationPreviewSchema
+  InvitationPreview: invitationPreviewSchema,
+  MemberRemovalPreview: memberRemovalPreviewSchema,
+  RemoveMemberRequest: removeMemberRequestSchema,
+  MemberRemovalResult: memberRemovalResultSchema,
+  Entitlements: entitlementsSchema
 };
 
 export const httpOperations: HttpOperation[] = [
@@ -319,6 +361,35 @@ export const httpOperations: HttpOperation[] = [
         description: "The signed-in user and current organization.",
         schema: contextEnvelopeSchema,
         schemaName: "ContextEnvelope"
+      },
+      "401": {
+        description: "Missing or invalid credentials. Code `UNAUTHENTICATED`.",
+        schemaName: "ApiError"
+      },
+      "403": {
+        description: "Authenticated, with no organization membership. Code `ORGANIZATION_SETUP_REQUIRED`.",
+        schemaName: "ApiError"
+      },
+      "409": {
+        description: "Authenticated, with several memberships and no active organization that matches one of them. Code `ORGANIZATION_SELECTION_REQUIRED`.",
+        schemaName: "ApiError"
+      }
+    }
+  },
+  {
+    operationId: "getEntitlements",
+    method: "get",
+    path: "/api/v1/entitlements",
+    tags: ["Entitlements"],
+    summary: "Return access for the current organization",
+    description:
+      "Reads the session cookie or `Authorization: Bearer` API key, the same way as `GET /api/v1/context`. `status` is `active` or `suspended`. `limits` names numeric caps. An omitted limit, or null, means there is no cap. `features` names optional capabilities. An omitted feature is not restricted by this response. `banner` is omitted or null when there is nothing to show. `banner.text` is plain text and rejects C0 and C1 controls. `banner.href`, when present, is a same-origin path with one leading slash and no encoded slash or backslash. `suspension` is omitted when there is nothing to show. `suspension.redirectTo` uses the same path rule, and `suspension.shareNotice` is plain text without C0 or C1 controls. `billing.enabled` is false unless this server enables it. Omitting `billing` means the same thing. This server returns `active`, no limits, `banner: null`, no suspension, and `billing.enabled` false. Zero memberships is `403 ORGANIZATION_SETUP_REQUIRED`. More than one membership and no active organization that matches one of them is `409 ORGANIZATION_SELECTION_REQUIRED`.",
+    security: "sessionOrApiKey",
+    responses: {
+      "200": {
+        description: "Access for the caller's current organization.",
+        schema: entitlementsSchema,
+        schemaName: "Entitlements"
       },
       "401": {
         description: "Missing or invalid credentials. Code `UNAUTHENTICATED`.",
@@ -437,12 +508,12 @@ export const httpOperations: HttpOperation[] = [
     tags: ["Auth"],
     summary: "Create an API key",
     description:
-      "Requires a browser session that already belongs to an organization. The new key belongs to that session's active organization. Any member of the organization can create one. An organization id or creating user in the body is ignored. Do not send `Authorization`. A request that also sends it is 401 with message `API key management requires a browser session.` A session with no organization is 403 `ORGANIZATION_SETUP_REQUIRED`. Several memberships and no active organization is 409 `ORGANIZATION_SELECTION_REQUIRED`. Cookie writes need `Origin` or `Referer` to be `WEB_ORIGIN` or `PUBLIC_BASE_URL`. A missing or different origin is 403 `FORBIDDEN` before Better Auth runs. The secret is returned once in `key`. The plugin stores only a hash. Keys use the `ftrv_` prefix and do not expire. The plugin's own per-key rate limit is off.",
+      "Requires a browser session that already belongs to an organization. The new key belongs to that session's active organization. Any member of the organization can create one. An organization id or creating user in the body is ignored. Do not send `Authorization`. A request that also sends it is 401 with message `API key management requires a browser session.` A session with no organization is 403 `ORGANIZATION_SETUP_REQUIRED`. Several memberships and no active organization is 409 `ORGANIZATION_SELECTION_REQUIRED`. Cookie writes need `Origin` or `Referer` to be `WEB_ORIGIN` or `PUBLIC_BASE_URL`. A missing or different origin is 403 `FORBIDDEN` before Better Auth runs. The secret is returned once in `key`. The plugin stores only a hash. Keys use the `ftrv_` prefix. `expiresIn` is optional and is a lifetime in seconds: omit it for 90 days, or send 2592000, 7776000, 31536000, or null. null does not expire. Any other value is rejected. A key that already exists keeps its stored expiry. The plugin's own per-key rate limit is off. Factrove limits requests that authenticate with a key. A suspended organization is 403 `ACCESS_SUSPENDED`; when access cannot be checked it is 503 `ACCESS_CHECK_UNAVAILABLE`.",
     security: "session",
     requestBody: {
       contentType: "application/json",
       required: true,
-      description: `A name is required, ${API_KEY_NAME_MIN_LENGTH} to ${API_KEY_NAME_MAX_LENGTH} characters.`,
+      description: `A name is required, ${API_KEY_NAME_MIN_LENGTH} to ${API_KEY_NAME_MAX_LENGTH} characters. expiresIn is optional: omit it for ${API_KEY_DEFAULT_EXPIRES_IN_SECONDS} seconds (90 days), or send ${API_KEY_EXPIRES_IN_30_DAYS}, ${API_KEY_EXPIRES_IN_90_DAYS}, ${API_KEY_EXPIRES_IN_365_DAYS}, or null.`,
       schema: createApiKeyRequestSchema,
       schemaName: "CreateApiKeyRequest"
     },
@@ -454,12 +525,16 @@ export const httpOperations: HttpOperation[] = [
       },
       "400": {
         description:
-          "Empty or missing name is Better Auth `NAME_REQUIRED` (`API Key name is required.`). A name longer than 32 characters is `INVALID_NAME_LENGTH`."
+          "Empty or missing name is Better Auth `NAME_REQUIRED` (`API Key name is required.`). A name longer than 32 characters is `INVALID_NAME_LENGTH`. expiresIn other than 2592000, 7776000, 31536000, or null is rejected."
       },
       "401": { description: "No browser session, or Authorization was also sent." },
       "403": {
         description:
-          "Cookie write whose Origin or Referer is not WEB_ORIGIN or PUBLIC_BASE_URL. Code `FORBIDDEN`.",
+          "Cookie write whose Origin or Referer is not WEB_ORIGIN or PUBLIC_BASE_URL. Code `FORBIDDEN`. A suspended organization is 403 `ACCESS_SUSPENDED`.",
+        schemaName: "ApiError"
+      },
+      "503": {
+        description: "Organization access could not be checked. Code `ACCESS_CHECK_UNAVAILABLE`.",
         schemaName: "ApiError"
       }
     }
@@ -471,7 +546,7 @@ export const httpOperations: HttpOperation[] = [
     tags: ["Auth"],
     summary: "List API keys for the session",
     description:
-      "Requires a browser session that already belongs to an organization. Returns the active organization's keys. Any member can list them. An organization id in the query is ignored. A session with no organization is 403 `ORGANIZATION_SETUP_REQUIRED`. Returns names and starting characters, not the secret. Better Auth JSON `{ apiKeys, total }`.",
+      "Requires a browser session that already belongs to an organization. Returns the active organization's keys. Any member can list them. An organization id in the query is ignored. A session with no organization is 403 `ORGANIZATION_SETUP_REQUIRED`. Returns names, starting characters, and expiresAt, not the secret. expiresAt is null when the key does not expire. Better Auth JSON `{ apiKeys, total }`.",
     security: "session",
     responses: {
       "200": {
@@ -735,18 +810,18 @@ export const httpOperations: HttpOperation[] = [
     tags: ["Artifacts"],
     summary: "Delete an artifact",
     description:
-      "Owner only. Deletes the artifact row and the current HTML object. The creator is the only caller who can delete. Organization role is not consulted, so an organization admin who did not create the artifact cannot delete it. A missing id and a caller who is not the creator, including a member who can read an org_shared artifact, return the same 404 as an unknown id. The object for the revision that was read is removed first. The row is deleted only while that creator, revision, and object key are still current. A replace that commits in between keeps its row, and this request reads that row and tries again. A missing object still allows that row delete. After eight attempts that each lose to a newer replace, the response is `409 CONTENT_CONFLICT`. Retry DELETE. A storage failure keeps the row. The object may already be gone, so retry DELETE. A public link stops working because the row, including its share token, is gone. Older objects left behind by a failed content replace are not swept. Cookie-authenticated writes need an allowed Origin.",
+      "Deletes the artifact row and its current object. An unclaimed row can be deleted by its creator, acting in that artifact's organization, while they are still a member. That write claims the row, makes it private, and clears the share token, share token hash, and password hash. A claim is final: nothing clears it. The object for that revision is removed only after the claim. A missing object still deletes the row. A storage error keeps the claim and returns `503 STORAGE_UNAVAILABLE`, including when the follow-up read of the row fails. Retry DELETE. An owner of the artifact's organization, or the creator acting in that organization, finishes a claimed row with the same DELETE. The caller's active organization is the session's or the API key's, and that check is in the statement that deletes the row. A former creator whose active organization is different, and any other caller, gets the same `404 ARTIFACT_NOT_FOUND` as an unknown id. The row is not reopened. If the caller was allowed to delete the row and it is already gone, this request is `204`. A caller who is not an owner of that organization and is not the row's creator gets `404`, including when the row disappears during the request. A replace that commits before the claim is tried again, up to eight times, and then `409 CONTENT_CONFLICT`. Owners list claimed rows with `GET /api/v1/artifacts?state=deletion_pending`. Older objects left behind by a failed content replace are not swept. Cookie-authenticated writes need an allowed Origin.",
     security: "owner",
     pathParameters: [artifactIdParam],
     responses: {
       "204": {
-        description: "The artifact row and its current HTML object are gone. The response has no body."
+        description: "The artifact row and its current object are gone. The same response is returned when another delete already removed the row. The response has no body."
       },
       "401": { description: "Missing credentials. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
       "403": { description: "No organization membership is `ORGANIZATION_SETUP_REQUIRED`. A cookie write from a disallowed origin is `FORBIDDEN`.", schemaName: "ApiError" },
       "404": {
         description:
-          "Unknown artifact, or the caller is not the owner. An organization admin or another member who can read the artifact gets this same body. Code `ARTIFACT_NOT_FOUND`.",
+          "Unknown artifact, a caller who cannot delete it, or a caller whose active organization is not the artifact's. An owner can finish a claimed row in that organization. Code `ARTIFACT_NOT_FOUND`.",
         schemaName: "ApiError"
       },
       "409": {
@@ -772,7 +847,7 @@ export const httpOperations: HttpOperation[] = [
     tags: ["Artifacts"],
     summary: "List artifacts for the caller",
     description:
-      "`view=mine` (default) is artifacts the caller created. A session lists those artifacts in every organization. An API key lists only the ones that already belong to the key's organization. `view=org` is org_shared artifacts in the caller's current organization, including other creators. For an API key that organization is the key's. Optional `type` is `tech_spec` or `general` and keeps only that type. Omit `type` to return every type. Optional `folder` is a folder id or `root`. Omit `folder` and the list stays flat, with every matching artifact. `folder=root` keeps artifacts whose visible folder is the root. `folder=<id>` keeps artifacts visibly filed in that folder and is `404 FOLDER_NOT_FOUND` when the caller cannot read it. `folderId` on each item is null when the caller cannot read that folder. The creator of the artifact always receives the stored id. An org_shared artifact left in the creator's private folder is in that folder for the creator and at the organization root for other members. An unknown type is `400 INVALID_REQUEST` with message `type must be tech_spec or general.` A caller with no organization is `403 ORGANIZATION_SETUP_REQUIRED`. Several memberships and no active organization is `409 ORGANIZATION_SELECTION_REQUIRED`. Sorted by createdAt descending, then id descending. The whole list is returned.",
+      "`view=mine` (default) is artifacts the caller created. A session lists those artifacts in every organization. An API key lists only the ones that already belong to the key's organization. `view=org` is org_shared artifacts in the caller's current organization, including other creators. For an API key that organization is the key's. Claimed rows are omitted from both views. `state=deletion_pending` lists claimed artifacts in the caller's active organization and ignores `view` and `folder`. Only an owner of that organization can call it. A member is `403 FORBIDDEN`. Optional `type` is `tech_spec` or `general` and keeps only that type. Omit `type` to return every type. Optional `folder` is a folder id or `root`. Omit `folder` and the list stays flat, with every matching artifact. `folder=root` keeps artifacts whose visible folder is the root. `folder=<id>` keeps artifacts visibly filed in that folder and is `404 FOLDER_NOT_FOUND` when the caller cannot read it. `folderId` on each item is null when the caller cannot read that folder. The creator of the artifact always receives the stored id. An org_shared artifact left in the creator's private folder is in that folder for the creator and at the organization root for other members. An unknown type is `400 INVALID_REQUEST` with message `type must be tech_spec or general.` An unknown `state` is `400 INVALID_REQUEST` with message `state must be deletion_pending.` A caller with no organization is `403 ORGANIZATION_SETUP_REQUIRED`. Several memberships and no active organization is `409 ORGANIZATION_SELECTION_REQUIRED`. Sorted by createdAt descending, then id descending. The whole list is returned.",
     security: "sessionOrApiKey",
     queryParameters: [
       {
@@ -780,6 +855,12 @@ export const httpOperations: HttpOperation[] = [
         required: false,
         description: "`mine` or `org`. Defaults to `mine`.",
         schema: artifactViewSchema
+      },
+      {
+        name: "state",
+        required: false,
+        description: "`deletion_pending` lists claimed artifacts for an owner of the caller's active organization. Omit it for the normal library list.",
+        schema: artifactListStateSchema
       },
       {
         name: "type",
@@ -800,10 +881,10 @@ export const httpOperations: HttpOperation[] = [
         schema: artifactListEnvelopeSchema,
         schemaName: "ArtifactListEnvelope"
       },
-      "400": { description: "Invalid view or type. Code `INVALID_REQUEST`.", schemaName: "ApiError" },
+      "400": { description: "Invalid view, type, or state. Code `INVALID_REQUEST`.", schemaName: "ApiError" },
       "401": { description: "Missing credentials. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
       "403": {
-        description: "Authenticated, with no organization membership. Code `ORGANIZATION_SETUP_REQUIRED`.",
+        description: "No organization membership is `ORGANIZATION_SETUP_REQUIRED`. `state=deletion_pending` for a caller who is not an owner is `FORBIDDEN`.",
         schemaName: "ApiError"
       },
       "409": {
@@ -842,7 +923,7 @@ export const httpOperations: HttpOperation[] = [
     tags: ["Artifacts"],
     summary: "Download artifact content",
     description:
-      "Omitted `format` returns the stored bytes: `text/html` for an HTML artifact and `text/markdown` for a Markdown artifact. For stored HTML, `format=html` is those bytes and `format=markdown` converts them on a worker. That conversion is not saved. For stored Markdown, `format=markdown` is the stored bytes and `format=html` is sanitized HTML rendered on a worker for the viewer. `Accept` does not choose the format. Optional `access` is a short-lived HMAC grant. It authenticates stored HTML, rendered HTML of a Markdown artifact, and stored Markdown. It does not authenticate HTML-to-Markdown conversion. A present Authorization or x-api-key header disables the grant. Missing credentials without a valid grant are the same 404 as an unknown id.",
+      "Omitted `format` returns the stored bytes: `text/html` for an HTML artifact and `text/markdown` for a Markdown artifact. For stored HTML, `format=html` is those bytes and `format=markdown` converts them on a worker. That conversion is not saved. For stored Markdown, `format=markdown` is the stored bytes and `format=html` is sanitized HTML rendered on a worker for the viewer. `Accept` does not choose the format. Optional `presentation=viewer` rewrites links in stored HTML for the viewer iframe and leaves a download without that query unchanged. Rendered Markdown already rewrites links and ignores `presentation`. Optional `access` is a short-lived HMAC grant. It authenticates stored HTML, rendered HTML of a Markdown artifact, and stored Markdown. It does not authenticate HTML-to-Markdown conversion. A present Authorization or x-api-key header disables the grant. Missing credentials without a valid grant are the same 404 as an unknown id.",
     security: "sessionOrApiKeyOrContentGrant",
     pathParameters: [artifactIdParam],
     queryParameters: [
@@ -857,6 +938,12 @@ export const httpOperations: HttpOperation[] = [
         required: false,
         description: "Viewer content grant. At most five minutes. Authenticates stored HTML, rendered HTML of stored Markdown, and stored Markdown. HTML-to-Markdown conversion ignores it. Ignored when a credential header is present. A valid grant returns 200 with no cookie or bearer key.",
         schema: z.string().min(1)
+      },
+      {
+        name: "presentation",
+        required: false,
+        description: "`viewer` rewrites links in stored HTML for the sandboxed iframe. Omit it to receive the stored bytes. Ignored for Markdown bytes and for rendered Markdown. HTML nested too deeply, or with too many elements, is `422 CONTENT_TOO_COMPLEX` and is not served with popup tokens.",
+        schema: z.literal("viewer")
       }
     ],
     responses: {
@@ -873,10 +960,10 @@ export const httpOperations: HttpOperation[] = [
         description: "Stored HTML exceeds the Markdown input limit. Code `CONTENT_TOO_LARGE`.",
         schemaName: "ApiError"
       },
-      "422": { description: "Conversion or render limits exceeded. Code `CONTENT_TOO_COMPLEX`.", schemaName: "ApiError" },
+      "422": { description: "Conversion, Markdown render, or viewer HTML rewrite limits exceeded. Code `CONTENT_TOO_COMPLEX`.", schemaName: "ApiError" },
       "503": {
         description:
-          "Object storage failed (`STORAGE_UNAVAILABLE`), the HTML-to-Markdown pool is full (`CONVERSION_UNAVAILABLE`), or the Markdown render pool is full (`RENDER_UNAVAILABLE`). None of these set Retry-After.",
+          "Object storage failed (`STORAGE_UNAVAILABLE`), the HTML-to-Markdown pool is full (`CONVERSION_UNAVAILABLE`), the Markdown render pool is full (`RENDER_UNAVAILABLE`), or the viewer HTML rewrite pool is full (`RENDER_UNAVAILABLE`). None of these set Retry-After.",
         schemaName: "ApiError"
       }
     }
@@ -1130,7 +1217,11 @@ export const httpOperations: HttpOperation[] = [
         schema: shareEnvelopeSchema,
         schemaName: "ShareEnvelope"
       },
-      ...ownerShareWriteErrors
+      ...ownerShareWriteErrors,
+      "403": {
+        description: "No organization membership is `ORGANIZATION_SETUP_REQUIRED`. A cookie write from an origin that is not allowed is `FORBIDDEN`. A suspended organization is 403 `ACCESS_SUSPENDED`, and 503 `ACCESS_CHECK_UNAVAILABLE` when access cannot be checked. The organization's limit can block the action with `LIMIT_REACHED`.",
+        schemaName: "ApiError"
+      }
     }
   },
   {
@@ -1200,6 +1291,10 @@ export const httpOperations: HttpOperation[] = [
         schemaName: "ApiError"
       },
       "404": { description: "The link is not active. Code `ARTIFACT_NOT_FOUND`.", schemaName: "ApiError" },
+      "403": {
+        description: "The link's organization is suspended: `ACCESS_SUSPENDED` with the organization's notice, or `This link isn't available right now.`, and no artifact data.",
+        schemaName: "ApiError"
+      },
       "429": {
         description:
           "The visitor view allowance is already spent, including when the response would have been 401 or 404. Code `RATE_LIMITED`. No Retry-After. Charged per address before lookup. IPv6 addresses share a /64.",
@@ -1236,6 +1331,10 @@ export const httpOperations: HttpOperation[] = [
         schemaName: "ApiError"
       },
       "404": { description: "The link is not active. Code `ARTIFACT_NOT_FOUND`.", schemaName: "ApiError" },
+      "403": {
+        description: "The link's organization is suspended: `ACCESS_SUSPENDED` with the organization's notice, or `This link isn't available right now.`, and no artifact data.",
+        schemaName: "ApiError"
+      },
       "429": {
         description:
           "Too many password attempts for this client or this share. Code `RATE_LIMITED`. Every password-throttle 429 sends Retry-After. Counters are in memory on each API process.",
@@ -1243,7 +1342,7 @@ export const httpOperations: HttpOperation[] = [
         headers: [retryAfterHeader]
       },
       "503": {
-        description: "Password verification is busy. Code `UNLOCK_UNAVAILABLE`. Includes Retry-After.",
+        description: "Password verification is busy, or organization access could not be checked. Codes `UNLOCK_UNAVAILABLE` and `ACCESS_CHECK_UNAVAILABLE`. `UNLOCK_UNAVAILABLE` includes Retry-After.",
         schemaName: "ApiError",
         headers: [retryAfterHeader]
       }
@@ -1256,7 +1355,7 @@ export const httpOperations: HttpOperation[] = [
     tags: ["Public"],
     summary: "Download public share content",
     description:
-      "No session. Omitted `format` returns the stored bytes. `format=html` returns stored HTML, or sanitized HTML rendered from stored Markdown. `format=markdown` returns stored Markdown. It does not convert stored HTML. A password-protected link needs a `ticket` query minted on a granted detail response. The ticket lasts 60 seconds and is honored at most 3 times per API process. Content on a protected link without a valid ticket is `401 PASSWORD_REQUIRED`. A Markdown artifact's public `contentUrl` includes `format=html` so the share page can frame rendered HTML. Reverse proxies should not log `?ticket=`.",
+      "No session. Omitted `format` returns the stored bytes. `format=html` returns stored HTML, or sanitized HTML rendered from stored Markdown. `format=markdown` returns stored Markdown. It does not convert stored HTML. Optional `presentation=viewer` rewrites links in stored HTML for the viewer iframe. Rendered Markdown already rewrites links and ignores `presentation`. A password-protected link needs a `ticket` query minted on a granted detail response. The ticket lasts 60 seconds and is honored at most 3 times per API process. Content on a protected link without a valid ticket is `401 PASSWORD_REQUIRED`. A Markdown artifact's public `contentUrl` includes `format=html` so the share page can frame rendered HTML. Reverse proxies should not log `?ticket=`.",
     security: "none",
     pathParameters: [artifactIdParam, shareTokenParam],
     queryParameters: [
@@ -1271,6 +1370,12 @@ export const httpOperations: HttpOperation[] = [
         required: false,
         description: "`html` or `markdown`. Omitted means the stored bytes. `markdown` is stored Markdown only.",
         schema: contentFormatSchema
+      },
+      {
+        name: "presentation",
+        required: false,
+        description: "`viewer` rewrites links in stored HTML for the sandboxed iframe. Omit it to receive the stored bytes. Ignored for stored Markdown and for rendered Markdown. HTML nested too deeply, or with too many elements, is `422 CONTENT_TOO_COMPLEX` and is not served with popup tokens.",
+        schema: z.literal("viewer")
       }
     ],
     responses: {
@@ -1283,6 +1388,10 @@ export const httpOperations: HttpOperation[] = [
         schemaName: "ApiError"
       },
       "404": { description: "The link is not active. Code `ARTIFACT_NOT_FOUND`.", schemaName: "ApiError" },
+      "403": {
+        description: "The link's organization is suspended: `ACCESS_SUSPENDED` with the organization's notice, or `This link isn't available right now.`, and no artifact data.",
+        schemaName: "ApiError"
+      },
       "429": {
         description:
           "The visitor view allowance is already spent, including when the link is missing or the ticket check would fail. Code `RATE_LIMITED`. No Retry-After. Charged per address before lookup, unless a companion grant from a recent detail remains. IPv6 addresses share a /64.",
@@ -1292,9 +1401,9 @@ export const httpOperations: HttpOperation[] = [
         description: "Invalid format, or `format=markdown` on a public HTML artifact. Code `INVALID_REQUEST`.",
         schemaName: "ApiError"
       },
-      "422": { description: "Markdown render limits exceeded. Code `CONTENT_TOO_COMPLEX`.", schemaName: "ApiError" },
+      "422": { description: "Markdown render or viewer HTML rewrite limits exceeded. Code `CONTENT_TOO_COMPLEX`.", schemaName: "ApiError" },
       "503": {
-        description: "Object storage failed (`STORAGE_UNAVAILABLE`) or the Markdown render pool is full (`RENDER_UNAVAILABLE`). Neither sets Retry-After.",
+        description: "Object storage failed (`STORAGE_UNAVAILABLE`), the Markdown render pool is full (`RENDER_UNAVAILABLE`), or the viewer HTML rewrite pool is full (`RENDER_UNAVAILABLE`). None of these set Retry-After.",
         schemaName: "ApiError"
       }
     }
@@ -1342,6 +1451,70 @@ export const httpOperations: HttpOperation[] = [
       },
       "409": {
         description: "Several memberships and no active organization. Code `ORGANIZATION_SELECTION_REQUIRED`.",
+        schemaName: "ApiError"
+      }
+    }
+  },
+  {
+    operationId: "previewMemberRemoval",
+    method: "get",
+    path: "/api/v1/organization/members/{id}/removal-preview",
+    tags: ["Organization"],
+    summary: "Preview removing a member",
+    description:
+      "Session cookie only. An API key is rejected. Only an owner of the current organization can call it. The organization is the caller's membership, never a client-supplied id. The response is the member's name, artifact counts (total, private, shared with the organization, and how many have a public link), and `version`, a fingerprint of those artifact ids together with each artifact's access and whether it has a public link. The counts and the fingerprint come from the same read. It does not write. The delete sends that `version` back. An unknown id and an id from another organization are `404 MEMBER_NOT_FOUND`. Removing yourself, or a member whose role is owner, is `403 FORBIDDEN`. A session with no organization is `403 ORGANIZATION_SETUP_REQUIRED`.",
+    security: "session",
+    pathParameters: [memberIdParam],
+    responses: {
+      "200": {
+        description: "The member can be removed. Counts are the artifacts that member created in this organization.",
+        schema: memberRemovalPreviewSchema,
+        schemaName: "MemberRemovalPreview"
+      },
+      "401": { description: "No session, or the caller sent an API key. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
+      "403": {
+        description: "The caller is not an owner, the target is an owner, the caller is the target, or the caller has no organization. Codes `FORBIDDEN` and `ORGANIZATION_SETUP_REQUIRED`.",
+        schemaName: "ApiError"
+      },
+      "404": { description: "No member with that id in this organization. Code `MEMBER_NOT_FOUND`.", schemaName: "ApiError" },
+      "409": {
+        description: "Several memberships and no active organization. Code `ORGANIZATION_SELECTION_REQUIRED`.",
+        schemaName: "ApiError"
+      }
+    }
+  },
+  {
+    operationId: "removeOrganizationMember",
+    method: "delete",
+    path: "/api/v1/organization/members/{id}",
+    tags: ["Organization"],
+    summary: "Remove a member",
+    description:
+      "Session cookie only. An API key is rejected. Only an owner of the current organization can call it. The organization and the caller's role are read from the caller's membership inside the transaction, never from the request. `artifacts` is required. `version` is required and is the fingerprint from the removal preview. A different artifact set is `409 MEMBER_CHANGED`. `transfer` moves that member's artifacts in this organization to `recipientMemberId`, who must be a current member of the same organization and not the member being removed. The recipient may be the acting owner. `privateArtifacts` is `keep_private` or `share_with_org`. Private artifacts stay private for the recipient, or all of them become shared with the organization. Artifacts that are already shared stay shared. Public links and passwords stay in place, and the new holder can revoke them. `delete` makes the artifacts private for the acting owner, clears their share token, share token hash, and password hash, and claims them in that same write. A claim is final. After commit, each claimed object is deleted and then its row. A claim that was already on a row is not replaced. A transfer leaves that row claimed, makes it private, clears its share, and links this removal's audit. The removed member's API keys for this organization stop working in that same transaction. A storage failure, or a follow-up read that fails, leaves the claim and includes `failedToDelete` and `supportEmail`, which is `EMAIL_FROM_ADDRESS`, on both delete and transfer. An owner finishes a claimed row with `DELETE /api/v1/artifacts/{id}`. Owners list them with `GET /api/v1/artifacts?state=deletion_pending`. No address is hardcoded. The membership delete, the artifact change, and an audit row commit together. Email is sent after that commit. A send failure does not undo the removal. An unknown member is `404 MEMBER_NOT_FOUND`. A member or recipient who was already removed from this organization is `409 MEMBER_CHANGED`. A recipient in another organization, the member being removed, or a missing `artifacts` choice is `400 INVALID_REQUEST`. Removing yourself or an owner is `403 FORBIDDEN`. Cookie writes require an allowed Origin.",
+    security: "session",
+    pathParameters: [memberIdParam],
+    requestBody: {
+      contentType: "application/json",
+      required: true,
+      description: REMOVE_MEMBER_REQUEST_MESSAGE,
+      schema: removeMemberRequestSchema,
+      schemaName: "RemoveMemberRequest"
+    },
+    responses: {
+      "200": {
+        description: "The member was removed. `artifacts.action` is `transfer` or `delete`. A delete reports `failedToDelete` and `supportEmail`. A transfer reports them when a claimed artifact could not be finished.",
+        schema: memberRemovalResultSchema,
+        schemaName: "MemberRemovalResult"
+      },
+      "400": { description: `Wrong JSON shape, or the recipient is not a current member of this organization. Code \`INVALID_REQUEST\`. ${REMOVE_MEMBER_REQUEST_MESSAGE}`, schemaName: "ApiError" },
+      "401": { description: "No session, or the caller sent an API key. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
+      "403": {
+        description: "The caller is not an owner, the target is an owner, the caller is the target, the caller has no organization, or the cookie origin is not allowed. Codes `FORBIDDEN` and `ORGANIZATION_SETUP_REQUIRED`.",
+        schemaName: "ApiError"
+      },
+      "404": { description: "No member with that id in this organization. Code `MEMBER_NOT_FOUND`.", schemaName: "ApiError" },
+      "409": {
+        description: "The member or recipient was removed before this request committed, the artifact set changed after the preview, or a deletion claim appeared on that set. Codes `MEMBER_CHANGED` and `ORGANIZATION_SELECTION_REQUIRED`.",
         schemaName: "ApiError"
       }
     }
@@ -1416,7 +1589,7 @@ export const httpOperations: HttpOperation[] = [
       "400": { description: `Wrong JSON shape or email. Code \`INVALID_REQUEST\`. ${INVITATION_EMAIL_MESSAGE}`, schemaName: "ApiError" },
       "401": { description: "No session, or the caller sent an API key. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
       "403": {
-        description: "The caller is not an owner, has no organization, or the cookie origin is not allowed. Codes `FORBIDDEN` and `ORGANIZATION_SETUP_REQUIRED`.",
+        description: "The caller is not an owner, has no organization, the cookie origin is not allowed, or the organization's limit blocks the action. Codes `FORBIDDEN`, `ORGANIZATION_SETUP_REQUIRED`, and `LIMIT_REACHED`.",
         schemaName: "ApiError"
       },
       "409": {
@@ -1448,7 +1621,7 @@ export const httpOperations: HttpOperation[] = [
       },
       "401": { description: "No session, or the caller sent an API key. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
       "403": {
-        description: "The caller is not an owner, has no organization, or the cookie origin is not allowed.",
+        description: "The caller is not an owner, has no organization, the cookie origin is not allowed, or the organization's limit blocks the action. Codes `FORBIDDEN`, `ORGANIZATION_SETUP_REQUIRED`, and `LIMIT_REACHED`.",
         schemaName: "ApiError"
       },
       "404": { description: "No invitation with that id in this organization. Code `INVITATION_NOT_FOUND`.", schemaName: "ApiError" },
@@ -1533,12 +1706,232 @@ export const httpOperations: HttpOperation[] = [
       "400": { description: `Wrong JSON shape. Code \`INVALID_REQUEST\`. ${INVITATION_TOKEN_REQUEST_MESSAGE}`, schemaName: "ApiError" },
       "401": { description: "No session, or the caller sent an API key. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
       "403": {
-        description: "The email does not match, the email is not verified, or the cookie origin is not allowed. Codes `INVITATION_EMAIL_MISMATCH`, `EMAIL_VERIFICATION_REQUIRED`, and `FORBIDDEN`.",
+        description: "The email does not match, the email is not verified, the cookie origin is not allowed, the inviting organization is suspended, or the organization's limit blocks the action. Codes `INVITATION_EMAIL_MISMATCH`, `EMAIL_VERIFICATION_REQUIRED`, `FORBIDDEN`, `ACCESS_SUSPENDED`, and `LIMIT_REACHED`.",
         schemaName: "ApiError"
       },
       "404": { description: "The token is not a live invitation. Code `INVITATION_INVALID`.", schemaName: "ApiError" },
       "409": { description: "The user already belongs to an organization. Code `ORGANIZATION_EXISTS`. The invitation stays pending.", schemaName: "ApiError" },
       "429": { description: "Too many accept attempts for this client address and session. Code `RATE_LIMITED`. Includes Retry-After.", schemaName: "ApiError" }
+    }
+  },
+  {
+    operationId: "getBillingSubscription",
+    method: "get",
+    path: "/api/v1/billing/subscription",
+    tags: ["Billing"],
+    summary: "Return the current organization's subscription",
+    description:
+      "Session cookie only. An API key is rejected. Any member of the current organization can call it. The organization is the caller's membership, never a client-supplied id. `subscription` is null when the organization has none. `plan` and `interval` come from the server, not an enum. `status` is trialing, active, past_due, paused, or canceled. `currentPeriodEnd` is null when there is no period end. `cancelAtPeriodEnd` reports whether the current period ends with cancellation. `source` is provider or grant. A session with no organization is `403 ORGANIZATION_SETUP_REQUIRED`. This route is unpublished and is not part of the public OpenAPI reference.",
+    security: "session",
+    published: false,
+    responses: {
+      "200": {
+        description: "The current organization's subscription, or null.",
+        schema: billingSubscriptionResponseSchema,
+        schemaName: "BillingSubscriptionResponse"
+      },
+      "401": { description: "No session, or the caller sent an API key. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
+      "403": {
+        description: "Authenticated, with no organization membership, or the organization is suspended. Codes `ORGANIZATION_SETUP_REQUIRED` and `ACCESS_SUSPENDED`.",
+        schemaName: "ApiError"
+      },
+      "404": { description: "Billing is not configured on this server. Code `BILLING_NOT_CONFIGURED`.", schemaName: "ApiError" },
+      "409": {
+        description: "Authenticated, with several memberships and no active organization that matches one of them. Code `ORGANIZATION_SELECTION_REQUIRED`.",
+        schemaName: "ApiError"
+      }
+    }
+  },
+  {
+    operationId: "listOfferedPlans",
+    method: "get",
+    path: "/api/v1/billing/plans",
+    tags: ["Billing"],
+    summary: "List plans the server offers",
+    description:
+      "Session cookie only. An API key is rejected. Any member of the current organization can call it. Each plan has `key`, `interval`, `includedSeats`, `allowsExtraSeats`, `price`, and a nullable `extraSeatPrice`, in minor units. A session with no organization is `403 ORGANIZATION_SETUP_REQUIRED`. This route is unpublished and is not part of the public OpenAPI reference.",
+    security: "session",
+    published: false,
+    responses: {
+      "200": {
+        description: "Plans the server offers.",
+        schema: offeredPlansResponseSchema,
+        schemaName: "OfferedPlansResponse"
+      },
+      "401": { description: "No session, or the caller sent an API key. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
+      "403": {
+        description: "Authenticated, with no organization membership, or the organization is suspended. Codes `ORGANIZATION_SETUP_REQUIRED` and `ACCESS_SUSPENDED`.",
+        schemaName: "ApiError"
+      },
+      "404": { description: "Billing is not configured on this server. Code `BILLING_NOT_CONFIGURED`.", schemaName: "ApiError" },
+      "409": {
+        description: "Authenticated, with several memberships and no active organization that matches one of them. Code `ORGANIZATION_SELECTION_REQUIRED`.",
+        schemaName: "ApiError"
+      }
+    }
+  },
+  {
+    operationId: "getCheckoutConfig",
+    method: "get",
+    path: "/api/v1/billing/checkout-config",
+    tags: ["Billing"],
+    summary: "Return client-side checkout configuration",
+    description:
+      "Session cookie only. An API key is rejected. Any member of the current organization can call it. Returns `environment` and a public `clientToken` for the pay page, never a server secret. A session with no organization is `403 ORGANIZATION_SETUP_REQUIRED`. This route is unpublished and is not part of the public OpenAPI reference.",
+    security: "session",
+    published: false,
+    responses: {
+      "200": {
+        description: "Client-side checkout configuration.",
+        schema: checkoutConfigResponseSchema,
+        schemaName: "CheckoutConfigResponse"
+      },
+      "401": { description: "No session, or the caller sent an API key. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
+      "403": {
+        description: "Authenticated, with no organization membership, or the organization is suspended. Codes `ORGANIZATION_SETUP_REQUIRED` and `ACCESS_SUSPENDED`.",
+        schemaName: "ApiError"
+      },
+      "404": { description: "Billing is not configured on this server. Code `BILLING_NOT_CONFIGURED`.", schemaName: "ApiError" },
+      "409": {
+        description: "Authenticated, with several memberships and no active organization that matches one of them. Code `ORGANIZATION_SELECTION_REQUIRED`.",
+        schemaName: "ApiError"
+      }
+    }
+  },
+  {
+    operationId: "createCheckoutSession",
+    method: "post",
+    path: "/api/v1/billing/checkout-sessions",
+    tags: ["Billing"],
+    summary: "Create a checkout session",
+    description:
+      "Session cookie only. An API key is rejected. Only an owner of the current organization can call it. The body is `{ \"plan\", \"interval\", \"extraSeats\" }` and nothing else. `plan` is a server plan key. `extraSeats` is 0 to 1000. A checkout session returns a redirect URL and does not create a subscription yet. An organization that already has an active subscription is `409 SUBSCRIPTION_EXISTS`. Cookie writes require an allowed Origin. This route is unpublished and is not part of the public OpenAPI reference.",
+    security: "session",
+    published: false,
+    requestBody: {
+      contentType: "application/json",
+      required: true,
+      description: "The plan key, interval, and extraSeats for the checkout.",
+      schema: createCheckoutSessionRequestSchema,
+      schemaName: "CreateCheckoutSessionRequest"
+    },
+    responses: {
+      "201": {
+        description: "A redirect URL for the checkout session.",
+        schema: billingRedirectResponseSchema,
+        schemaName: "BillingRedirectResponse"
+      },
+      "400": { description: "Wrong JSON shape. Code `INVALID_REQUEST`.", schemaName: "ApiError" },
+      "401": { description: "No session, or the caller sent an API key. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
+      "403": {
+        description: "The caller is not an owner, has no organization, or the cookie origin is not allowed. Codes `FORBIDDEN` and `ORGANIZATION_SETUP_REQUIRED`.",
+        schemaName: "ApiError"
+      },
+      "404": { description: "Billing is not configured on this server. Code `BILLING_NOT_CONFIGURED`.", schemaName: "ApiError" },
+      "409": {
+        description: "The organization already has an active subscription, or several memberships have no active organization. Codes `SUBSCRIPTION_EXISTS` and `ORGANIZATION_SELECTION_REQUIRED`.",
+        schemaName: "ApiError"
+      }
+    }
+  },
+  {
+    operationId: "createPortalSession",
+    method: "post",
+    path: "/api/v1/billing/portal-sessions",
+    tags: ["Billing"],
+    summary: "Create a billing portal session",
+    description:
+      "Session cookie only. An API key is rejected. Only an owner of the current organization can call it. No body. Returns a redirect URL for the billing portal. An organization with no active subscription is `404 SUBSCRIPTION_NOT_FOUND`. Cookie writes require an allowed Origin. This route is unpublished and is not part of the public OpenAPI reference.",
+    security: "session",
+    published: false,
+    responses: {
+      "201": {
+        description: "A redirect URL for the billing portal.",
+        schema: billingRedirectResponseSchema,
+        schemaName: "BillingRedirectResponse"
+      },
+      "401": { description: "No session, or the caller sent an API key. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
+      "403": {
+        description: "The caller is not an owner, has no organization, or the cookie origin is not allowed. Codes `FORBIDDEN` and `ORGANIZATION_SETUP_REQUIRED`.",
+        schemaName: "ApiError"
+      },
+      "404": { description: "No active subscription, or billing is not configured. Codes `SUBSCRIPTION_NOT_FOUND` and `BILLING_NOT_CONFIGURED`.", schemaName: "ApiError" },
+      "409": {
+        description: "Several memberships and no active organization. Code `ORGANIZATION_SELECTION_REQUIRED`.",
+        schemaName: "ApiError"
+      }
+    }
+  },
+  {
+    operationId: "previewPlanChange",
+    method: "post",
+    path: "/api/v1/billing/plan-change-previews",
+    tags: ["Billing"],
+    summary: "Preview a subscription plan change",
+    description:
+      "Session cookie only. An API key is rejected. Only an owner of the current organization can call it. The body is `{ \"plan\", \"interval\", \"extraSeats\" }` and nothing else. Returns `amountDueNow` in minor units, `currency`, and `nextBilledAt`, which is null when there is no next billing date. This route does not write. Cookie writes require an allowed Origin. This route is unpublished and is not part of the public OpenAPI reference.",
+    security: "session",
+    published: false,
+    requestBody: {
+      contentType: "application/json",
+      required: true,
+      description: "The plan key, interval, and extraSeats to preview.",
+      schema: planChangePreviewRequestSchema,
+      schemaName: "PlanChangePreviewRequest"
+    },
+    responses: {
+      "200": {
+        description: "The previewed plan change.",
+        schema: planChangePreviewResponseSchema,
+        schemaName: "PlanChangePreviewResponse"
+      },
+      "400": { description: "Wrong JSON shape. Code `INVALID_REQUEST`.", schemaName: "ApiError" },
+      "401": { description: "No session, or the caller sent an API key. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
+      "403": {
+        description: "The caller is not an owner, has no organization, or the cookie origin is not allowed. Codes `FORBIDDEN` and `ORGANIZATION_SETUP_REQUIRED`.",
+        schemaName: "ApiError"
+      },
+      "404": { description: "No active subscription, or billing is not configured. Codes `SUBSCRIPTION_NOT_FOUND` and `BILLING_NOT_CONFIGURED`.", schemaName: "ApiError" },
+      "409": {
+        description: "Several memberships and no active organization. Code `ORGANIZATION_SELECTION_REQUIRED`.",
+        schemaName: "ApiError"
+      }
+    }
+  },
+  {
+    operationId: "changeSubscription",
+    method: "put",
+    path: "/api/v1/billing/subscription",
+    tags: ["Billing"],
+    summary: "Change the current organization's subscription",
+    description:
+      "Session cookie only. An API key is rejected. Only an owner of the current organization can call it. The body is `{ \"plan\", \"interval\", \"extraSeats\" }` and nothing else. Returns 202 with `status: pending`; a later server event updates the subscription row. Cookie writes require an allowed Origin. This route is unpublished and is not part of the public OpenAPI reference.",
+    security: "session",
+    published: false,
+    requestBody: {
+      contentType: "application/json",
+      required: true,
+      description: "The plan key, interval, and extraSeats to apply.",
+      schema: changeSubscriptionRequestSchema,
+      schemaName: "ChangeSubscriptionRequest"
+    },
+    responses: {
+      "202": {
+        description: "The change is pending.",
+        schema: changeSubscriptionResponseSchema,
+        schemaName: "ChangeSubscriptionResponse"
+      },
+      "400": { description: "Wrong JSON shape. Code `INVALID_REQUEST`.", schemaName: "ApiError" },
+      "401": { description: "No session, or the caller sent an API key. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
+      "403": {
+        description: "The caller is not an owner, has no organization, or the cookie origin is not allowed. Codes `FORBIDDEN` and `ORGANIZATION_SETUP_REQUIRED`.",
+        schemaName: "ApiError"
+      },
+      "404": { description: "No active subscription, or billing is not configured. Codes `SUBSCRIPTION_NOT_FOUND` and `BILLING_NOT_CONFIGURED`.", schemaName: "ApiError" },
+      "409": {
+        description: "Several memberships and no active organization. Code `ORGANIZATION_SELECTION_REQUIRED`.",
+        schemaName: "ApiError"
+      }
     }
   }
 ];

@@ -15,7 +15,7 @@ vi.mock("@/auth/client", () => ({
   authClient: {
     apiKey: {
       list: () => list(),
-      create: (input: { name: string }) => create(input),
+      create: (input: { name: string; expiresIn?: number | null }) => create(input),
       delete: (input: { keyId: string }) => remove(input)
     }
   }
@@ -60,6 +60,41 @@ describe("API keys page", () => {
     expect(container.textContent).toContain("API keys belong to this organization");
     expect(container.textContent).toContain("Any member can create, see, and revoke them");
     expect(container.textContent).toContain("removed keys created before they belonged to an organization");
+    expect(container.textContent).toContain("expires in 90 days");
+    const expiry = container.querySelector("select");
+    expect(expiry?.value).toBe("7776000");
+  });
+
+  it("sends the selected lifetime and shows when a key expires", async () => {
+    list.mockResolvedValue({
+      data: {
+        apiKeys: [{ id: "key-1", name: "cli", start: "ftrv_example1", expiresAt: "2026-06-12T00:00:00.000Z" }],
+      },
+      error: null,
+    });
+    create.mockResolvedValue({ data: { key: "ftrv_created" }, error: null });
+    const container = await render(<ApiKeysPage />);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    const formatted = new Intl.DateTimeFormat("en", {
+      day: "numeric",
+      month: "short",
+      year: "numeric",
+    }).format(new Date("2026-06-12T00:00:00.000Z"));
+    expect(container.textContent).toContain(`Expires ${formatted}`);
+    const name = container.querySelector<HTMLInputElement>("input[name='name']");
+    const expiry = container.querySelector<HTMLSelectElement>("select[name='expiresIn']");
+    const form = container.querySelector("form");
+    if (!name || !expiry || !form) {
+      throw new Error("API key form is missing");
+    }
+    name.value = "cli";
+    expiry.value = "none";
+    await act(async () => {
+      form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    expect(create).toHaveBeenCalledWith({ name: "cli", expiresIn: null });
   });
 });
 

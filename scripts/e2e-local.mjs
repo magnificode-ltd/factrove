@@ -472,7 +472,7 @@ async function assertContent(id, fixture) {
     throw new Error(`Content for ${id} returned ${response.status}.`);
   }
   const csp = response.headers.get("content-security-policy") ?? "";
-  if (!csp.includes("sandbox allow-scripts") || csp.includes("allow-same-origin") || !csp.includes("connect-src 'none'")) {
+  if (!csp.includes("sandbox allow-scripts") || csp.includes("allow-popups") || csp.includes("allow-same-origin") || !csp.includes("connect-src 'none'")) {
     throw new Error(`Content CSP was ${csp}`);
   }
   if (!csp.includes(`frame-ancestors ${webOrigin}`)) {
@@ -971,7 +971,7 @@ async function checkPublicShare(plainId, fixture, configDir) {
     throw new Error(`Public content returned ${content.status}.`);
   }
   const csp = content.headers.get("content-security-policy") ?? "";
-  if (!csp.includes("sandbox allow-scripts") || csp.includes("allow-same-origin") || !csp.includes(`frame-ancestors ${webOrigin}`)) {
+  if (!csp.includes("sandbox allow-scripts") || csp.includes("allow-popups") || csp.includes("allow-same-origin") || !csp.includes(`frame-ancestors ${webOrigin}`)) {
     throw new Error(`Public content CSP was ${csp}`);
   }
 
@@ -1383,7 +1383,7 @@ async function assertIsolatedFrame(page, fixture) {
   await frame.waitFor({ timeout: 20000 });
   const sandbox = await frame.getAttribute("sandbox");
   const referrer = await frame.getAttribute("referrerpolicy");
-  if (sandbox !== "allow-scripts" || referrer !== "no-referrer") {
+  if (sandbox !== "allow-scripts allow-popups" || referrer !== "no-referrer") {
     throw new Error(`iframe sandbox=${sandbox} referrerpolicy=${referrer}`);
   }
   const parent = await page.content();

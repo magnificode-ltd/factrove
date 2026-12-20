@@ -69,6 +69,7 @@ describe("library requests", () => {
       urls.push(url);
       if (url.endsWith("/context")) return jsonResponse(context);
       if (url.includes("/folders?")) return jsonResponse({ items: [] });
+      if (url.includes("state=deletion_pending")) return jsonResponse({ items: [] });
       if (url.endsWith("view=org")) return jsonResponse({ items: [artifact(sharedId, "org_shared"), artifact(otherId, "org_shared", "other-user")] });
       return jsonResponse({
         items: [artifact(mineId, "private", "local-user", "Quarterly plan"), artifact(sharedId, "org_shared")]
@@ -118,6 +119,24 @@ describe("library requests", () => {
     expect(orgHtml).toContain(`>${otherId}</a>`);
     expect(orgHtml).not.toContain(mineId);
     expect(mineHtml.indexOf(">Quarterly plan</a>")).toBeLessThan(mineHtml.indexOf(`>${sharedId}</a>`));
+    expect(mineHtml).not.toContain("Deletion pending");
+  });
+
+  it("shows a retry action for an owner's pending deletions", () => {
+    const html = renderToStaticMarkup(
+      <LibraryScreen
+        state={{
+          status: "ready",
+          view: "mine",
+          context,
+          items: [artifact(mineId, "private", "local-user", "Quarterly plan")],
+          pending: [artifact(sharedId, "private", "other-user", "Stuck notes")],
+        }}
+      />,
+    );
+    expect(html).toContain("Deletion pending");
+    expect(html).toContain("Stuck notes");
+    expect(html).toContain(">Retry</button>");
   });
 
   it("shows an empty organization list for a configured organization", () => {
@@ -307,6 +326,10 @@ describe("viewer", () => {
     const html = renderToStaticMarkup(<ViewerScreen state={state} />);
     expect(state).toMatchObject({ status: "missing", message: "Artifact not found" });
     expect(html).toContain("Artifact not found");
+    expect(html).toContain(
+      "This artifact may have been deleted, or it may belong to an organization you&#x27;re not signed in to."
+    );
+    expect(html).toContain(">Back to library</a>");
     expect(html).toContain('href="/"');
     expect(html).not.toContain("<iframe");
   });

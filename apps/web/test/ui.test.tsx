@@ -6,6 +6,7 @@ import type { ArtifactDto } from "@factrove/contracts";
 import { ArtifactCard } from "../src/components/artifact-card";
 import { LibraryTabs } from "../src/components/chrome";
 import NotFound from "../src/app/not-found";
+import ShareNotFound from "../src/app/share/[id]/[token]/not-found";
 import { formatUploadedAt } from "../src/format";
 import { shareToggleLabel } from "../src/components/share-control";
 import { PublicShareScreen } from "../src/share/public-share-screen";
@@ -144,15 +145,50 @@ describe("not found", () => {
     expect(html).not.toContain('role="alert"');
     expect(html).not.toContain("wm-lg");
   });
+
+  it("offers Back to library on a signed-in miss and no library link on a share miss", () => {
+    const viewer = renderToStaticMarkup(<ViewerScreen state={{ status: "missing", message: "Artifact was not found." }} />);
+    expect(viewer).toContain(">Back to library</a>");
+    expect(viewer).toContain('href="/"');
+    expect(viewer).toContain('role="status"');
+    expect(viewer).not.toContain("Artifact was not found.");
+    expect(viewer).not.toContain("private");
+
+    const share = renderToStaticMarkup(
+      <PublicShareScreen state={{ status: "missing", message: "This artifact does not exist." }} />
+    );
+    expect(share).toContain("This link isn&#x27;t available");
+    expect(share).not.toContain("Back to library");
+    expect(share.slice(share.indexOf('data-testid="not-found-notice"'))).not.toContain('href="/"');
+    expect(share.slice(share.indexOf('data-testid="not-found-notice"'))).not.toContain("<a ");
+  });
+
+  it("shows the share notice for a malformed share URL", () => {
+    const page = readFileSync(fileURLToPath(new URL("../src/app/share/[id]/[token]/page.tsx", import.meta.url)), "utf8");
+    expect(page).toContain("notFound()");
+    const html = renderToStaticMarkup(<ShareNotFound />);
+    expect(html).toContain("This link isn&#x27;t available");
+    expect(html).toContain("The link may be wrong, or the owner may have stopped sharing or deleted the artifact.");
+    expect(html).toContain('role="status"');
+    expect(html).not.toContain("This page wandered off.");
+    expect(html).not.toContain("Back to library");
+    expect(html).not.toContain("This artifact does not exist.");
+  });
 });
 
 describe("viewer toolbar", () => {
-  it("offers copy link and copy id without putting the content URL in the page", () => {
-    const html = renderToStaticMarkup(<ViewerScreen state={{ status: "ready", artifact }} />);
+  it("offers copy link and copy id without putting the content URL or an access grant in the page", () => {
+    const granted = {
+      ...artifact,
+      contentUrl: `${artifact.contentUrl}?access=v2.grant-secret.sig`
+    };
+    const html = renderToStaticMarkup(<ViewerScreen state={{ status: "ready", artifact: granted }} />);
     expect(html).toContain("Copy link");
     expect(html).toContain("Copy ID");
     expect(html).not.toContain("Open raw");
-    expect(html).not.toContain(artifact.contentUrl);
+    expect(html).not.toContain("View raw");
+    expect(html).not.toContain(granted.contentUrl);
+    expect(html).not.toContain("grant-secret");
     expect(html).toContain(formatUploadedAt(artifact.uploadedAt));
   });
 });
@@ -183,10 +219,13 @@ describe("share controls", () => {
     const missing = renderToStaticMarkup(
       <PublicShareScreen state={{ status: "missing", message: "This artifact does not exist." }} />
     );
-    expect(missing).toContain("This artifact does not exist.");
+    expect(missing).toContain("This link isn&#x27;t available");
+    expect(missing).toContain("The link may be wrong, or the owner may have stopped sharing or deleted the artifact.");
+    expect(missing).not.toContain("This artifact does not exist.");
     expect(missing).not.toContain("Back to library");
     expect(missing).not.toContain("ccccccccccccccccccccccccccccccccccccccccccc");
     expect(missing).not.toContain("<iframe");
+    expect(missing).not.toContain('data-testid="artifact-format"');
 
     const ready = renderToStaticMarkup(
       <PublicShareScreen
@@ -206,6 +245,37 @@ describe("share controls", () => {
       />
     );
     expect(ready).not.toContain("Back to library");
+    expect(ready).toContain('data-testid="artifact-format"');
+    expect(ready).toContain('data-format="html"');
+    expect(ready).toContain(">HTML</span>");
+    expect(ready).not.toContain("View raw");
+    expect(ready).not.toContain("Download");
+    expect(ready).not.toContain("Open raw");
+
+    const markdownShare = renderToStaticMarkup(
+      <PublicShareScreen
+        state={{
+          status: "ready",
+          artifact: {
+            id: artifact.id,
+            filename: `${artifact.id}.md`,
+            name: "Launch notes",
+            mimeType: "text/markdown",
+            storedFormat: "markdown",
+            sizeBytes: artifact.sizeBytes,
+            uploadedAt: artifact.uploadedAt,
+            contentUrl: `http://localhost:3001/api/v1/public/artifacts/${artifact.id}/token/content?format=html`,
+            passwordProtected: false
+          }
+        }}
+      />
+    );
+    expect(markdownShare).toContain('data-format="markdown"');
+    expect(markdownShare).toContain(">Markdown</span>");
+    expect(markdownShare).toContain(">Launch notes</h1>");
+    expect(markdownShare).not.toContain("View raw");
+    expect(markdownShare).not.toContain("Download");
+    expect(markdownShare).not.toContain("format=html");
   });
 });
 

@@ -1,0 +1,36 @@
+import type { EntitlementFeature } from "@factrove/contracts";
+
+// Never change what an existing plan key includes. To change an offer, add a new key (for example
+// team_v2) and offer only the new key. Existing subscriptions keep the key they were sold.
+// Prices are not in code.
+export type PlanKey = "standard" | "team";
+
+export type Plan = {
+  includedSeats: number;
+  extraSeats: boolean;
+  storageBytes: number; // recorded, not enforced
+  storagePerExtraSeat?: number; // recorded, not enforced
+  features: Record<EntitlementFeature, boolean>;
+};
+
+export const TRIAL_DAYS = 14;
+export const TRIAL_PLAN: PlanKey = "team";
+export const DELETE_AFTER_DAYS = 30;
+const GB = 1024 ** 3;
+
+export const plans: Record<PlanKey, Plan> = {
+  standard: { includedSeats: 1, extraSeats: false, storageBytes: 2 * GB, features: { "share.password": false } },
+  team: {
+    includedSeats: 10,
+    extraSeats: true,
+    storageBytes: 10 * GB,
+    storagePerExtraSeat: 2 * GB,
+    features: { "share.password": true },
+  },
+};
+
+export const OFFERED: PlanKey[] = ["standard", "team"];
+
+export function isPlanKey(value: string): value is PlanKey {
+  return Object.prototype.hasOwnProperty.call(plans, value);
+}

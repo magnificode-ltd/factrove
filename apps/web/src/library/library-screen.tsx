@@ -14,6 +14,7 @@ import { FolderSidebar } from "@/library/folder-sidebar";
 import { gettingStartedCopy } from "@/library/getting-started";
 import { GettingStarted, OrganizationEmpty } from "@/library/getting-started-card";
 import { libraryHref, type LibraryModel } from "@/library/load-library";
+import { PendingDeletions } from "@/library/pending-deletions";
 import { cliApiOrigin } from "@/public-config";
 
 function contextLabel(context: ContextEnvelope): string {
@@ -106,6 +107,13 @@ function LibraryBody({ state, now }: { state: LibraryModel; now: number }) {
       </Card>
     );
   }
+  if (state.status === "suspended") {
+    return (
+      <Alert variant="destructive" className="mt-10 max-w-2xl bg-white">
+        <AlertDescription className="text-base text-destructive">Access to this organization is suspended.</AlertDescription>
+      </Alert>
+    );
+  }
   if (state.status === "unavailable") {
     return (
       <Alert variant="destructive" className="mt-10 max-w-2xl bg-white">
@@ -159,6 +167,8 @@ function LibraryBody({ state, now }: { state: LibraryModel; now: number }) {
       );
     }
     return (
+      <>
+      <PendingDeletions items={state.pending ?? []} />
       <div className="mt-8 flex flex-col items-start gap-6 lg:flex-row">
         <FolderSidebar view={state.view} folders={folders} selection={selection} userId={state.context.user.id} />
         <div className="min-w-0 w-full flex-1">
@@ -166,6 +176,7 @@ function LibraryBody({ state, now }: { state: LibraryModel; now: number }) {
           {list}
         </div>
       </div>
+      </>
     );
   }
 

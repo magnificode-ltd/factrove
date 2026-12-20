@@ -155,9 +155,11 @@ describe("local runtime", () => {
         S3_REGION: "us-west-2",
         S3_ENDPOINT: "http://127.0.0.1:3900",
         NEXT_PUBLIC_API_URL: "",
+        WEB_ORIGIN: "  ",
       },
       {
         NEXT_PUBLIC_API_URL: "http://localhost:3001",
+        WEB_ORIGIN: "https://library.example.com",
         FACTROVE_API_URL: "http://localhost:3001",
         DATABASE_URL: "postgresql://from-file",
         SOURCE_CODE_URL: "https://git.example.com/from-file",
@@ -175,6 +177,7 @@ describe("local runtime", () => {
     assert.equal(env.S3_ENDPOINT, undefined);
     assert.equal(env.FACTROVE_API_URL, undefined);
     assert.equal(env.PATH, "/usr/bin");
+    assert.equal(env.WEB_ORIGIN, "https://library.example.com");
     assert.equal(workspaceBuildArgs.includes("@factrove/web"), false);
     assert.equal(webDevArgs.includes("--hostname"), true);
     assert.equal(webDevArgs.includes("127.0.0.1"), true);
@@ -183,12 +186,18 @@ describe("local runtime", () => {
 
   it("keeps an explicit web origin and reports missing API settings", async () => {
     const env = webLaunchEnv(
-      { NEXT_PUBLIC_API_URL: "http://127.0.0.1:3001", SOURCE_CODE_URL: "https://git.example.com/fork", POSTHOG_KEY: "phc_parentkey" },
-      { NEXT_PUBLIC_API_URL: "http://localhost:3001" },
+      {
+        NEXT_PUBLIC_API_URL: "http://127.0.0.1:3001",
+        SOURCE_CODE_URL: "https://git.example.com/fork",
+        POSTHOG_KEY: "phc_parentkey",
+        WEB_ORIGIN: "https://app.example.com",
+      },
+      { NEXT_PUBLIC_API_URL: "http://localhost:3001", WEB_ORIGIN: "http://localhost:3000" },
     );
     assert.equal(env.NEXT_PUBLIC_API_URL, "http://127.0.0.1:3001");
     assert.equal(env.SOURCE_CODE_URL, "https://git.example.com/fork");
     assert.equal(env.POSTHOG_KEY, "phc_parentkey");
+    assert.equal(env.WEB_ORIGIN, "https://app.example.com");
     assert.equal(legacyRootEnvWarning(join(repoRoot, ".env-does-not-exist")), "");
     const legacyDir = await mkdtemp(join(tmpdir(), "factrove-legacy-env-"));
     const legacyFile = join(legacyDir, ".env");
@@ -255,7 +264,11 @@ describe("local runtime", () => {
     assert.match(apiExample, /^NEXT_PUBLIC_API_URL=http:\/\/localhost:3001$/m);
     assert.match(apiExample, /client bundle/);
     assert.match(apiExample, /^# FACTROVE_MCP_ENABLED=true$/m);
-    assert.equal(apiExample.replace(/^# FACTROVE_MCP_ENABLED=true$/m, "").includes("FACTROVE_"), false);
+    assert.match(apiExample, /^# FACTROVE_EE=true$/m);
+    assert.equal(
+      apiExample.replace(/^# FACTROVE_MCP_ENABLED=true$/m, "").replace(/^# FACTROVE_EE=true$/m, "").includes("FACTROVE_"),
+      false,
+    );
     assert.match(apiExample, /^DATABASE_URL=postgresql:\/\/factrove:factrove@127\.0\.0\.1:5432\/factrove$/m);
     assert.match(apiExample, /^S3_BUCKET=factrove$/m);
     assert.match(apiExample, /^S3_REGION=us-east-1$/m);
@@ -393,9 +406,14 @@ describe("local runtime", () => {
     assert.equal(stderr.includes("docker"), false);
   });
 
-  it("licenses the workspace under AGPL-3.0-or-later and ships that text with the CLI", () => {
+  it("licenses the workspace under AGPL-3.0-or-later outside ee/ and ships the AGPL text with the CLI", () => {
     const rootLicense = readFileSync(join(repoRoot, "LICENSE"), "utf8");
-    assert.equal(readFileSync(join(repoRoot, "apps/cli/LICENSE"), "utf8"), rootLicense);
+    const cliLicense = readFileSync(join(repoRoot, "apps/cli/LICENSE"), "utf8");
+    // The root file is the ee/ carve-out followed by the AGPL text. The CLI has no ee/ code, so it ships the AGPL text alone.
+    assert.match(rootLicense, /^Copyright \(c\) 2026-present Magnificode LTD\n\nPortions of this software are licensed as follows:/);
+    assert.match(rootLicense, /under the "ee\/" directory of this repository, if\n  that directory exists, is licensed under the license defined in "ee\/LICENSE"/);
+    assert.equal(rootLicense.endsWith(cliLicense), true);
+    assert.match(cliLicense, /^\s*GNU AFFERO GENERAL PUBLIC LICENSE/);
     assert.match(rootLicense, /GNU AFFERO GENERAL PUBLIC LICENSE/);
     assert.match(rootLicense, /Copyright \(C\) 2007 Free Software Foundation, Inc\./);
     assert.match(rootLicense, /Factrove - Share HTML artifacts with humans and reuse artifact context for future agents/);
@@ -451,6 +469,7 @@ describe("local runtime", () => {
     assert.match(source, /target: api/);
     assert.match(source, /target: web/);
     assert.match(source, /command: \["migrate"\]/);
+    assert.equal(source.match(/WEB_ORIGIN: \$\{WEB_ORIGIN:-http:\/\/localhost:3000\}/g)?.length, 2);
     assert.match(
       published,
       /image: ghcr\.io\/magnificode-ltd\/factrove-api:\$\{FACTROVE_IMAGE_TAG:-latest\}/,
@@ -484,6 +503,7 @@ describe("local runtime", () => {
     assert.equal(/\/src\/NOTICE\b/.test(dockerfile), false);
     assert.match(dockerfile, /\/src\/apps\/web\/src\/components\/ui\/LICENSE/);
     assert.match(dockerfile, /\/src\/THIRD_PARTY_NOTICES\.md/);
+    assert.match(dockerfile, /\/src\/apps\/web\/public /);
     const ignore = readFileSync(join(repoRoot, ".dockerignore"), "utf8");
     assert.equal(dockerignoreExcludes(ignore, "docs/self-host/deploy.mdx"), true);
     assert.equal(dockerignoreExcludes(ignore, "prd/README.md"), true);

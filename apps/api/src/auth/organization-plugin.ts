@@ -6,21 +6,12 @@ import { organizationSchema } from "./organization-schema.js";
 
 export const ORGANIZATION_ACTION_UNAVAILABLE = "This organization action is not available.";
 
-const CLOSED_ORGANIZATION_SUFFIXES = [
-  "/organization/create",
-  "/organization/update",
-  "/organization/delete",
-  "/organization/invite-member",
-  "/organization/cancel-invitation",
-  "/organization/accept-invitation",
-  "/organization/reject-invitation",
-  "/organization/remove-member",
-  "/organization/update-member-role",
-  "/organization/leave",
-  "/organization/set-active",
-  "/organization/get-full-organization",
-  "/organization/get-organization",
-] as const;
+// Organization plugin HTTP paths this product leaves open.
+// An empty list rejects every /organization/* route, including one a later
+// Better Auth release adds. Product invitations stay on /api/v1.
+const ALLOWED_ORGANIZATION_PATHS = [] as const;
+
+const CLOSED_API_KEY_PATHS = ["/api-key/get", "/api-key/update"] as const;
 
 function closedOrganizationAction(): never {
   throw new APIError("FORBIDDEN", {
@@ -28,14 +19,6 @@ function closedOrganizationAction(): never {
   });
 }
 
-/**
- * Organization plugin routes are mounted. The actions this project does not
- * ship on those paths are rejected here, including plugin invite, accept, and
- * set-active. Product invitations are /api/v1/organization/invitations and
- * /api/v1/invitations. Signup still creates no membership. The first
- * organization is POST /api/v1/onboarding/organization, because the plugin
- * create route takes a client slug.
- */
 // Same statements as Better Auth's default owner, admin, and member roles.
 // apiKey is added for every role: any member of the active organization can
 // create, list, and delete that organization's keys.
@@ -111,18 +94,33 @@ export function factroveOrganization() {
   });
 }
 
+/**
+ * Organization plugin routes are mounted. Every /organization/* path is
+ * rejected here. Product invitations are /api/v1/organization/invitations and
+ * /api/v1/invitations. Signup still creates no membership. The first
+ * organization is POST /api/v1/onboarding/organization, because the plugin
+ * create route takes a client slug. API key create, list, and delete stay
+ * open. get and update are rejected with the same response.
+ */
 export function rejectClosedOrganizationAction(path: string | undefined): void {
   const normalized = normalizeAuthPath(path);
   if (!normalized) {
     return;
   }
-  if (CLOSED_ORGANIZATION_SUFFIXES.some((suffix) => matchesClosedPath(normalized, suffix))) {
+  if (isOrganizationPath(normalized) && !matchesAnyPath(normalized, ALLOWED_ORGANIZATION_PATHS)) {
+    closedOrganizationAction();
+  }
+  if (matchesAnyPath(normalized, CLOSED_API_KEY_PATHS)) {
     closedOrganizationAction();
   }
 }
 
-function matchesClosedPath(path: string, suffix: string): boolean {
-  return path === suffix || path.endsWith(suffix);
+function isOrganizationPath(path: string): boolean {
+  return path.split("/").includes("organization");
+}
+
+function matchesAnyPath(path: string, suffixes: readonly string[]): boolean {
+  return suffixes.some((suffix) => path === suffix || path.endsWith(suffix));
 }
 
 function normalizeAuthPath(path: string | undefined): string | null {

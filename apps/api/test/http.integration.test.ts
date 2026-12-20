@@ -68,6 +68,7 @@ const config: ApiConfig = {
   shareTokenKey: null,
   turnstileSecret: null,
   mcpEnabled: false,
+  apiKeyRateLimitPerMinute: 100_000,
   emailTransport: "log",
   emailFromAddress: "library@example.com",
   emailFromName: "Factrove",
@@ -252,6 +253,7 @@ describe("API configuration", () => {
     expect(defaults.shareTokenKey).toBeNull();
     expect(defaults.turnstileSecret).toBeNull();
     expect(defaults.mcpEnabled).toBe(false);
+    expect(defaults.apiKeyRateLimitPerMinute).toBe(600);
     expect(readApiConfig({
       BETTER_AUTH_SECRET: TEST_AUTH_SECRET,
       FACTROVE_MCP_ENABLED: "true",
@@ -264,6 +266,14 @@ describe("API configuration", () => {
       BETTER_AUTH_SECRET: TEST_AUTH_SECRET,
       FACTROVE_MCP_ENABLED: "false",
     }).mcpEnabled).toBe(false);
+    expect(readApiConfig({
+      BETTER_AUTH_SECRET: TEST_AUTH_SECRET,
+      API_KEY_RATE_LIMIT_PER_MINUTE: "1200",
+    }).apiKeyRateLimitPerMinute).toBe(1200);
+    expect(() => readApiConfig({
+      BETTER_AUTH_SECRET: TEST_AUTH_SECRET,
+      API_KEY_RATE_LIMIT_PER_MINUTE: "0",
+    })).toThrow(/API_KEY_RATE_LIMIT_PER_MINUTE/);
     expect(readApiConfig({
       BETTER_AUTH_SECRET: TEST_AUTH_SECRET,
       TURNSTILE_SECRET_KEY: "  ",
@@ -1894,6 +1904,11 @@ describe("HTTP API", () => {
     const anonymousDelete = await globalThis.fetch(`${baseUrl}/api/v1/artifacts/${artifact.id}`, { method: "DELETE" });
     expect(anonymousDelete.status).toBe(401);
 
+    const share = shareEnvelopeSchema.parse(
+      await (await ownerFetch(`${baseUrl}/api/v1/artifacts/${artifact.id}/share`, { method: "POST" })).json(),
+    );
+    const token = share.share.shareUrl?.split("/").pop();
+    expect(token).toBeTruthy();
     store.failDelete = true;
     const blocked = await ownerFetch(`${baseUrl}/api/v1/artifacts/${artifact.id}`, { method: "DELETE" });
     expect(blocked.status).toBe(503);
@@ -1901,15 +1916,17 @@ describe("HTTP API", () => {
       code: "STORAGE_UNAVAILABLE",
       message: "Object storage is unavailable.",
     });
-    expect(await prisma.artifact.findUnique({ where: { id: artifact.id } })).not.toBeNull();
+    const claimed = await prisma.artifact.findUnique({ where: { id: artifact.id } });
+    expect(claimed?.deletionClaim).toBeTruthy();
+    expect(claimed?.accessType).toBe("private");
+    expect(claimed?.shareToken).toBeNull();
+    expect(claimed?.shareTokenHash).toBeNull();
+    expect(claimed?.sharePasswordHash).toBeNull();
     expect(store.objects.has(afterRename.objectKey)).toBe(true);
+    const hidden = await globalThis.fetch(`${baseUrl}/api/v1/public/artifacts/${artifact.id}/${token}`);
+    expect(hidden.status).toBe(404);
     store.failDelete = false;
 
-    const share = shareEnvelopeSchema.parse(
-      await (await ownerFetch(`${baseUrl}/api/v1/artifacts/${artifact.id}/share`, { method: "POST" })).json(),
-    );
-    const token = share.share.shareUrl?.split("/").pop();
-    expect(token).toBeTruthy();
     const deleted = await ownerFetch(`${baseUrl}/api/v1/artifacts/${artifact.id}`, { method: "DELETE" });
     expect(deleted.status).toBe(204);
     expect(deleted.headers.get("content-type")).toBeNull();
@@ -1947,37 +1964,34 @@ describe("HTTP API", () => {
     expect(await prisma.artifact.findUnique({ where: { id: orphaned.id } })).toBeNull();
   });
 
-  it("keeps a replacement object when delete and replace overlap", async () => {
+  it("does not replace an artifact a delete has already claimed", async () => {
     const artifact = await upload(baseUrl, "race.html", new TextEncoder().encode("<p>before</p>"), { name: "Before" });
     const previous = await prisma.artifact.findUniqueOrThrow({ where: { id: artifact.id } });
     store.armDeleteHold();
     const pending = ownerFetch(`${baseUrl}/api/v1/artifacts/${artifact.id}`, { method: "DELETE" });
     await store.deleteEntered;
     const replaced = await putContent(baseUrl, artifact.id, "after.html", new TextEncoder().encode("<p>after</p>"));
-    expect(replaced.status).toBe(200);
+    expect(replaced.status).toBe(404);
     const during = await prisma.artifact.findUniqueOrThrow({ where: { id: artifact.id } });
-    expect(during.objectKey).not.toBe(previous.objectKey);
-    expect(during.contentRevision).toBe(previous.contentRevision + 1);
-    expect(store.objects.has(during.objectKey)).toBe(true);
+    expect(during.objectKey).toBe(previous.objectKey);
+    expect(during.contentRevision).toBe(previous.contentRevision);
+    expect(store.objects.has(previous.objectKey)).toBe(true);
     store.releaseDelete();
     const deleted = await pending;
     expect(deleted.status).toBe(204);
     expect(await prisma.artifact.findUnique({ where: { id: artifact.id } })).toBeNull();
-    expect(store.objects.has(during.objectKey)).toBe(false);
+    expect(store.objects.has(previous.objectKey)).toBe(false);
     expect([...store.objects.keys()].some((key) => key.startsWith(artifact.id))).toBe(false);
   });
 
-  it("keeps the row when storage deletes the object and then reports failure", async () => {
+  it("keeps the claim when storage deletes the object and then loses the acknowledgement", async () => {
     const artifact = await upload(baseUrl, "ack.html", new TextEncoder().encode("<p>ack</p>"));
     const row = await prisma.artifact.findUniqueOrThrow({ where: { id: artifact.id } });
     store.throwAfterDelete = true;
     const failed = await ownerFetch(`${baseUrl}/api/v1/artifacts/${artifact.id}`, { method: "DELETE" });
     expect(failed.status).toBe(503);
-    expect(await errorOf(failed)).toEqual({
-      code: "STORAGE_UNAVAILABLE",
-      message: "Object storage is unavailable.",
-    });
-    expect(await prisma.artifact.findUnique({ where: { id: artifact.id } })).not.toBeNull();
+    const claimed = await prisma.artifact.findUnique({ where: { id: artifact.id } });
+    expect(claimed?.deletionClaim).toBeTruthy();
     expect(store.objects.has(row.objectKey)).toBe(false);
     const retried = await ownerFetch(`${baseUrl}/api/v1/artifacts/${artifact.id}`, { method: "DELETE" });
     expect(retried.status).toBe(204);
@@ -2474,6 +2488,46 @@ describe("HTTP API", () => {
     expectHtmlHeaders(response.headers);
   });
 
+  it("rewrites links for presentation=viewer and leaves stored HTML bytes unchanged", async () => {
+    const bytes = Buffer.from(
+      "<p><a href=\"https://example.com/docs\" target=\"_self\">Docs</a> <a href=\"javascript:alert(1)\">Bad</a> <a href=\"#section\">Section</a></p>",
+      "utf8",
+    );
+    const artifact = await upload(baseUrl, "links.html", bytes);
+    const stored = await ownerFetch(`${baseUrl}/api/v1/artifacts/${artifact.id}/content`);
+    expect(Buffer.from(await stored.arrayBuffer())).toEqual(bytes);
+    const framed = await ownerFetch(`${baseUrl}/api/v1/artifacts/${artifact.id}/content?presentation=viewer`);
+    expect(framed.status).toBe(200);
+    expectViewerHtmlHeaders(framed.headers);
+    const storedPolicy = stored.headers.get("content-security-policy") ?? "";
+    expect(storedPolicy).toContain("sandbox allow-scripts;");
+    expect(storedPolicy).not.toContain("allow-popups");
+    const html = await framed.text();
+    expect(html).toContain('<meta name="referrer" content="no-referrer">');
+    expect(html).toContain('href="https://example.com/docs"');
+    expect(html).toContain('target="_blank"');
+    expect(html).toContain('rel="noopener noreferrer"');
+    expect(html).toContain('href="#section"');
+    expect(html).toContain('target="_self"');
+    expect(html).not.toContain("javascript:");
+    const created = shareEnvelopeSchema.parse(await (await ownerFetch(`${baseUrl}/api/v1/artifacts/${artifact.id}/share`, {
+      method: "POST",
+    })).json());
+    const token = created.share.shareUrl?.split("/").at(-1) ?? "";
+    const publicRaw = await globalThis.fetch(`${baseUrl}/api/v1/public/artifacts/${artifact.id}/${token}/content`);
+    expect(Buffer.from(await publicRaw.arrayBuffer())).toEqual(bytes);
+    const publicFramed = await globalThis.fetch(
+      `${baseUrl}/api/v1/public/artifacts/${artifact.id}/${token}/content?presentation=viewer`,
+    );
+    expect(publicFramed.status).toBe(200);
+    expectViewerHtmlHeaders(publicFramed.headers);
+    const publicHtml = await publicFramed.text();
+    expect(publicHtml).toContain('rel="noopener noreferrer"');
+    expect(publicHtml).toContain('<meta name="referrer" content="no-referrer">');
+    const publicRawPolicy = publicRaw.headers.get("content-security-policy") ?? "";
+    expect(publicRawPolicy).not.toContain("allow-popups");
+  });
+
   it("returns CONTENT_TOO_COMPLEX when Markdown output exceeds the conversion limit", async () => {
     const html = `<p>${"<".repeat(4_500_000)}</p>`;
     const artifact = await upload(baseUrl, "wide.html", Buffer.from(html, "utf8"));
@@ -2589,8 +2643,10 @@ describe("HTTP API", () => {
     expect(rendered.headers.get("content-type")).toBe("text/html; charset=utf-8");
     const renderedPolicy = rendered.headers.get("content-security-policy") ?? "";
     expect(renderedPolicy).toBe(renderedMarkdownContentSecurityPolicy(["http://localhost:3000"]));
-    expect(renderedPolicy.startsWith("sandbox;")).toBe(true);
+    expect(renderedPolicy.startsWith("sandbox allow-popups allow-popups-to-escape-sandbox;")).toBe(true);
     expect(renderedPolicy).not.toContain("allow-scripts");
+    expect(renderedPolicy).not.toContain("allow-same-origin");
+    expect(renderedPolicy).not.toContain("allow-top-navigation");
     expect(renderedPolicy).toContain("script-src 'none'");
     expect(renderedPolicy).toContain("style-src 'unsafe-inline'");
     const html = Buffer.from(await rendered.arrayBuffer()).toString("utf8");
@@ -2598,7 +2654,9 @@ describe("HTTP API", () => {
     expect(html).toContain("&#x3C;script");
     expect(html).not.toContain("javascript:");
     expect(html).not.toMatch(/<img[^>]*onerror/i);
-    expect(html).toContain("https://example.com");
+    expect(html).toContain('href="https://example.com"');
+    expect(html).toContain('target="_blank"');
+    expect(html).toContain('rel="noopener noreferrer"');
     expect(html).toContain("mailto:person@example.com");
     expect(html).toContain("https://evil.example/a.png");
     expect(html).toContain("<table");
@@ -4207,7 +4265,8 @@ describe("HTTP API", () => {
       expect(content.status).toBe(200);
       const policy = content.headers.get("content-security-policy") ?? "";
       expect(policy).toContain("frame-ancestors https://library.example.com http://localhost:3000");
-      expect(policy).toContain("sandbox allow-scripts");
+      expect(policy).toContain("sandbox allow-scripts;");
+      expect(policy).not.toContain("allow-popups");
       expect(policy).not.toContain("allow-same-origin");
 
       const allowed = await globalThis.fetch(`${baseUrl}/api/v1/public/artifacts/${artifact.id}/${token}/content`, {
@@ -5106,7 +5165,7 @@ describe("HTTP API", () => {
 
 async function createApp(appConfig: ApiConfig, store: BlobStore): Promise<INestApplication> {
   const moduleRef = await Test.createTestingModule({
-    imports: [AppModule],
+    imports: [AppModule.register()],
   })
     .overrideProvider(API_CONFIG)
     .useValue(appConfig)
@@ -5891,13 +5950,23 @@ function expectMarkdownHeaders(headers: Headers, sizeBytes: number): void {
   expect(policy).not.toContain("allow-scripts");
 }
 
-function expectHtmlHeaders(headers: Headers): void {
+function expectViewerHtmlHeaders(headers: Headers): void {
+  expectHtmlHeaders(headers, true);
+}
+
+function expectHtmlHeaders(headers: Headers, presentForViewer = false): void {
   expect(headers.get("content-type")).toBe("text/html; charset=utf-8");
   expect(headers.get("cache-control")).toContain("no-store");
   expect(headers.get("x-content-type-options")).toBe("nosniff");
   expect(headers.get("referrer-policy")).toBe("no-referrer");
   const policy = headers.get("content-security-policy") ?? "";
-  expect(policy).toContain("sandbox allow-scripts");
+  if (presentForViewer) {
+    expect(policy).toContain("sandbox allow-scripts allow-popups;");
+    expect(policy).not.toContain("allow-popups-to-escape-sandbox");
+  } else {
+    expect(policy).toContain("sandbox allow-scripts;");
+    expect(policy).not.toContain("allow-popups");
+  }
   expect(policy).not.toContain("allow-same-origin");
   expect(policy).not.toContain("allow-top-navigation");
   expect(policy).not.toContain("allow-forms");
