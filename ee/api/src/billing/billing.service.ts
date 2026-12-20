@@ -73,7 +73,7 @@ export class BillingService {
             : undefined;
         return { outcome: ("ignored_" + reason) as ApplyOutcome, alert };
       }
-      const settled = await this.applySnapshotIn(tx, provider, result.snapshot);
+      const settled = await this.applySnapshotIn(tx, provider, result.snapshot, false);
       if (
         settled.outcome === "applied" ||
         settled.outcome === "stale" ||
@@ -94,7 +94,7 @@ export class BillingService {
 
   // Same rules as recordAndApply without the billing_event insert; used by reconciliation.
   async applySnapshot(provider: string, snapshot: SubscriptionSnapshot): Promise<ApplyOutcome> {
-    const settled = await this.prisma.$transaction((tx) => this.applySnapshotIn(tx, provider, snapshot));
+    const settled = await this.prisma.$transaction((tx) => this.applySnapshotIn(tx, provider, snapshot, true));
     if (settled.alert) {
       await this.alerts.send(settled.alert.condition, settled.alert.subjectId, settled.alert.details);
     }
@@ -105,6 +105,7 @@ export class BillingService {
     tx: Prisma.TransactionClient,
     provider: string,
     s: SubscriptionSnapshot,
+    currentSnapshot: boolean,
   ): Promise<TransactionResult> {
     let organizationId: string;
     if (s.organizationId === null) {
@@ -157,6 +158,38 @@ export class BillingService {
       if (!(row.status === "canceled" && LIVE_STATUSES.includes(s.status))) {
         return { outcome: "ignored_other_subscription" };
       }
+      if (!currentSnapshot) {
+        if (this.provider === null) {
+          return { outcome: "ignored_other_subscription" };
+        }
+        let confirmed: SubscriptionSnapshot | null;
+        try {
+          confirmed = await this.provider.getSubscription(s.providerSubscriptionId);
+        } catch {
+          return { outcome: "ignored_other_subscription" };
+        }
+        if (
+          confirmed === null ||
+          confirmed.providerSubscriptionId !== s.providerSubscriptionId ||
+          !LIVE_STATUSES.includes(confirmed.status)
+        ) {
+          return { outcome: "ignored_other_subscription" };
+        }
+        let confirmedOrganizationId = confirmed.organizationId;
+        if (confirmedOrganizationId === null) {
+          try {
+            confirmedOrganizationId = (
+              await attributeSnapshot(tx, provider, confirmed, this.provider)
+            ).organizationId;
+          } catch {
+            return { outcome: "ignored_other_subscription" };
+          }
+        }
+        if (confirmedOrganizationId !== organizationId) {
+          return { outcome: "ignored_other_subscription" };
+        }
+        s = confirmed;
+      }
     }
     const currentPeriodEnd =
       row &&
@@ -168,13 +201,15 @@ export class BillingService {
     const pausedAt =
       s.status !== "paused"
         ? null
-        : row !== null &&
-          row.provider === provider &&
-          row.providerSubscriptionId === s.providerSubscriptionId &&
-          row.status === "paused" &&
-          row.pausedAt !== null
-          ? row.pausedAt
-          : (s.pausedAt ?? s.occurredAt);
+        : s.pausedAt !== undefined && s.pausedAt !== null && !Number.isNaN(s.pausedAt.getTime())
+          ? s.pausedAt
+          : row !== null &&
+            row.provider === provider &&
+            row.providerSubscriptionId === s.providerSubscriptionId &&
+            row.status === "paused" &&
+            row.pausedAt !== null
+            ? row.pausedAt
+            : s.occurredAt;
     const data = {
       plan: s.plan,
       interval: s.interval,

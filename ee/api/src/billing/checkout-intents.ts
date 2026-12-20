@@ -4,7 +4,13 @@
 
 import type { Prisma } from "@prisma/client";
 import type { AlertDetails } from "./alerts.js";
-import type { BillingProvider, SubscriptionSnapshot } from "./provider/billing-provider.js";
+import { isPlanKey } from "./plans.js";
+import type { Interval } from "./provider/billing-provider.js";
+import type {
+  BillingProvider,
+  SubscriptionSnapshot,
+  TransactionItem,
+} from "./provider/billing-provider.js";
 
 export const CHECKOUT_INTENT_MISMATCH_CONDITION = "subscription.checkout_intent_mismatch";
 
@@ -27,6 +33,17 @@ type IntentRow = {
   extraSeats: number;
   status: string;
 };
+
+function sameItems(left: readonly TransactionItem[], right: readonly TransactionItem[]): boolean {
+  if (left.length !== right.length) {
+    return false;
+  }
+  const keys = (items: readonly TransactionItem[]) =>
+    items.map((item) => `${item.priceId}\u0000${item.quantity}`).sort();
+  const leftKeys = keys(left);
+  const rightKeys = keys(right);
+  return leftKeys.every((key, index) => key === rightKeys[index]);
+}
 
 // Resolves an unattributed snapshot to its organization and binds the intent on success.
 // Explicit organization ids are left untouched for legacy rows and callers that already resolved.
@@ -85,11 +102,36 @@ export async function attributeSnapshot(
     if (intent.providerSubscriptionId !== null && intent.providerSubscriptionId !== snapshot.providerSubscriptionId) {
       return { organizationId: null };
     }
+    if (provider === null) {
+      return { organizationId: null };
+    }
+    const transaction = await provider.getTransactionDetails(intent.providerTransactionId);
+    if (transaction === null) {
+      return { organizationId: null };
+    }
+    if (!isPlanKey(intent.plan) || (intent.interval !== "month" && intent.interval !== "year")) {
+      return { organizationId: null };
+    }
+    const interval: Interval = intent.interval;
+    const expectedItems = await provider.expectedCheckoutItems(
+      intent.plan,
+      interval,
+      intent.extraSeats,
+    );
+    if (expectedItems === null) {
+      return { organizationId: null };
+    }
+    const statusValid =
+      transaction.status === "completed" ||
+      (transaction.status === "paid" && transaction.providerSubscriptionId !== null);
+    const customerMatches =
+      intent.providerCustomerId === null ||
+      transaction.providerCustomerId === intent.providerCustomerId;
     if (
-      (intent.providerCustomerId !== null && intent.providerCustomerId !== snapshot.providerCustomerId) ||
-      intent.plan !== snapshot.plan ||
-      intent.interval !== snapshot.interval ||
-      intent.extraSeats !== snapshot.extraSeats
+      !statusValid ||
+      transaction.providerSubscriptionId !== snapshot.providerSubscriptionId ||
+      !customerMatches ||
+      !sameItems(transaction.items, expectedItems)
     ) {
       return {
         organizationId: null,

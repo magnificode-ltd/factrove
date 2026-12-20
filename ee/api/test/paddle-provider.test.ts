@@ -1100,6 +1100,130 @@ describe("getCheckoutTransaction", () => {
   });
 });
 
+describe("getTransactionDetails", () => {
+  it("maps transaction status, customer, subscription, and items", async () => {
+    const { fetchImpl, calls } = makeFetch([
+      (call) =>
+        call.method === "GET" && call.url.endsWith("/transactions/txn_1")
+          ? {
+              status: 200,
+              body: {
+                data: {
+                  id: "txn_1",
+                  status: "completed",
+                  customer_id: "ctm_1",
+                  subscription_id: "sub_1",
+                  items: [
+                    { price: { id: "pri_01hvteam_year_base" }, quantity: 1 },
+                    { price_id: "pri_01hvteam_year_seat", quantity: 3 },
+                  ],
+                },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    const details = await provider.getTransactionDetails("txn_1");
+
+    expect(details).toEqual({
+      status: "completed",
+      providerCustomerId: "ctm_1",
+      providerSubscriptionId: "sub_1",
+      items: [
+        { priceId: "pri_01hvteam_year_base", quantity: 1 },
+        { priceId: "pri_01hvteam_year_seat", quantity: 3 },
+      ],
+    });
+    expect(findCall(calls, "GET", "/transactions/txn_1")?.url).toBe(
+      "https://sandbox-api.paddle.com/transactions/txn_1",
+    );
+  });
+
+  it("keeps null customer and subscription ids", async () => {
+    const { fetchImpl } = makeFetch([
+      (call) =>
+        call.method === "GET" && call.url.endsWith("/transactions/txn_1")
+          ? {
+              status: 200,
+              body: {
+                data: {
+                  status: "ready",
+                  customer_id: null,
+                  subscription_id: null,
+                  items: [],
+                },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(provider.getTransactionDetails("txn_1")).resolves.toEqual({
+      status: "ready",
+      providerCustomerId: null,
+      providerSubscriptionId: null,
+      items: [],
+    });
+  });
+
+  it("returns null on 404", async () => {
+    const { fetchImpl } = makeFetch([
+      (call) =>
+        call.method === "GET" && call.url.endsWith("/transactions/txn_missing")
+          ? { status: 404, body: { error: { code: "not_found" } } }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(provider.getTransactionDetails("txn_missing")).resolves.toBeNull();
+  });
+
+  it("fails when transaction status is missing", async () => {
+    const { fetchImpl } = makeFetch([
+      (call) =>
+        call.method === "GET" && call.url.endsWith("/transactions/txn_1")
+          ? { status: 200, body: { data: { items: [] } } }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(provider.getTransactionDetails("txn_1")).rejects.toThrow(
+      new PaddleApiError(200, "missing_transaction_status"),
+    );
+  });
+});
+
+describe("expectedCheckoutItems", () => {
+  it("maps checkout terms to base and seat price ids", async () => {
+    const { fetchImpl } = makeFetch([pricesRoute()]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(provider.expectedCheckoutItems("team", "year", 3)).resolves.toEqual([
+      { priceId: "pri_01hvteam_year_base", quantity: 1 },
+      { priceId: "pri_01hvteam_year_seat", quantity: 3 },
+    ]);
+  });
+
+  it("ignores extra seats for plans without seat pricing", async () => {
+    const { fetchImpl } = makeFetch([pricesRoute()]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(provider.expectedCheckoutItems("standard", "month", 3)).resolves.toEqual([
+      { priceId: "pri_01hvstandard_month_base", quantity: 1 },
+    ]);
+  });
+
+  it("returns null when the catalog cannot resolve checkout items", async () => {
+    const { fetchImpl } = makeFetch([
+      (call) => call.url.includes("/prices") ? { status: 200, body: { data: [] } } : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(provider.expectedCheckoutItems("team", "month", 0)).resolves.toBeNull();
+  });
+});
+
 describe("listSubscriptionTransactionIds", () => {
   it("pages through transactions for a subscription", async () => {
     const firstUrl = "https://sandbox-api.paddle.com/transactions?subscription_id=sub_1&per_page=30";

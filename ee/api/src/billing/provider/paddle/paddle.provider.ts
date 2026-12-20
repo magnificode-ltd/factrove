@@ -10,6 +10,8 @@ import type {
   OfferedPrice,
   PlanChangePreview,
   SubscriptionSnapshot,
+  TransactionDetails,
+  TransactionItem,
   WebhookResult,
 } from "../billing-provider.js";
 import { WebhookRejected } from "../billing-provider.js";
@@ -257,6 +259,22 @@ export class PaddleProvider implements BillingProvider {
     return items;
   }
 
+  async expectedCheckoutItems(
+    plan: PlanKey,
+    interval: Interval,
+    extraSeats: number,
+  ): Promise<TransactionItem[] | null> {
+    try {
+      const items = await this.buildItems(plan, interval, extraSeats);
+      return items.map((item) => ({ priceId: item.price_id, quantity: item.quantity }));
+    } catch (error) {
+      if (error instanceof CatalogMismatch) {
+        return null;
+      }
+      throw error;
+    }
+  }
+
   async createCheckoutSession(i: {
     organizationId: string;
     email: string;
@@ -453,6 +471,49 @@ export class PaddleProvider implements BillingProvider {
     };
   }
 
+  async getTransactionDetails(
+    providerTransactionId: string,
+  ): Promise<TransactionDetails | null> {
+    let raw: Record<string, unknown>;
+    try {
+      raw = await this.request(
+        "GET",
+        `${this.baseUrl}/transactions/${encodeURIComponent(providerTransactionId)}`,
+      );
+    } catch (error) {
+      if (error instanceof PaddleApiError && error.status === 404) {
+        return null;
+      }
+      throw error;
+    }
+    const transaction = unwrapData(raw);
+    const status = stringField(transaction, "status");
+    if (status === null) {
+      throw new PaddleApiError(200, "missing_transaction_status");
+    }
+    const rawItems = transaction.items;
+    if (!Array.isArray(rawItems)) {
+      throw new PaddleApiError(200, "missing_transaction_items");
+    }
+    const items: TransactionItem[] = rawItems.map((entry) => {
+      const item = asRecord(entry);
+      const price = asRecord(item?.price);
+      const priceId =
+        stringField(price, "id") ?? stringField(price, "price_id") ?? stringField(item, "price_id");
+      const quantity = item?.quantity;
+      if (priceId === null || typeof quantity !== "number" || !Number.isInteger(quantity) || quantity < 0) {
+        throw new PaddleApiError(200, "invalid_transaction_item");
+      }
+      return { priceId, quantity };
+    });
+    return {
+      status,
+      providerCustomerId: stringField(transaction, "customer_id"),
+      providerSubscriptionId: stringField(transaction, "subscription_id"),
+      items,
+    };
+  }
+
   async listSubscriptionTransactionIds(providerSubscriptionId: string): Promise<string[]> {
     const ids: string[] = [];
     let url =
@@ -554,10 +615,6 @@ export class PaddleProvider implements BillingProvider {
       after = lastId;
     }
     throw new PaddleApiError(200, "incomplete_subscription_list");
-  }
-
-  async listCustomerSubscriptions(providerCustomerId: string): Promise<SubscriptionSnapshot[]> {
-    return this.listSubscriptionsByCustomer(providerCustomerId);
   }
 
   async listOfferedPrices(): Promise<OfferedPrice[]> {

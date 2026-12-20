@@ -15,7 +15,7 @@ import { jsonBody } from "@factrove/api/dist/controllers/json-body.js";
 import { ActorService, type ActorWithOrganization } from "@factrove/api/dist/auth/actor.service.js";
 import { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
 import { ApiErrorException, type ApiErrorCode } from "@factrove/api/dist/services/api-error.js";
-import { BILLING_PROVIDER, type BillingProvider, type CheckoutTransaction } from "./provider/billing-provider.js";
+import { BILLING_PROVIDER, type BillingProvider, type CheckoutTransaction, type SubscriptionSnapshot } from "./provider/billing-provider.js";
 import { countSeatsInUse } from "./plan-entitlements.js";
 import { lockOrganization } from "./purge-port.js";
 import { isPlanKey, plans, type PlanKey } from "./plans.js";
@@ -165,7 +165,7 @@ export class BillingController {
         await lockOrganization(tx, organizationId);
         const row = await tx.subscription.findUnique({
           where: { organizationId },
-          select: { provider: true, status: true },
+          select: { provider: true, status: true, providerSubscriptionId: true },
         });
         if (
           row !== null &&
@@ -178,6 +178,61 @@ export class BillingController {
           )
         ) {
           return { result: "subscription_exists" };
+        }
+        const completedIntents = await tx.billingCheckoutIntent.findMany({
+          where: { organizationId, provider: provider.name, status: "completed" },
+          orderBy: { createdAt: "desc" },
+          select: {
+            id: true,
+            providerTransactionId: true,
+            providerSubscriptionId: true,
+          },
+        });
+        for (const intent of completedIntents) {
+          const needsProviderCheck =
+            row === null ||
+            row.provider === "grant" ||
+            row.status === "canceled" ||
+            (intent.providerSubscriptionId !== null && row.providerSubscriptionId !== intent.providerSubscriptionId);
+          if (!needsProviderCheck) {
+            continue;
+          }
+          if (intent.providerSubscriptionId !== null) {
+            let subscription: SubscriptionSnapshot | null;
+            try {
+              subscription = await provider.getSubscription(intent.providerSubscriptionId);
+            } catch {
+              return { result: "provider_error" };
+            }
+            if (subscription === null) {
+              return { result: "provider_error" };
+            }
+            if (
+              subscription.status === "active" ||
+              subscription.status === "trialing" ||
+              subscription.status === "past_due" ||
+              subscription.status === "paused"
+            ) {
+              return { result: "subscription_exists" };
+            }
+            continue;
+          }
+          let transaction: CheckoutTransaction | null;
+          try {
+            transaction = await provider.getCheckoutTransaction(intent.providerTransactionId);
+          } catch {
+            return { result: "provider_error" };
+          }
+          if (
+            transaction !== null &&
+            (
+              transaction.status === "paid" ||
+              transaction.status === "completed" ||
+              transaction.status === "billed"
+            )
+          ) {
+            return { result: "subscription_exists" };
+          }
         }
         await this.assertSeatCapacity(organizationId, change.plan, change.extraSeats, tx);
         const intents = await tx.billingCheckoutIntent.findMany({

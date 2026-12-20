@@ -114,6 +114,14 @@ class FakeProvider implements BillingProvider {
     return null;
   }
 
+  async getTransactionDetails(): Promise<null> {
+    return null;
+  }
+
+  async expectedCheckoutItems(): Promise<null> {
+    return null;
+  }
+
   async listSubscriptionTransactionIds(): Promise<string[]> {
     return [];
   }

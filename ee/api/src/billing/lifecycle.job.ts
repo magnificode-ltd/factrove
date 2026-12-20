@@ -8,7 +8,7 @@ import type { Prisma } from "@prisma/client";
 import { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
 import { EMAIL_SENDER, type EmailSender } from "@factrove/api/dist/mail/email-sender.js";
 import { BillingAlerts } from "./alerts.js";
-import { BillingReconciliation } from "./reconciliation.js";
+import { BillingReconciliation, purgeStateFingerprint } from "./reconciliation.js";
 import { CLOCK, type Clock } from "./clock.js";
 import { LIFECYCLE_CONFIG, type LifecycleConfig } from "./lifecycle-config.js";
 import { buildNotice, latestDueNotice, scheduledNotices } from "./notices.js";
@@ -389,17 +389,31 @@ export class LifecycleJob {
       if (this.overBudget(summary)) {
         return;
       }
-      const ok = await this.reconciliation.confirmForPurge(id);
-      if (!ok) {
+      const confirmation = await this.reconciliation.confirmForPurgeWithFingerprint(id);
+      if (!confirmation.ok || confirmation.fingerprint === undefined) {
         summary.purgeDeferred += 1;
         this.logger.log("Purge deferred for organization " + id + ": provider reconciliation was not confirmed.");
         await this.alerts.send("purge.reconcile_unconfirmed", id, { organizationId: id });
         continue;
       }
+      const fingerprint = confirmation.fingerprint;
       // Runs inside the organization lock, right before the content is claimed, with fresh rows.
       const recheck: Recheck = async (db) => {
         const fresh = await db.organization.findUnique({ where: { id }, select: ORGANIZATION_SELECT });
-        return (await this.lockHeld(db)) && fresh !== null && this.verdict(fresh, marker.ranAt, this.clock.now()) === "eligible";
+        if (
+          !(await this.lockHeld(db)) ||
+          fresh === null ||
+          this.verdict(fresh, marker.ranAt, this.clock.now()) !== "eligible"
+        ) {
+          return false;
+        }
+        // Checkout and subscription writes take the same organization advisory lock, so once the
+        // fingerprint matches under the claim lock no checkout can commit until the claim ends.
+        try {
+          return (await purgeStateFingerprint(db, id)) === fingerprint;
+        } catch {
+          return false;
+        }
       };
       try {
         const result = await this.orgPurge.purge(id, recheck, () => this.overBudget(summary));

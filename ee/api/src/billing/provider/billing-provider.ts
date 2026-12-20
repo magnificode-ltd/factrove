@@ -47,6 +47,18 @@ export interface CheckoutTransaction {
   providerSubscriptionId: string | null;
 }
 
+export interface TransactionItem {
+  priceId: string;
+  quantity: number;
+}
+
+export interface TransactionDetails {
+  status: string;
+  providerCustomerId: string | null;
+  providerSubscriptionId: string | null;
+  items: TransactionItem[];
+}
+
 export interface BillingProvider {
   readonly name: string; // 'paddle'
   createCheckoutSession(i: { organizationId: string; email: string; plan: PlanKey; interval: Interval; extraSeats: number }): Promise<{ url: string; providerTransactionId: string; providerCustomerId: string | null }>;
@@ -58,13 +70,20 @@ export interface BillingProvider {
   getSubscription(providerSubscriptionId: string): Promise<SubscriptionSnapshot | null>;
   // Null when the checkout transaction does not exist.
   getCheckoutTransaction(providerTransactionId: string): Promise<CheckoutTransaction | null>;
+  // Null when the transaction does not exist.
+  getTransactionDetails(providerTransactionId: string): Promise<TransactionDetails | null>;
+  // Null when the catalog cannot resolve the checkout items.
+  expectedCheckoutItems(
+    plan: PlanKey,
+    interval: Interval,
+    extraSeats: number,
+  ): Promise<TransactionItem[] | null>;
   // All transaction ids for a subscription, following pagination; throws when the list is incomplete.
   listSubscriptionTransactionIds(providerSubscriptionId: string): Promise<string[]>;
   // Lists subscription snapshots so reconciliation can restore missing local rows.
   listSubscriptions?(): Promise<SubscriptionSnapshot[]>;
   // Lists a customer's subscription snapshots, paged; throws when the list is incomplete.
   listSubscriptionsByCustomer?(providerCustomerId: string): Promise<SubscriptionSnapshot[]>;
-  listCustomerSubscriptions?(providerCustomerId: string): Promise<SubscriptionSnapshot[]>;
   // The catalog the adapter matched at startup; prices are not in code.
   listOfferedPrices(): Promise<OfferedPrice[]>;
   clientConfig(): { environment: "sandbox" | "production"; clientToken: string };

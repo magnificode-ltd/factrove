@@ -3,6 +3,7 @@
 // Alerts carry ids and counts only, never provider response bodies.
 
 import { Inject, Injectable } from "@nestjs/common";
+import type { Prisma } from "@prisma/client";
 import { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
 import { BillingAlerts } from "./alerts.js";
 import { attributeSnapshot, type SnapshotAttribution } from "./checkout-intents.js";
@@ -26,6 +27,19 @@ const ACTIVE_TRANSACTION_STATUSES: readonly string[] = [
   "past_due",
 ];
 
+function isCustomerSubscriptionSnapshot(value: unknown): value is SubscriptionSnapshot {
+  if (value === null || typeof value !== "object") {
+    return false;
+  }
+  const snapshot = value as Partial<SubscriptionSnapshot>;
+  return (
+    typeof snapshot.providerSubscriptionId === "string" &&
+    snapshot.providerSubscriptionId.length > 0 &&
+    typeof snapshot.status === "string" &&
+    (snapshot.status === "canceled" || LIVE_STATUSES.includes(snapshot.status))
+  );
+}
+
 type PurgeIntent = {
   providerTransactionId: string;
   providerSubscriptionId: string | null;
@@ -33,6 +47,53 @@ type PurgeIntent = {
 };
 
 type ReconciliationResult = { checked: number; repaired: number; failed: number };
+
+export type PurgeConfirmation = { ok: boolean; fingerprint?: string };
+
+// Everything a purge confirmation relied on: a checkout intent created or changed, or a subscription
+// row changed, after confirmation produces a different fingerprint and fails the locked recheck.
+export async function purgeStateFingerprint(
+  db: Pick<Prisma.TransactionClient, "subscription" | "billingCheckoutIntent">,
+  organizationId: string,
+): Promise<string> {
+  const subscription = await db.subscription.findUnique({
+    where: { organizationId },
+    select: {
+      id: true,
+      provider: true,
+      providerSubscriptionId: true,
+      status: true,
+      providerUpdatedAt: true,
+    },
+  });
+  const intents = await db.billingCheckoutIntent.findMany({
+    where: { organizationId },
+    select: {
+      id: true,
+      status: true,
+      providerSubscriptionId: true,
+      updatedAt: true,
+    },
+  });
+  const subscriptionState = subscription === null
+    ? null
+    : {
+        id: subscription.id,
+        provider: subscription.provider,
+        providerSubscriptionId: subscription.providerSubscriptionId,
+        status: subscription.status,
+        providerUpdatedAt: subscription.providerUpdatedAt.toISOString(),
+      };
+  const intentStates = intents
+    .map((intent) => ({
+      id: intent.id,
+      status: intent.status,
+      providerSubscriptionId: intent.providerSubscriptionId,
+      updatedAt: intent.updatedAt.toISOString(),
+    }))
+    .sort((left, right) => left.id.localeCompare(right.id));
+  return JSON.stringify({ subscription: subscriptionState, intents: intentStates });
+}
 
 @Injectable()
 export class BillingReconciliation {
@@ -200,9 +261,13 @@ export class BillingReconciliation {
   }
 
   async confirmForPurge(organizationId: string): Promise<boolean> {
+    return (await this.confirmForPurgeWithFingerprint(organizationId)).ok;
+  }
+
+  async confirmForPurgeWithFingerprint(organizationId: string): Promise<PurgeConfirmation> {
     const row = await this.prisma.subscription.findUnique({
       where: { organizationId },
-      select: { provider: true, providerSubscriptionId: true },
+      select: { provider: true, providerSubscriptionId: true, providerCustomerId: true },
     });
     if (this.provider === null) {
       let intents: Array<{ id: string }>;
@@ -212,12 +277,15 @@ export class BillingReconciliation {
           select: { id: true },
         });
       } catch {
-        return false;
+        return { ok: false };
       }
       if (intents.length > 0) {
-        return false;
+        return { ok: false };
       }
-      return row === null || row.provider === "grant" || row.providerSubscriptionId === null;
+      if (!(row === null || row.provider === "grant" || row.providerSubscriptionId === null)) {
+        return { ok: false };
+      }
+      return this.confirmedFingerprint(organizationId);
     }
     let intents: PurgeIntent[];
     try {
@@ -230,54 +298,76 @@ export class BillingReconciliation {
         },
       });
     } catch {
-      return false;
+      return { ok: false };
     }
+    const storedCustomerId = row === null ? null : row.providerCustomerId;
     if (row === null || row.provider === "grant" || row.providerSubscriptionId === null) {
-      return this.intentsHarmless(this.provider, intents, null);
+      if (!(await this.intentsHarmless(this.provider, organizationId, intents, null, storedCustomerId))) {
+        return { ok: false };
+      }
+      return this.confirmedFingerprint(organizationId);
     }
-    if (!(await this.intentsHarmless(this.provider, intents, row.providerSubscriptionId))) {
-      return false;
+    if (
+      !(await this.intentsHarmless(
+        this.provider,
+        organizationId,
+        intents,
+        row.providerSubscriptionId,
+        storedCustomerId,
+      ))
+    ) {
+      return { ok: false };
     }
     let snapshot: SubscriptionSnapshot | null;
     try {
       snapshot = await this.provider.getSubscription(row.providerSubscriptionId);
     } catch {
-      return false;
+      return { ok: false };
     }
     if (snapshot === null) {
-      return false;
+      return { ok: false };
     }
     let attribution: SnapshotAttribution;
     try {
       attribution = await this.resolveSnapshot(this.provider, snapshot);
     } catch {
-      return false;
+      return { ok: false };
     }
     if (attribution.organizationId === null || attribution.organizationId !== organizationId) {
-      return false;
+      return { ok: false };
     }
     try {
       const resolved = snapshot.organizationId === attribution.organizationId
         ? snapshot
         : { ...snapshot, organizationId: attribution.organizationId };
       await this.billing.applySnapshot(this.provider.name, resolved);
-      return true;
     } catch {
-      return false;
+      return { ok: false };
+    }
+    return this.confirmedFingerprint(organizationId);
+  }
+
+  private async confirmedFingerprint(organizationId: string): Promise<PurgeConfirmation> {
+    try {
+      return { ok: true, fingerprint: await purgeStateFingerprint(this.prisma, organizationId) };
+    } catch {
+      return { ok: false };
     }
   }
 
   private async intentsHarmless(
     provider: BillingProvider,
+    organizationId: string,
     intents: readonly PurgeIntent[],
     confirmedSubscriptionId: string | null,
+    storedCustomerId: string | null,
   ): Promise<boolean> {
-    if (intents.length === 0) {
-      return true;
-    }
     const attributedSubscriptionIds = new Set<string>();
     const attributedTransactionIds = new Set<string>();
     const customerIds = new Set<string>();
+    if (storedCustomerId !== null) {
+      customerIds.add(storedCustomerId);
+    }
     for (const intent of intents) {
       attributedTransactionIds.add(intent.providerTransactionId);
       if (intent.providerSubscriptionId !== null) {
@@ -352,13 +442,11 @@ export class BillingReconciliation {
       }
     }
 
-    const listCustomerSubscriptions =
-      provider.listSubscriptionsByCustomer ?? provider.listCustomerSubscriptions;
-    if (listCustomerSubscriptions !== undefined && customerIds.size > 0) {
+    if (provider.listSubscriptionsByCustomer !== undefined && customerIds.size > 0) {
       for (const customerId of customerIds) {
         let snapshots: SubscriptionSnapshot[];
         try {
-          snapshots = await listCustomerSubscriptions.call(provider, customerId);
+          snapshots = await provider.listSubscriptionsByCustomer(customerId);
         } catch {
           return false;
         }
@@ -366,14 +454,70 @@ export class BillingReconciliation {
           return false;
         }
         for (const snapshot of snapshots) {
+          if (!isCustomerSubscriptionSnapshot(snapshot)) {
+            return false;
+          }
           if (snapshot.status === "canceled") {
             continue;
           }
-          const attributed =
-            attributedSubscriptionIds.has(snapshot.providerSubscriptionId) ||
-            (snapshot.originTransactionId != null &&
-              attributedTransactionIds.has(snapshot.originTransactionId));
-          if (attributed) {
+          if (attributedSubscriptionIds.has(snapshot.providerSubscriptionId)) {
+            return false;
+          }
+
+          let transactionIds: string[];
+          try {
+            transactionIds = await provider.listSubscriptionTransactionIds(
+              snapshot.providerSubscriptionId,
+            );
+          } catch {
+            return false;
+          }
+          if (
+            !Array.isArray(transactionIds) ||
+            !transactionIds.every(
+              (transactionId) => typeof transactionId === "string" && transactionId.length > 0,
+            )
+          ) {
+            return false;
+          }
+          if (transactionIds.some((transactionId) => attributedTransactionIds.has(transactionId))) {
+            return false;
+          }
+
+          let boundOrganizationId: string | null = null;
+          try {
+            const boundBySubscription = await this.prisma.billingCheckoutIntent.findUnique({
+              where: {
+                provider_providerSubscriptionId: {
+                  provider: provider.name,
+                  providerSubscriptionId: snapshot.providerSubscriptionId,
+                },
+              },
+              select: { organizationId: true },
+            });
+            if (boundBySubscription !== null) {
+              boundOrganizationId = boundBySubscription.organizationId;
+            } else {
+              for (const transactionId of transactionIds) {
+                const boundByTransaction = await this.prisma.billingCheckoutIntent.findUnique({
+                  where: {
+                    provider_providerTransactionId: {
+                      provider: provider.name,
+                      providerTransactionId: transactionId,
+                    },
+                  },
+                  select: { organizationId: true },
+                });
+                if (boundByTransaction !== null) {
+                  boundOrganizationId = boundByTransaction.organizationId;
+                  break;
+                }
+              }
+            }
+          } catch {
+            return false;
+          }
+          if (boundOrganizationId === null || boundOrganizationId === organizationId) {
             return false;
           }
         }
