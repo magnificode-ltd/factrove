@@ -34,6 +34,7 @@ export type UploadInvocation = CommandOptions & {
   name: string | null;
   type: ArtifactType | null;
   force: boolean;
+  folderId: string | null;
 };
 
 export type GetInvocation = CommandOptions & {
@@ -66,6 +67,8 @@ export type ListInvocation = CommandOptions & {
   kind: "list";
   view: ArtifactListView;
   type: ArtifactType | null;
+  /** null keeps the flat list. "root" or a folder id is sent as the folder query. */
+  folder: string | null;
 };
 
 export type RenameInvocation = CommandOptions & {
@@ -86,6 +89,45 @@ export type DeleteInvocation = CommandOptions & {
   skipConfirm: boolean;
 };
 
+export type MoveInvocation = CommandOptions & {
+  kind: "move";
+  id: string;
+  /** null moves the artifact to the root. */
+  folderId: string | null;
+};
+
+export type FolderCreateInvocation = CommandOptions & {
+  kind: "folder-create";
+  name: string;
+  access: AccessType;
+  /** null creates the folder at the root. */
+  parentId: string | null;
+};
+
+export type FolderListInvocation = CommandOptions & {
+  kind: "folder-list";
+  view: ArtifactListView;
+};
+
+export type FolderRenameInvocation = CommandOptions & {
+  kind: "folder-rename";
+  id: string;
+  name: string;
+};
+
+export type FolderMoveInvocation = CommandOptions & {
+  kind: "folder-move";
+  id: string;
+  /** null moves the folder to the root. */
+  parentId: string | null;
+};
+
+export type FolderDeleteInvocation = CommandOptions & {
+  kind: "folder-delete";
+  id: string;
+  skipConfirm: boolean;
+};
+
 export type HelpInvocation = {
   kind: "help";
   command: HelpCommand | null;
@@ -102,10 +144,18 @@ export type CliInvocation =
   | ListInvocation
   | RenameInvocation
   | UpdateInvocation
+  | MoveInvocation
   | DeleteInvocation
+  | FolderCreateInvocation
+  | FolderListInvocation
+  | FolderRenameInvocation
+  | FolderMoveInvocation
+  | FolderDeleteInvocation
   | ConfigureInvocation
   | HelpInvocation
   | VersionInvocation;
+
+type FolderSubcommand = "create" | "list" | "rename" | "move" | "delete";
 
 const OPTIONS_WITH_VALUES = new Set([
   "--access",
@@ -113,7 +163,9 @@ const OPTIONS_WITH_VALUES = new Set([
   "--api-key",
   "--artifactId",
   "--endpoint-url",
+  "--folder",
   "--name",
+  "--parent",
   "--type",
   "--format",
   "--output",
@@ -153,6 +205,8 @@ export function parseCliArgs(argv: readonly string[], env: NodeJS.ProcessEnv = p
   let view: ArtifactListView | undefined;
   let yes = false;
   let force = false;
+  let folder: string | null | undefined;
+  let parent: string | null | undefined;
 
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
@@ -312,6 +366,24 @@ export function parseCliArgs(argv: readonly string[], env: NodeJS.ProcessEnv = p
       name = assignOnce(name, normalized, "--name");
       continue;
     }
+    if (arg === "--folder" || arg.startsWith("--folder=")) {
+      const inline = arg.startsWith("--folder=");
+      const value = readOption(argv, arg, "--folder", index);
+      if (!inline) {
+        index += 1;
+      }
+      folder = assignOnce(folder, parseFolderRef(value, "--folder"), "--folder");
+      continue;
+    }
+    if (arg === "--parent" || arg.startsWith("--parent=")) {
+      const inline = arg.startsWith("--parent=");
+      const value = readOption(argv, arg, "--parent", index);
+      if (!inline) {
+        index += 1;
+      }
+      parent = assignOnce(parent, parseFolderRef(value, "--parent"), "--parent");
+      continue;
+    }
     if (arg === "--artifactId" || arg.startsWith("--artifactId=")) {
       const inline = arg.startsWith("--artifactId=");
       const value = readOption(argv, arg, "--artifactId", index);
@@ -339,26 +411,37 @@ export function parseCliArgs(argv: readonly string[], env: NodeJS.ProcessEnv = p
   if (command === undefined) {
     throw new CliError("INVALID_INPUT", "Missing command. Run: factrove --help");
   }
+  const folderSubcommand = command === "folder" ? parseFolderSubcommand(args[0]) : undefined;
+  const commandArgs = folderSubcommand === undefined ? args : args.slice(1);
   if (command !== "share" && (password !== undefined || removePassword !== undefined)) {
     throw new CliError("INVALID_INPUT", "Password options are only valid for the share command.");
   }
   if (command !== "upload" && artifactId !== undefined) {
     throw new CliError("INVALID_INPUT", "--artifactId is only valid for the upload command.");
   }
-  if (command !== "upload" && command !== "rename" && name !== undefined) {
-    throw new CliError("INVALID_INPUT", "--name is only valid for the upload and rename commands.");
+  if (command !== "upload" && command !== "rename" && folderSubcommand !== "rename" && name !== undefined) {
+    throw new CliError("INVALID_INPUT", "--name is only valid for the upload, rename, and folder rename commands.");
   }
-  if (command !== "list" && view !== undefined) {
-    throw new CliError("INVALID_INPUT", "--view is only valid for the list command.");
+  if (command !== "list" && folderSubcommand !== "list" && view !== undefined) {
+    throw new CliError("INVALID_INPUT", "--view is only valid for the list and folder list commands.");
   }
   if (command !== "upload" && command !== "list" && command !== "update" && artifactType !== undefined) {
     throw new CliError("INVALID_INPUT", "--type is only valid for the upload, list, and update commands.");
   }
-  if (command !== "delete" && yes) {
-    throw new CliError("INVALID_INPUT", "--yes is only valid for the delete command.");
+  if (command !== "delete" && folderSubcommand !== "delete" && yes) {
+    throw new CliError("INVALID_INPUT", "--yes is only valid for the delete and folder delete commands.");
   }
   if (command !== "delete" && command !== "upload" && force) {
     throw new CliError("INVALID_INPUT", "--force is only valid for the delete and upload commands.");
+  }
+  if (command !== "upload" && folderSubcommand !== "create" && access !== undefined) {
+    throw new CliError("INVALID_INPUT", "--access is only valid for the upload and folder create commands.");
+  }
+  if (command !== "upload" && command !== "list" && command !== "move" && folder !== undefined) {
+    throw new CliError("INVALID_INPUT", "--folder is only valid for the upload, list, and move commands.");
+  }
+  if (folderSubcommand !== "create" && folderSubcommand !== "move" && parent !== undefined) {
+    throw new CliError("INVALID_INPUT", "--parent is only valid for folder create and folder move.");
   }
   const profile = selectedProfile(profileFlag, env);
   const stored = readStoredProfileSync(profile, env);
@@ -414,6 +497,12 @@ export function parseCliArgs(argv: readonly string[], env: NodeJS.ProcessEnv = p
         "--access cannot be used with --artifactId. Replacing content keeps the current access.",
       );
     }
+    if (artifactId !== undefined && folder !== undefined) {
+      throw new CliError(
+        "INVALID_INPUT",
+        "--folder cannot be used with --artifactId. Replacing content keeps the current folder.",
+      );
+    }
     if (artifactId !== undefined && !ARTIFACT_ID.test(artifactId)) {
       throw new CliError("INVALID_INPUT", "Artifact id must be a UUID.");
     }
@@ -432,13 +521,11 @@ export function parseCliArgs(argv: readonly string[], env: NodeJS.ProcessEnv = p
       name: name ?? null,
       type: artifactType ?? null,
       force,
+      folderId: folder ?? null,
       ...options,
     };
   }
   if (command === "get") {
-    if (access !== undefined) {
-      throw new CliError("INVALID_INPUT", "--access is only valid for the upload command.");
-    }
     if (revoke !== undefined) {
       throw new CliError("INVALID_INPUT", "--revoke is only valid for the share command.");
     }
@@ -455,9 +542,6 @@ export function parseCliArgs(argv: readonly string[], env: NodeJS.ProcessEnv = p
     return { kind: "get", id, format: format ?? null, ...options };
   }
   if (command === "list") {
-    if (access !== undefined) {
-      throw new CliError("INVALID_INPUT", "--access is only valid for the upload command.");
-    }
     if (format !== undefined) {
       throw new CliError("INVALID_INPUT", "--format is only valid for the get command.");
     }
@@ -467,12 +551,15 @@ export function parseCliArgs(argv: readonly string[], env: NodeJS.ProcessEnv = p
     if (args.length > 0) {
       throw new CliError("INVALID_INPUT", "Unexpected extra arguments.");
     }
-    return { kind: "list", view: view ?? "mine", type: artifactType ?? null, ...options };
+    return {
+      kind: "list",
+      view: view ?? "mine",
+      type: artifactType ?? null,
+      folder: folder === undefined ? null : folder === null ? "root" : folder,
+      ...options,
+    };
   }
   if (command === "rename") {
-    if (access !== undefined) {
-      throw new CliError("INVALID_INPUT", "--access is only valid for the upload command.");
-    }
     if (format !== undefined) {
       throw new CliError("INVALID_INPUT", "--format is only valid for the get command.");
     }
@@ -495,9 +582,6 @@ export function parseCliArgs(argv: readonly string[], env: NodeJS.ProcessEnv = p
     return { kind: "rename", id, name, ...options };
   }
   if (command === "update") {
-    if (access !== undefined) {
-      throw new CliError("INVALID_INPUT", "--access is only valid for the upload command.");
-    }
     if (format !== undefined) {
       throw new CliError("INVALID_INPUT", "--format is only valid for the get command.");
     }
@@ -520,9 +604,6 @@ export function parseCliArgs(argv: readonly string[], env: NodeJS.ProcessEnv = p
     return { kind: "update", id, type: artifactType, ...options };
   }
   if (command === "delete") {
-    if (access !== undefined) {
-      throw new CliError("INVALID_INPUT", "--access is only valid for the upload command.");
-    }
     if (format !== undefined) {
       throw new CliError("INVALID_INPUT", "--format is only valid for the get command.");
     }
@@ -541,10 +622,41 @@ export function parseCliArgs(argv: readonly string[], env: NodeJS.ProcessEnv = p
     }
     return { kind: "delete", id, skipConfirm: yes || force, ...options };
   }
-  if (command === "share") {
-    if (access !== undefined) {
-      throw new CliError("INVALID_INPUT", "--access is only valid for the upload command.");
+  if (command === "move") {
+    if (format !== undefined) {
+      throw new CliError("INVALID_INPUT", "--format is only valid for the get command.");
     }
+    if (revoke !== undefined) {
+      throw new CliError("INVALID_INPUT", "--revoke is only valid for the share command.");
+    }
+    const id = commandArgs[0];
+    if (id === undefined) {
+      throw new CliError("INVALID_INPUT", "Missing artifact id. Run: factrove move <id> --folder <id>|root");
+    }
+    if (commandArgs.length > 1) {
+      throw new CliError("INVALID_INPUT", "Unexpected extra arguments.");
+    }
+    if (!ARTIFACT_ID.test(id)) {
+      throw new CliError("INVALID_INPUT", "Artifact id must be a UUID.");
+    }
+    if (folder === undefined) {
+      throw new CliError("INVALID_INPUT", "Missing --folder. Run: factrove move <id> --folder <id>|root");
+    }
+    return { kind: "move", id, folderId: folder, ...options };
+  }
+  if (command === "folder" && folderSubcommand !== undefined) {
+    return parseFolderCommand(folderSubcommand, commandArgs, {
+      access,
+      name,
+      parent,
+      view,
+      yes,
+      format,
+      revoke,
+      options,
+    });
+  }
+  if (command === "share") {
     if (format !== undefined) {
       throw new CliError("INVALID_INPUT", "--format is only valid for the get command.");
     }
@@ -697,6 +809,9 @@ function requestedHelp(argv: readonly string[]): HelpInvocation | undefined {
     return undefined;
   }
   const command = positionals[0];
+  if (command === "folder") {
+    return { kind: "help", command: folderHelpCommand(positionals[1]) };
+  }
   if (
     command === "upload"
     || command === "get"
@@ -704,12 +819,134 @@ function requestedHelp(argv: readonly string[]): HelpInvocation | undefined {
     || command === "list"
     || command === "rename"
     || command === "update"
+    || command === "move"
     || command === "delete"
     || command === "configure"
   ) {
     return { kind: "help", command };
   }
   return { kind: "help", command: null };
+}
+
+function folderHelpCommand(subcommand: string | undefined): HelpCommand {
+  if (
+    subcommand === "create"
+    || subcommand === "list"
+    || subcommand === "rename"
+    || subcommand === "move"
+    || subcommand === "delete"
+  ) {
+    return `folder ${subcommand}`;
+  }
+  return "folder";
+}
+
+function parseFolderSubcommand(value: string | undefined): FolderSubcommand {
+  if (value === "create" || value === "list" || value === "rename" || value === "move" || value === "delete") {
+    return value;
+  }
+  if (value === undefined) {
+    throw new CliError("INVALID_INPUT", "Missing folder command. Run: factrove folder --help");
+  }
+  throw new CliError("INVALID_INPUT", `Unknown folder command '${value}'. Run: factrove folder --help`);
+}
+
+function parseFolderCommand(
+  subcommand: FolderSubcommand,
+  args: readonly string[],
+  flags: {
+    access: AccessType | undefined;
+    name: string | undefined;
+    parent: string | null | undefined;
+    view: ArtifactListView | undefined;
+    yes: boolean;
+    format: ContentFormat | undefined;
+    revoke: boolean | undefined;
+    options: CommandOptions;
+  },
+): CliInvocation {
+  if (flags.format !== undefined) {
+    throw new CliError("INVALID_INPUT", "--format is only valid for the get command.");
+  }
+  if (flags.revoke !== undefined) {
+    throw new CliError("INVALID_INPUT", "--revoke is only valid for the share command.");
+  }
+  if (subcommand === "create") {
+    const rawName = args[0];
+    if (rawName === undefined) {
+      throw new CliError("INVALID_INPUT", "Missing folder name. Run: factrove folder create <name>");
+    }
+    if (args.length > 1) {
+      throw new CliError("INVALID_INPUT", "Unexpected extra arguments.");
+    }
+    return {
+      kind: "folder-create",
+      name: parseStoredName(rawName),
+      access: flags.access ?? "private",
+      parentId: flags.parent ?? null,
+      ...flags.options,
+    };
+  }
+  if (subcommand === "list") {
+    if (args.length > 0) {
+      throw new CliError("INVALID_INPUT", "Unexpected extra arguments.");
+    }
+    return { kind: "folder-list", view: flags.view ?? "mine", ...flags.options };
+  }
+  if (subcommand === "rename") {
+    const id = requireFolderId(args, "factrove folder rename <id> --name <name>");
+    if (flags.name === undefined) {
+      throw new CliError("INVALID_INPUT", "Missing --name. Run: factrove folder rename <id> --name <name>");
+    }
+    return { kind: "folder-rename", id, name: flags.name, ...flags.options };
+  }
+  if (subcommand === "move") {
+    const id = requireFolderId(args, "factrove folder move <id> --parent <id>|root");
+    if (flags.parent === undefined) {
+      throw new CliError("INVALID_INPUT", "Missing --parent. Run: factrove folder move <id> --parent <id>|root");
+    }
+    return { kind: "folder-move", id, parentId: flags.parent, ...flags.options };
+  }
+  const id = requireFolderId(args, "factrove folder delete <id>");
+  return { kind: "folder-delete", id, skipConfirm: flags.yes, ...flags.options };
+}
+
+function requireFolderId(args: readonly string[], usage: string): string {
+  const id = args[0];
+  if (id === undefined) {
+    throw new CliError("INVALID_INPUT", `Missing folder id. Run: ${usage}`);
+  }
+  if (args.length > 1) {
+    throw new CliError("INVALID_INPUT", "Unexpected extra arguments.");
+  }
+  if (!ARTIFACT_ID.test(id)) {
+    throw new CliError("INVALID_INPUT", "Folder id must be a UUID.");
+  }
+  return id;
+}
+
+function parseStoredName(raw: string): string {
+  if (artifactNameHasForbiddenCharacter(raw)) {
+    throw new CliError("INVALID_INPUT", ARTIFACT_NAME_MESSAGE);
+  }
+  if (raw.trim().length === 0) {
+    throw new CliError("INVALID_INPUT", "Missing folder name. Run: factrove folder create <name>");
+  }
+  const normalized = normalizeArtifactName(raw);
+  if (normalized === null) {
+    throw new CliError("INVALID_INPUT", ARTIFACT_NAME_MESSAGE);
+  }
+  return normalized;
+}
+
+function parseFolderRef(value: string, flag: string): string | null {
+  if (value === "root") {
+    return null;
+  }
+  if (!ARTIFACT_ID.test(value)) {
+    throw new CliError("INVALID_INPUT", `${flag} must be a folder id or root.`);
+  }
+  return value;
 }
 
 function readOptionValue(argv: readonly string[], arg: string, name: string, index: number): string {

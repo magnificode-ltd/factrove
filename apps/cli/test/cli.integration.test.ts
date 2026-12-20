@@ -5,6 +5,13 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
+import {
+  ARTIFACT_FOLDER_MESSAGE,
+  FOLDER_CYCLE_MESSAGE,
+  FOLDER_LIMIT_MESSAGE,
+  FOLDER_NOT_EMPTY_MESSAGE,
+  FOLDER_NOT_FOUND_MESSAGE,
+} from "@factrove/contracts";
 import { cliPackageVersion } from "../src/cli-version.js";
 import { helpText } from "../src/parse-args.js";
 
@@ -60,6 +67,7 @@ describe("factrove upload", () => {
     expect(file?.data.equals(fixture)).toBe(true);
     expect(access?.data.toString("utf8")).toBe("private");
     expect(parts.find((part) => part.name === "type")).toBeUndefined();
+    expect(parts.find((part) => part.name === "folderId")).toBeUndefined();
     expect(request?.body.includes(Buffer.from("fixtures/hello.html"))).toBe(false);
     expect(result.stdout).not.toMatch(/Nest|ERROR|LOG/);
   });
@@ -959,13 +967,13 @@ describe("factrove list, rename, and delete", () => {
     const mine = await startStub(() => ({ status: 200, body }));
     const listed = await runCli(["list"], { env: { FACTROVE_API_URL: mine.url } });
     expect(listed.code).toBe(0);
-    expect(listed.stdout).toBe(`${artifactId}  general  html  private  Launch notes\n`);
+    expect(listed.stdout).toBe(`${artifactId}  general  html  private  root  Launch notes\n`);
     const markdownBody = {
       items: [{ ...created(12).artifact, mimeType: "text/markdown" as const, storedFormat: "markdown" as const, filename: `${artifactId}.md`, name: "Notes" }],
     };
     const markdownStub = await startStub(() => ({ status: 200, body: markdownBody }));
     const markdownList = await runCli(["list"], { env: { FACTROVE_API_URL: markdownStub.url } });
-    expect(markdownList.stdout).toBe(`${artifactId}  general  markdown  private  Notes\n`);
+    expect(markdownList.stdout).toBe(`${artifactId}  general  markdown  private  root  Notes\n`);
     expect(listed.stderr).toBe("");
     expect(mine.requests[0]?.method).toBe("GET");
     expect(mine.requests[0]?.url).toBe("/api/v1/artifacts?view=mine");
@@ -976,7 +984,7 @@ describe("factrove list, rename, and delete", () => {
     }));
     const specs = await runCli(["list", "--type", "tech_spec"], { env: { FACTROVE_API_URL: filtered.url } });
     expect(specs.code).toBe(0);
-    expect(specs.stdout).toBe(`${artifactId}  tech_spec  html  private  Launch notes\n`);
+    expect(specs.stdout).toBe(`${artifactId}  tech_spec  html  private  root  Launch notes\n`);
     expect(filtered.requests[0]?.url).toBe("/api/v1/artifacts?view=mine&type=tech_spec");
 
     const org = await startStub(() => ({ status: 200, body: { items: [] } }));
@@ -1062,6 +1070,233 @@ describe("factrove list, rename, and delete", () => {
     expect(forced.code).toBe(0);
     expect(forced.stdout).toBe(`${JSON.stringify({ deleted: true, id: artifactId })}\n`);
     expect(forceStub.requests[0]?.method).toBe("DELETE");
+  });
+});
+
+const plansId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const quarterId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+const sharedId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+
+function folderRecord(
+  id: string,
+  name: string,
+  parentId: string | null,
+  accessType: "private" | "org_shared" = "private",
+) {
+  return {
+    id,
+    creatorUserId: "local-user",
+    organizationId: "local-org",
+    accessType,
+    parentId,
+    name,
+    createdAt: "2026-10-18T12:00:00.000Z",
+    updatedAt: "2026-10-18T12:00:00.000Z",
+  };
+}
+
+describe("factrove folders, filing, and list --folder", () => {
+  it("creates, lists, renames, moves, and deletes folders", async () => {
+    const createdFolder = { folder: folderRecord(plansId, "Launch plans", null) };
+    const createStub = await startStub(() => ({ status: 201, body: createdFolder }));
+    const createdResult = await runCli(["folder", "create", "Launch plans"], { env: { FACTROVE_API_URL: createStub.url } });
+    expect(createdResult.code).toBe(0);
+    expect(createdResult.stdout).toBe(`${plansId}\n`);
+    expect(createStub.requests[0]?.method).toBe("POST");
+    expect(createStub.requests[0]?.url).toBe("/api/v1/folders");
+    expect(JSON.parse(createStub.requests[0]?.body.toString("utf8") ?? "")).toEqual({
+      name: "Launch plans",
+      accessType: "private",
+    });
+
+    const nested = await runCli(
+      ["folder", "create", "Q1", "--parent", plansId, "--access", "org_shared", "--json", "--api-url", createStub.url],
+    );
+    expect(nested.code).toBe(0);
+    expect(JSON.parse(nested.stdout)).toEqual(createdFolder);
+    expect(JSON.parse(createStub.requests[1]?.body.toString("utf8") ?? "")).toEqual({
+      name: "Q1",
+      accessType: "org_shared",
+      parentId: plansId,
+    });
+
+    const items = [
+      folderRecord(sharedId, "Shared", null, "org_shared"),
+      folderRecord(plansId, "Plans", null),
+      folderRecord(quarterId, "Q1", plansId),
+    ];
+    const listStub = await startStub(() => ({ status: 200, body: { items } }));
+    const listed = await runCli(["folder", "list"], { env: { FACTROVE_API_URL: listStub.url } });
+    expect(listed.code).toBe(0);
+    expect(listed.stdout).toBe(
+      [
+        `${plansId}  private  Plans`,
+        `  ${quarterId}  private  Q1`,
+        `${sharedId}  org_shared  Shared`,
+        "",
+      ].join("\n"),
+    );
+    expect(listStub.requests[0]?.url).toBe("/api/v1/folders?view=mine");
+
+    const listedJson = await runCli(["folder", "list", "--view", "org", "--json"], {
+      env: { FACTROVE_API_URL: listStub.url },
+    });
+    expect(listedJson.stdout).toBe(`${JSON.stringify({ items })}\n`);
+    expect(listStub.requests[1]?.url).toBe("/api/v1/folders?view=org");
+
+    const renameStub = await startStub(() => ({ status: 200, body: { folder: folderRecord(plansId, "Launch", null) } }));
+    const renamed = await runCli(["folder", "rename", plansId, "--name", "Launch"], {
+      env: { FACTROVE_API_URL: renameStub.url },
+    });
+    expect(renamed.stdout).toBe(`Renamed ${plansId}.\n`);
+    expect(renameStub.requests[0]?.url).toBe(`/api/v1/folders/${plansId}/name`);
+    expect(renameStub.requests[0]?.body.toString("utf8")).toBe(JSON.stringify({ name: "Launch" }));
+
+    const moveStub = await startStub(() => ({
+      status: 200,
+      body: { folder: folderRecord(quarterId, "Q1", null) },
+    }));
+    const moved = await runCli(["folder", "move", quarterId, "--parent", "root"], {
+      env: { FACTROVE_API_URL: moveStub.url },
+    });
+    expect(moved.stdout).toBe(`Moved ${quarterId}.\n`);
+    expect(moveStub.requests[0]?.url).toBe(`/api/v1/folders/${quarterId}/parent`);
+    expect(moveStub.requests[0]?.body.toString("utf8")).toBe(JSON.stringify({ parentId: null }));
+
+    const refused = await runCli(["folder", "delete", plansId], { env: { FACTROVE_API_URL: moveStub.url } });
+    expect(refused.code).toBe(1);
+    expect(refused.stderr).toBe(
+      "INVALID_INPUT: Delete needs confirmation. Pass --yes when stdin is not a terminal.\n",
+    );
+    expect(moveStub.requests).toHaveLength(1);
+
+    const deleteStub = await startStub(() => ({ status: 204, body: {} }));
+    const deleted = await runCli(["folder", "delete", plansId, "--yes", "--json"], {
+      env: { FACTROVE_API_URL: deleteStub.url },
+    });
+    expect(deleted.code).toBe(0);
+    expect(deleted.stdout).toBe(`${JSON.stringify({ deleted: true, id: plansId })}\n`);
+    expect(deleteStub.requests[0]?.method).toBe("DELETE");
+    expect(deleteStub.requests[0]?.url).toBe(`/api/v1/folders/${plansId}`);
+  });
+
+  it("files an upload, filters list, and moves an artifact", async () => {
+    const directory = await makeTemp();
+    const notes = join(directory, "notes.md");
+    await writeFile(notes, "# Notes\n");
+    const uploadStub = await startStub(() => accepted(8));
+    const uploaded = await runCli(["upload", notes, "--folder", plansId, "--api-url", uploadStub.url]);
+    expect(uploaded.code).toBe(0);
+    const parts = multipartParts(uploadStub.requests[0]?.contentType ?? "", uploadStub.requests[0]?.body ?? Buffer.alloc(0));
+    expect(parts.find((part) => part.name === "folderId")?.data.toString("utf8")).toBe(plansId);
+
+    const replaced = await runCli([
+      "upload",
+      notes,
+      "--artifactId",
+      artifactId,
+      "--folder",
+      plansId,
+      "--api-url",
+      uploadStub.url,
+    ]);
+    expect(replaced.code).toBe(1);
+    expect(replaced.stderr).toMatch(/cannot be used with --artifactId/);
+    expect(uploadStub.requests).toHaveLength(1);
+
+    const filed = {
+      ...created(8).artifact,
+      name: "Notes",
+      type: "tech_spec" as const,
+      mimeType: "text/markdown" as const,
+      storedFormat: "markdown" as const,
+      filename: `${artifactId}.md`,
+      folderId: plansId,
+    };
+    const listStub = await startStub(() => ({ status: 200, body: { items: [filed] } }));
+    const listed = await runCli(["list", "--folder", plansId], { env: { FACTROVE_API_URL: listStub.url } });
+    expect(listed.code).toBe(0);
+    expect(listed.stdout).toBe(`${artifactId}  tech_spec  markdown  private  ${plansId}  Notes\n`);
+    expect(listStub.requests[0]?.url).toBe(`/api/v1/artifacts?view=mine&folder=${plansId}`);
+
+    const rooted = await runCli(["list", "--folder", "root", "--json"], { env: { FACTROVE_API_URL: listStub.url } });
+    expect(JSON.parse(rooted.stdout).items[0].folderId).toBe(plansId);
+    expect(listStub.requests[1]?.url).toBe("/api/v1/artifacts?view=mine&folder=root");
+
+    const flat = await runCli(["list"], { env: { FACTROVE_API_URL: listStub.url } });
+    expect(flat.stdout).toContain(`  ${plansId}  Notes\n`);
+    expect(listStub.requests[2]?.url).toBe("/api/v1/artifacts?view=mine");
+
+    const moveStub = await startStub(() => ({ status: 200, body: { artifact: { ...filed, folderId: null } } }));
+    const moved = await runCli(["move", artifactId, "--folder", "root"], { env: { FACTROVE_API_URL: moveStub.url } });
+    expect(moved.code).toBe(0);
+    expect(moved.stdout).toBe(`Moved ${artifactId}.\n`);
+    expect(moveStub.requests[0]?.method).toBe("PATCH");
+    expect(moveStub.requests[0]?.url).toBe(`/api/v1/artifacts/${artifactId}/folder`);
+    expect(moveStub.requests[0]?.body.toString("utf8")).toBe(JSON.stringify({ folderId: null }));
+
+    const movedJson = await runCli(["move", artifactId, "--folder", quarterId, "--json"], {
+      env: { FACTROVE_API_URL: moveStub.url },
+    });
+    expect(JSON.parse(movedJson.stdout).artifact.folderId).toBeNull();
+    expect(moveStub.requests[1]?.body.toString("utf8")).toBe(JSON.stringify({ folderId: quarterId }));
+  });
+
+  it("maps folder API errors to a short message and keeps the API code", async () => {
+    const notEmpty = await startStub(() => ({
+      status: 409,
+      body: { error: { code: "FOLDER_NOT_EMPTY", message: FOLDER_NOT_EMPTY_MESSAGE } },
+    }));
+    const deleted = await runCli(["folder", "delete", plansId, "--yes"], { env: { FACTROVE_API_URL: notEmpty.url } });
+    expect(deleted.code).toBe(1);
+    expect(deleted.stderr).toBe(
+      "FOLDER_NOT_EMPTY: This folder is not empty. Empty it first, then delete it.\n",
+    );
+
+    const limited = await startStub(() => ({
+      status: 400,
+      body: { error: { code: "FOLDER_LIMIT", message: FOLDER_LIMIT_MESSAGE } },
+    }));
+    const createdOverCap = await runCli(["folder", "create", "One more", "--json"], {
+      env: { FACTROVE_API_URL: limited.url },
+    });
+    expect(createdOverCap.stderr).toBe(
+      `${JSON.stringify({
+        error: {
+          code: "FOLDER_LIMIT",
+          message: "This organization already has 200 folders. Delete one before creating another.",
+        },
+      })}\n`,
+    );
+
+    const cycle = await startStub(() => ({
+      status: 400,
+      body: { error: { code: "INVALID_REQUEST", message: FOLDER_CYCLE_MESSAGE } },
+    }));
+    const moved = await runCli(["folder", "move", plansId, "--parent", quarterId], {
+      env: { FACTROVE_API_URL: cycle.url },
+    });
+    expect(moved.stderr).toBe(
+      "INVALID_REQUEST: A folder cannot be moved into itself or into one of its subfolders.\n",
+    );
+
+    const missing = await startStub(() => ({
+      status: 404,
+      body: { error: { code: "FOLDER_NOT_FOUND", message: FOLDER_NOT_FOUND_MESSAGE } },
+    }));
+    const listed = await runCli(["list", "--folder", plansId], { env: { FACTROVE_API_URL: missing.url } });
+    expect(listed.stderr).toBe("FOLDER_NOT_FOUND: No folder with that id was found.\n");
+
+    const rejected = await startStub(() => ({
+      status: 400,
+      body: { error: { code: "INVALID_REQUEST", message: ARTIFACT_FOLDER_MESSAGE } },
+    }));
+    const artifactMove = await runCli(["move", artifactId, "--folder", plansId], {
+      env: { FACTROVE_API_URL: rejected.url },
+    });
+    expect(artifactMove.stderr).toBe(
+      "INVALID_REQUEST: That artifact cannot be placed in this folder. Use one of your folders, or root.\n",
+    );
   });
 });
 

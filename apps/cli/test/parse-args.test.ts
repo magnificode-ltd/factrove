@@ -5,7 +5,14 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { renderCliReferencePages } from "../src/cli-docs.js";
 import { cliPackageVersion } from "../src/cli-version.js";
-import { APPROVED_HELP } from "../src/command-spec.js";
+import {
+  APPROVED_HELP,
+  FOLDER_CREATE_HELP,
+  FOLDER_DELETE_HELP,
+  FOLDER_LIST_HELP,
+  FOLDER_MOVE_HELP,
+  FOLDER_RENAME_HELP,
+} from "../src/command-spec.js";
 import { CliError } from "../src/cli-error.js";
 import { apiKeyForInvocation, cliWantsJson, DEFAULT_API_URL, helpText, parseCliArgs } from "../src/parse-args.js";
 
@@ -29,6 +36,7 @@ describe("CLI argument parsing", () => {
       name: null,
       type: null,
       force: false,
+      folderId: null,
       json: false,
       ...plainCommand(),
     });
@@ -92,7 +100,7 @@ describe("CLI argument parsing", () => {
     expect(failure(["upload", file, "--name"], {}).message).toBe("Missing value for --name.");
     expect(failure(["upload", file, "--name", "One", "--name", "Two"], {}).message).toMatch(/more than once/);
     expect(failure(["get", artifactId, "--name", "Nope"], {}).message).toBe(
-      "--name is only valid for the upload and rename commands.",
+      "--name is only valid for the upload, rename, and folder rename commands.",
     );
   });
 
@@ -203,7 +211,9 @@ describe("factrove get arguments", () => {
     expect(failure(["get", artifactId, "--format"], {}).message).toMatch(/Missing value for --format/);
     expect(failure(["get", artifactId, "--format", "md"], {}).message).toMatch(/html or markdown/);
     expect(failure(["get", artifactId, "--format", "markdown", "--format", "html"], {}).message).toMatch(/more than once/);
-    expect(failure(["get", artifactId, "--access", "private"], {}).message).toMatch(/only valid for the upload command/);
+    expect(failure(["get", artifactId, "--access", "private"], {}).message).toBe(
+      "--access is only valid for the upload and folder create commands.",
+    );
     expect(failure(["upload", file, "--format", "markdown"], {}).message).toMatch(/only valid for the get command/);
     expect(failure(["--format", "help"], {}).message).toMatch(/html or markdown/);
   });
@@ -269,7 +279,9 @@ describe("factrove share arguments", () => {
     expect(failure(["share", artifactId, "--revoke", "--revoke"], {}).message).toMatch(/more than once/);
     expect(failure(["upload", file, "--revoke"], {}).message).toMatch(/only valid for the share command/);
     expect(failure(["get", artifactId, "--revoke"], {}).message).toMatch(/only valid for the share command/);
-    expect(failure(["share", artifactId, "--access", "private"], {}).message).toMatch(/only valid for the upload command/);
+    expect(failure(["share", artifactId, "--access", "private"], {}).message).toBe(
+      "--access is only valid for the upload and folder create commands.",
+    );
     expect(failure(["configure", "--revoke"], {}).message).toMatch(/configure accepts/);
     expect(failure(["configure", "--endpoint-url", "http://127.0.0.1:9", "--quiet"], {}).message).toMatch(/configure accepts/);
   });
@@ -448,18 +460,114 @@ describe("endpoint and output flags", () => {
     expect(parseCliArgs(["delete", "-h"], isolated)).toEqual({ kind: "help", command: "delete" });
     expect(failure(["list", "--view", "public"], {}).message).toBe("view must be mine or org.");
     expect(failure(["list", "extra"], {}).message).toMatch(/extra arguments/);
-    expect(failure(["upload", file, "--view", "mine"], {}).message).toBe("--view is only valid for the list command.");
+    expect(failure(["upload", file, "--view", "mine"], {}).message).toBe(
+      "--view is only valid for the list and folder list commands.",
+    );
     expect(failure(["rename", artifactId], {}).message).toMatch(/Missing --name/);
     expect(failure(["rename", "not-a-uuid", "--name", "Notes"], {}).message).toBe("Artifact id must be a UUID.");
     expect(failure(["delete"], {}).message).toMatch(/Missing artifact id/);
     expect(failure(["get", artifactId, "--yes"], {}).message).toBe(
-      "--yes is only valid for the delete command.",
+      "--yes is only valid for the delete and folder delete commands.",
     );
     expect(failure(["get", artifactId, "--force"], {}).message).toBe(
       "--force is only valid for the delete and upload commands.",
     );
     expect(parseCliArgs(["upload", file, "--force"], isolated)).toMatchObject({ kind: "upload", force: true });
     expect(failure(["delete", artifactId, "--yes", "--yes"], {}).message).toMatch(/more than once/);
+  });
+});
+
+const folderId = "123e4567-e89b-42d3-a456-426614174001";
+
+describe("folder and move arguments", () => {
+  it("parses folder create, list, rename, move, and delete", () => {
+    expect(parseCliArgs(["folder", "create", "Launch plans"], isolated)).toMatchObject({
+      kind: "folder-create",
+      name: "Launch plans",
+      access: "private",
+      parentId: null,
+    });
+    expect(parseCliArgs(["folder", "create", "  Q1  ", "--parent", folderId, "--access", "org_shared"], isolated)).toMatchObject({
+      kind: "folder-create",
+      name: "Q1",
+      access: "org_shared",
+      parentId: folderId,
+    });
+    expect(parseCliArgs(["folder", "create", "Plans", "--parent", "root"], isolated)).toMatchObject({ parentId: null });
+    expect(parseCliArgs(["folder", "list", "--view", "org", "--json"], isolated)).toMatchObject({
+      kind: "folder-list",
+      view: "org",
+      json: true,
+    });
+    expect(parseCliArgs(["folder", "rename", folderId, "--name", "Launch"], isolated)).toMatchObject({
+      kind: "folder-rename",
+      id: folderId,
+      name: "Launch",
+    });
+    expect(parseCliArgs(["folder", "move", folderId, "--parent", "root"], isolated)).toMatchObject({
+      kind: "folder-move",
+      id: folderId,
+      parentId: null,
+    });
+    expect(parseCliArgs(["folder", "move", folderId, "--parent", artifactId], isolated)).toMatchObject({
+      parentId: artifactId,
+    });
+    expect(parseCliArgs(["folder", "delete", folderId, "--yes"], isolated)).toMatchObject({
+      kind: "folder-delete",
+      id: folderId,
+      skipConfirm: true,
+    });
+    expect(parseCliArgs(["folder", "delete", folderId], isolated)).toMatchObject({ skipConfirm: false });
+  });
+
+  it("parses artifact move and upload or list folder filters", () => {
+    expect(parseCliArgs(["move", artifactId, "--folder", folderId], isolated)).toMatchObject({
+      kind: "move",
+      id: artifactId,
+      folderId,
+    });
+    expect(parseCliArgs(["move", artifactId, "--folder", "root"], isolated)).toMatchObject({ folderId: null });
+    expect(parseCliArgs(["upload", file, "--folder", folderId], isolated)).toMatchObject({ folderId });
+    expect(parseCliArgs(["upload", file, "--folder", "root"], isolated)).toMatchObject({ folderId: null });
+    expect(parseCliArgs(["upload", file], isolated)).toMatchObject({ folderId: null });
+    expect(parseCliArgs(["list"], isolated)).toMatchObject({ kind: "list", folder: null });
+    expect(parseCliArgs(["list", "--folder", "root"], isolated)).toMatchObject({ folder: "root" });
+    expect(parseCliArgs(["list", "--folder", folderId, "--type", "tech_spec"], isolated)).toMatchObject({
+      folder: folderId,
+      type: "tech_spec",
+    });
+    expect(parseCliArgs(["folder", "create", "--help"], isolated)).toEqual({ kind: "help", command: "folder create" });
+    expect(parseCliArgs(["move", "--help"], isolated)).toEqual({ kind: "help", command: "move" });
+    expect(parseCliArgs(["help", "folder"], isolated)).toEqual({ kind: "help", command: "folder" });
+  });
+
+  it("rejects folder and move mistakes before a request", () => {
+    expect(failure(["folder"], {}).message).toBe("Missing folder command. Run: factrove folder --help");
+    expect(failure(["folder", "widgets"], {}).message).toMatch(/Unknown folder command 'widgets'/);
+    expect(failure(["folder", "create"], {}).message).toMatch(/Missing folder name/);
+    expect(failure(["folder", "create", "a".repeat(121)], {}).message).toBe(
+      "name must be one line of 1 to 120 characters.",
+    );
+    expect(failure(["folder", "rename", folderId], {}).message).toMatch(/Missing --name/);
+    expect(failure(["folder", "rename", "nope", "--name", "Plans"], {}).message).toBe("Folder id must be a UUID.");
+    expect(failure(["folder", "move", folderId], {}).message).toMatch(/Missing --parent/);
+    expect(failure(["folder", "move", folderId, "--parent", "nope"], {}).message).toBe(
+      "--parent must be a folder id or root.",
+    );
+    expect(failure(["folder", "delete", folderId, "--force"], {}).message).toBe(
+      "--force is only valid for the delete and upload commands.",
+    );
+    expect(failure(["move", artifactId], {}).message).toMatch(/Missing --folder/);
+    expect(failure(["move", artifactId, "--folder", "nope"], {}).message).toBe("--folder must be a folder id or root.");
+    expect(failure(["upload", file, "--artifactId", artifactId, "--folder", folderId], {}).message).toMatch(
+      /cannot be used with --artifactId/,
+    );
+    expect(failure(["list", "--parent", folderId], {}).message).toBe(
+      "--parent is only valid for folder create and folder move.",
+    );
+    expect(failure(["folder", "list", "--folder", folderId], {}).message).toBe(
+      "--folder is only valid for the upload, list, and move commands.",
+    );
   });
 });
 
@@ -483,6 +591,13 @@ describe("approved help text", () => {
     expect(helpText("rename")).toBe(TOM_APPROVED_HELP.rename);
     expect(helpText("update")).toBe(TOM_APPROVED_HELP.update);
     expect(helpText("delete")).toBe(TOM_APPROVED_HELP.delete);
+    expect(helpText("move")).toBe(TOM_APPROVED_HELP.move);
+    expect(helpText("folder")).toBe(TOM_APPROVED_HELP.folder);
+    expect(helpText("folder create")).toBe(FOLDER_CREATE_HELP);
+    expect(helpText("folder list")).toBe(FOLDER_LIST_HELP);
+    expect(helpText("folder rename")).toBe(FOLDER_RENAME_HELP);
+    expect(helpText("folder move")).toBe(FOLDER_MOVE_HELP);
+    expect(helpText("folder delete")).toBe(FOLDER_DELETE_HELP);
     expect(helpText("configure")).toBe(TOM_APPROVED_HELP.configure);
     expect(APPROVED_HELP).toEqual(TOM_APPROVED_HELP);
   });
@@ -497,6 +612,8 @@ describe("approved help text", () => {
     expect(helpFence(pages.rename)).toBe(TOM_APPROVED_HELP.rename);
     expect(helpFence(pages.update)).toBe(TOM_APPROVED_HELP.update);
     expect(helpFence(pages.delete)).toBe(TOM_APPROVED_HELP.delete);
+    expect(helpFence(pages.move)).toBe(TOM_APPROVED_HELP.move);
+    expect(helpFence(pages.folder)).toBe(TOM_APPROVED_HELP.folder);
     expect(helpFence(pages.configure)).toBe(TOM_APPROVED_HELP.configure);
     expect(pages.upload).toContain("--api-url");
     expect(pages.upload).toContain("CONTENT_CONFLICT");
@@ -515,7 +632,9 @@ Commands:
   share <id>                       Create a public link. Add --password, --remove-password or --revoke.
   rename <id> --name <name>        Change the name shown in the library.
   update <id> --type <type>        Change an artifact's type.
+  move <id> --folder <id>|root     Move an artifact into a folder, or back to the root.
   delete <id>                      Delete an artifact. --yes skips the confirmation.
+  folder                           Create, list, rename, move, and delete folders.
   configure                        Save your API key and API URL.
 
 Global options:
@@ -536,10 +655,14 @@ Examples:
   factrove share <artifact-id> --password
   factrove rename <artifact-id> --name "X launch calendar"
   factrove update <artifact-id> --type tech_spec
+  factrove move <artifact-id> --folder <folder-id>
+  factrove list --folder root
+  factrove folder create "Launch plans"
+  factrove folder list
   factrove delete <artifact-id> --yes
   factrove configure
 `,
-  upload: `Usage: factrove upload <file> [--name <name>] [--artifactId <id>] [--access private|org_shared] [--type tech_spec|general] [--force] [--json]
+  upload: `Usage: factrove upload <file> [--name <name>] [--artifactId <id>] [--access private|org_shared] [--type tech_spec|general] [--folder <id>] [--force] [--json]
 
 Uploads an HTML or Markdown file. Without --artifactId it creates a new artifact
 and prints only its id. With --artifactId it replaces that artifact's content and prints the same id.
@@ -549,6 +672,8 @@ without .html, .htm, .md, or .markdown. On replace, omit --name to keep the curr
 On replace, omit --type to keep the current type.
 tech_spec is for specs, design docs, and plans a coding agent should read.
 general is the default and is usually not that context.
+--folder files a new artifact in that folder. Omit it, or pass --folder root, to leave
+the artifact at the root. --folder cannot be used with --artifactId.
 Before upload, a Markdown file that starts like an HTML document, or an HTML file
 with no HTML tags, stops with an error. --force skips that check.
 
@@ -557,6 +682,7 @@ Options:
   --artifactId <id>              Replace this artifact instead of creating a new one.
   --access <private|org_shared>  Who can see a new artifact (default: private).
   --type <tech_spec|general>     Artifact type (default: general). On replace, sets the type.
+  --folder <id>                  Folder for a new artifact. root leaves it at the root.
   --force                        Upload even when the content does not match the extension.
   --json                         Print one JSON line.
 `,
@@ -582,7 +708,7 @@ Options:
   --revoke           Remove the public link and its password.
   --json             Print one JSON line.
 `,
-  list: `Usage: factrove list [--view mine|org] [--type tech_spec|general] [--json]
+  list: `Usage: factrove list [--view mine|org] [--type tech_spec|general] [--folder <id>|root] [--json]
 
 Lists artifacts. The default is the caller's own artifacts. --view org lists
 organization-shared artifacts in the caller's current organization.
@@ -590,10 +716,14 @@ organization-shared artifacts in the caller's current organization.
 tech_spec is for specs, design docs, and plans a coding agent should fetch
 as context. general is for other files, such as a note for QA or marketing,
 and a coding agent should usually leave it out. Use --type tech_spec for that context.
+Omit --folder to list every matching artifact. --folder <id> lists one folder.
+--folder root lists artifacts at the root. Each line shows the id, type, stored
+format, access, folder id or root, then the name.
 
 Options:
   --view <mine|org>           Which artifacts to list (default: mine).
   --type <tech_spec|general>  Only artifacts of this type (default: every type).
+  --folder <id|root>          One folder, or root. Omit it for a flat list.
   --json                      Print one JSON line.
 `,
   rename: `Usage: factrove rename <id> --name <name> [--json]
@@ -616,6 +746,15 @@ Options:
   --type <tech_spec|general>  Type to store.
   --json                      Print one JSON line.
 `,
+  move: `Usage: factrove move <id> --folder <id>|root [--json]
+
+Moves an artifact into a folder, or to the root with --folder root.
+The stored file, name, type, access, and any public link stay as they are.
+
+Options:
+  --folder <id|root>  Destination folder, or root.
+  --json              Print one JSON line.
+`,
   delete: `Usage: factrove delete <id> [--yes | --force] [--json]
 
 Deletes an artifact, its stored HTML, and any public link. A terminal asks
@@ -625,6 +764,25 @@ Options:
   --yes    Delete without a confirmation prompt.
   --force  Same as --yes.
   --json   Print one JSON line.
+`,
+  folder: `Usage: factrove folder <command> [options]
+
+Commands:
+  create <name>                  Create a folder and print its id. Default access is private.
+  list                           Print folders as a tree with ids.
+  rename <id> --name <name>      Change a folder's name.
+  move <id> --parent <id>|root   Move a folder under a parent, or to the root.
+  delete <id>                    Delete an empty folder. --yes skips the confirmation.
+
+Run \`factrove folder <command> --help\` for that command.
+
+Examples:
+  factrove folder create "Launch plans"
+  factrove folder create "Q1" --parent <folder-id>
+  factrove folder list
+  factrove folder rename <folder-id> --name "Launch"
+  factrove folder move <folder-id> --parent root
+  factrove folder delete <folder-id> --yes
 `,
   configure: `Usage: factrove configure [--api-key <key>] [--api-url <origin>] [--profile <name>]
 

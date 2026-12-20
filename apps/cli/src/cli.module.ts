@@ -5,8 +5,10 @@ import { CliError } from "./cli-error.js";
 import { ConfigureCommand } from "./configure.command.js";
 import { DeleteCommand } from "./delete.command.js";
 import { FACTROVE_CLIENT } from "./factrove-client.token.js";
+import { FolderCommand } from "./folder.command.js";
 import { GetCommand } from "./get.command.js";
 import { ListCommand } from "./list.command.js";
+import { MoveCommand } from "./move.command.js";
 import { RenameCommand } from "./rename.command.js";
 import { ShareCommand } from "./share.command.js";
 import { UpdateCommand } from "./update.command.js";
@@ -21,6 +23,8 @@ import { UploadFileService } from "./upload-file.service.js";
     GetCommand,
     ShareCommand,
     ListCommand,
+    MoveCommand,
+    FolderCommand,
     RenameCommand,
     UpdateCommand,
     DeleteCommand,
