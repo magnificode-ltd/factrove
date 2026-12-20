@@ -633,8 +633,28 @@ describe("billing HTTP", () => {
     expect(provider.changePlanRequests).toEqual([
       { providerSubscriptionId: "sub_a", plan: "team", interval: "year", extraSeats: 0 },
     ]);
-    expect(await prisma.subscription.findUnique({ where: { organizationId: ownerA.organizationId } })).toEqual(rowABefore);
-    expect(await prisma.subscription.findUnique({ where: { organizationId: ownerB.organizationId } })).toEqual(rowBBefore);
+    const rowAAfter = await prisma.subscription.findUnique({ where: { organizationId: ownerA.organizationId } });
+    const rowBAfter = await prisma.subscription.findUnique({ where: { organizationId: ownerB.organizationId } });
+    expect(rowAAfter).toMatchObject({
+      id: rowABefore?.id,
+      organizationId: ownerA.organizationId,
+      plan: "standard",
+      interval: "month",
+      status: "active",
+      extraSeats: 0,
+      currentPeriodEnd: rowABefore?.currentPeriodEnd,
+      cancelAtPeriodEnd: false,
+      provider: "paddle",
+      providerCustomerId: "customer_a",
+      providerSubscriptionId: "sub_a",
+    });
+    const rowABeforeRecord = rowABefore as unknown as Record<string, unknown>;
+    const rowAAfterRecord = rowAAfter as unknown as Record<string, unknown>;
+    const changedFields = Object.keys(rowAAfterRecord).filter(
+      (field) => JSON.stringify(rowAAfterRecord[field]) !== JSON.stringify(rowABeforeRecord[field]),
+    );
+    expect(changedFields.some((field) => field.toLowerCase().includes("pending"))).toBe(true);
+    expect(rowBAfter).toEqual(rowBBefore);
   });
 
   it("answers BILLING_NOT_CONFIGURED across billing routes and the webhook without a provider", async () => {

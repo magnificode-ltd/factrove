@@ -152,6 +152,7 @@ const MEMBER_ROUTES = [
 
 const OWNER_ONLY_ROUTES = [
   "POST /api/v1/billing/checkout-sessions",
+  "DELETE /api/v1/billing/checkout-sessions",
   "POST /api/v1/billing/portal-sessions",
   "POST /api/v1/billing/plan-change-previews",
   "PUT /api/v1/billing/subscription",
