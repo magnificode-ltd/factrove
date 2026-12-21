@@ -337,8 +337,19 @@ export default function BillingPayPage() {
     };
   }, []);
 
-  const showHeaderBackLink =
-    state.status !== "completed" && state.status !== "not-found";
+  const headerBackLink =
+    state.status === "loading"
+      ? { href: "/", label: "Back to library" }
+      : state.status === "ready" ||
+          state.status === "closed" ||
+          state.status === "invalid-transaction" ||
+          state.status === "error"
+        ? { href: "/billing", label: "Back to billing" }
+        : null;
+  const mainClassName =
+    state.status === "not-found"
+      ? "mx-auto w-full max-w-4xl"
+      : "mx-auto w-full max-w-4xl px-5 py-10 sm:px-8 sm:py-14";
 
   return (
     <div className="ft-canvas min-h-dvh">
@@ -346,9 +357,9 @@ export default function BillingPayPage() {
         <AppBar
           end={
             <div className="ml-auto flex items-center gap-1">
-              {showHeaderBackLink && (
-                <a className={headerLinkClass} href="/billing">
-                  Back to billing
+              {headerBackLink && (
+                <a className={headerLinkClass} href={headerBackLink.href}>
+                  {headerBackLink.label}
                 </a>
               )}
               <SignOutButton />
@@ -356,7 +367,7 @@ export default function BillingPayPage() {
           }
         />
 
-        <main className="mx-auto w-full max-w-4xl px-5 py-10 sm:px-8 sm:py-14">
+        <main className={mainClassName}>
           {state.status === "loading" && (
             <Card className="mx-auto w-full max-w-xl py-6">
               <CardContent className="space-y-4 px-6">

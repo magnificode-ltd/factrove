@@ -127,6 +127,11 @@ describe("BillingPayPage", () => {
     expect(anchorsByText(container, "Back to library")).toHaveLength(1);
     expect(anchorsByText(container, "Docs")).toHaveLength(0);
     expect(anchorsByText(container, "Source code")).toHaveLength(0);
+    expect(container.querySelector("main")?.className).not.toContain("px-5");
+    expect(
+      container.querySelector('[data-testid="not-found-notice"]')?.parentElement
+        ?.className,
+    ).toContain("px-5 py-10 sm:px-8");
     expect(document.querySelector('a[href="/billing"]')).toBeNull();
     expect(getCheckoutConfig).not.toHaveBeenCalled();
     expect(document.querySelector('script[src*="paddle"]')).toBeNull();
@@ -148,7 +153,7 @@ describe("BillingPayPage", () => {
     expect(document.querySelector('script[src*="paddle"]')).toBeNull();
   });
 
-  it("shows one Back to billing link with a spaced loading card while entitlements load", async () => {
+  it("shows one Back to library link with a spaced loading card while entitlements load", async () => {
     getEntitlements.mockImplementationOnce(
       () => new Promise(() => {}),
     );
@@ -159,10 +164,13 @@ describe("BillingPayPage", () => {
     expect(container.textContent).not.toContain("Loading checkout");
     expect(headerLabels(container)).toEqual([
       "factrove",
-      "Back to billing",
+      "Back to library",
       "Sign out",
     ]);
-    expect(anchorsByText(container, "Back to billing")).toHaveLength(1);
+    expect(anchorsByText(container, "Back to library")).toHaveLength(1);
+    expect(anchorsByText(container, "Back to billing")).toHaveLength(0);
+    expect(container.querySelector('header a[href="/billing"]')).toBeNull();
+    expect(container.querySelector('header a[href="/"]')).not.toBeNull();
     expect(anchorsByText(container, "Docs")).toHaveLength(0);
     expect(anchorsByText(container, "Source code")).toHaveLength(0);
     expect(container.querySelector("main")?.className).toContain(
@@ -493,6 +501,51 @@ describe("BillingPayPage", () => {
 
     expect(paddle.checkoutOpen).toHaveBeenCalledTimes(1);
     expect(paddle.checkoutOpen).toHaveBeenCalledWith({ transactionId });
+  });
+
+  it("shows one Back to billing header link after checkout.error", async () => {
+    getEntitlements.mockResolvedValue({
+      status: "active",
+      limits: {},
+      billing: { enabled: true },
+    });
+    getCheckoutConfig.mockResolvedValue({
+      environment: "production",
+      clientToken: "test_tok_123",
+    });
+
+    const container = await renderPage("?_ptxn=txn_0123456789abcdefghjkmnpqrs");
+    const paddle = mockPaddle();
+    await firePaddleOnload();
+
+    const initializeOptions = paddle.initialize.mock.calls[0]?.[0] as {
+      eventCallback?: (event: { name?: string }) => void;
+    } | undefined;
+    const eventCallback = initializeOptions?.eventCallback;
+    expect(eventCallback).toBeTypeOf("function");
+
+    act(() => {
+      eventCallback?.({ name: "checkout.error" });
+    });
+
+    expect(container.textContent).toContain("Checkout unavailable");
+    expect(container.textContent).toContain(
+      "Checkout encountered an error. Please try again.",
+    );
+    expect(headerLabels(container)).toEqual([
+      "factrove",
+      "Back to billing",
+      "Sign out",
+    ]);
+    const backControls = [
+      ...anchorsByText(container, "Back to billing"),
+      ...anchorsByText(container, "Back to library"),
+      ...anchorsByText(container, "Return to billing"),
+    ];
+    expect(backControls).toHaveLength(1);
+    expect(backControls[0]?.textContent?.trim()).toBe("Back to billing");
+    expect(backControls[0]?.getAttribute("href")).toBe("/billing");
+    expect(container.querySelector('main a[href="/billing"]')).toBeNull();
   });
 
   it("handles Paddle checkout events", async () => {
