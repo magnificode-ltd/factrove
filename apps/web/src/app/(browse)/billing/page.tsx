@@ -617,7 +617,7 @@ export default function BillingPage() {
                               </p>
 
                               {features.length > 0 ? (
-                                <ul className="grid list-none gap-2 p-0">
+                                <ul role="list" className="grid list-none gap-2 p-0">
                                   {features.map((feature, index) => (
                                     <li
                                       key={`${extraSeatsKey}-feature-${index}`}

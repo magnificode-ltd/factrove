@@ -103,31 +103,65 @@ describe("BillingController.getSubscription canManage", () => {
 });
 
 describe("BillingController.listPlans", () => {
-  it("includes description and features for each offered plan", async () => {
-    const offeredPrices: OfferedPrice[] = [
-      {
-        plan: "standard",
-        interval: "month",
-        price: { amount: 1200, currency: "USD" },
-        extraSeatPrice: null,
-      },
-      {
-        plan: "team",
-        interval: "year",
-        price: { amount: 12000, currency: "USD" },
-        extraSeatPrice: { amount: 600, currency: "USD" },
-      },
-    ];
+  const offeredPrices: OfferedPrice[] = [
+    {
+      plan: "standard",
+      interval: "month",
+      price: { amount: 1200, currency: "USD" },
+      extraSeatPrice: null,
+    },
+    {
+      plan: "team",
+      interval: "year",
+      price: { amount: 12000, currency: "USD" },
+      extraSeatPrice: { amount: 600, currency: "USD" },
+    },
+  ];
+
+  const plansWithoutDisplay = [
+    {
+      key: "standard",
+      interval: "month",
+      includedSeats: 1,
+      allowsExtraSeats: false,
+      price: { amount: 1200, currency: "USD" },
+      extraSeatPrice: null,
+    },
+    {
+      key: "team",
+      interval: "year",
+      includedSeats: 10,
+      allowsExtraSeats: true,
+      price: { amount: 12000, currency: "USD" },
+      extraSeatPrice: { amount: 600, currency: "USD" },
+    },
+  ];
+
+  function controllerWithOfferedPrices() {
     const provider = {
       listOfferedPrices: async () => offeredPrices,
     } as unknown as BillingProvider;
-    const { controller } = createController(
+    return createController(
       sessionActor("org_active", "membership_member"),
       "member",
       provider,
-    );
+    ).controller;
+  }
 
-    await expect(controller.listPlans(request)).resolves.toEqual({
+  it("omits description and features by default and for non-1 display values", async () => {
+    const controller = controllerWithOfferedPrices();
+
+    for (const display of [undefined, "0", "true", "01", ["1", "0"]]) {
+      await expect(controller.listPlans(request, display)).resolves.toEqual({
+        plans: plansWithoutDisplay,
+      });
+    }
+  });
+
+  it("includes description and features when display=1", async () => {
+    const controller = controllerWithOfferedPrices();
+
+    await expect(controller.listPlans(request, "1")).resolves.toEqual({
       plans: [
         {
           key: "standard",
@@ -136,7 +170,7 @@ describe("BillingController.listPlans", () => {
           features: [
             "1 seat included",
             "Unlimited artifacts",
-            "Unlimited public share links",
+            "Public share link for each artifact",
             "CLI, REST API, and MCP server access",
             "Unlimited API keys",
           ],
@@ -150,11 +184,11 @@ describe("BillingController.listPlans", () => {
           interval: "year",
           description: "For teams sharing and collaborating",
           features: [
-            "10 seats included, add extra seats anytime",
+            "10 seats included, plus optional extra seats",
             "Everything in Standard",
             "Password-protected share links",
+            "Invite teammates and manage members",
             "Share artifacts with your organization",
-            "Invite and manage team members",
           ],
           includedSeats: 10,
           allowsExtraSeats: true,

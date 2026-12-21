@@ -553,7 +553,7 @@ describe("Factrove API client", () => {
     const calls: Array<{ url: string; init?: RequestInit }> = [];
     const fetchStub = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       calls.push({ url: String(input), init });
-      if (String(input).endsWith("/billing/plans")) {
+      if (new URL(String(input)).pathname.endsWith("/billing/plans")) {
         return jsonResponse({
           plans: [
             {
@@ -591,8 +591,42 @@ describe("Factrove API client", () => {
 
     expect(calls.map((call) => `${call.init?.method} ${call.url}`)).toEqual([
       "GET http://localhost:3001/api/v1/billing/subscription",
-      "GET http://localhost:3001/api/v1/billing/plans"
+      "GET http://localhost:3001/api/v1/billing/plans?display=1"
     ]);
+  });
+
+  it("accepts offered plans without display fields", async () => {
+    let capturedUrl = "";
+    const fetchStub = vi.fn(async (input: RequestInfo | URL) => {
+      capturedUrl = String(input);
+      return jsonResponse({
+        plans: [
+          {
+            key: "team_v2",
+            interval: "month",
+            includedSeats: 5,
+            allowsExtraSeats: true,
+            price: { amount: 2000, currency: "USD" },
+            extraSeatPrice: null
+          }
+        ]
+      });
+    });
+    const client = createFactroveClient({ baseUrl: "http://localhost:3001", cookie: "session=1", fetch: fetchStub as typeof fetch });
+
+    await expect(client.listOfferedPlans()).resolves.toEqual({
+      plans: [
+        {
+          key: "team_v2",
+          interval: "month",
+          includedSeats: 5,
+          allowsExtraSeats: true,
+          price: { amount: 2000, currency: "USD" },
+          extraSeatPrice: null
+        }
+      ]
+    });
+    expect(capturedUrl).toBe("http://localhost:3001/api/v1/billing/plans?display=1");
   });
 
   it("rejects invalid offered plan display fields", async () => {
@@ -691,7 +725,7 @@ describe("Factrove API client", () => {
       if (url.endsWith("/billing/subscription")) {
         return jsonResponse({ subscription: null, secret: "extra" });
       }
-      if (url.endsWith("/billing/plans")) {
+      if (new URL(url).pathname.endsWith("/billing/plans")) {
         return jsonResponse({ plans: [{ key: "team_v2", interval: "decade" }] });
       }
       return jsonResponse({ url: "not-a-url" });

@@ -1,5 +1,5 @@
 import type { Prisma } from "@prisma/client";
-import { Controller, Delete, Get, HttpCode, Inject, Post, Put, Req } from "@nestjs/common";
+import { Controller, Delete, Get, HttpCode, Inject, Post, Put, Query, Req } from "@nestjs/common";
 import {
   billingRedirectResponseSchema,
   billingSubscriptionResponseSchema,
@@ -175,7 +175,10 @@ export class BillingController {
   }
 
   @Get("billing/plans")
-  async listPlans(@Req() request: JsonRequest): Promise<unknown> {
+  async listPlans(
+    @Req() request: JsonRequest,
+    @Query("display") display?: unknown,
+  ): Promise<unknown> {
     await this.requireMemberSession(request);
     const provider = this.configuredProvider();
     try {
@@ -183,8 +186,12 @@ export class BillingController {
       const offered = prices.map((price) => ({
         key: price.plan,
         interval: price.interval,
-        description: planDisplay[price.plan].description,
-        features: planDisplay[price.plan].features,
+        ...(display === "1"
+          ? {
+              description: planDisplay[price.plan].description,
+              features: planDisplay[price.plan].features,
+            }
+          : {}),
         includedSeats: plans[price.plan].includedSeats,
         allowsExtraSeats: plans[price.plan].extraSeats,
         price: price.price,
