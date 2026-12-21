@@ -1,0 +1,69 @@
+---
+title: Plans and billing
+sidebarTitle: Billing
+description: Compare Factrove Cloud plans, subscribe, and manage seats, plan changes, and billing.
+---
+
+Factrove Cloud has two plans: Standard and Team. There is no free tier after the trial.
+
+## Plans
+
+| Plan | Monthly | Yearly | Included seats | Extra seats | Password-protected links |
+| --- | --- | --- | --- | --- | --- |
+| Standard | $10/month | $100/year | 1 | Not available | Not included |
+| Team | $20/month | $200/year | 10 | $3/month or $30/year each | Included |
+
+Prices are in US dollars. Yearly billing is two months free compared with paying monthly.
+
+Team includes password-protected links. Standard does not. Extra seats are available only on Team.
+
+## Trial
+
+Every new organization gets a 14-day free trial on Team with 10 seats. The trial starts when the organization is created. You do not need to add a card to start the trial.
+
+There is no second trial.
+
+Only organization owners can manage billing. Members see the status only. Billing shows them "Only an organization owner can manage billing."
+
+## Open Billing
+
+Go to [Billing](https://app.factrove.app/billing), or select **Billing** in the account menu.
+
+An owner can subscribe with **Subscribe** from a trial, after the trial ends, with complimentary access, or with a canceled subscription. Checkout opens from that button.
+
+If the organization has an active paid subscription that is not set to cancel, use **Change plan or seats** instead. If the subscription is set to cancel, payment is past due, or the subscription is paused, use **Manage billing**.
+
+## Seats
+
+Seats in use are the organization's members plus pending invitations that have not expired. Sending an invitation does not charge for a seat by itself.
+
+You cannot lower the number of seats below the seats in use. If you try, Billing returns `409 LIMIT_REACHED` with "This change does not include enough seats for the organization."
+
+Removing a member frees a seat. The billing change happens only when an owner lowers the number of seats.
+
+Standard requires exactly one member and no pending invitations. You cannot move a Team organization to Standard until it meets that requirement.
+
+## Change plans, intervals, or seats
+
+Use **Change plan or seats** in Billing to change the plan, billing interval, or extra seats. On Team, adjust **Extra seats** to add or remove seats. The dialog shows a preview with the amount due now, or a credit, and the next billing date. Changes apply immediately.
+
+When a change increases the plan or number of seats, the additional amount is charged now and prorated. When a change decreases the plan or number of seats, the difference becomes a credit on the billing account and applies to later bills. It is not refunded to your card.
+
+A change can briefly remain pending. While a previous subscription change is still being applied, Billing shows "A previous subscription change is still being applied."
+
+## Complimentary access
+
+Organizations that existed before billing launched have complimentary Team access until 13 December 2027. Billing shows **Complimentary** and an **Ends on** date.
+
+Owners can subscribe at any time. Subscribing replaces the complimentary access, and paid billing starts on the day you subscribe. Until you subscribe, you cannot use **Manage billing** or change plans.
+
+## Manage billing and cancel
+
+Select **Manage billing** to open the billing portal. Use it for your payment method, invoices, and cancellation.
+
+When a subscription is set to cancel, Billing shows "This subscription is set to end at the end of the current billing period." and an **Ends on** date. Access continues until the end of the paid period.
+
+{/* TODO(Tom): link the Terms of Service once published */}
+Billing, trials, suspension and deletion are also described in the Terms of Service.
+
+For trial end, payment issues, suspension, retention, and deletion, see [Billing lifecycle](/cloud/billing-lifecycle).

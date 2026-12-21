@@ -1,0 +1,57 @@
+---
+title: Trial end, payment issues and deletion
+sidebarTitle: Billing lifecycle
+description: What happens when a trial ends, a payment fails, access is suspended, or artifacts are deleted.
+---
+
+Plan changes, seats, and subscriptions are described in [Plans and billing](/cloud/billing).
+
+## Trial end
+
+A new organization's 14-day Team trial starts when the organization is created. Every owner receives an email 3 days before the trial ends. When the trial ends without a paid subscription, the organization is suspended.
+
+Sign-in, the Billing page, and checkout remain available while the organization is suspended. An owner can subscribe from [Billing](https://app.factrove.app/billing) to restore access immediately. There is no second trial.
+
+## Payment issues
+
+If a payment is past due, Billing shows "Payment is past due. Update your payment method to keep access." Access continues while the payment is retried. If the retries fail, the subscription is canceled and access ends.
+
+If a subscription is paused, access is suspended from the pause. Billing says "Contact support to resume this subscription. Use Manage billing for other billing tasks."
+
+## Cancellation
+
+When a subscription is set to cancel, Billing shows "This subscription is set to end at the end of the current billing period." and an **Ends on** date. Access lasts until the end of the paid period. When that period ends, the organization is suspended and retention begins.
+
+## Complimentary access ends
+
+Organizations that existed before billing launched have complimentary Team access until 13 December 2027. Every owner receives emails 30 days and 7 days before it ends.
+
+When complimentary access ends, the organization is suspended and retention begins. Owners can subscribe at any time to replace complimentary access with a paid subscription.
+
+## Suspended organizations
+
+An organization is suspended when access ends after a trial ends, a paid period ends after cancellation, a subscription is paused, or complimentary access ends.
+
+Sign-in, the Billing page, and checkout remain available. The app, API, CLI, and MCP refuse requests with `403 ACCESS_SUSPENDED` and the message "Access to this organization is suspended." In the web app, people are sent to `/billing`.
+
+Public share links for the organization show this notice instead of the content:
+
+> This link isn't available because its owner's subscription has ended. If someone sent it to you, ask them to renew.
+
+Artifacts are kept while the organization is suspended. When Billing offers **Subscribe**, subscribing restores access immediately.
+
+## Retention and deletion
+
+Artifacts and stored files are deleted 30 days after access ends. Notice emails call that date the earliest deletion time. Deletion happens automatically on or after that date and cannot be undone.
+
+Every owner receives an email when access ends with the deletion date, an email when deletion is 7 days away, and a final notice one day before deletion.
+
+The organization, its members, and accounts remain after deletion and can subscribe afterward. There is no second trial.
+
+## Resubscribing
+
+When access has ended after a trial, complimentary access, or a canceled subscription, an owner can subscribe from [Billing](https://app.factrove.app/billing), including after deletion. Subscribing restores access immediately and starts paid billing.
+
+A paused subscription cannot be resubscribed from Billing. Follow the message in [Payment issues](#payment-issues) to resume it.
+
+Artifacts that have already been deleted cannot be recovered.

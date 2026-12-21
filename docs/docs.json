@@ -64,6 +64,8 @@
             "group": "Factrove Cloud",
             "pages": [
               "cloud/quickstart",
+              "cloud/billing",
+              "cloud/billing-lifecycle",
               "cloud/troubleshooting"
             ]
           }
