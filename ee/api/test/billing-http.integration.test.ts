@@ -319,6 +319,7 @@ let app: INestApplication;
 let baseUrl = "";
 let providerlessApp: INestApplication;
 let providerlessBaseUrl = "";
+let sharedOwner: { organizationId: string; cookie: string; email: string };
 
 async function bootCloudApp(
   billingProvider: BillingProvider | null,
@@ -537,6 +538,7 @@ beforeAll(async () => {
   const providerless = await bootCloudApp(null);
   providerlessApp = providerless.app;
   providerlessBaseUrl = providerless.baseUrl;
+  sharedOwner = await createOwnerOrganization(baseUrl, "origin");
 });
 
 afterAll(async () => {
@@ -557,7 +559,7 @@ describe("billing HTTP", () => {
   });
 
   it("refuses cookie-authenticated POST and PUT writes from a foreign Origin and accepts the web origin", async () => {
-    const owner = await createOwnerOrganization(baseUrl, "origin");
+    const owner = sharedOwner;
     const checkoutBody = JSON.stringify({ plan: "team", interval: "month", extraSeats: 1 });
 
     const foreignPost = await request(
@@ -727,7 +729,7 @@ describe("billing HTTP", () => {
         extraSeatPrice: { amount: 600, currency: "USD" },
       },
     ];
-    const owner = await createOwnerOrganization(baseUrl, "plans-display");
+    const owner = sharedOwner;
 
     const defaultResponse = await request(baseUrl, "GET /api/v1/billing/plans", owner.cookie);
     expect(defaultResponse.status).toBe(200);
