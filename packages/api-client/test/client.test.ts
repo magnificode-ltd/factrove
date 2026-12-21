@@ -567,11 +567,11 @@ describe("Factrove API client", () => {
           ]
         });
       }
-      return jsonResponse({ subscription: null });
+      return jsonResponse({ subscription: null, canManage: true });
     });
     const client = createFactroveClient({ baseUrl: "http://localhost:3001", cookie: "session=1", fetch: fetchStub as typeof fetch });
 
-    await expect(client.getBillingSubscription()).resolves.toEqual({ subscription: null });
+    await expect(client.getBillingSubscription()).resolves.toEqual({ subscription: null, canManage: true });
     await expect(client.listOfferedPlans()).resolves.toEqual({
       plans: [
         {

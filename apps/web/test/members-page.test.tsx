@@ -129,6 +129,45 @@ describe("Members page", () => {
     expect(container.querySelector('a[href="/billing"]')).toBeTruthy();
   });
 
+  it("does not reuse enabled billing state when entitlements fail", async () => {
+    listOrganizationMembers.mockResolvedValue(ownerPage);
+    createOrganizationInvitation.mockRejectedValue(new FactroveApiError("All seats are in use. Add seats in Billing.", {
+      status: 403,
+      code: "LIMIT_REACHED",
+    }));
+    getEntitlements.mockResolvedValue({
+      status: "active",
+      limits: { members: 1 },
+      billing: { enabled: true },
+    });
+    const container = await render(<MembersPage />);
+    await flush();
+    const email = container.querySelector<HTMLInputElement>("#invite-email");
+    expect(email).toBeTruthy();
+    if (email) {
+      email.value = "first@example.com";
+    }
+    await act(async () => {
+      container.querySelector("form")?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await flush();
+    expect(container.textContent).toContain("All seats are in use. Add seats in Billing.");
+    expect(container.querySelector('a[href="/billing"]')).not.toBeNull();
+
+    getEntitlements.mockReset();
+    getEntitlements.mockRejectedValue(new Error("network"));
+    if (email) {
+      email.value = "second@example.com";
+    }
+    await act(async () => {
+      container.querySelector("form")?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await flush();
+    expect(createOrganizationInvitation).toHaveBeenCalledTimes(2);
+    expect(container.textContent).toContain("All seats are in use. Add seats in Billing.");
+    expect(container.querySelector('a[href="/billing"]')).toBeNull();
+  });
+
   it("hides invitations and the invite form from a member", async () => {
     listOrganizationMembers.mockResolvedValue({
       ...ownerPage,

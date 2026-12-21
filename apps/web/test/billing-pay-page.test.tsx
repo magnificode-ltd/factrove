@@ -100,6 +100,16 @@ describe("BillingPayPage", () => {
     expect(document.querySelector('script[src*="paddle"]')).toBeNull();
   });
 
+  it("renders Page not found when entitlements cannot be loaded", async () => {
+    getEntitlements.mockRejectedValue(new Error("network"));
+
+    const container = await renderPage();
+
+    expect(container.textContent).toContain("Page not found");
+    expect(getCheckoutConfig).not.toHaveBeenCalled();
+    expect(document.querySelector('script[src*="paddle"]')).toBeNull();
+  });
+
   it("shows an error with Back to billing for missing or invalid _ptxn without loading Paddle", async () => {
     getEntitlements.mockResolvedValue({
       status: "active",
@@ -121,6 +131,29 @@ describe("BillingPayPage", () => {
     }
   });
 
+  it("rejects malformed or duplicate _ptxn values without loading Paddle", async () => {
+    getEntitlements.mockResolvedValue({
+      status: "active",
+      limits: {},
+      billing: { enabled: true },
+    });
+
+    for (const search of [
+      "?_ptxn=txn_0123456789ABCDEFGHJKMNPQRS",
+      "?_ptxn=%20txn_0123456789abcdefghjkmnpqrs%20",
+      "?_ptxn=txn_01abc",
+      "?_ptxn=txn_0123456789abcdefghjkmnpqrs&_ptxn=txn_0123456789abcdefghjkmnpqrs",
+    ]) {
+      const container = await renderPage(search);
+
+      expect(container.textContent).toContain(
+        "Missing or invalid checkout transaction.",
+      );
+      expect(getCheckoutConfig).not.toHaveBeenCalled();
+      expect(document.querySelector('script[src*="paddle"]')).toBeNull();
+    }
+  });
+
   it("loads Paddle with the checkout config and opens the transaction", async () => {
     getEntitlements.mockResolvedValue({
       status: "active",
@@ -132,7 +165,7 @@ describe("BillingPayPage", () => {
       clientToken: "test_tok_123",
     });
 
-    await renderPage("?_ptxn=txn_01abc123");
+    await renderPage("?_ptxn=txn_0123456789abcdefghjkmnpqrs");
 
     expect(getCheckoutConfig).toHaveBeenCalledTimes(1);
     expect(
@@ -149,7 +182,7 @@ describe("BillingPayPage", () => {
       expect.objectContaining({ token: "test_tok_123" }),
     );
     expect(paddle.checkoutOpen).toHaveBeenCalledWith({
-      transactionId: "txn_01abc123",
+      transactionId: "txn_0123456789abcdefghjkmnpqrs",
     });
   });
 
@@ -164,7 +197,7 @@ describe("BillingPayPage", () => {
       clientToken: "test_tok_123",
     });
 
-    const container = await renderPage("?_ptxn=txn_01abc123");
+    const container = await renderPage("?_ptxn=txn_0123456789abcdefghjkmnpqrs");
     const paddle = mockPaddle();
     await firePaddleOnload();
 

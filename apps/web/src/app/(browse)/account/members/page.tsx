@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { toast } from "sonner";
 import { FactroveApiError } from "@factrove/api-client";
 import type { OrganizationMember, OrganizationMemberList } from "@factrove/contracts";
@@ -67,6 +67,7 @@ async function redirectFor(error: FactroveApiError): Promise<boolean> {
 export default function MembersPage() {
   const [limitReached, setLimitReached] = useState(false);
   const [billingEnabled, setBillingEnabled] = useState(false);
+  const entitlementSeqRef = useRef(0);
   const [page, setPage] = useState<OrganizationMemberList | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
@@ -88,6 +89,7 @@ export default function MembersPage() {
       });
       setError(null);
       setLimitReached(false);
+      setBillingEnabled(false);
     } catch (caught) {
       if (caught instanceof FactroveApiError && await redirectFor(caught)) {
         return;
@@ -109,6 +111,7 @@ export default function MembersPage() {
     setPending(true);
     setError(null);
     setLimitReached(false);
+    setBillingEnabled(false);
     try {
       await createWebClient().createOrganizationInvitation(email);
       form.reset();
@@ -117,13 +120,22 @@ export default function MembersPage() {
     } catch (caught) {
       if (isLimitReached(caught)) {
         setLimitReached(true);
-        try {
-          void createWebClient()
-            .getEntitlements?.()
-            ?.then((e) => setBillingEnabled(e.billing?.enabled === true))
-            ?.catch(() => {});
-        } catch {
-          setBillingEnabled(false);
+        setBillingEnabled(false);
+        const seq = ++entitlementSeqRef.current;
+        const client = createWebClient();
+        if (typeof client.getEntitlements === "function") {
+          void client.getEntitlements().then(
+            (entitlements) => {
+              if (seq === entitlementSeqRef.current) {
+                setBillingEnabled(entitlements.billing?.enabled === true);
+              }
+            },
+            () => {
+              if (seq === entitlementSeqRef.current) {
+                setBillingEnabled(false);
+              }
+            }
+          );
         }
       }
       if (caught instanceof FactroveApiError && await redirectFor(caught)) {
@@ -139,6 +151,7 @@ export default function MembersPage() {
     setBusyId(id);
     setError(null);
     setLimitReached(false);
+    setBillingEnabled(false);
     try {
       await createWebClient().resendOrganizationInvitation(id);
       toast.success("Invitation sent again");
@@ -157,6 +170,7 @@ export default function MembersPage() {
     setBusyId(id);
     setError(null);
     setLimitReached(false);
+    setBillingEnabled(false);
     try {
       await createWebClient().revokeOrganizationInvitation(id);
       toast.success("Invitation revoked");

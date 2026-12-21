@@ -14,10 +14,10 @@ export function formatPlanName(key: string): string {
 
 export function formatMoney(amountMinor: number, currency: string): string {
   try {
-    return new Intl.NumberFormat("en-US", {
-      style: "currency",
-      currency,
-    }).format(amountMinor / 100);
+    const formatter = new Intl.NumberFormat("en-US", { style: "currency", currency });
+    const fractionDigits = formatter.resolvedOptions().maximumFractionDigits ?? 2;
+    const divisor = 10 ** fractionDigits;
+    return formatter.format(amountMinor / divisor);
   } catch {
     return `${(amountMinor / 100).toFixed(2)} ${currency}`;
   }

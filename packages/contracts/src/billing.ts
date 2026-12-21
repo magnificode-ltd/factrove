@@ -73,7 +73,8 @@ export const billingSubscriptionSchema = z
 
 export const billingSubscriptionResponseSchema = z
   .object({
-    subscription: billingSubscriptionSchema.nullable()
+    subscription: billingSubscriptionSchema.nullable(),
+    canManage: z.boolean()
   })
   .strict();
 

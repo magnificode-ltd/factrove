@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { Dialog } from "radix-ui";
 import { toast } from "sonner";
 import { FactroveApiError } from "@factrove/api-client";
 import type {
@@ -41,11 +42,10 @@ export function BillingChangeDialog({
   onChanged,
   onForbiddenOwner,
 }: BillingChangeDialogProps) {
-  const titleId = useId();
   const planSelectId = useId();
   const intervalSelectId = useId();
   const extraSeatsId = useId();
-  const dialogRef = useRef<HTMLDivElement>(null);
+  const mountedRef = useRef(true);
   const previewSeqRef = useRef(0);
 
   const planKeys = useMemo(() => {
@@ -123,8 +123,12 @@ export function BillingChangeDialog({
     targetInterval: BillingInterval,
     targetExtraSeats: number,
   ) => {
-    const sequence = previewSeqRef.current + 1;
-    previewSeqRef.current = sequence;
+    const seq = previewSeqRef.current + 1;
+    previewSeqRef.current = seq;
+    if (!mountedRef.current) {
+      return;
+    }
+
     setPreview(null);
     setPreviewLoading(true);
     setPreviewError(null);
@@ -136,19 +140,16 @@ export function BillingChangeDialog({
         extraSeats: targetExtraSeats,
       });
 
-      if (previewSeqRef.current !== sequence) {
+      if (!mountedRef.current || seq !== previewSeqRef.current) {
         return;
       }
 
       setPreview(result);
       setPreviewError(null);
-      setPreviewLoading(false);
     } catch (caught) {
-      if (previewSeqRef.current !== sequence) {
+      if (!mountedRef.current || seq !== previewSeqRef.current) {
         return;
       }
-
-      setPreviewLoading(false);
 
       if (caught instanceof FactroveApiError) {
         if (caught.status === 401) {
@@ -168,6 +169,12 @@ export function BillingChangeDialog({
           ? caught.message
           : "Could not preview this change.",
       );
+    } finally {
+      if (!mountedRef.current || seq !== previewSeqRef.current) {
+        return;
+      }
+
+      setPreviewLoading(false);
     }
   };
 
@@ -185,12 +192,24 @@ export function BillingChangeDialog({
         interval,
         extraSeats,
       });
+      if (!mountedRef.current) {
+        return;
+      }
+
       toast.success(
         "Subscription change requested. It will take effect shortly.",
       );
       await onChanged();
+      if (!mountedRef.current) {
+        return;
+      }
+
       onClose();
     } catch (caught) {
+      if (!mountedRef.current) {
+        return;
+      }
+
       if (caught instanceof FactroveApiError) {
         if (caught.status === 401) {
           window.location.assign(authPageHref("login", "/billing"));
@@ -210,6 +229,10 @@ export function BillingChangeDialog({
           : "The subscription could not be updated.",
       );
     } finally {
+      if (!mountedRef.current) {
+        return;
+      }
+
       setSubmitting(false);
     }
   };
@@ -265,19 +288,12 @@ export function BillingChangeDialog({
   };
 
   useEffect(() => {
-    dialogRef.current?.focus();
-  }, []);
-
-  useEffect(() => {
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape" && !submitting) {
-        onClose();
-      }
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      previewSeqRef.current += 1;
     };
-
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [onClose, submitting]);
+  }, []);
 
   useEffect(() => {
     if (!isUnchanged && selectedPlan) {
@@ -286,152 +302,153 @@ export function BillingChangeDialog({
   }, []);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-ink/40 p-4">
-      <div
-        ref={dialogRef}
-        tabIndex={-1}
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={titleId}
-        className="w-full max-w-lg rounded-2xl bg-white p-6 shadow-xl ring-1 ring-foreground/10 focus:outline-none"
-      >
-        <h2 id={titleId}>Change subscription</h2>
+    <Dialog.Root open onOpenChange={(open) => { if (!open && !submitting) onClose(); }}>
+      <Dialog.Portal>
+        <Dialog.Overlay className="fixed inset-0 z-50 bg-ink/40" />
+        <Dialog.Content
+          aria-describedby={undefined}
+          onEscapeKeyDown={(event) => { if (submitting) event.preventDefault(); }}
+          onPointerDownOutside={(event) => { if (submitting) event.preventDefault(); }}
+          className="fixed top-1/2 left-1/2 z-50 w-[calc(100%-2rem)] max-w-lg -translate-x-1/2 -translate-y-1/2 rounded-2xl bg-white p-6 shadow-xl ring-1 ring-foreground/10 focus:outline-none"
+        >
+          <Dialog.Title className="ft-title text-2xl text-ink">Change plan or seats</Dialog.Title>
 
-        <div className="mt-4 space-y-4">
-          <div>
-            <Label htmlFor={planSelectId}>Plan</Label>
-            <select
-              id={planSelectId}
-              value={plan}
-              onChange={(event) => handlePlanChange(event.target.value)}
-              className="mt-1 block w-full rounded-lg border border-border bg-white px-3 py-2 text-sm"
-            >
-              {planKeys.map((planKey) => (
-                <option key={planKey} value={planKey}>
-                  {formatPlanName(planKey)}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          <div>
-            <Label htmlFor={intervalSelectId}>Billing interval</Label>
-            <select
-              id={intervalSelectId}
-              value={interval}
-              onChange={(event) =>
-                handleIntervalChange(event.target.value as BillingInterval)
-              }
-              className="mt-1 block w-full rounded-lg border border-border bg-white px-3 py-2 text-sm"
-            >
-              {availableIntervals.map((availableInterval) => (
-                <option key={availableInterval} value={availableInterval}>
-                  {formatIntervalAdjective(availableInterval)}
-                </option>
-              ))}
-            </select>
-          </div>
-
-          {selectedPlan?.allowsExtraSeats && (
+          <div className="mt-4 space-y-4">
             <div>
-              <Label htmlFor={extraSeatsId}>Extra seats</Label>
-              <Input
-                id={extraSeatsId}
-                type="number"
-                min={0}
-                max={1000}
-                step={1}
-                value={extraSeats}
-                onChange={(event) =>
-                  handleExtraSeatsChange(event.target.value)
-                }
-              />
+              <Label htmlFor={planSelectId}>Plan</Label>
+              <select
+                id={planSelectId}
+                value={plan}
+                onChange={(event) => handlePlanChange(event.target.value)}
+                className="mt-1 block w-full rounded-lg border border-border bg-white px-3 py-2 text-sm"
+              >
+                {planKeys.map((planKey) => (
+                  <option key={planKey} value={planKey}>
+                    {formatPlanName(planKey)}
+                  </option>
+                ))}
+              </select>
             </div>
-          )}
-        </div>
 
-        {selectedPlan && (
-          <section className="mt-4 rounded-xl border border-border bg-muted/40 p-4">
-            <p className="font-semibold">{formatPlanName(selectedPlan.key)}</p>
-            <p>
-              {formatMoney(
-                selectedPlan.price.amount,
-                selectedPlan.price.currency,
-              )}{" / "}
-              {selectedPlan.interval}
-            </p>
-            <p>Included seats: {selectedPlan.includedSeats}</p>
-            <p>Total seats: {selectedPlan.includedSeats + extraSeats}</p>
-            {selectedPlan.allowsExtraSeats && selectedPlan.extraSeatPrice && (
+            <div>
+              <Label htmlFor={intervalSelectId}>Billing interval</Label>
+              <select
+                id={intervalSelectId}
+                value={interval}
+                onChange={(event) =>
+                  handleIntervalChange(event.target.value as BillingInterval)
+                }
+                className="mt-1 block w-full rounded-lg border border-border bg-white px-3 py-2 text-sm"
+              >
+                {availableIntervals.map((availableInterval) => (
+                  <option key={availableInterval} value={availableInterval}>
+                    {formatIntervalAdjective(availableInterval)}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {selectedPlan?.allowsExtraSeats && (
+              <div>
+                <Label htmlFor={extraSeatsId}>Extra seats</Label>
+                <Input
+                  id={extraSeatsId}
+                  type="number"
+                  min={0}
+                  max={1000}
+                  step={1}
+                  value={extraSeats}
+                  onChange={(event) =>
+                    handleExtraSeatsChange(event.target.value)
+                  }
+                />
+              </div>
+            )}
+          </div>
+
+          {selectedPlan && (
+            <section className="mt-4 rounded-xl border border-border bg-muted/40 p-4">
+              <p className="font-semibold">{formatPlanName(selectedPlan.key)}</p>
               <p>
-                Extra seat price:{" "}
                 {formatMoney(
-                  selectedPlan.extraSeatPrice.amount,
-                  selectedPlan.extraSeatPrice.currency,
-                )}
+                  selectedPlan.price.amount,
+                  selectedPlan.price.currency,
+                )}{" / "}
+                {selectedPlan.interval}
               </p>
-            )}
-          </section>
-        )}
+              <p>Included seats: {selectedPlan.includedSeats}</p>
+              <p>Total seats: {selectedPlan.includedSeats + extraSeats}</p>
+              {selectedPlan.allowsExtraSeats && selectedPlan.extraSeatPrice && (
+                <p>
+                  Extra seat price:{" "}
+                  {formatMoney(
+                    selectedPlan.extraSeatPrice.amount,
+                    selectedPlan.extraSeatPrice.currency,
+                  )}
+                </p>
+              )}
+            </section>
+          )}
 
-        {previewError && (
-          <Alert className="mt-4">
-            <AlertDescription>{previewError}</AlertDescription>
-          </Alert>
-        )}
+          {previewError && (
+            <Alert className="mt-4">
+              <AlertDescription>{previewError}</AlertDescription>
+            </Alert>
+          )}
 
-        {submitError && (
-          <Alert className="mt-4">
-            <AlertDescription>{submitError}</AlertDescription>
-          </Alert>
-        )}
+          {submitError && (
+            <Alert className="mt-4">
+              <AlertDescription>{submitError}</AlertDescription>
+            </Alert>
+          )}
 
-        {preview && (
-          <section className="mt-4 rounded-xl border border-border bg-muted/40 p-4">
-            <p>
-              Amount due now:{" "}
-              {preview.amountDueNow < 0
-                ? `Credit of ${formatMoney(
-                    Math.abs(preview.amountDueNow),
-                    preview.currency,
-                  )}`
-                : formatMoney(preview.amountDueNow, preview.currency)}
-            </p>
-            {preview.nextBilledAt != null && (
+          {preview && (
+            <section className="mt-4 rounded-xl border border-border bg-muted/40 p-4">
               <p>
-                Next billing date: {formatDateUtc(preview.nextBilledAt)}
+                Amount due now:{" "}
+                {preview.amountDueNow < 0
+                  ? `Credit of ${formatMoney(
+                      Math.abs(preview.amountDueNow),
+                      preview.currency,
+                    )}`
+                  : formatMoney(preview.amountDueNow, preview.currency)}
               </p>
-            )}
-          </section>
-        )}
+              {preview.nextBilledAt != null && (
+                <p>
+                  Next billing date: {formatDateUtc(preview.nextBilledAt)}
+                </p>
+              )}
+            </section>
+          )}
 
-        <div className="mt-6 flex flex-wrap gap-2">
-          <Button
-            variant="outline"
-            disabled={
-              previewLoading || submitting || isUnchanged || !selectedPlan
-            }
-            onClick={() => void runPreview(plan, interval, extraSeats)}
-          >
-            Preview change
-          </Button>
-          <Button
-            disabled={
-              submitting ||
-              previewLoading ||
-              isUnchanged ||
-              !preview ||
-              !selectedPlan
-            }
-            onClick={() => void handleConfirm()}
-          >
-            Confirm change
-          </Button>
-          <Button variant="outline" disabled={submitting} onClick={onClose}>
-            Cancel
-          </Button>
-        </div>
-      </div>
-    </div>
+          <div className="mt-6 flex flex-wrap gap-2">
+            <Button
+              variant="outline"
+              disabled={
+                previewLoading || submitting || isUnchanged || !selectedPlan
+              }
+              onClick={() => void runPreview(plan, interval, extraSeats)}
+            >
+              Preview change
+            </Button>
+            <Button
+              disabled={
+                submitting ||
+                previewLoading ||
+                isUnchanged ||
+                !preview ||
+                !selectedPlan
+              }
+              onClick={() => void handleConfirm()}
+            >
+              Confirm change
+            </Button>
+            <Button variant="outline" disabled={submitting} onClick={onClose}>
+              Cancel
+            </Button>
+          </div>
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
   );
 }

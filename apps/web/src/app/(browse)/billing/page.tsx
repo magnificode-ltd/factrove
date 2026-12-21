@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { FactroveApiError } from "@factrove/api-client";
 import type {
   BillingInterval,
@@ -30,8 +30,6 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
 
-type CallerRole = "owner" | "member" | "unknown";
-
 type ChangeDialogTarget = {
   initialPlan?: string;
   initialInterval?: BillingInterval;
@@ -44,7 +42,7 @@ export default function BillingPage() {
   const [subscription, setSubscription] =
     useState<BillingSubscription | null>(null);
   const [offeredPlans, setOfferedPlans] = useState<OfferedPlan[]>([]);
-  const [role, setRole] = useState<CallerRole>("unknown");
+  const [canManage, setCanManage] = useState(false);
   const [disabled, setDisabled] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [checkoutCompleted, setCheckoutCompleted] = useState(false);
@@ -56,6 +54,16 @@ export default function BillingPage() {
   >({});
   const [changeDialog, setChangeDialog] =
     useState<ChangeDialogTarget | null>(null);
+  const loadSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      loadSeqRef.current += 1;
+    };
+  }, []);
 
   const availableIntervals = useMemo(() => {
     const intervals: BillingInterval[] = [];
@@ -82,7 +90,7 @@ export default function BillingPage() {
       }
 
       if (caught.status === 403 && caught.code === "FORBIDDEN") {
-        setRole("member");
+        setCanManage(false);
         setActionError(caught.message);
         return;
       }
@@ -104,94 +112,65 @@ export default function BillingPage() {
   }, []);
 
   const loadData = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     setIsLoading(true);
     setActionError(null);
 
     const client = createWebClient();
 
+    let entitlementsResponse: EntitlementsResponse;
     try {
-      const entitlementsResponse = await client.getEntitlements();
+      entitlementsResponse = await client.getEntitlements();
+    } catch {
+      if (!mountedRef.current || seq !== loadSeqRef.current) return;
 
-      if (!entitlementsResponse.billing?.enabled) {
-        setEntitlements(entitlementsResponse);
-        setSubscription(null);
-        setOfferedPlans([]);
-        setRole("unknown");
-        setDisabled(true);
-        setIsLoading(false);
-        return;
-      }
+      setDisabled(true);
+      setEntitlements(null);
+      setSubscription(null);
+      setOfferedPlans([]);
+      setCanManage(false);
+      setActionError(null);
+      setIsLoading(false);
+      return;
+    }
 
+    if (!mountedRef.current || seq !== loadSeqRef.current) return;
+
+    if (entitlementsResponse.billing?.enabled !== true) {
+      setDisabled(true);
+      setEntitlements(null);
+      setSubscription(null);
+      setOfferedPlans([]);
+      setCanManage(false);
+      setActionError(null);
+      setIsLoading(false);
+      return;
+    }
+
+    try {
       const [
-        { subscription: subscriptionResponse },
+        { subscription: subscriptionResponse, canManage: canManageResponse },
         { plans: offeredPlansResponse },
       ] = await Promise.all([
         client.getBillingSubscription(),
         client.listOfferedPlans(),
       ]);
 
-      let callerRole: CallerRole = "unknown";
-
-      if (entitlementsResponse.status === "active") {
-        callerRole = await client
-          .listOrganizationMembers({ limit: 1 })
-          .then((response) =>
-            response.caller.role === "owner" ? "owner" : "member",
-          )
-          .catch((error) =>
-            error instanceof FactroveApiError &&
-            error.status === 403 &&
-            error.code === "ACCESS_SUSPENDED"
-              ? "unknown"
-              : "unknown",
-          );
-      } else if (entitlementsResponse.status === "suspended") {
-        callerRole = "unknown";
-      }
-
-      const intervals: BillingInterval[] = [];
-
-      for (const plan of offeredPlansResponse) {
-        if (!intervals.includes(plan.interval)) {
-          intervals.push(plan.interval);
-        }
-      }
-
-      const defaultInterval =
-        subscriptionResponse && intervals.includes(subscriptionResponse.interval)
-          ? subscriptionResponse.interval
-          : intervals[0] ?? "month";
+      if (!mountedRef.current || seq !== loadSeqRef.current) return;
 
       setEntitlements(entitlementsResponse);
       setSubscription(subscriptionResponse);
       setOfferedPlans(offeredPlansResponse);
-      setRole(callerRole);
+      setCanManage(canManageResponse === true);
       setDisabled(false);
-      setSelectedInterval(defaultInterval);
       setIsLoading(false);
     } catch (caught) {
-      if (caught instanceof FactroveApiError) {
-        if (caught.status === 401) {
-          window.location.assign(authPageHref("login", "/billing"));
-          return;
-        }
+      if (!mountedRef.current || seq !== loadSeqRef.current) return;
 
-        if (
-          caught.status === 403 &&
-          caught.code === "ORGANIZATION_SETUP_REQUIRED"
-        ) {
-          window.location.assign("/onboarding");
-          return;
-        }
-
-        setActionError(caught.message);
-      } else {
-        setActionError("Action failed. Try again.");
-      }
-
+      handleActionError(caught);
       setIsLoading(false);
     }
-  }, []);
+  }, [handleActionError]);
 
   const subscribe = useCallback(
     async (plan: OfferedPlan, extraSeats: number) => {
@@ -207,6 +186,16 @@ export default function BillingPage() {
 
         redirectToSafeUrl(response.url);
       } catch (caught) {
+        if (
+          caught instanceof FactroveApiError &&
+          caught.status === 403 &&
+          caught.code === "FORBIDDEN"
+        ) {
+          setCanManage(false);
+          setActionError(caught.message);
+          return;
+        }
+
         handleActionError(caught);
       }
     },
@@ -221,6 +210,16 @@ export default function BillingPage() {
       const response = await client.createPortalSession();
       redirectToSafeUrl(response.url);
     } catch (caught) {
+      if (
+        caught instanceof FactroveApiError &&
+        caught.status === 403 &&
+        caught.code === "FORBIDDEN"
+      ) {
+        setCanManage(false);
+        setActionError(caught.message);
+        return;
+      }
+
       handleActionError(caught);
     }
   }, [handleActionError, redirectToSafeUrl]);
@@ -249,6 +248,14 @@ export default function BillingPage() {
         ? matchingPlan.includedSeats + subscription.extraSeats
         : entitlements?.limits.members ?? null
       : null;
+  const periodDate =
+    subscription !== null ? formatDateUtc(subscription.currentPeriodEnd) : null;
+  const canChangeProviderPlan =
+    subscription !== null &&
+    subscription.source === "provider" &&
+    subscription.status !== "canceled" &&
+    subscription.status !== "past_due" &&
+    !subscription.cancelAtPeriodEnd;
 
   return (
     <div className="ft-canvas min-h-dvh">
@@ -378,11 +385,11 @@ export default function BillingPage() {
                               } included`}
                             </p>
                           )}
-                          <p className="text-sm text-muted-foreground">
-                            {`Ends on ${formatDateUtc(
-                              subscription.currentPeriodEnd,
-                            )}`}
-                          </p>
+                          {periodDate !== null && (
+                            <p className="text-sm text-muted-foreground">
+                              {`Ends on ${periodDate}`}
+                            </p>
+                          )}
                           {bannerText && (
                             <p className="text-sm text-muted-foreground">
                               {bannerText}
@@ -424,15 +431,15 @@ export default function BillingPage() {
                               {`includes ${subscription.extraSeats} extra`}
                             </p>
                           )}
-                          <p className="text-sm text-muted-foreground">
-                            {subscription.cancelAtPeriodEnd
-                              ? `Ends on ${formatDateUtc(
-                                  subscription.currentPeriodEnd,
-                                )}`
-                              : `Renews on ${formatDateUtc(
-                                  subscription.currentPeriodEnd,
-                                )}`}
-                          </p>
+                          {periodDate !== null && (
+                            <p className="text-sm text-muted-foreground">
+                              {subscription.status === "canceled"
+                                ? `Ended on ${periodDate}`
+                                : subscription.cancelAtPeriodEnd
+                                  ? `Ends on ${periodDate}`
+                                  : `Renews on ${periodDate}`}
+                            </p>
+                          )}
                           {subscription.status === "past_due" && (
                             <Alert variant="destructive">
                               <AlertDescription>
@@ -454,9 +461,9 @@ export default function BillingPage() {
 
                       {subscription !== null &&
                         subscription.source === "provider" &&
-                        role !== "member" && (
+                        canManage && (
                           <div className="flex flex-wrap items-center gap-2">
-                            {subscription.status !== "canceled" && (
+                            {canChangeProviderPlan && (
                               <Button
                                 onClick={() => {
                                   setChangeDialog({});
@@ -476,7 +483,17 @@ export default function BillingPage() {
                           </div>
                         )}
 
-                      {role === "member" && (
+                      {canManage &&
+                        subscription?.source === "provider" &&
+                        (subscription.status === "past_due" ||
+                          subscription.cancelAtPeriodEnd) && (
+                          <p className="text-sm text-muted-foreground">
+                            Use Manage billing to manage this subscription in
+                            the billing portal.
+                          </p>
+                        )}
+
+                      {!canManage && (
                         <p className="text-sm text-muted-foreground">
                           Only an organization owner can manage billing.
                         </p>
@@ -558,7 +575,8 @@ export default function BillingPage() {
                                 </p>
                               )}
 
-                              {role !== "member" && (
+                              {canManage &&
+                                (canSubscribe || canChangeProviderPlan) && (
                                 <div className="space-y-2">
                                   {canSubscribe ? (
                                     <>
@@ -638,6 +656,10 @@ export default function BillingPage() {
                       }}
                       onChanged={() => {
                         void loadData();
+                      }}
+                      onForbiddenOwner={(message) => {
+                        setCanManage(false);
+                        setActionError(message);
                       }}
                     />
                   )}

@@ -6,11 +6,11 @@ Reflect.set(globalThis, "IS_REACT_ACT_ENVIRONMENT", true);
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { BillingSubscription } from "@factrove/contracts";
+import { FactroveApiError } from "@factrove/api-client";
 
 const getEntitlements = vi.fn();
 const getBillingSubscription = vi.fn();
 const listOfferedPlans = vi.fn();
-const listOrganizationMembers = vi.fn();
 const createCheckoutSession = vi.fn();
 const createPortalSession = vi.fn();
 const previewPlanChange = vi.fn();
@@ -21,7 +21,6 @@ vi.mock("@/api/client", () => ({
     getEntitlements,
     getBillingSubscription,
     listOfferedPlans,
-    listOrganizationMembers,
     createCheckoutSession,
     createPortalSession,
     previewPlanChange,
@@ -44,6 +43,20 @@ function flush() {
   });
 }
 
+function deferred<T>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function forbiddenError(message: string) {
+  return new FactroveApiError(message, { status: 403, code: "FORBIDDEN" });
+}
+
 let container: HTMLElement;
 let root: Root;
 
@@ -55,7 +68,15 @@ beforeEach(() => {
   assignSpy = vi.fn();
   Object.defineProperty(window, "location", {
     configurable: true,
-    value: { ...originalLocation, assign: assignSpy },
+    value: {
+      ...originalLocation,
+      href: originalLocation.href,
+      origin: originalLocation.origin,
+      pathname: originalLocation.pathname,
+      search: originalLocation.search,
+      hash: originalLocation.hash,
+      assign: assignSpy,
+    },
   });
   vi.clearAllMocks();
 });
@@ -111,6 +132,16 @@ const offeredPlans = {
 const checkoutUrl = "https://checkout.example.com/pay?_ptxn=txn_01abc";
 const portalUrl = "https://portal.example.com/session";
 
+const activeProviderSubscription: BillingSubscription = {
+  plan: "cobalt_starter",
+  interval: "month",
+  status: "active",
+  extraSeats: 0,
+  currentPeriodEnd: "2027-02-01T00:00:00.000Z",
+  cancelAtPeriodEnd: false,
+  source: "provider",
+};
+
 function billingProps(callerRole: "owner" | "member", organizationStatus = "active") {
   return {
     caller: {
@@ -136,21 +167,15 @@ function mockEnabledBilling({
   banner = null,
   memberLimit = 4,
   callerRole = "owner",
-  subscription = {
-    plan: "cobalt_starter",
-    interval: "month",
-    status: "active",
-    extraSeats: 0,
-    currentPeriodEnd: "2027-02-01T00:00:00.000Z",
-    cancelAtPeriodEnd: false,
-    source: "provider",
-  },
+  canManage = callerRole === "owner",
+  subscription = activeProviderSubscription,
 }: {
   status?: string;
   billingEnabled?: boolean;
   banner?: { text: string } | null;
   memberLimit?: number | null;
   callerRole?: "owner" | "member";
+  canManage?: boolean;
   subscription?: BillingSubscription | null;
 } = {}) {
   vi.mocked(getEntitlements).mockResolvedValue({
@@ -162,16 +187,10 @@ function mockEnabledBilling({
 
   vi.mocked(getBillingSubscription).mockResolvedValue({
     subscription,
+    canManage,
   });
 
   vi.mocked(listOfferedPlans).mockResolvedValue(offeredPlans);
-
-  vi.mocked(listOrganizationMembers).mockResolvedValue({
-    caller: { id: "m1", role: callerRole },
-    members: [],
-    invitations: [],
-    nextCursor: null,
-  });
 
   vi.mocked(createCheckoutSession).mockResolvedValue({
     url: checkoutUrl,
@@ -197,9 +216,25 @@ async function renderBillingPage(props: Record<string, unknown>) {
   await flush();
 }
 
+function buttonLabels() {
+  return [...document.querySelectorAll("button")].map((button) =>
+    button.textContent?.trim(),
+  );
+}
+
 function buttonByText(label: string) {
-  const button = [...container.querySelectorAll("button")].find(
+  const button = [...document.querySelectorAll("button")].find(
     (element) => element.textContent?.trim() === label,
+  );
+  expect(button).toBeTruthy();
+  return button;
+}
+
+function planButtonByText(label: string, planName: string) {
+  const button = [...document.querySelectorAll("button")].find(
+    (button) =>
+      button.textContent?.trim() === label &&
+      button.parentElement?.parentElement?.textContent?.includes(planName),
   );
   expect(button).toBeTruthy();
   return button;
@@ -208,6 +243,11 @@ function buttonByText(label: string) {
 async function clickButton(label: string) {
   buttonByText(label)?.click();
   await flush();
+}
+
+function setCheckoutCompleted() {
+  window.location.search = "?checkout=completed";
+  window.location.href = `${window.location.origin}${window.location.pathname}?checkout=completed`;
 }
 
 it("renders Page not found without fetching billing data when billing is disabled", async () => {
@@ -223,7 +263,6 @@ it("renders Page not found without fetching billing data when billing is disable
   expect(container.textContent).toContain("Page not found");
   expect(getBillingSubscription).not.toHaveBeenCalled();
   expect(listOfferedPlans).not.toHaveBeenCalled();
-  expect(listOrganizationMembers).not.toHaveBeenCalled();
 });
 
 it("renders trial billing with offered plans, interval toggle, and checkout flow", async () => {
@@ -253,15 +292,7 @@ it("renders trial billing with offered plans, interval toggle, and checkout flow
 
 it("renders provider billing controls for an owner", async () => {
   mockEnabledBilling({
-    subscription: {
-      plan: "cobalt_starter",
-      interval: "month",
-      status: "active",
-      extraSeats: 0,
-      currentPeriodEnd: "2027-02-01T00:00:00.000Z",
-      cancelAtPeriodEnd: false,
-      source: "provider",
-    },
+    subscription: activeProviderSubscription,
   });
 
   await renderBillingPage(billingProps("owner"));
@@ -270,18 +301,17 @@ it("renders provider billing controls for an owner", async () => {
   expect(createPortalSession).toHaveBeenCalledTimes(1);
   expect(assignSpy).toHaveBeenCalledWith(portalUrl);
 
-  const amberGuildButton = [...container.querySelectorAll("button")].find(
-    (button) =>
-      button.textContent?.trim() === "Change to this plan" &&
-      button.parentElement?.parentElement?.textContent?.includes("Amber Guild"),
+  const amberGuildButton = planButtonByText(
+    "Change to this plan",
+    "Amber Guild",
   );
-  expect(amberGuildButton).toBeTruthy();
   amberGuildButton?.click();
   await flush();
 
-  expect(container.querySelector('[role="dialog"]')).not.toBeNull();
+  const dialog = document.querySelector('[role="dialog"]');
+  expect(dialog).not.toBeNull();
   expect(previewPlanChange).toHaveBeenCalledTimes(1);
-  expect(container.textContent).toContain("€15.00");
+  expect(dialog?.textContent).toContain("€15.00");
 
   await clickButton("Confirm change");
   expect(changeSubscription).toHaveBeenCalledTimes(1);
@@ -323,15 +353,8 @@ it("renders suspended organization billing with a Subscribe button", async () =>
 it("shows the owner-only message to members and hides billing controls", async () => {
   mockEnabledBilling({
     callerRole: "member",
-    subscription: {
-      plan: "cobalt_starter",
-      interval: "month",
-      status: "active",
-      extraSeats: 0,
-      currentPeriodEnd: "2027-02-01T00:00:00.000Z",
-      cancelAtPeriodEnd: false,
-      source: "provider",
-    },
+    canManage: false,
+    subscription: activeProviderSubscription,
   });
 
   await renderBillingPage(billingProps("member"));
@@ -339,10 +362,289 @@ it("shows the owner-only message to members and hides billing controls", async (
   expect(container.textContent).toContain(
     "Only an organization owner can manage billing.",
   );
-  const buttonLabels = [...container.querySelectorAll("button")].map((button) =>
-    button.textContent?.trim(),
+  const labels = buttonLabels();
+  expect(labels).not.toContain("Subscribe");
+  expect(labels).not.toContain("Manage billing");
+  expect(labels).not.toContain("Change plan or seats");
+});
+
+it("formats zero-decimal JPY plan prices and preview amounts without dividing by 100", async () => {
+  mockEnabledBilling({
+    subscription: activeProviderSubscription,
+  });
+
+  vi.mocked(listOfferedPlans).mockResolvedValue({
+    plans: [
+      {
+        key: "amber_guild",
+        interval: "month",
+        includedSeats: 12,
+        allowsExtraSeats: true,
+        price: { amount: 1500, currency: "JPY" },
+        extraSeatPrice: { amount: 900, currency: "JPY" },
+      },
+    ],
+  });
+
+  vi.mocked(previewPlanChange).mockResolvedValue({
+    amountDueNow: 1500,
+    currency: "JPY",
+    nextBilledAt: "2027-02-01T00:00:00.000Z",
+  });
+
+  await renderBillingPage(billingProps("owner"));
+
+  expect(container.textContent).toContain("¥1,500");
+  expect(container.textContent).not.toContain("¥15");
+
+  planButtonByText("Change to this plan", "Amber Guild")?.click();
+  await flush();
+
+  const dialog = document.querySelector('[role="dialog"]');
+  expect(dialog).not.toBeNull();
+  expect(previewPlanChange).toHaveBeenCalledTimes(1);
+  expect(dialog?.textContent).toContain("¥1,500");
+  expect(dialog?.textContent).not.toContain("¥15");
+});
+
+it("renders Page not found without redirecting or fetching billing data when entitlements fail", async () => {
+  vi.mocked(getEntitlements).mockRejectedValue(
+    Object.assign(new Error("Internal Server Error"), {
+      status: 500,
+      statusCode: 500,
+    }),
   );
-  expect(buttonLabels).not.toContain("Subscribe");
-  expect(buttonLabels).not.toContain("Manage billing");
-  expect(buttonLabels).not.toContain("Change plan or seats");
+
+  await renderBillingPage(billingProps("owner"));
+
+  expect(container.textContent).toContain("Page not found");
+  expect(assignSpy).not.toHaveBeenCalled();
+  expect(getBillingSubscription).not.toHaveBeenCalled();
+  expect(listOfferedPlans).not.toHaveBeenCalled();
+});
+
+it("shows a suspended notice and owner-only message to suspended members while hiding controls", async () => {
+  mockEnabledBilling({
+    status: "suspended",
+    banner: { text: "Organization suspended" },
+    memberLimit: null,
+    callerRole: "member",
+    canManage: false,
+    subscription: null,
+  });
+
+  await renderBillingPage(billingProps("member", "suspended"));
+
+  expect(container.textContent.toLowerCase()).toContain("suspended");
+  expect(container.textContent).toContain(
+    "Only an organization owner can manage billing.",
+  );
+
+  const labels = buttonLabels();
+  expect(labels).not.toContain("Subscribe");
+  expect(labels).not.toContain("Manage billing");
+  expect(labels).not.toContain("Change plan or seats");
+});
+
+it("closes the dialog, hides owner controls, and shows the server error when previewing a plan change is forbidden", async () => {
+  mockEnabledBilling({
+    subscription: activeProviderSubscription,
+    canManage: true,
+  });
+
+  vi.mocked(getBillingSubscription)
+    .mockResolvedValueOnce({
+      subscription: activeProviderSubscription,
+      canManage: true,
+    })
+    .mockResolvedValue({
+      subscription: activeProviderSubscription,
+      canManage: false,
+    });
+
+  const preview = deferred<{
+    amountDueNow: number;
+    currency: string;
+    nextBilledAt: string;
+  }>();
+  vi.mocked(previewPlanChange).mockImplementationOnce(() => preview.promise);
+
+  await renderBillingPage(billingProps("owner"));
+
+  act(() => {
+    planButtonByText("Change to this plan", "Amber Guild")?.click();
+  });
+  await flush();
+
+  expect(document.querySelector('[role="dialog"]')).not.toBeNull();
+
+  act(() => {
+    preview.reject(
+      forbiddenError("The server rejected this billing change."),
+    );
+  });
+  await flush();
+
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
+  const labels = buttonLabels();
+  expect(labels).not.toContain("Manage billing");
+  expect(labels).not.toContain("Change plan or seats");
+  expect(labels).not.toContain("Change to this plan");
+  expect(labels).not.toContain("Adjust seats");
+  expect(container.textContent).toContain(
+    "The server rejected this billing change.",
+  );
+});
+
+it("keeps the latest disabled billing state when overlapping refreshes resolve out of order", async () => {
+  setCheckoutCompleted();
+
+  const firstLoad = deferred<{
+    status: string;
+    limits: { members: number | null };
+    banner: { text: string } | null;
+    billing: { enabled: boolean };
+  }>();
+
+  vi.mocked(getEntitlements)
+    .mockImplementationOnce(() => firstLoad.promise)
+    .mockResolvedValueOnce({
+      status: "active",
+      limits: { members: 4 },
+      banner: null,
+      billing: { enabled: false },
+    });
+
+  vi.mocked(getBillingSubscription).mockResolvedValue({
+    subscription: activeProviderSubscription,
+    canManage: true,
+  });
+  vi.mocked(listOfferedPlans).mockResolvedValue(offeredPlans);
+  vi.mocked(createCheckoutSession).mockResolvedValue({ url: checkoutUrl });
+  vi.mocked(createPortalSession).mockResolvedValue({ url: portalUrl });
+  vi.mocked(previewPlanChange).mockResolvedValue({
+    amountDueNow: 1500,
+    currency: "EUR",
+    nextBilledAt: "2027-02-01T00:00:00.000Z",
+  });
+  vi.mocked(changeSubscription).mockResolvedValue({ status: "pending" });
+
+  await renderBillingPage(billingProps("owner"));
+
+  await clickButton("Refresh");
+  expect(container.textContent).toContain("Page not found");
+
+  firstLoad.resolve({
+    status: "active",
+    limits: { members: 4 },
+    banner: null,
+    billing: { enabled: true },
+  });
+  await flush();
+
+  expect(container.textContent).toContain("Page not found");
+});
+
+it("ignores a late preview rejection after the dialog is closed", async () => {
+  mockEnabledBilling({
+    subscription: activeProviderSubscription,
+    canManage: true,
+  });
+
+  const preview = deferred<{
+    amountDueNow: number;
+    currency: string;
+    nextBilledAt: string;
+  }>();
+  vi.mocked(previewPlanChange).mockImplementationOnce(() => preview.promise);
+
+  await renderBillingPage(billingProps("owner"));
+
+  act(() => {
+    planButtonByText("Change to this plan", "Amber Guild")?.click();
+  });
+  await flush();
+
+  expect(document.querySelector('[role="dialog"]')).not.toBeNull();
+
+  act(() => {
+    buttonByText("Cancel")?.click();
+  });
+  await flush();
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
+
+  act(() => {
+    preview.reject(forbiddenError("Late forbidden response"));
+  });
+  await flush();
+
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
+  const labels = buttonLabels();
+  expect(labels).toContain("Manage billing");
+  expect(labels).toContain("Change plan or seats");
+  expect(labels).toContain("Change to this plan");
+  expect(container.textContent).not.toContain("Late forbidden response");
+  expect(document.body.textContent).not.toContain("Late forbidden response");
+});
+
+it("does not show renewal wording or null for a canceled subscription without a period end", async () => {
+  mockEnabledBilling({
+    subscription: {
+      plan: "cobalt_starter",
+      interval: "month",
+      status: "canceled",
+      extraSeats: 0,
+      currentPeriodEnd: null,
+      cancelAtPeriodEnd: false,
+      source: "provider",
+    },
+  });
+
+  await renderBillingPage(billingProps("owner"));
+
+  expect(container.textContent).not.toContain("Renews on");
+  expect(container.textContent).not.toContain("null");
+});
+
+it("shows the ended date instead of renewal wording for a canceled subscription", async () => {
+  mockEnabledBilling({
+    subscription: {
+      plan: "cobalt_starter",
+      interval: "month",
+      status: "canceled",
+      extraSeats: 0,
+      currentPeriodEnd: "2027-02-01T00:00:00.000Z",
+      cancelAtPeriodEnd: false,
+      source: "provider",
+    },
+  });
+
+  await renderBillingPage(billingProps("owner"));
+
+  expect(container.textContent).toContain("Ended on");
+  expect(container.textContent).not.toContain("Renews on");
+});
+
+it("shows portal-only management for past-due subscriptions scheduled to cancel", async () => {
+  mockEnabledBilling({
+    subscription: {
+      plan: "cobalt_starter",
+      interval: "month",
+      status: "past_due",
+      extraSeats: 0,
+      currentPeriodEnd: "2027-02-01T00:00:00.000Z",
+      cancelAtPeriodEnd: true,
+      source: "provider",
+    },
+  });
+
+  await renderBillingPage(billingProps("owner"));
+
+  expect(buttonByText("Manage billing")).toBeTruthy();
+  expect(container.textContent.toLowerCase()).toContain("portal");
+
+  const labels = buttonLabels();
+  expect(labels).not.toContain("Change plan or seats");
+  expect(labels).not.toContain("Change to this plan");
+  expect(labels).not.toContain("Adjust seats");
 });

@@ -146,6 +146,13 @@ export class BillingController {
         provider: true,
       },
     });
+    const membership = actor.membershipId === null
+      ? null
+      : await this.prisma.member.findUnique({
+          where: { id: actor.membershipId },
+          select: { role: true },
+        });
+    const canManage = membership?.role === "owner";
     return billingSubscriptionResponseSchema.parse({
       subscription: row === null
         ? null
@@ -158,6 +165,7 @@ export class BillingController {
             cancelAtPeriodEnd: row.cancelAtPeriodEnd,
             source: row.provider === "grant" ? "grant" : "provider",
           },
+      canManage
     });
   }
 

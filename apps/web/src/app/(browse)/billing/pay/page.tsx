@@ -72,27 +72,36 @@ export default function BillingPayPage() {
 
     void (async () => {
       try {
-        const entitlements = await createWebClient().getEntitlements();
+        let entitlements;
+        try {
+          entitlements = await createWebClient().getEntitlements();
+        } catch {
+          if (!cancelled) {
+            setState({ status: "not-found" });
+          }
+          return;
+        }
 
         if (cancelled) {
           return;
         }
 
-        if (!entitlements.billing?.enabled) {
+        if (entitlements.billing?.enabled !== true) {
           setState({ status: "not-found" });
           return;
         }
 
-        const transactionId =
-          new URLSearchParams(window.location.search).get("_ptxn")?.trim() ?? "";
-
-        if (!transactionId || !/^txn_[a-zA-Z0-9]+$/.test(transactionId)) {
+        const rawValues = new URLSearchParams(window.location.search).getAll("_ptxn");
+        const ptxn = rawValues.length === 1 ? rawValues[0] ?? "" : "";
+        if (!/^txn_[a-z0-9]{26}$/.test(ptxn)) {
           setState({
             status: "invalid-transaction",
             message: "Missing or invalid checkout transaction.",
           });
           return;
         }
+
+        const transactionId = ptxn;
 
         const checkoutConfig = await createWebClient()
           .getCheckoutConfig()
