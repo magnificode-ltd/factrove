@@ -10,6 +10,7 @@ import type {
 } from "@factrove/contracts";
 import { createWebClient } from "@/api/client";
 import { authPageHref } from "@/auth/return-path";
+import { billingEnabledForInstance } from "@/components/billing/availability";
 import { BillingChangeDialog } from "@/components/billing/billing-change-dialog";
 import {
   formatDateUtc,
@@ -126,8 +127,18 @@ export default function BillingPage() {
     let entitlementsResponse: EntitlementsResponse;
     try {
       entitlementsResponse = await client.getEntitlements();
-    } catch {
+    } catch (caught) {
       if (!mountedRef.current || seq !== loadSeqRef.current) return;
+
+      if (caught instanceof FactroveApiError && caught.status === 401) {
+        const enabled = await billingEnabledForInstance();
+        if (!mountedRef.current || seq !== loadSeqRef.current) return;
+
+        if (enabled) {
+          window.location.assign(authPageHref("login", "/billing"));
+          return;
+        }
+      }
 
       setDisabled(true);
       setEntitlements(null);
@@ -269,6 +280,9 @@ export default function BillingPage() {
     subscription.status !== "past_due" &&
     subscription.status !== "paused" &&
     !subscription.cancelAtPeriodEnd;
+  const mainClassName = disabled
+    ? "mx-auto w-full max-w-4xl"
+    : "mx-auto w-full max-w-4xl px-5 py-10 sm:px-8 sm:py-14";
 
   return (
     <div className="ft-canvas min-h-dvh">
@@ -283,13 +297,12 @@ export default function BillingPage() {
             </div>
           }
         />
-        <main className="mx-auto w-full max-w-4xl px-5 py-10 sm:px-8 sm:py-14">
+        <main className={mainClassName}>
           {disabled ? (
             <NotFoundNotice
               heading="Page not found"
               body="This page is not available on this server."
               statusLine="page not found"
-              action={{ href: "/", label: "Back to library" }}
             />
           ) : (
             <>
@@ -361,8 +374,8 @@ export default function BillingPage() {
                     </Alert>
                   )}
 
-                  <Card>
-                    <CardContent className="space-y-4">
+                  <Card className="py-6">
+                    <CardContent className="space-y-4 px-6">
                       {subscription === null ? (
                         entitlements.status === "active" ? (
                           <>
@@ -531,8 +544,8 @@ export default function BillingPage() {
                     </CardContent>
                   </Card>
 
-                  <section className="space-y-4">
-                    <h2 className="text-lg font-semibold">Plans</h2>
+                  <section className="mt-10 space-y-6">
+                    <h2 className="text-lg font-semibold text-foreground">Plans</h2>
 
                     {availableIntervals.length > 1 && (
                       <div className="flex flex-wrap items-center gap-2">
@@ -555,7 +568,7 @@ export default function BillingPage() {
                       </div>
                     )}
 
-                    <div className="space-y-4">
+                    <div className="grid gap-4 sm:grid-cols-2">
                       {visiblePlans.map((plan) => {
                         const currentPlan =
                           subscription !== null &&
@@ -572,10 +585,10 @@ export default function BillingPage() {
                         const inputId = `extra-seats-${plan.key}-${plan.interval}`;
 
                         return (
-                          <Card key={extraSeatsKey}>
-                            <CardContent className="space-y-3">
+                          <Card key={extraSeatsKey} className="py-6 h-full flex flex-col">
+                            <CardContent className="flex flex-col flex-1 gap-5 px-6">
                               <div className="flex flex-wrap items-center gap-2">
-                                <h3 className="text-base font-semibold">
+                                <h3 className="text-lg font-semibold text-foreground">
                                   {formatPlanName(plan.key)}
                                 </h3>
                                 {currentPlan && (
@@ -583,11 +596,14 @@ export default function BillingPage() {
                                 )}
                               </div>
 
-                              <p className="text-sm text-muted-foreground">
-                                {`${formatMoney(
+                              <p className="text-2xl font-semibold text-foreground">
+                                {formatMoney(
                                   plan.price.amount,
                                   plan.price.currency,
-                                )} / ${plan.interval}`}
+                                )}
+                                <span className="text-sm font-normal text-muted-foreground">
+                                  {` / ${plan.interval}`}
+                                </span>
                               </p>
 
                               <p className="text-sm text-muted-foreground">
@@ -607,11 +623,11 @@ export default function BillingPage() {
 
                               {canManage &&
                                 (canSubscribe || canChangeProviderPlan) && (
-                                <div className="space-y-2">
+                                <div className="mt-auto space-y-3">
                                   {canSubscribe ? (
                                     <>
                                       {plan.allowsExtraSeats && (
-                                        <div className="space-y-1">
+                                        <div className="space-y-2">
                                           <Label htmlFor={inputId}>
                                             Extra seats
                                           </Label>
@@ -621,6 +637,7 @@ export default function BillingPage() {
                                             min={0}
                                             max={1000}
                                             value={extraSeats}
+                                            className="w-28"
                                             onChange={(event) => {
                                               const parsed = Number(
                                                 event.target.value,
