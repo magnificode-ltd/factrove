@@ -517,8 +517,9 @@ export default function BillingPage() {
                           subscription.status === "paused" ||
                           subscription.cancelAtPeriodEnd) && (
                           <p className="text-sm text-muted-foreground">
-                            Use Manage billing to manage this subscription in
-                            the billing portal.
+                            {subscription.status === "paused"
+                              ? "Contact support to resume this subscription. Use Manage billing for other billing tasks."
+                              : "Use Manage billing to manage this subscription in the billing portal."}
                           </p>
                         )}
 

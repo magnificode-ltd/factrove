@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { FactroveApiError } from "@factrove/api-client";
 import { createWebClient } from "@/api/client";
 import { authPageHref } from "@/auth/return-path";
+import { browserApiUrl } from "@/public-config";
 import { AppBar, headerLinkClass } from "@/components/chrome";
 import { NotFoundNotice } from "@/components/not-found-notice";
 import { SignOutButton } from "@/components/sign-out-button";
@@ -46,6 +47,40 @@ type PageState =
   | { status: "closed"; transactionId: string }
   | { status: "completed" };
 
+async function billingEnabledForInstance(): Promise<boolean> {
+  try {
+    const response = await fetch(
+      `${browserApiUrl()}/api/v1/billing/availability`,
+      {
+        credentials: "omit",
+        cache: "no-store",
+      },
+    );
+
+    if (!response.ok) {
+      return false;
+    }
+
+    const availability = (await response.json()) as unknown;
+    if (
+      typeof availability !== "object" ||
+      availability === null ||
+      Array.isArray(availability)
+    ) {
+      return false;
+    }
+
+    const keys = Object.keys(availability);
+    return (
+      keys.length === 1 &&
+      keys[0] === "enabled" &&
+      (availability as { enabled?: unknown }).enabled === true
+    );
+  } catch {
+    return false;
+  }
+}
+
 function getErrorMessage(error: unknown): string {
   if (error instanceof FactroveApiError) {
     return error.message || "Checkout could not be loaded. Please try again.";
@@ -71,14 +106,47 @@ export default function BillingPayPage() {
     let cancelled = false;
 
     void (async () => {
+      const rawValues = new URLSearchParams(window.location.search).getAll("_ptxn");
+      const transactionId =
+        rawValues.length === 1 ? rawValues[0] ?? "" : "";
+      const hasValidTransactionId = /^txn_[a-z0-9]{26}$/.test(transactionId);
+
       try {
         let entitlements;
         try {
           entitlements = await createWebClient().getEntitlements();
-        } catch {
-          if (!cancelled) {
-            setState({ status: "not-found" });
+        } catch (error) {
+          if (cancelled) {
+            return;
           }
+
+          if (error instanceof FactroveApiError && error.status === 401) {
+            const enabled = await billingEnabledForInstance();
+
+            if (cancelled) {
+              return;
+            }
+
+            if (!enabled) {
+              setState({ status: "not-found" });
+              return;
+            }
+
+            if (!hasValidTransactionId) {
+              setState({
+                status: "invalid-transaction",
+                message: "Missing or invalid checkout transaction.",
+              });
+              return;
+            }
+
+            window.location.assign(
+              authPageHref("login", `/billing/pay?_ptxn=${transactionId}`),
+            );
+            return;
+          }
+
+          setState({ status: "not-found" });
           return;
         }
 
@@ -91,17 +159,13 @@ export default function BillingPayPage() {
           return;
         }
 
-        const rawValues = new URLSearchParams(window.location.search).getAll("_ptxn");
-        const ptxn = rawValues.length === 1 ? rawValues[0] ?? "" : "";
-        if (!/^txn_[a-z0-9]{26}$/.test(ptxn)) {
+        if (!hasValidTransactionId) {
           setState({
             status: "invalid-transaction",
             message: "Missing or invalid checkout transaction.",
           });
           return;
         }
-
-        const transactionId = ptxn;
 
         const checkoutConfig = await createWebClient()
           .getCheckoutConfig()
@@ -112,7 +176,7 @@ export default function BillingPayPage() {
 
             if (error instanceof FactroveApiError && error.status === 401) {
               window.location.assign(
-                authPageHref("login", "/billing/pay"),
+                authPageHref("login", `/billing/pay?_ptxn=${transactionId}`),
               );
               return null;
             }
@@ -249,7 +313,7 @@ export default function BillingPayPage() {
         if (error instanceof FactroveApiError) {
           if (error.status === 401) {
             window.location.assign(
-              authPageHref("login", "/billing/pay"),
+              authPageHref("login", `/billing/pay?_ptxn=${transactionId}`),
             );
             return;
           }

@@ -130,6 +130,11 @@ export class BillingController {
     @Inject(CLOCK) private readonly clock: Clock,
   ) {}
 
+  @Get("billing/availability")
+  getAvailability(): { enabled: true } {
+    return { enabled: true };
+  }
+
   @Get("billing/subscription")
   async getSubscription(@Req() request: JsonRequest): Promise<unknown> {
     const actor = await this.requireMemberSession(request);

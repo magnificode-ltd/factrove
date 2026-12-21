@@ -5,6 +5,7 @@ import { act } from "react";
 Reflect.set(globalThis, "IS_REACT_ACT_ENVIRONMENT", true);
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { FactroveApiError } from "@factrove/api-client";
 
 const getEntitlements = vi.fn();
 const getCheckoutConfig = vi.fn();
@@ -17,6 +18,8 @@ vi.mock("@/api/client", () => ({
 }));
 
 import BillingPayPage from "../src/app/(browse)/billing/pay/page";
+import { authPageHref } from "../src/auth/return-path";
+import { browserApiUrl } from "../src/public-config";
 
 const PADDLE_SCRIPT_URL = "https://cdn.paddle.com/paddle/v2/paddle.js";
 
@@ -43,6 +46,13 @@ async function renderPage(search = "") {
   root.render(<BillingPayPage />);
   await flush();
   return container;
+}
+
+function availabilityResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
 }
 
 function mockPaddle() {
@@ -83,6 +93,8 @@ afterEach(() => {
     .forEach((script) => script.remove());
   delete (window as unknown as { Paddle?: unknown }).Paddle;
   window.location.search = "";
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
 });
 
 describe("BillingPayPage", () => {
@@ -101,14 +113,17 @@ describe("BillingPayPage", () => {
     expect(document.querySelector('script[src*="paddle"]')).toBeNull();
   });
 
-  it("renders Page not found when entitlements cannot be loaded", async () => {
+  it("renders Page not found without probing availability when entitlements fail for another reason", async () => {
     getEntitlements.mockRejectedValue(new Error("network"));
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
 
     const container = await renderPage();
 
     expect(container.textContent).toContain("Page not found");
     expect(document.querySelector('a[href="/billing"]')).toBeNull();
     expect(getCheckoutConfig).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
     expect(document.querySelector('script[src*="paddle"]')).toBeNull();
   });
 
@@ -166,6 +181,131 @@ describe("BillingPayPage", () => {
       expect(getCheckoutConfig).not.toHaveBeenCalled();
       expect(document.querySelector('script[src*="paddle"]')).toBeNull();
     }
+  });
+
+  it("does not redirect or load Paddle for signed-out visitors when availability is disabled, unavailable, or inexact", async () => {
+    getEntitlements.mockRejectedValue(
+      new FactroveApiError("Sign in to continue.", {
+        status: 401,
+        code: "UNAUTHENTICATED",
+      }),
+    );
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const assignSpy = vi
+      .spyOn(window.location, "assign")
+      .mockImplementation(() => undefined);
+    const transactionId = "txn_0123456789abcdefghjkmnpqrs";
+    const probes: Array<() => Promise<Response>> = [
+      async () => availabilityResponse({ enabled: true }, 404),
+      async () => {
+        throw new Error("network");
+      },
+      async () => availabilityResponse({ enabled: "true" }),
+      async () => availabilityResponse({ enabled: true, extra: true }),
+    ];
+
+    for (const probe of probes) {
+      fetchMock.mockImplementationOnce(probe);
+      const container = await renderPage(`?_ptxn=${transactionId}`);
+
+      expect(container.textContent).toContain("Page not found");
+      expect(document.querySelector('a[href="/billing"]')).toBeNull();
+      expect(assignSpy).not.toHaveBeenCalled();
+      expect(getCheckoutConfig).not.toHaveBeenCalled();
+      expect(document.querySelector('script[src*="paddle"]')).toBeNull();
+    }
+
+    expect(fetchMock).toHaveBeenCalledTimes(probes.length);
+    expect(fetchMock).toHaveBeenCalledWith(
+      `${browserApiUrl()}/api/v1/billing/availability`,
+      {
+        credentials: "omit",
+        cache: "no-store",
+      },
+    );
+  });
+
+  it("redirects signed-out visitors with a valid transaction when billing is enabled", async () => {
+    getEntitlements.mockRejectedValue(
+      new FactroveApiError("Sign in to continue.", {
+        status: 401,
+        code: "UNAUTHENTICATED",
+      }),
+    );
+    const fetchMock = vi.fn(async () =>
+      availabilityResponse({ enabled: true }));
+    vi.stubGlobal("fetch", fetchMock);
+    const assignSpy = vi
+      .spyOn(window.location, "assign")
+      .mockImplementation(() => undefined);
+    const transactionId = "txn_0123456789abcdefghjkmnpqrs";
+
+    await renderPage(`?_ptxn=${transactionId}`);
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      `${browserApiUrl()}/api/v1/billing/availability`,
+      {
+        credentials: "omit",
+        cache: "no-store",
+      },
+    );
+    expect(assignSpy).toHaveBeenCalledWith(
+      authPageHref("login", `/billing/pay?_ptxn=${transactionId}`),
+    );
+    expect(getCheckoutConfig).not.toHaveBeenCalled();
+    expect(document.querySelector('script[src*="paddle"]')).toBeNull();
+  });
+
+  it("shows invalid transaction for signed-out visitors when billing is enabled and _ptxn is invalid", async () => {
+    getEntitlements.mockRejectedValue(
+      new FactroveApiError("Sign in to continue.", {
+        status: 401,
+        code: "UNAUTHENTICATED",
+      }),
+    );
+    const fetchMock = vi.fn(async () =>
+      availabilityResponse({ enabled: true }));
+    vi.stubGlobal("fetch", fetchMock);
+    const assignSpy = vi
+      .spyOn(window.location, "assign")
+      .mockImplementation(() => undefined);
+
+    const container = await renderPage("?_ptxn=bad");
+
+    expect(container.textContent).toContain(
+      "Missing or invalid checkout transaction.",
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(assignSpy).not.toHaveBeenCalled();
+    expect(getCheckoutConfig).not.toHaveBeenCalled();
+    expect(document.querySelector('script[src*="paddle"]')).toBeNull();
+  });
+
+  it("redirects checkout-config 401s to login with the validated transaction", async () => {
+    getEntitlements.mockResolvedValue({
+      status: "active",
+      limits: {},
+      billing: { enabled: true },
+    });
+    getCheckoutConfig.mockRejectedValue(
+      new FactroveApiError("Sign in to continue.", {
+        status: 401,
+        code: "UNAUTHENTICATED",
+      }),
+    );
+    const assignSpy = vi
+      .spyOn(window.location, "assign")
+      .mockImplementation(() => undefined);
+    const transactionId = "txn_0123456789abcdefghjkmnpqrs";
+
+    await renderPage(`?_ptxn=${transactionId}`);
+
+    expect(getCheckoutConfig).toHaveBeenCalledTimes(1);
+    expect(assignSpy).toHaveBeenCalledWith(
+      authPageHref("login", `/billing/pay?_ptxn=${transactionId}`),
+    );
+    expect(document.querySelector('script[src*="paddle"]')).toBeNull();
   });
 
   it("loads Paddle with the checkout config and opens the transaction", async () => {

@@ -648,7 +648,7 @@ it("shows portal-only management for past-due subscriptions scheduled to cancel"
   expect(labels).not.toContain("Adjust seats");
 });
 
-it("shows portal-only management for paused subscriptions", async () => {
+it("shows pause-specific guidance for paused subscriptions", async () => {
   mockEnabledBilling({
     subscription: {
       plan: "cobalt_starter",
@@ -666,7 +666,7 @@ it("shows portal-only management for paused subscriptions", async () => {
 
   expect(buttonByText("Manage billing")).toBeTruthy();
   expect(container.textContent).toContain(
-    "Use Manage billing to manage this subscription in the billing portal.",
+    "Contact support to resume this subscription. Use Manage billing for other billing tasks.",
   );
 
   const labels = buttonLabels();

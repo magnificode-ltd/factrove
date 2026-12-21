@@ -167,9 +167,15 @@ const OWNER_ONLY_ROUTES = [
 ];
 
 const WEBHOOK_ROUTE = "POST /api/v1/billing/webhooks/paddle";
-const CLOUD_ROUTES = [...MEMBER_ROUTES, ...OWNER_ONLY_ROUTES, WEBHOOK_ROUTE];
-// Authenticated by its signature, not a browser session.
-const CLOUD_EXEMPT = new Set([WEBHOOK_ROUTE]);
+const AVAILABILITY_ROUTE = "GET /api/v1/billing/availability";
+const CLOUD_ROUTES = [
+  ...MEMBER_ROUTES,
+  AVAILABILITY_ROUTE,
+  ...OWNER_ONLY_ROUTES,
+  WEBHOOK_ROUTE,
+];
+// Authenticated by its signature or intentionally public with instance-level enablement only.
+const CLOUD_EXEMPT = new Set([AVAILABILITY_ROUTE, WEBHOOK_ROUTE]);
 
 function listRoutes(app: INestApplication): string[] {
   const routes: string[] = [];
@@ -297,10 +303,16 @@ describe("cloud route inventory", () => {
 
   it("mounts every Cloud billing route", () => {
     expect(routes.filter(billingRoute)).toEqual([...CLOUD_ROUTES].sort());
-    expect([...CLOUD_EXEMPT].sort()).toEqual([WEBHOOK_ROUTE]);
+    expect([...CLOUD_EXEMPT].sort()).toEqual([AVAILABILITY_ROUTE, WEBHOOK_ROUTE].sort());
   });
 
-  it("requires a session for every billing route except the webhook", async () => {
+  it("answers availability without a session and exposes only instance enablement", async () => {
+    const response = await request(baseUrl, AVAILABILITY_ROUTE);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ enabled: true });
+  });
+
+  it("requires a session for every billing route except the webhook and availability", async () => {
     const failures: string[] = [];
     for (const route of routes.filter(billingRoute)) {
       if (CLOUD_EXEMPT.has(route)) {
