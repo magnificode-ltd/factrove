@@ -62,3 +62,10 @@ Wait briefly, then repeat the same request.
 - A replace that returns `500` can still mean the new HTML is already live. GET the artifact before uploading it again.
 - An invitation that returns `503 EMAIL_UNAVAILABLE` was saved, and the message was not queued. The response includes `Retry-After`. Resend it from [https://app.factrove.app/account/members](https://app.factrove.app/account/members).
 - `get --format markdown` returns `503 CONVERSION_UNAVAILABLE` when conversion is busy. That response does not include `Retry-After`. Try the command again.
+
+## Billing and access errors
+
+- `403 ACCESS_SUSPENDED`: Product operations are refused for a suspended organization. The message is "Access to this organization is suspended." Owners whose trial ended, subscription was canceled, or complimentary access ended can choose **Subscribe** on [Billing](https://app.factrove.app/billing). A paused subscription cannot start a new checkout (`409 SUBSCRIPTION_EXISTS`); contact support to resume it. Access returns once the subscription is active, which can take a short time after checkout. While suspended, existing API keys can still be listed and revoked, but creating keys is refused. Valid public share links to retained artifacts show the notice described in [Suspended organizations](/cloud/billing-lifecycle#suspended-organizations) instead of the content. Links to deleted artifacts return not found.
+- `403 LIMIT_REACHED`: Seats are full ("All seats are in use. Add seats in Billing."), or the plan does not include the feature ("Password-protected links need the Team plan. Change plans in Billing."). See [Plans and billing](/cloud/billing).
+- `409 LIMIT_REACHED`: Checkout and plan changes return this when the selected seats are fewer than the seats in use. See [Plans and billing](/cloud/billing).
+- `503 ACCESS_CHECK_UNAVAILABLE`: Retry the request.
