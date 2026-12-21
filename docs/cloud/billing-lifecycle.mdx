@@ -36,7 +36,7 @@ Sign-in and the Billing page remain available. Owners whose trial ended, subscri
 
 Product operations in the app, API, CLI, and MCP refuse requests with `403 ACCESS_SUSPENDED` and the message "Access to this organization is suspended." In the web app, people are sent to `/billing`.
 
-Artifacts and stored files are kept for at least 30 days after access ends.
+Artifacts and stored files are retained until deletion begins. Deletion can begin 30 days after access ends (for a canceled paid subscription, 30 days after the end of the last paid period), if the organization is still suspended then.
 
 Public share links to retained artifacts show this notice instead of the content:
 
@@ -46,9 +46,9 @@ Share links to deleted artifacts return not found.
 
 ## Retention and deletion
 
-Deletion can begin 30 days after access ends if the organization is still suspended then. Notice emails call that date the earliest deletion time. Restoring access before deletion begins preserves the artifacts and stored files. Once deletion begins, deleted artifacts cannot be recovered and their share links are not found.
+Deletion can begin 30 days after access ends (for a canceled paid subscription, 30 days after the end of the last paid period), if the organization is still suspended then. Notice emails call that date the earliest deletion time. Restoring access before deletion begins preserves the artifacts and stored files. Once deletion begins, deleted artifacts cannot be recovered and their share links are not found.
 
-Notice emails addressed to all owners are scheduled when access ends. When a deletion date can be confirmed, deletion reminders are scheduled 7 days and one day before the earliest deletion time. The notice when access ends includes the deletion date.
+When a deletion date can be confirmed, notice emails addressed to all owners are scheduled when access ends, and deletion reminders are scheduled 7 days and one day before the earliest deletion time. The notice when access ends includes the deletion date.
 
 The organization, its members, and accounts remain after deletion and can subscribe afterward. There is no second trial.
 
