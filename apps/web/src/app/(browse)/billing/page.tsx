@@ -33,6 +33,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 type ChangeDialogTarget = {
   initialPlan?: string;
   initialInterval?: BillingInterval;
+  opener: HTMLElement | null;
 };
 
 export default function BillingPage() {
@@ -47,6 +48,7 @@ export default function BillingPage() {
   const [isLoading, setIsLoading] = useState(true);
   const [checkoutCompleted, setCheckoutCompleted] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [loadFailedAfterEnabled, setLoadFailedAfterEnabled] = useState(false);
   const [selectedInterval, setSelectedInterval] =
     useState<BillingInterval>("month");
   const [extraSeatsByPlan, setExtraSeatsByPlan] = useState<
@@ -117,6 +119,7 @@ export default function BillingPage() {
     setChangeDialog(null);
     setIsLoading(true);
     setActionError(null);
+    setLoadFailedAfterEnabled(false);
 
     const client = createWebClient();
 
@@ -165,10 +168,12 @@ export default function BillingPage() {
       setOfferedPlans(offeredPlansResponse);
       setCanManage(canManageResponse === true);
       setDisabled(false);
+      setLoadFailedAfterEnabled(false);
       setIsLoading(false);
     } catch (caught) {
       if (!mountedRef.current || seq !== loadSeqRef.current) return;
 
+      setLoadFailedAfterEnabled(true);
       handleActionError(caught);
       setCanManage(false);
       setChangeDialog(null);
@@ -262,6 +267,7 @@ export default function BillingPage() {
     subscription.source === "provider" &&
     subscription.status !== "canceled" &&
     subscription.status !== "past_due" &&
+    subscription.status !== "paused" &&
     !subscription.cancelAtPeriodEnd;
 
   return (
@@ -309,6 +315,15 @@ export default function BillingPage() {
               {actionError !== null && (
                 <Alert variant="destructive">
                   <AlertDescription>{actionError}</AlertDescription>
+                  {loadFailedAfterEnabled && (
+                    <Button
+                      onClick={() => {
+                        void loadData();
+                      }}
+                    >
+                      Retry
+                    </Button>
+                  )}
                 </Alert>
               )}
 
@@ -478,8 +493,8 @@ export default function BillingPage() {
                           <div className="flex flex-wrap items-center gap-2">
                             {canChangeProviderPlan && (
                               <Button
-                                onClick={() => {
-                                  setChangeDialog({});
+                                onClick={(event) => {
+                                  setChangeDialog({ opener: event.currentTarget });
                                 }}
                               >
                                 Change plan or seats
@@ -499,6 +514,7 @@ export default function BillingPage() {
                       {canManage &&
                         subscription?.source === "provider" &&
                         (subscription.status === "past_due" ||
+                          subscription.status === "paused" ||
                           subscription.cancelAtPeriodEnd) && (
                           <p className="text-sm text-muted-foreground">
                             Use Manage billing to manage this subscription in
@@ -637,10 +653,11 @@ export default function BillingPage() {
                                   ) : (
                                     <Button
                                       disabled={currentPlan && !plan.allowsExtraSeats}
-                                      onClick={() => {
+                                      onClick={(event) => {
                                         setChangeDialog({
                                           initialPlan: plan.key,
                                           initialInterval: plan.interval,
+                                          opener: event.currentTarget,
                                         });
                                       }}
                                     >
@@ -666,6 +683,7 @@ export default function BillingPage() {
                       subscription={subscription}
                       initialPlan={changeDialog.initialPlan}
                       initialInterval={changeDialog.initialInterval}
+                      returnFocusTo={changeDialog.opener ?? null}
                       onClose={() => {
                         setChangeDialog(null);
                       }}

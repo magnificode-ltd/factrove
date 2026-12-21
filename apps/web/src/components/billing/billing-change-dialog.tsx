@@ -28,6 +28,7 @@ export interface BillingChangeDialogProps {
   plans: OfferedPlan[];
   initialPlan?: string;
   initialInterval?: BillingInterval;
+  returnFocusTo?: HTMLElement | null;
   onClose: () => void;
   onChanged: () => void | Promise<void>;
   onForbiddenOwner?: (message: string) => void;
@@ -38,6 +39,7 @@ export function BillingChangeDialog({
   plans,
   initialPlan: initialPlanProp,
   initialInterval: initialIntervalProp,
+  returnFocusTo,
   onClose,
   onChanged,
   onForbiddenOwner,
@@ -47,11 +49,6 @@ export function BillingChangeDialog({
   const extraSeatsId = useId();
   const mountedRef = useRef(true);
   const previewSeqRef = useRef(0);
-  const opener =
-    document.activeElement instanceof HTMLElement
-      ? document.activeElement
-      : null;
-  const openerRef = useRef(opener);
 
   const planKeys = useMemo(() => {
     const seen = new Set<string>();
@@ -297,11 +294,11 @@ export function BillingChangeDialog({
     return () => {
       mountedRef.current = false;
       previewSeqRef.current += 1;
-      if (openerRef.current?.isConnected) {
-        openerRef.current.focus();
+      if (returnFocusTo?.isConnected) {
+        returnFocusTo.focus();
       }
     };
-  }, []);
+  }, [returnFocusTo]);
 
   useEffect(() => {
     if (!isUnchanged && selectedPlan) {
@@ -317,7 +314,9 @@ export function BillingChangeDialog({
           aria-describedby={undefined}
           onCloseAutoFocus={(event) => {
             event.preventDefault();
-            openerRef.current?.focus();
+            if (returnFocusTo?.isConnected) {
+              returnFocusTo.focus();
+            }
           }}
           onEscapeKeyDown={(event) => { if (submitting) event.preventDefault(); }}
           onPointerDownOutside={(event) => { if (submitting) event.preventDefault(); }}

@@ -144,6 +144,7 @@ type SubscriptionView = {
     cancelAtPeriodEnd: boolean;
     source: "provider" | "grant";
   } | null;
+  canManage: boolean;
 };
 
 function headerValue(
@@ -404,6 +405,15 @@ async function addMember(organizationId: string, role: "owner" | "member" = "mem
       userId,
       role,
       createdAt: clock.current,
+    },
+  });
+}
+
+async function suspendOrganization(organizationId: string): Promise<void> {
+  await prisma.organization.update({
+    where: { id: organizationId },
+    data: {
+      createdAt: new Date(clock.current.getTime() - 20 * 24 * 60 * 60 * 1000),
     },
   });
 }
@@ -811,6 +821,33 @@ describe("billing HTTP", () => {
     expect(provider.changePlanRequests).toEqual([]);
     expect(provider.portalRequests).toEqual([]);
     expect(provider.previewRequests).toEqual([]);
+  });
+
+  it("reports canManage for owners and members of a suspended organization", async () => {
+    const owner = await createOwnerOrganization(baseUrl, "can-manage");
+    await suspendOrganization(owner.organizationId);
+
+    const ownerSubscription = await getSubscriptionView(baseUrl, owner.cookie);
+    expect(ownerSubscription.canManage).toBe(true);
+
+    const memberEmail = `can-manage-member-${randomUUID()}@example.com`;
+    const member = await signUp(baseUrl, {
+      email: memberEmail,
+      password: "billing-http-test-password-1",
+      name: "can-manage member",
+    });
+    await prisma.member.create({
+      data: {
+        id: randomUUID(),
+        organizationId: owner.organizationId,
+        userId: member.userId,
+        role: "member",
+        createdAt: clock.current,
+      },
+    });
+
+    const memberSubscription = await getSubscriptionView(baseUrl, member.cookie);
+    expect(memberSubscription.canManage).toBe(false);
   });
 
   it("verifies webhook signatures over raw bytes, applies subscriptions, rejects tampering, and deduplicates redelivery", async () => {

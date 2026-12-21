@@ -119,7 +119,8 @@ describe("BillingPayPage", () => {
 
     const container = await renderPage();
 
-    expect(container.textContent).toContain("Loading checkout...");
+    expect(container.textContent).toContain("Loading…");
+    expect(container.textContent).not.toContain("Loading checkout");
     expect(document.querySelector('a[href="/billing"]')).toBeNull();
   });
 

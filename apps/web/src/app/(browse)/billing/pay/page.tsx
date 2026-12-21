@@ -298,7 +298,7 @@ export default function BillingPayPage() {
           <Card className="mx-auto w-full max-w-xl">
             <CardContent>
               <Skeleton className="h-6 w-full" />
-              <p className="mt-2">Loading checkout...</p>
+              <p className="mt-2">Loading…</p>
             </CardContent>
           </Card>
         )}

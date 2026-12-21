@@ -648,6 +648,33 @@ it("shows portal-only management for past-due subscriptions scheduled to cancel"
   expect(labels).not.toContain("Adjust seats");
 });
 
+it("shows portal-only management for paused subscriptions", async () => {
+  mockEnabledBilling({
+    subscription: {
+      plan: "cobalt_starter",
+      interval: "month",
+      status: "paused",
+      extraSeats: 0,
+      currentPeriodEnd: "2027-02-01T00:00:00.000Z",
+      cancelAtPeriodEnd: false,
+      source: "provider",
+    },
+    canManage: true,
+  });
+
+  await renderBillingPage(billingProps("owner"));
+
+  expect(buttonByText("Manage billing")).toBeTruthy();
+  expect(container.textContent).toContain(
+    "Use Manage billing to manage this subscription in the billing portal.",
+  );
+
+  const labels = buttonLabels();
+  expect(labels).not.toContain("Change plan or seats");
+  expect(labels).not.toContain("Change to this plan");
+  expect(labels).not.toContain("Adjust seats");
+});
+
 it("fails closed when refreshing the subscription fails", async () => {
   setCheckoutCompleted();
   mockEnabledBilling({
@@ -669,11 +696,32 @@ it("fails closed when refreshing the subscription fails", async () => {
 
   await clickButton("Refresh");
 
+  expect(container.textContent).toContain("Action failed. Try again.");
+  expect(buttonByText("Retry")).toBeTruthy();
   const labels = buttonLabels();
   expect(labels).not.toContain("Manage billing");
   expect(labels).not.toContain("Change plan or seats");
   expect(labels).not.toContain("Change to this plan");
+  expect(labels).not.toContain("Adjust seats");
   expect(document.querySelector('[role="dialog"]')).toBeNull();
+
+  const entitlementsCallsBeforeRetry = getEntitlements.mock.calls.length;
+  const subscriptionCallsBeforeRetry = getBillingSubscription.mock.calls.length;
+  const plansCallsBeforeRetry = listOfferedPlans.mock.calls.length;
+
+  await clickButton("Retry");
+
+  expect(getEntitlements.mock.calls.length).toBe(
+    entitlementsCallsBeforeRetry + 1,
+  );
+  expect(getBillingSubscription.mock.calls.length).toBe(
+    subscriptionCallsBeforeRetry + 1,
+  );
+  expect(listOfferedPlans.mock.calls.length).toBe(
+    plansCallsBeforeRetry + 1,
+  );
+  expect(buttonByText("Manage billing")).toBeTruthy();
+  expect(buttonByText("Change plan or seats")).toBeTruthy();
 });
 
 it("hides the checkout completed banner while entitlements are pending, then shows it when enabled", async () => {
@@ -763,8 +811,6 @@ it("restores focus to the dialog opener when the change dialog closes", async ()
 
   const opener = buttonByText("Change plan or seats");
   expect(opener).toBeTruthy();
-  opener?.focus();
-  expect(document.activeElement).toBe(opener);
 
   opener?.click();
   await flush();
