@@ -261,8 +261,6 @@ export default function BillingPayPage() {
               }
               return { status: "ready", transactionId };
             });
-
-            paddle.Checkout?.open({ transactionId });
           } catch {
             setState({
               status: "error",
