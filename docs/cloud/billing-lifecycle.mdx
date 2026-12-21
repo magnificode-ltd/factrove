@@ -20,13 +20,13 @@ If a subscription is paused, access is suspended from the pause. Billing says "C
 
 ## Cancellation
 
-When a subscription is set to cancel, Billing shows "This subscription is set to end at the end of the current billing period." and an **Ends on** date. Access continues while the subscription is active or past due, and a subscription set to cancel keeps access until the end of the current paid period. Once the cancellation takes effect, access lasts through the paid period we can confirm. If we can't confirm when your paid access ended, access is suspended and automatic deletion is deferred. When access ends, retention begins.
+When a subscription is set to cancel, Billing shows "This subscription is set to end at the end of the current billing period." and, when the date is available, an **Ends on** date. Access continues while the subscription is active or past due, and a subscription set to cancel keeps access until the end of the current paid period. Once the cancellation takes effect, access lasts through the paid period we can confirm. If we can't confirm when your paid access ended, access is suspended and automatic deletion is deferred.
 
 ## Complimentary access ends
 
 Organizations that existed before billing launched have complimentary Team access until 13 December 2027. Notice emails addressed to all owners are scheduled 30 days and 7 days before it ends.
 
-When complimentary access ends, the organization is suspended and retention begins. Owners can subscribe at any time to replace complimentary access with a paid subscription; access returns once the subscription is active, which can take a short time after checkout.
+When complimentary access ends, the organization is suspended. Owners can subscribe at any time to replace complimentary access with a paid subscription; access returns once the subscription is active, which can take a short time after checkout.
 
 ## Suspended organizations
 
@@ -36,7 +36,7 @@ Sign-in and the Billing page remain available. Owners whose trial ended, subscri
 
 Product operations in the app, API, CLI, and MCP refuse requests with `403 ACCESS_SUSPENDED` and the message "Access to this organization is suspended." In the web app, people are sent to `/billing`.
 
-Artifacts and stored files are retained until deletion begins. Deletion can begin 30 days after access ends (for a canceled paid subscription, 30 days after the end of the last paid period), if the organization is still suspended then.
+Artifacts and stored files are retained until deletion begins. Deletion happens only while the organization is suspended, and not before 30 days have passed since access ended (for a canceled paid subscription, since the end of the last paid period). If suspension starts after that point, deletion can begin once the organization is suspended.
 
 Public share links to retained artifacts show this notice instead of the content:
 
@@ -46,7 +46,7 @@ Share links to deleted artifacts return not found.
 
 ## Retention and deletion
 
-Deletion can begin 30 days after access ends (for a canceled paid subscription, 30 days after the end of the last paid period), if the organization is still suspended then. Notice emails call that date the earliest deletion time. Restoring access before deletion begins preserves the artifacts and stored files. Once deletion begins, deleted artifacts cannot be recovered and their share links are not found.
+Deletion happens only while the organization is suspended, and not before 30 days have passed since access ended (for a canceled paid subscription, since the end of the last paid period). If suspension starts after that point, deletion can begin once the organization is suspended. Deletion reminders call the deletion date the earliest deletion time. Restoring access before deletion begins preserves the artifacts and stored files. Once deletion begins, deleted artifacts cannot be recovered and their share links are not found.
 
 When a deletion date can be confirmed, notice emails addressed to all owners are scheduled when access ends, and deletion reminders are scheduled 7 days and one day before the earliest deletion time. The notice when access ends includes the deletion date.
 
