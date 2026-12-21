@@ -14,10 +14,16 @@ export const headerLinkClass =
 const separatedBarClass =
   "border-b border-border bg-white shadow-[0_1px_2px_0_color-mix(in_srgb,var(--ink)_6%,transparent)]";
 
+const appBarRowClass =
+  "mx-auto flex min-h-14 w-full max-w-6xl flex-wrap items-center gap-x-3 gap-y-2 px-5 py-2 sm:px-8";
+const secondaryHeaderRowClass =
+  "mx-auto flex min-h-14 w-full max-w-6xl flex-nowrap items-center gap-x-3 px-5 py-2 max-[360px]:gap-x-2 max-[340px]:gap-x-1.5 sm:gap-x-3 sm:px-8";
+
 const secondaryBackSlotClass = "flex shrink-0 items-center";
 const secondaryActionSlotClass = "ml-auto flex shrink-0 items-center gap-1";
+const secondaryHeaderButtonNarrowClass = "max-[340px]:px-1.5 sm:px-2.5";
 const secondaryBackButtonClass =
-  "h-8 bg-white border-peri hover:border-peri-d";
+  `h-8 bg-white border-peri hover:border-peri-d ${secondaryHeaderButtonNarrowClass}`;
 
 export const secondaryPageMainClass =
   "mx-auto w-full max-w-4xl px-5 py-10 sm:px-8 sm:py-14";
@@ -28,15 +34,17 @@ export const secondaryPageMainClassNoPadding = "mx-auto w-full max-w-4xl";
 export function AppBar({
   children,
   end,
-  clear = false
+  clear = false,
+  rowClassName = appBarRowClass
 }: {
   children?: ReactNode;
   end?: ReactNode;
   clear?: boolean;
+  rowClassName?: string;
 }) {
   return (
     <header className={cn("sticky top-0 z-30", clear ? "bg-[color-mix(in_srgb,var(--cloud)_62%,transparent)] backdrop-blur-md" : separatedBarClass)}>
-      <div className="mx-auto flex min-h-14 w-full max-w-6xl flex-wrap items-center gap-x-3 gap-y-2 px-5 py-2 sm:px-8">
+      <div className={rowClassName}>
         <Wordmark />
         {children}
         {end ?? <HeaderLinks className={children ? undefined : "ml-auto"} />}
@@ -65,9 +73,10 @@ export function SecondaryPageShell({
     <div className="ft-canvas min-h-dvh">
       <div className="ft-hero">
         <AppBar
+          rowClassName={secondaryHeaderRowClass}
           end={
             <div className={secondaryActionSlotClass}>
-              <SignOutButton />
+              <SignOutButton className={secondaryHeaderButtonNarrowClass} />
             </div>
           }
         >

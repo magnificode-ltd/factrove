@@ -202,141 +202,141 @@ export default function MembersPage() {
         />
       ) : null}
     >
-        <p className="text-sm font-semibold tracking-[0.16em] text-peri-d uppercase">Account</p>
-        <h1 className="ft-title mt-2 text-4xl sm:text-5xl">Members</h1>
-        <p className="mt-3 max-w-2xl text-base leading-relaxed text-muted-foreground">
-          People in this organization.
-          {owner ? " Invite someone by email. They join from the link in that message." : ""}
-        </p>
-        <div className={owner ? "mt-8 grid items-start gap-6 lg:grid-cols-[minmax(0,22rem)_minmax(0,1fr)]" : "mt-8"}>
-          {owner ? (
-            <Card className="bg-white">
-              <CardContent>
-                <form className="grid gap-5" onSubmit={(event) => void onInvite(event)}>
-                  <AuthField id="invite-email" name="email" label="Email" type="email" autoComplete="off" required />
-                  <Button className="h-11" type="submit" disabled={pending}>
-                    Send invitation
-                  </Button>
-                </form>
-              </CardContent>
-            </Card>
+      <p className="text-sm font-semibold tracking-[0.16em] text-peri-d uppercase">Account</p>
+      <h1 className="ft-title mt-2 text-4xl sm:text-5xl">Members</h1>
+      <p className="mt-3 max-w-2xl text-base leading-relaxed text-muted-foreground">
+        People in this organization.
+        {owner ? " Invite someone by email. They join from the link in that message." : ""}
+      </p>
+      <div className={owner ? "mt-8 grid items-start gap-6 lg:grid-cols-[minmax(0,22rem)_minmax(0,1fr)]" : "mt-8"}>
+        {owner ? (
+          <Card className="bg-white">
+            <CardContent>
+              <form className="grid gap-5" onSubmit={(event) => void onInvite(event)}>
+                <AuthField id="invite-email" name="email" label="Email" type="email" autoComplete="off" required />
+                <Button className="h-11" type="submit" disabled={pending}>
+                  Send invitation
+                </Button>
+              </form>
+            </CardContent>
+          </Card>
+        ) : null}
+        <div className="grid gap-8">
+          {error ? (
+            <Alert variant="destructive" className="mt-6">
+              <AlertDescription>
+                {error}
+                {limitReached && billingEnabled ? (
+                  <>
+                    {" "}
+                    <a href="/billing" className="font-semibold underline underline-offset-4">
+                      Manage billing
+                    </a>
+                  </>
+                ) : null}
+              </AlertDescription>
+            </Alert>
           ) : null}
-          <div className="grid gap-8">
-            {error ? (
-              <Alert variant="destructive" className="mt-6">
-                <AlertDescription>
-                  {error}
-                  {limitReached && billingEnabled ? (
-                    <>
-                      {" "}
-                      <a href="/billing" className="font-semibold underline underline-offset-4">
-                        Manage billing
-                      </a>
-                    </>
-                  ) : null}
-                </AlertDescription>
-              </Alert>
-            ) : null}
-            {!loaded ? (
-              <div className="grid gap-3" aria-hidden="true">
-                <Skeleton className="h-16 w-full rounded-2xl" />
-                <Skeleton className="h-16 w-full rounded-2xl" />
-              </div>
-            ) : null}
-            {loaded && page ? (
-              <section aria-labelledby="member-roster">
-                <h2 id="member-roster" className="text-lg font-semibold text-ink">
-                  In this organization
-                </h2>
-                <ul className="mt-3 grid list-none gap-3 p-0" data-testid="member-roster">
-                  {page.members.map((member) => (
+          {!loaded ? (
+            <div className="grid gap-3" aria-hidden="true">
+              <Skeleton className="h-16 w-full rounded-2xl" />
+              <Skeleton className="h-16 w-full rounded-2xl" />
+            </div>
+          ) : null}
+          {loaded && page ? (
+            <section aria-labelledby="member-roster">
+              <h2 id="member-roster" className="text-lg font-semibold text-ink">
+                In this organization
+              </h2>
+              <ul className="mt-3 grid list-none gap-3 p-0" data-testid="member-roster">
+                {page.members.map((member) => (
+                  <li
+                    key={member.id}
+                    className="flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-white px-5 py-4 shadow-sm ring-1 ring-foreground/10"
+                  >
+                    <span>
+                      <span className="font-medium text-ink">{member.name}</span>
+                      {member.id === page.caller.id ? <span className="ml-2 text-sm text-muted-foreground">You</span> : null}
+                      <span className="mt-0.5 block text-sm text-muted-foreground">{member.email}</span>
+                    </span>
+                    <span className="flex items-center gap-3">
+                      <span className="text-sm font-medium text-ink">{roleLabel(member.role)}</span>
+                      {owner && member.role !== "owner" && member.id !== page.caller.id ? (
+                        <Button
+                          type="button"
+                          variant="outline"
+                          className="h-10 bg-white"
+                          onClick={() => setRemoving(member)}
+                        >
+                          Remove
+                        </Button>
+                      ) : null}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+              {page.nextCursor ? (
+                <Button
+                  type="button"
+                  variant="outline"
+                  className="mt-3 h-10 bg-white"
+                  onClick={() => void load(page.nextCursor, true)}
+                >
+                  More members
+                </Button>
+              ) : null}
+            </section>
+          ) : null}
+          {loaded && owner && page ? (
+            <section aria-labelledby="pending-invites">
+              <h2 id="pending-invites" className="text-lg font-semibold text-ink">
+                Pending invitations
+              </h2>
+              {page.invitations.length === 0 ? (
+                <p role="status" className="mt-3 rounded-2xl bg-white px-5 py-4 text-base shadow-sm ring-1 ring-foreground/10">
+                  No pending invitations.
+                </p>
+              ) : (
+                <ul className="mt-3 grid list-none gap-3 p-0" data-testid="pending-invites">
+                  {page.invitations.map((invitation) => (
                     <li
-                      key={member.id}
+                      key={invitation.id}
                       className="flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-white px-5 py-4 shadow-sm ring-1 ring-foreground/10"
                     >
                       <span>
-                        <span className="font-medium text-ink">{member.name}</span>
-                        {member.id === page.caller.id ? <span className="ml-2 text-sm text-muted-foreground">You</span> : null}
-                        <span className="mt-0.5 block text-sm text-muted-foreground">{member.email}</span>
+                        <span className="font-medium text-ink">{invitation.email}</span>
+                        <span className="mt-0.5 block text-sm text-muted-foreground">
+                          Expires {expiryLabel(invitation.expiresAt)}
+                        </span>
                       </span>
-                      <span className="flex items-center gap-3">
-                        <span className="text-sm font-medium text-ink">{roleLabel(member.role)}</span>
-                        {owner && member.role !== "owner" && member.id !== page.caller.id ? (
-                          <Button
-                            type="button"
-                            variant="outline"
-                            className="h-10 bg-white"
-                            onClick={() => setRemoving(member)}
-                          >
-                            Remove
-                          </Button>
-                        ) : null}
+                      <span className="flex flex-wrap gap-2">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          className="h-10 bg-white"
+                          disabled={busyId === invitation.id}
+                          onClick={() => void onResend(invitation.id)}
+                        >
+                          Resend
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="destructive"
+                          className="h-10"
+                          disabled={busyId === invitation.id}
+                          onClick={() => void onRevoke(invitation.id)}
+                        >
+                          Revoke
+                        </Button>
                       </span>
                     </li>
                   ))}
                 </ul>
-                {page.nextCursor ? (
-                  <Button
-                    type="button"
-                    variant="outline"
-                    className="mt-3 h-10 bg-white"
-                    onClick={() => void load(page.nextCursor, true)}
-                  >
-                    More members
-                  </Button>
-                ) : null}
-              </section>
-            ) : null}
-            {loaded && owner && page ? (
-              <section aria-labelledby="pending-invites">
-                <h2 id="pending-invites" className="text-lg font-semibold text-ink">
-                  Pending invitations
-                </h2>
-                {page.invitations.length === 0 ? (
-                  <p role="status" className="mt-3 rounded-2xl bg-white px-5 py-4 text-base shadow-sm ring-1 ring-foreground/10">
-                    No pending invitations.
-                  </p>
-                ) : (
-                  <ul className="mt-3 grid list-none gap-3 p-0" data-testid="pending-invites">
-                    {page.invitations.map((invitation) => (
-                      <li
-                        key={invitation.id}
-                        className="flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-white px-5 py-4 shadow-sm ring-1 ring-foreground/10"
-                      >
-                        <span>
-                          <span className="font-medium text-ink">{invitation.email}</span>
-                          <span className="mt-0.5 block text-sm text-muted-foreground">
-                            Expires {expiryLabel(invitation.expiresAt)}
-                          </span>
-                        </span>
-                        <span className="flex flex-wrap gap-2">
-                          <Button
-                            type="button"
-                            variant="outline"
-                            className="h-10 bg-white"
-                            disabled={busyId === invitation.id}
-                            onClick={() => void onResend(invitation.id)}
-                          >
-                            Resend
-                          </Button>
-                          <Button
-                            type="button"
-                            variant="destructive"
-                            className="h-10"
-                            disabled={busyId === invitation.id}
-                            onClick={() => void onRevoke(invitation.id)}
-                          >
-                            Revoke
-                          </Button>
-                        </span>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </section>
-            ) : null}
-          </div>
+              )}
+            </section>
+          ) : null}
         </div>
+      </div>
     </SecondaryPageShell>
   );
 }

@@ -1,12 +1,15 @@
 /**
  * @vitest-environment happy-dom
  */
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { act, type ReactNode } from "react";
 
 Reflect.set(globalThis, "IS_REACT_ACT_ENVIRONMENT", true);
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  AppBar,
   SecondaryPageShell,
   secondaryPageMainClass,
   secondaryPageMainClassNoPadding,
@@ -79,6 +82,7 @@ describe("SecondaryPageShell", () => {
 
     expect(billingSlot?.className).toBe(librarySlot?.className);
     expect(billingControl?.className).toBe(libraryControl?.className);
+    expect(billingHeader?.firstElementChild?.className).toBe(libraryHeader?.firstElementChild?.className);
     expect(billingControl?.getAttribute("href")).toBe("/billing");
     expect(billingControl?.textContent?.trim()).toBe("Back to billing");
   });
@@ -127,5 +131,25 @@ describe("SecondaryPageShell", () => {
     expect(container.querySelector("main")?.className).toBe(
       "mx-auto w-full max-w-6xl px-5 py-10 sm:px-8 sm:py-14",
     );
+  });
+
+  it("keeps the default AppBar wrapping behavior for other headers", () => {
+    const container = render(<AppBar />);
+
+    expect(container.querySelector("header")?.firstElementChild?.className).toBe(
+      "mx-auto flex min-h-14 w-full max-w-6xl flex-wrap items-center gap-x-3 gap-y-2 px-5 py-2 sm:px-8",
+    );
+  });
+});
+
+describe("root scrollbar gutter", () => {
+  it("reserves a stable gutter on the root scrolling element", () => {
+    const cssPath = existsSync(join(process.cwd(), "src/app/globals.css"))
+      ? join(process.cwd(), "src/app/globals.css")
+      : join(process.cwd(), "apps/web/src/app/globals.css");
+    const css = readFileSync(cssPath, "utf8");
+    const htmlRule = css.match(/html\s*\{[^}]*\}/)?.[0] ?? "";
+
+    expect(htmlRule).toContain("scrollbar-gutter: stable;");
   });
 });
