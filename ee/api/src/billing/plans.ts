@@ -41,6 +41,7 @@ export const planDisplay: Record<PlanKey, PlanDisplay> = {
       "1 seat included",
       "Unlimited artifacts",
       "Public share link for each artifact",
+      "Share artifacts with your organization",
       "CLI, REST API, and MCP server access",
       "Unlimited API keys",
     ],
@@ -51,8 +52,8 @@ export const planDisplay: Record<PlanKey, PlanDisplay> = {
       "10 seats included, plus optional extra seats",
       "Everything in Standard",
       "Password-protected share links",
-      "Invite teammates and manage members",
-      "Share artifacts with your organization",
+      "Invite teammates up to your seat count",
+      "Manage team members and invitations",
     ],
   },
 };
