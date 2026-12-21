@@ -1,0 +1,350 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import { FactroveApiError } from "@factrove/api-client";
+import { createWebClient } from "@/api/client";
+import { authPageHref } from "@/auth/return-path";
+import { AppBar, headerLinkClass } from "@/components/chrome";
+import { NotFoundNotice } from "@/components/not-found-notice";
+import { SignOutButton } from "@/components/sign-out-button";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent } from "@/components/ui/card";
+import { Skeleton } from "@/components/ui/skeleton";
+
+const PADDLE_SCRIPT_URL = "https://cdn.paddle.com/paddle/v2/paddle.js";
+
+interface PaddleEvent {
+  name?: string;
+}
+
+interface PaddleGlobal {
+  Environment?: {
+    set(env: "sandbox" | "production"): void;
+  };
+  Initialize(options: {
+    token: string;
+    checkout?: {
+      settings?: {
+        successUrl?: string;
+        allowLogout?: boolean;
+      };
+    };
+    eventCallback?: (event: PaddleEvent) => void;
+  }): void;
+  Checkout?: {
+    open(options: { transactionId: string }): void;
+  };
+}
+
+type PageState =
+  | { status: "loading" }
+  | { status: "not-found" }
+  | { status: "invalid-transaction"; message: string }
+  | { status: "error"; message: string }
+  | { status: "ready"; transactionId: string }
+  | { status: "closed"; transactionId: string }
+  | { status: "completed" };
+
+function getErrorMessage(error: unknown): string {
+  if (error instanceof FactroveApiError) {
+    return error.message || "Checkout could not be loaded. Please try again.";
+  }
+
+  if (error instanceof Error) {
+    return error.message || "Checkout could not be loaded. Please try again.";
+  }
+
+  return "Checkout could not be loaded. Please try again.";
+}
+
+export default function BillingPayPage() {
+  const [state, setState] = useState<PageState>({ status: "loading" });
+  const initializedTokenRef = useRef<string | null>(null);
+
+  const reopenCheckout = useCallback((transactionId: string) => {
+    const paddle = (window as unknown as { Paddle?: PaddleGlobal }).Paddle;
+    paddle?.Checkout?.open({ transactionId });
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    void (async () => {
+      try {
+        const entitlements = await createWebClient().getEntitlements();
+
+        if (cancelled) {
+          return;
+        }
+
+        if (!entitlements.billing?.enabled) {
+          setState({ status: "not-found" });
+          return;
+        }
+
+        const transactionId =
+          new URLSearchParams(window.location.search).get("_ptxn")?.trim() ?? "";
+
+        if (!transactionId || !/^txn_[a-zA-Z0-9]+$/.test(transactionId)) {
+          setState({
+            status: "invalid-transaction",
+            message: "Missing or invalid checkout transaction.",
+          });
+          return;
+        }
+
+        const checkoutConfig = await createWebClient()
+          .getCheckoutConfig()
+          .catch((error: unknown) => {
+            if (cancelled) {
+              return null;
+            }
+
+            if (error instanceof FactroveApiError && error.status === 401) {
+              window.location.assign(
+                authPageHref("login", "/billing/pay"),
+              );
+              return null;
+            }
+
+            setState({
+              status: "error",
+              message: getErrorMessage(error),
+            });
+            return null;
+          });
+
+        if (cancelled || checkoutConfig === null) {
+          return;
+        }
+
+        const { environment, clientToken } = checkoutConfig;
+
+        const initializeLoadedPaddle = () => {
+          if (cancelled) {
+            return;
+          }
+
+          const paddle = (window as unknown as { Paddle?: PaddleGlobal }).Paddle;
+
+          if (!paddle) {
+            setState({
+              status: "error",
+              message: "Checkout could not be loaded. Please try again.",
+            });
+            return;
+          }
+
+          const handleEvent = (event: PaddleEvent) => {
+            switch (event.name) {
+              case "checkout.completed":
+                setState({ status: "completed" });
+                break;
+              case "checkout.closed":
+                setState((current) =>
+                  current.status === "completed"
+                    ? current
+                    : { status: "closed", transactionId },
+                );
+                break;
+              case "checkout.error":
+                setState({
+                  status: "error",
+                  message: "Checkout encountered an error. Please try again.",
+                });
+                break;
+              default:
+                break;
+            }
+          };
+
+          try {
+            if (environment === "sandbox") {
+              paddle.Environment?.set("sandbox");
+            }
+
+            if (initializedTokenRef.current !== clientToken) {
+              initializedTokenRef.current = clientToken;
+              paddle.Initialize({
+                token: clientToken,
+                checkout: {
+                  settings: {
+                    successUrl: `${window.location.origin}/billing?checkout=completed`,
+                    allowLogout: false,
+                  },
+                },
+                eventCallback: handleEvent,
+              });
+            }
+
+            setState((current) => {
+              if (
+                current.status === "completed" ||
+                current.status === "closed" ||
+                current.status === "error"
+              ) {
+                return current;
+              }
+              return { status: "ready", transactionId };
+            });
+
+            paddle.Checkout?.open({ transactionId });
+          } catch {
+            setState({
+              status: "error",
+              message: "Checkout could not be loaded. Please try again.",
+            });
+          }
+        };
+
+        const handleScriptError = () => {
+          if (cancelled) {
+            return;
+          }
+
+          setState({
+            status: "error",
+            message: "Checkout could not be loaded. Please try again.",
+          });
+        };
+
+        const paddle = (window as unknown as { Paddle?: PaddleGlobal }).Paddle;
+
+        if (paddle) {
+          initializeLoadedPaddle();
+          return;
+        }
+
+        const existingScript = document.querySelector<HTMLScriptElement>(
+          `script[src="${PADDLE_SCRIPT_URL}"]`,
+        );
+
+        if (existingScript) {
+          existingScript.onload = initializeLoadedPaddle;
+          existingScript.onerror = handleScriptError;
+          return;
+        }
+
+        const script = document.createElement("script");
+        script.src = PADDLE_SCRIPT_URL;
+        script.async = true;
+        script.onload = initializeLoadedPaddle;
+        script.onerror = handleScriptError;
+        document.head.appendChild(script);
+      } catch (error) {
+        if (cancelled) {
+          return;
+        }
+
+        if (error instanceof FactroveApiError) {
+          if (error.status === 401) {
+            window.location.assign(
+              authPageHref("login", "/billing/pay"),
+            );
+            return;
+          }
+
+          if (
+            error.status === 403 &&
+            error.code === "ORGANIZATION_SETUP_REQUIRED"
+          ) {
+            window.location.assign("/onboarding");
+            return;
+          }
+        }
+
+        setState({
+          status: "error",
+          message: getErrorMessage(error),
+        });
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  return (
+    <div className="ft-canvas min-h-dvh">
+      <div className="ft-hero">
+        <AppBar>
+          <a className={headerLinkClass} href="/billing">
+            Back to billing
+          </a>
+          <a className={headerLinkClass} href="/">
+            Back to library
+          </a>
+          <SignOutButton />
+        </AppBar>
+
+        {state.status === "loading" && (
+          <Card className="mx-auto w-full max-w-xl">
+            <CardContent>
+              <Skeleton className="h-6 w-full" />
+              <p className="mt-2">Loading checkout...</p>
+            </CardContent>
+          </Card>
+        )}
+
+        {state.status === "not-found" && (
+          <NotFoundNotice
+            heading="Page not found"
+            body="This page is not available on this server."
+            statusLine="page not found"
+            action={{ href: "/", label: "Back to library" }}
+          />
+        )}
+
+        {(state.status === "invalid-transaction" ||
+          state.status === "error") && (
+          <Card className="mx-auto w-full max-w-xl">
+            <CardContent className="space-y-4">
+              <Alert variant="destructive">
+                <AlertDescription>{state.message}</AlertDescription>
+              </Alert>
+              <Button asChild variant="outline">
+                <a href="/billing">Back to billing</a>
+              </Button>
+            </CardContent>
+          </Card>
+        )}
+
+        {(state.status === "ready" || state.status === "closed") && (
+          <Card className="mx-auto w-full max-w-xl">
+            <CardContent className="space-y-4">
+              <p>
+                {state.status === "ready"
+                  ? "Checkout is open"
+                  : "Checkout closed"}
+              </p>
+              <Button
+                type="button"
+                onClick={() => reopenCheckout(state.transactionId)}
+              >
+                Reopen checkout
+              </Button>
+              <Button asChild variant="outline">
+                <a href="/billing">Back to billing</a>
+              </Button>
+            </CardContent>
+          </Card>
+        )}
+
+        {state.status === "completed" && (
+          <Card className="mx-auto w-full max-w-xl">
+            <CardContent className="space-y-4">
+              <p>
+                Payment completed. Your subscription will update shortly.
+              </p>
+              <Button asChild variant="default">
+                <a href="/billing?checkout=completed">Return to billing</a>
+              </Button>
+            </CardContent>
+          </Card>
+        )}
+      </div>
+    </div>
+  );
+}

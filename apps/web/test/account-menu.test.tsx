@@ -9,12 +9,20 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 const signOut = vi.fn(() => Promise.resolve());
 const assign = vi.fn();
+const defaultEntitlements = {
+  status: "active",
+  limits: {},
+  billing: { enabled: false },
+};
+const getEntitlements = vi.fn(() => Promise.resolve(defaultEntitlements));
 
 vi.mock("@/auth/client", () => ({
   authClient: {
     signOut: () => signOut()
   }
 }));
+
+vi.mock("@/api/client", () => ({ createWebClient: () => ({ getEntitlements }) }));
 
 import { AccountMenu } from "../src/components/account-menu";
 
@@ -28,6 +36,8 @@ afterEach(() => {
   document.body.innerHTML = "";
   signOut.mockClear();
   assign.mockClear();
+  getEntitlements.mockReset();
+  getEntitlements.mockResolvedValue(defaultEntitlements);
 });
 
 function render(node: ReactNode) {
@@ -48,6 +58,13 @@ function openMenu() {
   act(() => {
     trigger.focus();
     trigger.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+  });
+}
+
+async function flush() {
+  await act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
   });
 }
 
@@ -89,5 +106,36 @@ describe("Account menu", () => {
     return signOut.mock.results[0]?.value.then(() => {
       expect(assign).toHaveBeenCalledWith("/");
     });
+  });
+
+  it("hides the Billing item when billing is disabled or entitlements fail", async () => {
+    render(<AccountMenu name="Local User" organization={null} />);
+    await flush();
+    openMenu();
+    expect(document.querySelector('a[href="/billing"]')).toBeNull();
+
+    act(() => {
+      root?.unmount();
+    });
+    root = undefined;
+    document.body.innerHTML = "";
+
+    getEntitlements.mockRejectedValueOnce(new Error("Entitlements unavailable"));
+    render(<AccountMenu name="Local User" organization={null} />);
+    await flush();
+    openMenu();
+    expect(document.querySelector('a[href="/billing"]')).toBeNull();
+  });
+
+  it("shows the Billing item when billing is enabled", async () => {
+    getEntitlements.mockResolvedValue({
+      status: "active",
+      limits: {},
+      billing: { enabled: true }
+    });
+    render(<AccountMenu name="Local User" organization={null} />);
+    await flush();
+    openMenu();
+    expect(document.querySelector('a[href="/billing"]')?.textContent).toBe("Billing");
   });
 });

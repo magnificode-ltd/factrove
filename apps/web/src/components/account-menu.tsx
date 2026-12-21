@@ -1,6 +1,8 @@
 "use client";
 
+import { useEffect, useState } from "react";
 import { DropdownMenu } from "radix-ui";
+import { createWebClient } from "@/api/client";
 import { signOutAndReturnHome } from "@/components/sign-out-button";
 
 const itemClass =
@@ -20,6 +22,24 @@ function initials(name: string): string {
 }
 
 export function AccountMenu({ name, organization }: { name: string; organization: string | null }) {
+  const [billingEnabled, setBillingEnabled] = useState(false);
+  useEffect(() => {
+    let cancelled = false;
+    void createWebClient()
+      .getEntitlements()
+      .then((entitlements) => {
+        if (!cancelled) {
+          setBillingEnabled(entitlements.billing?.enabled === true);
+        }
+      })
+      .catch(() => {
+        // Ignore failures; keep Billing hidden.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   return (
     <DropdownMenu.Root>
       <DropdownMenu.Trigger
@@ -50,6 +70,13 @@ export function AccountMenu({ name, organization }: { name: string; organization
               API keys
             </a>
           </DropdownMenu.Item>
+          {billingEnabled ? (
+            <DropdownMenu.Item asChild>
+              <a href="/billing" className={itemClass}>
+                Billing
+              </a>
+            </DropdownMenu.Item>
+          ) : null}
           <DropdownMenu.Item className={itemClass} onSelect={signOutAndReturnHome}>
             Sign out
           </DropdownMenu.Item>

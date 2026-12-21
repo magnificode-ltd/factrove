@@ -9,7 +9,7 @@ Factrove is a TypeScript pnpm monorepo for a self-hostable artifact library.
 - `apps/cli`: standalone NestJS CLI that calls the API.
 - `packages/contracts`: shared runtime schemas and TypeScript API types.
 - `packages/api-client`: framework-neutral HTTP client consumed by web and CLI.
-- `ee/`: Cloud-only code. Not a workspace package. Separate license in `ee/LICENSE`. Off unless `FACTROVE_EE` is set. `pnpm test` type-checks and tests `ee/api` through `scripts/ee-api-test.mjs`.
+- `ee/`: Cloud-only code. Not a workspace package. Separate license in `ee/LICENSE`. Off unless `FACTROVE_EE` is set. `pnpm test` type-checks and tests `ee/api` through `scripts/ee-api-test.mjs`. Core's API, data, and messages stay neutral, while the billing pages in `apps/web` may show billing only when the API enables it.
 
 The backend owns database and storage access. Its database module is global within NestJS. Shared packages are linked through pnpm workspaces and expose compiled exports.
 

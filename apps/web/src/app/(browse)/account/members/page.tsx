@@ -5,7 +5,7 @@ import { toast } from "sonner";
 import { FactroveApiError } from "@factrove/api-client";
 import type { OrganizationMember, OrganizationMemberList } from "@factrove/contracts";
 import { createWebClient } from "@/api/client";
-import { suspendedRedirectPath } from "@/organization/access";
+import { isLimitReached, suspendedRedirectPath } from "@/organization/access";
 import { authPageHref } from "@/auth/return-path";
 import { AppBar } from "@/components/chrome";
 import { AuthField } from "@/components/auth-field";
@@ -65,6 +65,8 @@ async function redirectFor(error: FactroveApiError): Promise<boolean> {
 }
 
 export default function MembersPage() {
+  const [limitReached, setLimitReached] = useState(false);
+  const [billingEnabled, setBillingEnabled] = useState(false);
   const [page, setPage] = useState<OrganizationMemberList | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
@@ -85,6 +87,7 @@ export default function MembersPage() {
         };
       });
       setError(null);
+      setLimitReached(false);
     } catch (caught) {
       if (caught instanceof FactroveApiError && await redirectFor(caught)) {
         return;
@@ -105,12 +108,24 @@ export default function MembersPage() {
     const email = String(new FormData(form).get("email") ?? "").trim();
     setPending(true);
     setError(null);
+    setLimitReached(false);
     try {
       await createWebClient().createOrganizationInvitation(email);
       form.reset();
       toast.success("Invitation sent");
       await load(null, false);
     } catch (caught) {
+      if (isLimitReached(caught)) {
+        setLimitReached(true);
+        try {
+          void createWebClient()
+            .getEntitlements?.()
+            ?.then((e) => setBillingEnabled(e.billing?.enabled === true))
+            ?.catch(() => {});
+        } catch {
+          setBillingEnabled(false);
+        }
+      }
       if (caught instanceof FactroveApiError && await redirectFor(caught)) {
         return;
       }
@@ -123,6 +138,7 @@ export default function MembersPage() {
   async function onResend(id: string) {
     setBusyId(id);
     setError(null);
+    setLimitReached(false);
     try {
       await createWebClient().resendOrganizationInvitation(id);
       toast.success("Invitation sent again");
@@ -140,6 +156,7 @@ export default function MembersPage() {
   async function onRevoke(id: string) {
     setBusyId(id);
     setError(null);
+    setLimitReached(false);
     try {
       await createWebClient().revokeOrganizationInvitation(id);
       toast.success("Invitation revoked");
@@ -188,8 +205,18 @@ export default function MembersPage() {
           ) : null}
           <div className="grid gap-8">
             {error ? (
-              <Alert variant="destructive" className="bg-white">
-                <AlertDescription className="text-base text-destructive">{error}</AlertDescription>
+              <Alert variant="destructive" className="mt-6">
+                <AlertDescription>
+                  {error}
+                  {limitReached && billingEnabled ? (
+                    <>
+                      {" "}
+                      <a href="/billing" className="font-semibold underline underline-offset-4">
+                        Manage billing
+                      </a>
+                    </>
+                  ) : null}
+                </AlertDescription>
               </Alert>
             ) : null}
             {!loaded ? (
