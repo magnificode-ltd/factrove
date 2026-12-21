@@ -1,7 +1,9 @@
 import type { ReactNode } from "react";
 import { ArrowLeft } from "lucide-react";
 import { DocsLink } from "@/components/docs-link";
+import { SignOutButton } from "@/components/sign-out-button";
 import { SourceCodeLink } from "@/components/source-code-link";
+import { Button } from "@/components/ui/button";
 import { Wordmark } from "@/components/wordmark";
 import { cn } from "@/lib/utils";
 import type { LibraryView } from "@/library/load-library";
@@ -11,6 +13,17 @@ export const headerLinkClass =
 
 const separatedBarClass =
   "border-b border-border bg-white shadow-[0_1px_2px_0_color-mix(in_srgb,var(--ink)_6%,transparent)]";
+
+const secondaryBackSlotClass = "flex shrink-0 items-center";
+const secondaryActionSlotClass = "ml-auto flex shrink-0 items-center gap-1";
+const secondaryBackButtonClass =
+  "h-8 bg-white border-peri hover:border-peri-d";
+
+export const secondaryPageMainClass =
+  "mx-auto w-full max-w-4xl px-5 py-10 sm:px-8 sm:py-14";
+export const secondaryPageMainClassWide =
+  "mx-auto w-full max-w-6xl px-5 py-10 sm:px-8 sm:py-14";
+export const secondaryPageMainClassNoPadding = "mx-auto w-full max-w-4xl";
 
 export function AppBar({
   children,
@@ -29,6 +42,47 @@ export function AppBar({
         {end ?? <HeaderLinks className={children ? undefined : "ml-auto"} />}
       </div>
     </header>
+  );
+}
+
+export type SecondaryPageBackLink = {
+  href: string;
+  label: string;
+};
+
+export function SecondaryPageShell({
+  back = null,
+  mainClassName = secondaryPageMainClass,
+  overlay,
+  children
+}: {
+  back?: SecondaryPageBackLink | null;
+  mainClassName?: string;
+  overlay?: ReactNode;
+  children: ReactNode;
+}) {
+  return (
+    <div className="ft-canvas min-h-dvh">
+      <div className="ft-hero">
+        <AppBar
+          end={
+            <div className={secondaryActionSlotClass}>
+              <SignOutButton />
+            </div>
+          }
+        >
+          <div className={secondaryBackSlotClass}>
+            {back ? (
+              <Button asChild variant="outline" className={secondaryBackButtonClass}>
+                <a href={back.href}>{back.label}</a>
+              </Button>
+            ) : null}
+          </div>
+        </AppBar>
+        <main className={mainClassName}>{children}</main>
+      </div>
+      {overlay ?? null}
+    </div>
   );
 }
 

@@ -4,10 +4,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { FactroveApiError } from "@factrove/api-client";
 import { createWebClient } from "@/api/client";
 import { authPageHref } from "@/auth/return-path";
-import { AppBar, headerLinkClass } from "@/components/chrome";
+import { SecondaryPageShell, secondaryPageMainClassNoPadding } from "@/components/chrome";
 import { billingEnabledForInstance } from "@/components/billing/availability";
 import { NotFoundNotice } from "@/components/not-found-notice";
-import { SignOutButton } from "@/components/sign-out-button";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -313,27 +312,10 @@ export default function BillingPayPage() {
         ? { href: "/billing", label: "Back to billing" }
         : null;
   const mainClassName =
-    state.status === "not-found"
-      ? "mx-auto w-full max-w-4xl"
-      : "mx-auto w-full max-w-4xl px-5 py-10 sm:px-8 sm:py-14";
+    state.status === "not-found" ? secondaryPageMainClassNoPadding : undefined;
 
   return (
-    <div className="ft-canvas min-h-dvh">
-      <div className="ft-hero">
-        <AppBar
-          end={
-            <div className="ml-auto flex items-center gap-1">
-              {headerBackLink && (
-                <a className={headerLinkClass} href={headerBackLink.href}>
-                  {headerBackLink.label}
-                </a>
-              )}
-              <SignOutButton />
-            </div>
-          }
-        />
-
-        <main className={mainClassName}>
+    <SecondaryPageShell back={headerBackLink} mainClassName={mainClassName}>
           {state.status === "loading" && (
             <Card className="mx-auto w-full max-w-xl py-6">
               <CardContent className="space-y-4 px-6">
@@ -410,8 +392,6 @@ export default function BillingPayPage() {
               </CardContent>
             </Card>
           )}
-        </main>
-      </div>
-    </div>
+    </SecondaryPageShell>
   );
 }

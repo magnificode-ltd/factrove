@@ -29,6 +29,7 @@ vi.mock("@/api/client", () => ({
 }));
 
 import MembersPage from "../src/app/(browse)/account/members/page";
+import { expectSecondaryHeader } from "./secondary-header";
 
 let root: Root | undefined;
 
@@ -68,6 +69,16 @@ const ownerPage = {
 };
 
 describe("Members page", () => {
+  it("renders the shared secondary header with one back control and sign out", async () => {
+    listOrganizationMembers.mockResolvedValue(ownerPage);
+    const container = await render(<MembersPage />);
+    await flush();
+    expectSecondaryHeader(container, { href: "/", label: "Back to library" });
+    expect(container.querySelector("main")?.className).toBe(
+      "mx-auto w-full max-w-6xl px-5 py-10 sm:px-8 sm:py-14",
+    );
+  });
+
   it("lets an owner invite, resend, and revoke", async () => {
     listOrganizationMembers.mockResolvedValue(ownerPage);
     createOrganizationInvitation.mockResolvedValue({});

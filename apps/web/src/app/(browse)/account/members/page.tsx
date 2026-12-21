@@ -7,10 +7,9 @@ import type { OrganizationMember, OrganizationMemberList } from "@factrove/contr
 import { createWebClient } from "@/api/client";
 import { isLimitReached, suspendedRedirectPath } from "@/organization/access";
 import { authPageHref } from "@/auth/return-path";
-import { AppBar } from "@/components/chrome";
+import { SecondaryPageShell, secondaryPageMainClassWide } from "@/components/chrome";
 import { AuthField } from "@/components/auth-field";
 import { RemoveMemberDialog } from "@/components/remove-member-dialog";
-import { SignOutButton } from "@/components/sign-out-button";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -188,16 +187,21 @@ export default function MembersPage() {
   const owner = page?.caller.role === "owner";
 
   return (
-    <div className="ft-canvas min-h-dvh">
-      <AppBar>
-        <div className="ml-auto flex flex-wrap items-center gap-2">
-          <Button asChild variant="outline" className="h-8 bg-white">
-            <a href="/">Back to library</a>
-          </Button>
-          <SignOutButton />
-        </div>
-      </AppBar>
-      <main className="mx-auto w-full max-w-6xl px-5 py-10 sm:px-8 sm:py-14">
+    <SecondaryPageShell
+      back={{ href: "/", label: "Back to library" }}
+      mainClassName={secondaryPageMainClassWide}
+      overlay={owner && page && removing ? (
+        <RemoveMemberDialog
+          member={removing}
+          callerId={page.caller.id}
+          onClose={() => setRemoving(null)}
+          onRemoved={() => {
+            toast.success(`Removed ${removing.name}`);
+            void load(null, false);
+          }}
+        />
+      ) : null}
+    >
         <p className="text-sm font-semibold tracking-[0.16em] text-peri-d uppercase">Account</p>
         <h1 className="ft-title mt-2 text-4xl sm:text-5xl">Members</h1>
         <p className="mt-3 max-w-2xl text-base leading-relaxed text-muted-foreground">
@@ -333,18 +337,6 @@ export default function MembersPage() {
             ) : null}
           </div>
         </div>
-      </main>
-      {owner && page && removing ? (
-        <RemoveMemberDialog
-          member={removing}
-          callerId={page.caller.id}
-          onClose={() => setRemoving(null)}
-          onRemoved={() => {
-            toast.success(`Removed ${removing.name}`);
-            void load(null, false);
-          }}
-        />
-      ) : null}
-    </div>
+    </SecondaryPageShell>
   );
 }

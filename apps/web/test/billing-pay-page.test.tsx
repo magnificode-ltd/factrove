@@ -20,6 +20,7 @@ vi.mock("@/api/client", () => ({
 import BillingPayPage from "../src/app/(browse)/billing/pay/page";
 import { authPageHref } from "../src/auth/return-path";
 import { browserApiUrl } from "../src/public-config";
+import { expectSecondaryHeader } from "./secondary-header";
 
 const PADDLE_SCRIPT_URL = "https://cdn.paddle.com/paddle/v2/paddle.js";
 
@@ -124,6 +125,7 @@ describe("BillingPayPage", () => {
 
     expect(container.textContent).toContain("Page not found");
     expect(headerLabels(container)).toEqual(["factrove", "Sign out"]);
+    expectSecondaryHeader(container, null);
     expect(anchorsByText(container, "Back to library")).toHaveLength(1);
     expect(anchorsByText(container, "Docs")).toHaveLength(0);
     expect(anchorsByText(container, "Source code")).toHaveLength(0);
@@ -146,6 +148,7 @@ describe("BillingPayPage", () => {
 
     expect(container.textContent).toContain("Page not found");
     expect(headerLabels(container)).toEqual(["factrove", "Sign out"]);
+    expectSecondaryHeader(container, null);
     expect(anchorsByText(container, "Back to library")).toHaveLength(1);
     expect(document.querySelector('a[href="/billing"]')).toBeNull();
     expect(getCheckoutConfig).not.toHaveBeenCalled();
@@ -167,6 +170,7 @@ describe("BillingPayPage", () => {
       "Back to library",
       "Sign out",
     ]);
+    expectSecondaryHeader(container, { href: "/", label: "Back to library" });
     expect(anchorsByText(container, "Back to library")).toHaveLength(1);
     expect(anchorsByText(container, "Back to billing")).toHaveLength(0);
     expect(
@@ -203,6 +207,7 @@ describe("BillingPayPage", () => {
         "Back to billing",
         "Sign out",
       ]);
+      expectSecondaryHeader(container, { href: "/billing", label: "Back to billing" });
       expect(anchorsByText(container, "Back to billing")).toHaveLength(1);
       expect(anchorsByText(container, "Back to library")).toHaveLength(0);
       expect(container.querySelector('main a[href="/billing"]')).toBeNull();
@@ -265,6 +270,7 @@ describe("BillingPayPage", () => {
 
       expect(container.textContent).toContain("Page not found");
       expect(headerLabels(container)).toEqual(["factrove", "Sign out"]);
+      expectSecondaryHeader(container, null);
       expect(anchorsByText(container, "Back to library")).toHaveLength(1);
       expect(document.querySelector('a[href="/billing"]')).toBeNull();
       expect(assignSpy).not.toHaveBeenCalled();
@@ -337,6 +343,7 @@ describe("BillingPayPage", () => {
       "Back to billing",
       "Sign out",
     ]);
+    expectSecondaryHeader(container, { href: "/billing", label: "Back to billing" });
     expect(anchorsByText(container, "Back to billing")).toHaveLength(1);
     expect(container.querySelector('main a[href="/billing"]')).toBeNull();
     expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -430,6 +437,7 @@ describe("BillingPayPage", () => {
       "Back to billing",
       "Sign out",
     ]);
+    expectSecondaryHeader(container, { href: "/billing", label: "Back to billing" });
     expect(anchorsByText(container, "Back to billing")).toHaveLength(1);
     expect(anchorsByText(container, "Docs")).toHaveLength(0);
     expect(anchorsByText(container, "Source code")).toHaveLength(0);
@@ -483,6 +491,7 @@ describe("BillingPayPage", () => {
       "Back to billing",
       "Sign out",
     ]);
+    expectSecondaryHeader(container, { href: "/billing", label: "Back to billing" });
     expect(anchorsByText(container, "Back to billing")).toHaveLength(1);
     expect(container.querySelector('main a[href="/billing"]')).toBeNull();
     const heading = container.querySelector('[data-slot="card"] h1');
@@ -539,6 +548,7 @@ describe("BillingPayPage", () => {
       "Back to billing",
       "Sign out",
     ]);
+    expectSecondaryHeader(container, { href: "/billing", label: "Back to billing" });
     const backControls = [
       ...anchorsByText(container, "Back to billing"),
       ...anchorsByText(container, "Back to library"),
@@ -580,6 +590,7 @@ describe("BillingPayPage", () => {
       "Back to billing",
       "Sign out",
     ]);
+    expectSecondaryHeader(container, { href: "/billing", label: "Back to billing" });
     expect(anchorsByText(container, "Back to billing")).toHaveLength(1);
     const buttonLabels = [...container.querySelectorAll("button")].map(
       (button) => button.textContent?.trim(),
@@ -591,6 +602,7 @@ describe("BillingPayPage", () => {
     });
     expect(container.textContent).toContain("Payment completed");
     expect(headerLabels(container)).toEqual(["factrove", "Sign out"]);
+    expectSecondaryHeader(container, null);
     expect(anchorsByText(container, "Back to billing")).toHaveLength(0);
     expect(anchorsByText(container, "Return to billing")).toHaveLength(1);
     expect(container.querySelector('header a[href="/billing"]')).toBeNull();

@@ -21,9 +21,8 @@ import {
   formatSubscriptionStatus,
   isSafeHttpUrl,
 } from "@/components/billing/format";
-import { AppBar, headerLinkClass } from "@/components/chrome";
+import { SecondaryPageShell, secondaryPageMainClassNoPadding } from "@/components/chrome";
 import { NotFoundNotice } from "@/components/not-found-notice";
-import { SignOutButton } from "@/components/sign-out-button";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -281,24 +280,13 @@ export default function BillingPage() {
     subscription.status !== "past_due" &&
     subscription.status !== "paused" &&
     !subscription.cancelAtPeriodEnd;
-  const mainClassName = disabled
-    ? "mx-auto w-full max-w-4xl"
-    : "mx-auto w-full max-w-4xl px-5 py-10 sm:px-8 sm:py-14";
+  const mainClassName = disabled ? secondaryPageMainClassNoPadding : undefined;
 
   return (
-    <div className="ft-canvas min-h-dvh">
-      <div className="ft-hero">
-        <AppBar
-          end={
-            <div className="ml-auto flex items-center gap-1">
-              <a href="/" className={headerLinkClass}>
-                Back to library
-              </a>
-              <SignOutButton />
-            </div>
-          }
-        />
-        <main className={mainClassName}>
+    <SecondaryPageShell
+      back={{ href: "/", label: "Back to library" }}
+      mainClassName={mainClassName}
+    >
           {disabled ? (
             <NotFoundNotice
               heading="Page not found"
@@ -746,8 +734,6 @@ export default function BillingPage() {
               )}
             </>
           )}
-        </main>
-      </div>
-    </div>
+    </SecondaryPageShell>
   );
 }
