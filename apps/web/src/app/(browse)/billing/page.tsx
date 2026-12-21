@@ -1,0 +1,708 @@
+"use client";
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { FactroveApiError } from "@factrove/api-client";
+import type {
+  BillingInterval,
+  BillingSubscription,
+  EntitlementsResponse,
+  OfferedPlan,
+} from "@factrove/contracts";
+import { createWebClient } from "@/api/client";
+import { authPageHref } from "@/auth/return-path";
+import { BillingChangeDialog } from "@/components/billing/billing-change-dialog";
+import {
+  formatDateUtc,
+  formatIntervalAdjective,
+  formatMoney,
+  formatPlanName,
+  formatSubscriptionStatus,
+  isSafeHttpUrl,
+} from "@/components/billing/format";
+import { AppBar, headerLinkClass } from "@/components/chrome";
+import { NotFoundNotice } from "@/components/not-found-notice";
+import { SignOutButton } from "@/components/sign-out-button";
+import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Skeleton } from "@/components/ui/skeleton";
+
+type ChangeDialogTarget = {
+  initialPlan?: string;
+  initialInterval?: BillingInterval;
+  opener: HTMLElement | null;
+};
+
+export default function BillingPage() {
+  const [entitlements, setEntitlements] = useState<EntitlementsResponse | null>(
+    null,
+  );
+  const [subscription, setSubscription] =
+    useState<BillingSubscription | null>(null);
+  const [offeredPlans, setOfferedPlans] = useState<OfferedPlan[]>([]);
+  const [canManage, setCanManage] = useState(false);
+  const [disabled, setDisabled] = useState(false);
+  const [isLoading, setIsLoading] = useState(true);
+  const [checkoutCompleted, setCheckoutCompleted] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [loadFailedAfterEnabled, setLoadFailedAfterEnabled] = useState(false);
+  const [selectedInterval, setSelectedInterval] =
+    useState<BillingInterval>("month");
+  const [extraSeatsByPlan, setExtraSeatsByPlan] = useState<
+    Record<string, number>
+  >({});
+  const [changeDialog, setChangeDialog] =
+    useState<ChangeDialogTarget | null>(null);
+  const loadSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      loadSeqRef.current += 1;
+    };
+  }, []);
+
+  const availableIntervals = useMemo(() => {
+    const intervals: BillingInterval[] = [];
+
+    for (const plan of offeredPlans) {
+      if (!intervals.includes(plan.interval)) {
+        intervals.push(plan.interval);
+      }
+    }
+
+    return intervals;
+  }, [offeredPlans]);
+
+  const visiblePlans = useMemo(
+    () => offeredPlans.filter((plan) => plan.interval === selectedInterval),
+    [offeredPlans, selectedInterval],
+  );
+
+  const handleActionError = useCallback((caught: unknown) => {
+    if (caught instanceof FactroveApiError) {
+      if (caught.status === 401) {
+        window.location.assign(authPageHref("login", "/billing"));
+        return;
+      }
+
+      if (caught.status === 403 && caught.code === "FORBIDDEN") {
+        setCanManage(false);
+        setActionError(caught.message);
+        return;
+      }
+
+      setActionError(caught.message);
+      return;
+    }
+
+    setActionError("Action failed. Try again.");
+  }, []);
+
+  const redirectToSafeUrl = useCallback((url: string) => {
+    if (!isSafeHttpUrl(url)) {
+      setActionError("Received an invalid redirect URL.");
+      return;
+    }
+
+    window.location.assign(url);
+  }, []);
+
+  const loadData = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
+    setCanManage(false);
+    setChangeDialog(null);
+    setIsLoading(true);
+    setActionError(null);
+    setLoadFailedAfterEnabled(false);
+
+    const client = createWebClient();
+
+    let entitlementsResponse: EntitlementsResponse;
+    try {
+      entitlementsResponse = await client.getEntitlements();
+    } catch {
+      if (!mountedRef.current || seq !== loadSeqRef.current) return;
+
+      setDisabled(true);
+      setEntitlements(null);
+      setSubscription(null);
+      setOfferedPlans([]);
+      setCanManage(false);
+      setActionError(null);
+      setIsLoading(false);
+      return;
+    }
+
+    if (!mountedRef.current || seq !== loadSeqRef.current) return;
+
+    if (entitlementsResponse.billing?.enabled !== true) {
+      setDisabled(true);
+      setEntitlements(null);
+      setSubscription(null);
+      setOfferedPlans([]);
+      setCanManage(false);
+      setActionError(null);
+      setIsLoading(false);
+      return;
+    }
+
+    try {
+      const [
+        { subscription: subscriptionResponse, canManage: canManageResponse },
+        { plans: offeredPlansResponse },
+      ] = await Promise.all([
+        client.getBillingSubscription(),
+        client.listOfferedPlans(),
+      ]);
+
+      if (!mountedRef.current || seq !== loadSeqRef.current) return;
+
+      setEntitlements(entitlementsResponse);
+      setSubscription(subscriptionResponse);
+      setOfferedPlans(offeredPlansResponse);
+      setCanManage(canManageResponse === true);
+      setDisabled(false);
+      setLoadFailedAfterEnabled(false);
+      setIsLoading(false);
+    } catch (caught) {
+      if (!mountedRef.current || seq !== loadSeqRef.current) return;
+
+      setLoadFailedAfterEnabled(true);
+      handleActionError(caught);
+      setCanManage(false);
+      setChangeDialog(null);
+      setSubscription(null);
+      setOfferedPlans([]);
+      setEntitlements(null);
+      setIsLoading(false);
+    }
+  }, [handleActionError]);
+
+  const subscribe = useCallback(
+    async (plan: OfferedPlan, extraSeats: number) => {
+      const client = createWebClient();
+      setActionError(null);
+
+      try {
+        const response = await client.createCheckoutSession({
+          plan: plan.key,
+          interval: plan.interval,
+          extraSeats,
+        });
+
+        redirectToSafeUrl(response.url);
+      } catch (caught) {
+        if (
+          caught instanceof FactroveApiError &&
+          caught.status === 403 &&
+          caught.code === "FORBIDDEN"
+        ) {
+          setCanManage(false);
+          setActionError(caught.message);
+          return;
+        }
+
+        handleActionError(caught);
+      }
+    },
+    [handleActionError, redirectToSafeUrl],
+  );
+
+  const openPortal = useCallback(async () => {
+    const client = createWebClient();
+    setActionError(null);
+
+    try {
+      const response = await client.createPortalSession();
+      redirectToSafeUrl(response.url);
+    } catch (caught) {
+      if (
+        caught instanceof FactroveApiError &&
+        caught.status === 403 &&
+        caught.code === "FORBIDDEN"
+      ) {
+        setCanManage(false);
+        setActionError(caught.message);
+        return;
+      }
+
+      handleActionError(caught);
+    }
+  }, [handleActionError, redirectToSafeUrl]);
+
+  useEffect(() => {
+    const query = new URLSearchParams(window.location.search);
+    setCheckoutCompleted(query.get("checkout") === "completed");
+  }, []);
+
+  useEffect(() => {
+    void loadData();
+  }, [loadData]);
+
+  const bannerText = entitlements?.banner?.text;
+  const matchingPlan =
+    subscription !== null
+      ? offeredPlans.find(
+          (plan) =>
+            plan.key === subscription.plan &&
+            plan.interval === subscription.interval,
+        ) ?? null
+      : null;
+  const subscriptionSeatLimit =
+    subscription !== null
+      ? matchingPlan !== null
+        ? matchingPlan.includedSeats + subscription.extraSeats
+        : entitlements?.limits.members ?? null
+      : null;
+  const periodDate =
+    subscription !== null ? formatDateUtc(subscription.currentPeriodEnd) : null;
+  const canChangeProviderPlan =
+    subscription !== null &&
+    subscription.source === "provider" &&
+    subscription.status !== "canceled" &&
+    subscription.status !== "past_due" &&
+    subscription.status !== "paused" &&
+    !subscription.cancelAtPeriodEnd;
+
+  return (
+    <div className="ft-canvas min-h-dvh">
+      <div className="ft-hero">
+        <AppBar
+          end={
+            <div className="ml-auto flex items-center gap-1">
+              <a href="/" className={headerLinkClass}>
+                Back to library
+              </a>
+              <SignOutButton />
+            </div>
+          }
+        />
+        <main className="mx-auto w-full max-w-4xl px-5 py-10 sm:px-8 sm:py-14">
+          {disabled ? (
+            <NotFoundNotice
+              heading="Page not found"
+              body="This page is not available on this server."
+              statusLine="page not found"
+              action={{ href: "/", label: "Back to library" }}
+            />
+          ) : (
+            <>
+              {checkoutCompleted &&
+                !isLoading &&
+                !disabled &&
+                entitlements !== null &&
+                entitlements.billing?.enabled === true && (
+                <Alert>
+                  <AlertDescription>
+                    Checkout completed. Your subscription will update shortly.
+                  </AlertDescription>
+                  <Button
+                    onClick={() => {
+                      void loadData();
+                    }}
+                  >
+                    Refresh
+                  </Button>
+                </Alert>
+              )}
+
+              {actionError !== null && (
+                <Alert variant="destructive">
+                  <AlertDescription>{actionError}</AlertDescription>
+                  {loadFailedAfterEnabled && (
+                    <Button
+                      onClick={() => {
+                        void loadData();
+                      }}
+                    >
+                      Retry
+                    </Button>
+                  )}
+                </Alert>
+              )}
+
+              {isLoading ? (
+                <div className="space-y-6">
+                  <Card>
+                    <CardContent className="space-y-3">
+                      <Skeleton className="h-6 w-2/5" />
+                      <Skeleton className="h-4 w-full" />
+                      <Skeleton className="h-4 w-3/5" />
+                    </CardContent>
+                  </Card>
+                  <Card>
+                    <CardContent className="space-y-3">
+                      <Skeleton className="h-6 w-1/3" />
+                      <Skeleton className="h-4 w-full" />
+                      <Skeleton className="h-4 w-4/5" />
+                    </CardContent>
+                  </Card>
+                  <Card>
+                    <CardContent className="space-y-3">
+                      <Skeleton className="h-6 w-1/2" />
+                      <Skeleton className="h-4 w-full" />
+                    </CardContent>
+                  </Card>
+                </div>
+              ) : entitlements === null ? null : (
+                <>
+                  {entitlements.status === "suspended" && (
+                    <Alert variant="destructive">
+                      <AlertDescription>
+                        Access to this organization is suspended. Subscribe or
+                        update your subscription to restore access.
+                      </AlertDescription>
+                    </Alert>
+                  )}
+
+                  <Card>
+                    <CardContent className="space-y-4">
+                      {subscription === null ? (
+                        entitlements.status === "active" ? (
+                          <>
+                            <div className="flex items-center gap-2">
+                              <Badge>Trial</Badge>
+                              <h2 className="text-lg font-semibold">
+                                Current plan
+                              </h2>
+                            </div>
+                            {bannerText && (
+                              <p className="text-sm text-muted-foreground">
+                                {bannerText}
+                              </p>
+                            )}
+                            {entitlements.limits.members != null && (
+                              <p className="text-sm text-muted-foreground">
+                                {`${entitlements.limits.members} seats included`}
+                              </p>
+                            )}
+                          </>
+                        ) : entitlements.status === "suspended" ? (
+                          <>
+                            <Badge variant="destructive">Suspended</Badge>
+                            {bannerText && (
+                              <p className="text-sm text-muted-foreground">
+                                {bannerText}
+                              </p>
+                            )}
+                          </>
+                        ) : null
+                      ) : subscription.source === "grant" ? (
+                        <>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Badge variant="secondary">Complimentary</Badge>
+                            <h2 className="text-lg font-semibold">
+                              {formatPlanName(subscription.plan)}{" "}
+                              {formatIntervalAdjective(subscription.interval)}
+                            </h2>
+                          </div>
+                          {subscriptionSeatLimit != null && (
+                            <p className="text-sm text-muted-foreground">
+                              {`${subscriptionSeatLimit} ${
+                                subscriptionSeatLimit === 1
+                                  ? "seat"
+                                  : "seats"
+                              } included`}
+                            </p>
+                          )}
+                          {periodDate !== null &&
+                            subscription.status !== "canceled" &&
+                            subscription.status !== "paused" && (
+                              <p className="text-sm text-muted-foreground">
+                                {`Ends on ${periodDate}`}
+                              </p>
+                            )}
+                          {bannerText && (
+                            <p className="text-sm text-muted-foreground">
+                              {bannerText}
+                            </p>
+                          )}
+                          <p className="text-sm text-muted-foreground">
+                            You can subscribe to a paid plan at any time.
+                          </p>
+                        </>
+                      ) : subscription.source === "provider" ? (
+                        <>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Badge
+                              variant={
+                                subscription.status === "past_due" ||
+                                subscription.status === "canceled"
+                                  ? "destructive"
+                                  : "default"
+                              }
+                            >
+                              {formatSubscriptionStatus(subscription.status)}
+                            </Badge>
+                            <h2 className="text-lg font-semibold">
+                              {formatPlanName(subscription.plan)}{" "}
+                              {formatIntervalAdjective(subscription.interval)}
+                            </h2>
+                          </div>
+                          {subscriptionSeatLimit != null && (
+                            <p className="text-sm text-muted-foreground">
+                              {`${subscriptionSeatLimit} ${
+                                subscriptionSeatLimit === 1
+                                  ? "seat"
+                                  : "seats"
+                              } included`}
+                            </p>
+                          )}
+                          {subscription.extraSeats > 0 && (
+                            <p className="text-sm text-muted-foreground">
+                              {`includes ${subscription.extraSeats} extra`}
+                            </p>
+                          )}
+                          {periodDate !== null &&
+                            subscription.status !== "canceled" &&
+                            subscription.status !== "paused" && (
+                              <p className="text-sm text-muted-foreground">
+                                {subscription.cancelAtPeriodEnd
+                                  ? `Ends on ${periodDate}`
+                                  : `Renews on ${periodDate}`}
+                              </p>
+                            )}
+                          {subscription.status === "past_due" && (
+                            <Alert variant="destructive">
+                              <AlertDescription>
+                                Payment is past due. Update your payment method
+                                to keep access.
+                              </AlertDescription>
+                            </Alert>
+                          )}
+                          {subscription.cancelAtPeriodEnd && (
+                            <Alert variant="destructive">
+                              <AlertDescription>
+                                This subscription is set to end at the end of
+                                the current billing period.
+                              </AlertDescription>
+                            </Alert>
+                          )}
+                        </>
+                      ) : null}
+
+                      {subscription !== null &&
+                        subscription.source === "provider" &&
+                        canManage && (
+                          <div className="flex flex-wrap items-center gap-2">
+                            {canChangeProviderPlan && (
+                              <Button
+                                onClick={(event) => {
+                                  setChangeDialog({ opener: event.currentTarget });
+                                }}
+                              >
+                                Change plan or seats
+                              </Button>
+                            )}
+                            <Button
+                              variant="outline"
+                              onClick={() => {
+                                void openPortal();
+                              }}
+                            >
+                              Manage billing
+                            </Button>
+                          </div>
+                        )}
+
+                      {canManage &&
+                        subscription?.source === "provider" &&
+                        (subscription.status === "past_due" ||
+                          subscription.status === "paused" ||
+                          subscription.cancelAtPeriodEnd) && (
+                          <p className="text-sm text-muted-foreground">
+                            {subscription.status === "paused"
+                              ? "Contact support to resume this subscription. Use Manage billing for other billing tasks."
+                              : "Use Manage billing to manage this subscription in the billing portal."}
+                          </p>
+                        )}
+
+                      {!canManage && (
+                        <p className="text-sm text-muted-foreground">
+                          Only an organization owner can manage billing.
+                        </p>
+                      )}
+                    </CardContent>
+                  </Card>
+
+                  <section className="space-y-4">
+                    <h2 className="text-lg font-semibold">Plans</h2>
+
+                    {availableIntervals.length > 1 && (
+                      <div className="flex flex-wrap items-center gap-2">
+                        {availableIntervals.map((interval) => (
+                          <Button
+                            key={interval}
+                            variant={
+                              selectedInterval === interval
+                                ? "default"
+                                : "outline"
+                            }
+                            aria-pressed={selectedInterval === interval}
+                            onClick={() => {
+                              setSelectedInterval(interval);
+                            }}
+                          >
+                            {formatIntervalAdjective(interval)}
+                          </Button>
+                        ))}
+                      </div>
+                    )}
+
+                    <div className="space-y-4">
+                      {visiblePlans.map((plan) => {
+                        const currentPlan =
+                          subscription !== null &&
+                          subscription.status !== "canceled" &&
+                          subscription.plan === plan.key &&
+                          subscription.interval === plan.interval;
+                        const canSubscribe =
+                          subscription === null ||
+                          subscription.source === "grant" ||
+                          subscription.status === "canceled";
+                        const extraSeatsKey = `${plan.key}:${plan.interval}`;
+                        const extraSeats =
+                          extraSeatsByPlan[extraSeatsKey] ?? 0;
+                        const inputId = `extra-seats-${plan.key}-${plan.interval}`;
+
+                        return (
+                          <Card key={extraSeatsKey}>
+                            <CardContent className="space-y-3">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <h3 className="text-base font-semibold">
+                                  {formatPlanName(plan.key)}
+                                </h3>
+                                {currentPlan && (
+                                  <Badge>Current plan</Badge>
+                                )}
+                              </div>
+
+                              <p className="text-sm text-muted-foreground">
+                                {`${formatMoney(
+                                  plan.price.amount,
+                                  plan.price.currency,
+                                )} / ${plan.interval}`}
+                              </p>
+
+                              <p className="text-sm text-muted-foreground">
+                                {`${plan.includedSeats} ${
+                                  plan.includedSeats === 1 ? "seat" : "seats"
+                                } included`}
+                              </p>
+
+                              {plan.allowsExtraSeats && plan.extraSeatPrice && (
+                                <p className="text-sm text-muted-foreground">
+                                  {`+${formatMoney(
+                                    plan.extraSeatPrice.amount,
+                                    plan.extraSeatPrice.currency,
+                                  )} / extra seat / ${plan.interval}`}
+                                </p>
+                              )}
+
+                              {canManage &&
+                                (canSubscribe || canChangeProviderPlan) && (
+                                <div className="space-y-2">
+                                  {canSubscribe ? (
+                                    <>
+                                      {plan.allowsExtraSeats && (
+                                        <div className="space-y-1">
+                                          <Label htmlFor={inputId}>
+                                            Extra seats
+                                          </Label>
+                                          <Input
+                                            id={inputId}
+                                            type="number"
+                                            min={0}
+                                            max={1000}
+                                            value={extraSeats}
+                                            onChange={(event) => {
+                                              const parsed = Number(
+                                                event.target.value,
+                                              );
+                                              const normalized = Number.isFinite(
+                                                parsed,
+                                              )
+                                                ? Math.min(
+                                                    1000,
+                                                    Math.max(0, Math.floor(parsed)),
+                                                  )
+                                                : 0;
+
+                                              setExtraSeatsByPlan((current) => ({
+                                                ...current,
+                                                [extraSeatsKey]: normalized,
+                                              }));
+                                            }}
+                                          />
+                                        </div>
+                                      )}
+
+                                      <Button
+                                        onClick={() => {
+                                          void subscribe(plan, extraSeats);
+                                        }}
+                                      >
+                                        Subscribe
+                                      </Button>
+                                    </>
+                                  ) : (
+                                    <Button
+                                      disabled={currentPlan && !plan.allowsExtraSeats}
+                                      onClick={(event) => {
+                                        setChangeDialog({
+                                          initialPlan: plan.key,
+                                          initialInterval: plan.interval,
+                                          opener: event.currentTarget,
+                                        });
+                                      }}
+                                    >
+                                      {currentPlan && plan.allowsExtraSeats
+                                        ? "Adjust seats"
+                                        : "Change to this plan"}
+                                    </Button>
+                                  )}
+                                </div>
+                              )}
+                            </CardContent>
+                          </Card>
+                        );
+                      })}
+                    </div>
+                  </section>
+
+                  {changeDialog !== null &&
+                    subscription !== null &&
+                    canManage === true && (
+                    <BillingChangeDialog
+                      plans={offeredPlans}
+                      subscription={subscription}
+                      initialPlan={changeDialog.initialPlan}
+                      initialInterval={changeDialog.initialInterval}
+                      returnFocusTo={changeDialog.opener ?? null}
+                      onClose={() => {
+                        setChangeDialog(null);
+                      }}
+                      onChanged={() => {
+                        void loadData();
+                      }}
+                      onForbiddenOwner={(message) => {
+                        setCanManage(false);
+                        setActionError(message);
+                      }}
+                    />
+                  )}
+                </>
+              )}
+            </>
+          )}
+        </main>
+      </div>
+    </div>
+  );
+}

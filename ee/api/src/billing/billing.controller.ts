@@ -130,6 +130,11 @@ export class BillingController {
     @Inject(CLOCK) private readonly clock: Clock,
   ) {}
 
+  @Get("billing/availability")
+  getAvailability(): { enabled: true } {
+    return { enabled: true };
+  }
+
   @Get("billing/subscription")
   async getSubscription(@Req() request: JsonRequest): Promise<unknown> {
     const actor = await this.requireMemberSession(request);
@@ -146,6 +151,13 @@ export class BillingController {
         provider: true,
       },
     });
+    const membership = actor.membershipId === null
+      ? null
+      : await this.prisma.member.findUnique({
+          where: { id: actor.membershipId },
+          select: { role: true },
+        });
+    const canManage = membership?.role === "owner";
     return billingSubscriptionResponseSchema.parse({
       subscription: row === null
         ? null
@@ -158,6 +170,7 @@ export class BillingController {
             cancelAtPeriodEnd: row.cancelAtPeriodEnd,
             source: row.provider === "grant" ? "grant" : "provider",
           },
+      canManage
     });
   }
 
