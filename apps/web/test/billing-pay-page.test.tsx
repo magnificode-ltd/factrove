@@ -308,7 +308,7 @@ describe("BillingPayPage", () => {
     expect(document.querySelector('script[src*="paddle"]')).toBeNull();
   });
 
-  it("loads Paddle with the checkout config and opens the transaction", async () => {
+  it("loads Paddle with the checkout config and does not open the checkout explicitly", async () => {
     getEntitlements.mockResolvedValue({
       status: "active",
       limits: {},
@@ -335,9 +335,49 @@ describe("BillingPayPage", () => {
     expect(paddle.initialize).toHaveBeenCalledWith(
       expect.objectContaining({ token: "test_tok_123" }),
     );
-    expect(paddle.checkoutOpen).toHaveBeenCalledWith({
-      transactionId: "txn_0123456789abcdefghjkmnpqrs",
+    expect(paddle.initialize).toHaveBeenCalledTimes(1);
+    expect(paddle.checkoutOpen).not.toHaveBeenCalled();
+  });
+
+  it("reopens checkout when the button is clicked after checkout closes", async () => {
+    getEntitlements.mockResolvedValue({
+      status: "active",
+      limits: {},
+      billing: { enabled: true },
     });
+    getCheckoutConfig.mockResolvedValue({
+      environment: "production",
+      clientToken: "test_tok_123",
+    });
+
+    const transactionId = "txn_0123456789abcdefghjkmnpqrs";
+    const container = await renderPage(`?_ptxn=${transactionId}`);
+    const paddle = mockPaddle();
+    await firePaddleOnload();
+
+    expect(paddle.checkoutOpen).not.toHaveBeenCalled();
+
+    const initializeOptions = paddle.initialize.mock.calls[0]?.[0] as {
+      eventCallback?: (event: { name?: string }) => void;
+    } | undefined;
+    const eventCallback = initializeOptions?.eventCallback;
+    expect(eventCallback).toBeTypeOf("function");
+
+    act(() => {
+      eventCallback?.({ name: "checkout.closed" });
+    });
+
+    const reopenButton = [...container.querySelectorAll("button")].find(
+      (button) => button.textContent?.trim() === "Reopen checkout",
+    );
+    expect(reopenButton).not.toBeUndefined();
+
+    act(() => {
+      reopenButton?.click();
+    });
+
+    expect(paddle.checkoutOpen).toHaveBeenCalledTimes(1);
+    expect(paddle.checkoutOpen).toHaveBeenCalledWith({ transactionId });
   });
 
   it("handles Paddle checkout events", async () => {
