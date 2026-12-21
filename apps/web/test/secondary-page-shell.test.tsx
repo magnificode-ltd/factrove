@@ -149,7 +149,10 @@ describe("root scrollbar gutter", () => {
       : join(process.cwd(), "apps/web/src/app/globals.css");
     const css = readFileSync(cssPath, "utf8");
     const htmlRule = css.match(/html\s*\{[^}]*\}/)?.[0] ?? "";
+    const scrollLockRule = css.match(/html body\[data-scroll-locked\]\s*\{[^}]*\}/)?.[0] ?? "";
 
     expect(htmlRule).toContain("scrollbar-gutter: stable;");
+    expect(scrollLockRule).toContain("margin-right: 0 !important;");
+    expect(scrollLockRule).toContain("padding-right: 0 !important;");
   });
 });

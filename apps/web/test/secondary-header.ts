@@ -1,7 +1,7 @@
 import { expect } from "vitest";
 
 const headerInnerClass =
-  "mx-auto flex min-h-14 w-full max-w-6xl flex-nowrap items-center gap-x-3 px-5 py-2 max-[360px]:gap-x-2 max-[340px]:gap-x-1.5 sm:gap-x-3 sm:px-8";
+  "mx-auto flex min-h-14 w-full max-w-6xl flex-wrap items-center gap-x-3 px-5 py-2 max-[360px]:gap-x-2 max-[340px]:gap-x-1.5 sm:px-8";
 const backSlotClass = "flex shrink-0 items-center";
 const actionSlotClass = "ml-auto flex shrink-0 items-center gap-1";
 
@@ -50,7 +50,7 @@ export function expectSecondaryHeader(
     expect(control?.className).toContain("focus-visible:outline-peri-d");
     expect(controlClasses).toContain("px-2.5");
     expect(controlClasses).toContain("max-[340px]:px-1.5");
-    expect(controlClasses).toContain("sm:px-2.5");
+    expect(controlClasses).not.toContain("sm:px-2.5");
     expect(controlClasses).not.toContain("px-1.5");
   } else {
     expect(backControls).toHaveLength(0);
@@ -63,7 +63,7 @@ export function expectSecondaryHeader(
   const actionClasses = actionControls[0]?.className?.split(/\s+/) ?? [];
   expect(actionClasses).toContain("px-2.5");
   expect(actionClasses).toContain("max-[340px]:px-1.5");
-  expect(actionClasses).toContain("sm:px-2.5");
+  expect(actionClasses).not.toContain("sm:px-2.5");
   expect(actionClasses).not.toContain("px-1.5");
 
   const labels = [...header.querySelectorAll("a, button")]

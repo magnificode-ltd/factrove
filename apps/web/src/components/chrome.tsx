@@ -17,11 +17,11 @@ const separatedBarClass =
 const appBarRowClass =
   "mx-auto flex min-h-14 w-full max-w-6xl flex-wrap items-center gap-x-3 gap-y-2 px-5 py-2 sm:px-8";
 const secondaryHeaderRowClass =
-  "mx-auto flex min-h-14 w-full max-w-6xl flex-nowrap items-center gap-x-3 px-5 py-2 max-[360px]:gap-x-2 max-[340px]:gap-x-1.5 sm:gap-x-3 sm:px-8";
+  "mx-auto flex min-h-14 w-full max-w-6xl flex-wrap items-center gap-x-3 px-5 py-2 max-[360px]:gap-x-2 max-[340px]:gap-x-1.5 sm:px-8";
 
 const secondaryBackSlotClass = "flex shrink-0 items-center";
 const secondaryActionSlotClass = "ml-auto flex shrink-0 items-center gap-1";
-const secondaryHeaderButtonNarrowClass = "max-[340px]:px-1.5 sm:px-2.5";
+const secondaryHeaderButtonNarrowClass = "max-[340px]:px-1.5";
 const secondaryBackButtonClass =
   `h-8 bg-white border-peri hover:border-peri-d ${secondaryHeaderButtonNarrowClass}`;
 

@@ -129,6 +129,11 @@
   }
 }
 
+html body[data-scroll-locked] {
+  margin-right: 0 !important;
+  padding-right: 0 !important;
+}
+
 .wm {
   font-weight: 800;
   font-size: 22px;
