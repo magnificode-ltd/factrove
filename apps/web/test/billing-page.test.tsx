@@ -10,6 +10,7 @@ import { FactroveApiError } from "@factrove/api-client";
 
 import { authPageHref } from "../src/auth/return-path";
 import { browserApiUrl } from "../src/public-config";
+import { expectSecondaryHeader } from "./secondary-header";
 
 const getEntitlements = vi.fn();
 const getBillingSubscription = vi.fn();
@@ -279,6 +280,10 @@ function headerLabels() {
     : [];
 }
 
+function expectSharedHeader() {
+  expectSecondaryHeader(container, { href: "/", label: "Back to library" });
+}
+
 function anchorsByText(label: string) {
   return [...container.querySelectorAll("a")].filter(
     (anchor) => anchor.textContent?.trim() === label,
@@ -325,6 +330,7 @@ it("renders Page not found without fetching billing data when billing is disable
 
   expect(container.textContent).toContain("Page not found");
   expect(headerLabels()).toEqual(["factrove", "Back to library", "Sign out"]);
+  expectSharedHeader();
   expect(anchorsByText("Back to library")).toHaveLength(1);
   expect(anchorsByText("Docs")).toHaveLength(0);
   expect(container.querySelector('main a[href="/"]')).toBeNull();
@@ -358,6 +364,7 @@ it("renders trial billing with offered plans, interval toggle, and checkout flow
   expect(container.textContent).toContain("Fixture capability amber two");
   expect(container.textContent).toContain("Fixture capability amber three");
   expect(headerLabels()).toEqual(["factrove", "Back to library", "Sign out"]);
+  expectSharedHeader();
   expect(anchorsByText("Docs")).toHaveLength(0);
   expect(buttonByText("Monthly")?.getAttribute("aria-pressed")).toBe("true");
   expect(buttonByText("Yearly")?.getAttribute("aria-pressed")).toBe("false");
@@ -647,6 +654,7 @@ it("renders Page not found without redirecting or fetching billing data when ent
 
   expect(container.textContent).toContain("Page not found");
   expect(headerLabels()).toEqual(["factrove", "Back to library", "Sign out"]);
+  expectSharedHeader();
   expect(anchorsByText("Back to library")).toHaveLength(1);
   expect(container.querySelector('main a[href="/"]')).toBeNull();
   expect(assignSpy).not.toHaveBeenCalled();

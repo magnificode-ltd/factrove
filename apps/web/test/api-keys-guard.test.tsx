@@ -22,6 +22,7 @@ vi.mock("@/auth/client", () => ({
 }));
 
 import ApiKeysPage from "../src/app/(browse)/account/api-keys/page";
+import { expectSecondaryHeader } from "./secondary-header";
 
 let root: Root | undefined;
 
@@ -37,6 +38,18 @@ afterEach(() => {
 });
 
 describe("API keys page", () => {
+  it("renders the shared secondary header with one back control and sign out", async () => {
+    list.mockResolvedValue({ data: { apiKeys: [] }, error: null });
+    const container = await render(<ApiKeysPage />);
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expectSecondaryHeader(container, { href: "/", label: "Back to library" });
+    expect(container.querySelector("main")?.className).toBe(
+      "mx-auto w-full max-w-6xl px-5 py-10 sm:px-8 sm:py-14",
+    );
+  });
+
   it("sends a signed-in user with no organization to onboarding", async () => {
     const assigned = vi.spyOn(window.location, "assign").mockImplementation(() => undefined);
     list.mockResolvedValue({
