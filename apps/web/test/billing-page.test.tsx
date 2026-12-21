@@ -5,7 +5,7 @@ import { act } from "react";
 Reflect.set(globalThis, "IS_REACT_ACT_ENVIRONMENT", true);
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { BillingSubscription } from "@factrove/contracts";
+import type { BillingSubscription, OfferedPlansResponse } from "@factrove/contracts";
 import { FactroveApiError } from "@factrove/api-client";
 
 import { authPageHref } from "../src/auth/return-path";
@@ -103,11 +103,16 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-const offeredPlans = {
+const offeredPlans: OfferedPlansResponse = {
   plans: [
     {
       key: "cobalt_starter",
       interval: "month",
+      description: "Fixture tagline cobalt",
+      features: [
+        "Fixture capability cobalt one",
+        "Fixture capability cobalt two",
+      ],
       includedSeats: 4,
       allowsExtraSeats: false,
       price: { amount: 1700, currency: "EUR" },
@@ -116,6 +121,11 @@ const offeredPlans = {
     {
       key: "cobalt_starter",
       interval: "year",
+      description: "Fixture tagline cobalt",
+      features: [
+        "Fixture capability cobalt one",
+        "Fixture capability cobalt two",
+      ],
       includedSeats: 4,
       allowsExtraSeats: false,
       price: { amount: 17000, currency: "EUR" },
@@ -124,6 +134,12 @@ const offeredPlans = {
     {
       key: "amber_guild",
       interval: "month",
+      description: "Fixture tagline amber",
+      features: [
+        "Fixture capability amber one",
+        "Fixture capability amber two",
+        "Fixture capability amber three",
+      ],
       includedSeats: 12,
       allowsExtraSeats: true,
       price: { amount: 6300, currency: "EUR" },
@@ -132,10 +148,29 @@ const offeredPlans = {
     {
       key: "amber_guild",
       interval: "year",
+      description: "Fixture tagline amber",
+      features: [
+        "Fixture capability amber one",
+        "Fixture capability amber two",
+        "Fixture capability amber three",
+      ],
       includedSeats: 12,
       allowsExtraSeats: true,
       price: { amount: 63000, currency: "EUR" },
       extraSeatPrice: { amount: 9000, currency: "EUR" },
+    },
+  ],
+};
+
+const offeredPlansWithoutDisplay: OfferedPlansResponse = {
+  plans: [
+    {
+      key: "cobalt_starter",
+      interval: "month",
+      includedSeats: 4,
+      allowsExtraSeats: false,
+      price: { amount: 1700, currency: "EUR" },
+      extraSeatPrice: null,
     },
   ],
 };
@@ -180,6 +215,7 @@ function mockEnabledBilling({
   callerRole = "owner",
   canManage = callerRole === "owner",
   subscription = activeProviderSubscription,
+  plans = offeredPlans,
 }: {
   status?: string;
   billingEnabled?: boolean;
@@ -188,6 +224,7 @@ function mockEnabledBilling({
   callerRole?: "owner" | "member";
   canManage?: boolean;
   subscription?: BillingSubscription | null;
+  plans?: OfferedPlansResponse;
 } = {}) {
   vi.mocked(getEntitlements).mockResolvedValue({
     status,
@@ -201,7 +238,7 @@ function mockEnabledBilling({
     canManage,
   });
 
-  vi.mocked(listOfferedPlans).mockResolvedValue(offeredPlans);
+  vi.mocked(listOfferedPlans).mockResolvedValue(plans);
 
   vi.mocked(createCheckoutSession).mockResolvedValue({
     url: checkoutUrl,
@@ -313,6 +350,13 @@ it("renders trial billing with offered plans, interval toggle, and checkout flow
   expect(container.textContent).toContain("€17.00");
   expect(container.textContent).toContain("Amber Guild");
   expect(container.textContent).toContain("€63.00");
+  expect(container.textContent).toContain("Fixture tagline cobalt");
+  expect(container.textContent).toContain("Fixture tagline amber");
+  expect(container.textContent).toContain("Fixture capability cobalt one");
+  expect(container.textContent).toContain("Fixture capability cobalt two");
+  expect(container.textContent).toContain("Fixture capability amber one");
+  expect(container.textContent).toContain("Fixture capability amber two");
+  expect(container.textContent).toContain("Fixture capability amber three");
   expect(headerLabels()).toEqual(["factrove", "Back to library", "Sign out"]);
   expect(anchorsByText("Docs")).toHaveLength(0);
   expect(buttonByText("Monthly")?.getAttribute("aria-pressed")).toBe("true");
@@ -372,6 +416,49 @@ it("renders trial billing with offered plans, interval toggle, and checkout flow
     ),
   ).toBe(true);
 
+  for (const tagline of ["Fixture tagline cobalt", "Fixture tagline amber"]) {
+    const description = [...container.querySelectorAll("p")].find(
+      (paragraph) => paragraph.textContent?.trim() === tagline,
+    );
+    expect(description?.className).toContain("text-sm");
+    expect(description?.className).toContain("text-muted-foreground");
+  }
+
+  const featureLists = planCards.flatMap((card) => [
+    ...card.querySelectorAll("ul"),
+  ]);
+  expect(featureLists).toHaveLength(2);
+  expect(
+    featureLists.every((list) => list.getAttribute("role") === "list"),
+  ).toBe(true);
+  expect(
+    featureLists.map((list) => list.querySelectorAll("li").length),
+  ).toEqual([2, 3]);
+  expect(
+    featureLists.every((list) =>
+      [...list.querySelectorAll("li")].every((item) => {
+        const icon = item.querySelector("svg");
+        return (
+          item.className.includes("flex") &&
+          item.className.includes("items-start") &&
+          item.className.includes("text-sm") &&
+          item.className.includes("leading-relaxed") &&
+          item.className.includes("text-muted-foreground") &&
+          icon?.getAttribute("aria-hidden") === "true" &&
+          icon?.getAttribute("class")?.includes("text-peri-d") === true
+        );
+      }),
+    ),
+  ).toBe(true);
+  expect(
+    planCards.every((card) =>
+      [...card.querySelectorAll("p")].every(
+        (paragraph) =>
+          !/^\d+ seats? included$/.test(paragraph.textContent?.trim() ?? ""),
+      ),
+    ),
+  ).toBe(true);
+
   const monthlyPrice = [...container.querySelectorAll("p")].find(
     (paragraph) => paragraph.textContent?.trim() === "€17.00 / month",
   );
@@ -411,6 +498,24 @@ it("renders trial billing with offered plans, interval toggle, and checkout flow
 
   expect(createCheckoutSession).toHaveBeenCalledTimes(1);
   expect(assignSpy).toHaveBeenCalledWith(checkoutUrl);
+});
+
+it("keeps the seat line and omits the feature list when display fields are absent", async () => {
+  mockEnabledBilling({
+    subscription: null,
+    plans: offeredPlansWithoutDisplay,
+  });
+
+  await renderBillingPage(billingProps("owner"));
+
+  const billingCards = [...container.querySelectorAll('[data-slot="card"]')];
+  const planCard = billingCards.find((card) => card.querySelector("h3"));
+  expect(planCard).toBeTruthy();
+  expect(planCard?.textContent).toContain("4 seats included");
+  expect(planCard?.querySelectorAll("ul")).toHaveLength(0);
+  expect(planCard?.querySelectorAll("li")).toHaveLength(0);
+  expect(planCard?.querySelector("svg")).toBeNull();
+  expect(planCard?.textContent).not.toContain("Fixture tagline cobalt");
 });
 
 it("renders provider billing controls for an owner", async () => {

@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Check } from "lucide-react";
 import { FactroveApiError } from "@factrove/api-client";
 import type {
   BillingInterval,
@@ -583,16 +584,25 @@ export default function BillingPage() {
                         const extraSeats =
                           extraSeatsByPlan[extraSeatsKey] ?? 0;
                         const inputId = `extra-seats-${plan.key}-${plan.interval}`;
+                        const features = plan.features ?? [];
 
                         return (
                           <Card key={extraSeatsKey} className="py-6 h-full flex flex-col">
                             <CardContent className="flex flex-col flex-1 gap-5 px-6">
-                              <div className="flex flex-wrap items-center gap-2">
-                                <h3 className="text-lg font-semibold text-foreground">
-                                  {formatPlanName(plan.key)}
-                                </h3>
-                                {currentPlan && (
-                                  <Badge>Current plan</Badge>
+                              <div className="space-y-1">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <h3 className="text-lg font-semibold text-foreground">
+                                    {formatPlanName(plan.key)}
+                                  </h3>
+                                  {currentPlan && (
+                                    <Badge>Current plan</Badge>
+                                  )}
+                                </div>
+
+                                {plan.description && (
+                                  <p className="text-sm text-muted-foreground">
+                                    {plan.description}
+                                  </p>
                                 )}
                               </div>
 
@@ -606,11 +616,29 @@ export default function BillingPage() {
                                 </span>
                               </p>
 
-                              <p className="text-sm text-muted-foreground">
-                                {`${plan.includedSeats} ${
-                                  plan.includedSeats === 1 ? "seat" : "seats"
-                                } included`}
-                              </p>
+                              {features.length > 0 ? (
+                                <ul role="list" className="grid list-none gap-2 p-0">
+                                  {features.map((feature, index) => (
+                                    <li
+                                      key={`${extraSeatsKey}-feature-${index}`}
+                                      className="flex items-start gap-2 text-sm leading-relaxed text-muted-foreground"
+                                    >
+                                      <Check
+                                        aria-hidden="true"
+                                        className="mt-1 size-3.5 shrink-0 text-peri-d"
+                                        strokeWidth={1.75}
+                                      />
+                                      <span>{feature}</span>
+                                    </li>
+                                  ))}
+                                </ul>
+                              ) : (
+                                <p className="text-sm text-muted-foreground">
+                                  {`${plan.includedSeats} ${
+                                    plan.includedSeats === 1 ? "seat" : "seats"
+                                  } included`}
+                                </p>
+                              )}
 
                               {plan.allowsExtraSeats && plan.extraSeatPrice && (
                                 <p className="text-sm text-muted-foreground">

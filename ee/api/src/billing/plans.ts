@@ -13,6 +13,11 @@ export type Plan = {
   features: Record<EntitlementFeature, boolean>;
 };
 
+export type PlanDisplay = {
+  description: string;
+  features: string[];
+};
+
 export const TRIAL_DAYS = 14;
 export const TRIAL_PLAN: PlanKey = "team";
 export const DELETE_AFTER_DAYS = 30;
@@ -26,6 +31,30 @@ export const plans: Record<PlanKey, Plan> = {
     storageBytes: 10 * GB,
     storagePerExtraSeat: 2 * GB,
     features: { "share.password": true },
+  },
+};
+
+export const planDisplay: Record<PlanKey, PlanDisplay> = {
+  standard: {
+    description: "For solo builders",
+    features: [
+      "1 seat included",
+      "Unlimited artifacts",
+      "Public share link for each artifact",
+      "Share artifacts with your organization",
+      "CLI, REST API, and MCP server access",
+      "Unlimited API keys",
+    ],
+  },
+  team: {
+    description: "For teams sharing and collaborating",
+    features: [
+      "10 seats included, plus optional extra seats",
+      "Everything in Standard",
+      "Password-protected share links",
+      "Invite teammates up to your seat count",
+      "Manage team members and invitations",
+    ],
   },
 };
 
