@@ -15,7 +15,7 @@ Factrove Cloud has two plans: Standard and Team. There is no free tier after the
 
 Prices are in US dollars. Yearly billing is two months free compared with paying monthly.
 
-Team includes password-protected links. Standard does not. Extra seats are available only on Team.
+Team includes password-protected links. Standard does not. Existing password-protected links keep their passwords after a move to Standard. Extra seats are available only on Team.
 
 ## Trial
 
@@ -23,7 +23,7 @@ Every new organization gets a 14-day free trial on Team with 10 seats. The trial
 
 There is no second trial.
 
-Only organization owners can manage billing. Members see the status only. Billing shows them "Only an organization owner can manage billing."
+Only organization owners can manage billing. Members can view subscription details and the offered plans, but Billing shows them "Only an organization owner can manage billing."
 
 ## Open Billing
 
@@ -31,13 +31,13 @@ Go to [Billing](https://app.factrove.app/billing), or select **Billing** in the 
 
 An owner can subscribe with **Subscribe** from a trial, after the trial ends, with complimentary access, or with a canceled subscription. Checkout opens from that button.
 
-If the organization has an active paid subscription that is not set to cancel, use **Change plan or seats** instead. If the subscription is set to cancel, payment is past due, or the subscription is paused, use **Manage billing**.
+If the organization has an active paid subscription that is not set to cancel, use **Change plan or seats** instead. If the subscription is set to cancel or payment is past due, use **Manage billing**. If the subscription is paused, contact support to resume it; use **Manage billing** for other billing tasks.
 
 ## Seats
 
 Seats in use are the organization's members plus pending invitations that have not expired. Sending an invitation does not charge for a seat by itself.
 
-You cannot lower the number of seats below the seats in use. If you try, Billing returns `409 LIMIT_REACHED` with "This change does not include enough seats for the organization."
+You cannot choose fewer seats than the seats in use. Checkout and plan changes return `409 LIMIT_REACHED` with "This change does not include enough seats for the organization."
 
 Removing a member frees a seat. The billing change happens only when an owner lowers the number of seats.
 
@@ -45,7 +45,7 @@ Standard requires exactly one member and no pending invitations. You cannot move
 
 ## Change plans, intervals, or seats
 
-Use **Change plan or seats** in Billing to change the plan, billing interval, or extra seats. On Team, adjust **Extra seats** to add or remove seats. The dialog shows a preview with the amount due now, or a credit, and the next billing date. Changes apply immediately.
+Use **Change plan or seats** in Billing to change the plan, billing interval, or extra seats. On Team, adjust **Extra seats** to add or remove seats. The dialog shows a preview with **Amount due now** and, when available, the next billing date. The preview does not show a credit amount for a decrease. A confirmed change can take a short time to appear.
 
 When a change increases the plan or number of seats, the additional amount is charged now and prorated. When a change decreases the plan or number of seats, the difference becomes a credit on the billing account and applies to later bills. It is not refunded to your card.
 
@@ -61,7 +61,7 @@ Owners can subscribe at any time. Subscribing replaces the complimentary access,
 
 Select **Manage billing** to open the billing portal. Use it for your payment method, invoices, and cancellation.
 
-When a subscription is set to cancel, Billing shows "This subscription is set to end at the end of the current billing period." and an **Ends on** date. Access continues until the end of the paid period.
+When a subscription is set to cancel, Billing shows "This subscription is set to end at the end of the current billing period." and an **Ends on** date. Access lasts through any verified paid period. Without a verified paid-through date, access is suspended and automatic deletion is deferred.
 
 {/* TODO(Tom): link the Terms of Service once published */}
 Billing, trials, suspension and deletion are also described in the Terms of Service.
