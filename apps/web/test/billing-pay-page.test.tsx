@@ -308,7 +308,7 @@ describe("BillingPayPage", () => {
     expect(document.querySelector('script[src*="paddle"]')).toBeNull();
   });
 
-  it("loads Paddle with the checkout config and lets Paddle open the transaction", async () => {
+  it("loads Paddle with the checkout config and does not open the checkout explicitly", async () => {
     getEntitlements.mockResolvedValue({
       status: "active",
       limits: {},
@@ -335,6 +335,7 @@ describe("BillingPayPage", () => {
     expect(paddle.initialize).toHaveBeenCalledWith(
       expect.objectContaining({ token: "test_tok_123" }),
     );
+    expect(paddle.initialize).toHaveBeenCalledTimes(1);
     expect(paddle.checkoutOpen).not.toHaveBeenCalled();
   });
 
