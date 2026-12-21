@@ -166,6 +166,7 @@ class FakeProvider implements BillingProvider {
   readonly changePlanRequests: ChangePlanInput[] = [];
   readonly portalRequests: PortalSessionInput[] = [];
   readonly transactionIdsBySubscription = new Map<string, string[]>();
+  offeredPrices: OfferedPrice[] = [];
 
   reset(): void {
     this.checkoutRequests.length = 0;
@@ -173,6 +174,7 @@ class FakeProvider implements BillingProvider {
     this.changePlanRequests.length = 0;
     this.portalRequests.length = 0;
     this.transactionIdsBySubscription.clear();
+    this.offeredPrices = [];
   }
 
   async createCheckoutSession(input: CheckoutSessionInput): Promise<{
@@ -301,7 +303,7 @@ class FakeProvider implements BillingProvider {
   }
 
   async listOfferedPrices(): Promise<OfferedPrice[]> {
-    return [];
+    return this.offeredPrices;
   }
 
   clientConfig(): { environment: "sandbox" | "production"; clientToken: string } {
@@ -317,6 +319,7 @@ let app: INestApplication;
 let baseUrl = "";
 let providerlessApp: INestApplication;
 let providerlessBaseUrl = "";
+let sharedOwner: { organizationId: string; cookie: string; email: string };
 
 async function bootCloudApp(
   billingProvider: BillingProvider | null,
@@ -535,6 +538,7 @@ beforeAll(async () => {
   const providerless = await bootCloudApp(null);
   providerlessApp = providerless.app;
   providerlessBaseUrl = providerless.baseUrl;
+  sharedOwner = await createOwnerOrganization(baseUrl, "origin");
 });
 
 afterAll(async () => {
@@ -555,7 +559,7 @@ describe("billing HTTP", () => {
   });
 
   it("refuses cookie-authenticated POST and PUT writes from a foreign Origin and accepts the web origin", async () => {
-    const owner = await createOwnerOrganization(baseUrl, "origin");
+    const owner = sharedOwner;
     const checkoutBody = JSON.stringify({ plan: "team", interval: "month", extraSeats: 1 });
 
     const foreignPost = await request(
@@ -708,6 +712,79 @@ describe("billing HTTP", () => {
     ]);
     expect(changedFields.filter((field) => !allowedChangedFields.has(field))).toEqual([]);
     expect(rowBAfter).toEqual(rowBBefore);
+  });
+
+  it("returns plan display text only when display=1", async () => {
+    provider.offeredPrices = [
+      {
+        plan: "standard",
+        interval: "month",
+        price: { amount: 1200, currency: "USD" },
+        extraSeatPrice: null,
+      },
+      {
+        plan: "team",
+        interval: "year",
+        price: { amount: 12000, currency: "USD" },
+        extraSeatPrice: { amount: 600, currency: "USD" },
+      },
+    ];
+    const owner = sharedOwner;
+
+    const defaultResponse = await request(baseUrl, "GET /api/v1/billing/plans", owner.cookie);
+    expect(defaultResponse.status).toBe(200);
+    const defaultBody = await defaultResponse.json() as { plans: Array<Record<string, unknown>> };
+    expect(defaultBody.plans).toEqual([
+      {
+        key: "standard",
+        interval: "month",
+        includedSeats: 1,
+        allowsExtraSeats: false,
+        price: { amount: 1200, currency: "USD" },
+        extraSeatPrice: null,
+      },
+      {
+        key: "team",
+        interval: "year",
+        includedSeats: 10,
+        allowsExtraSeats: true,
+        price: { amount: 12000, currency: "USD" },
+        extraSeatPrice: { amount: 600, currency: "USD" },
+      },
+    ]);
+    for (const plan of defaultBody.plans) {
+      expect(plan.description).toBeUndefined();
+      expect(plan.features).toBeUndefined();
+    }
+
+    const displayResponse = await request(baseUrl, "GET /api/v1/billing/plans?display=1", owner.cookie);
+    expect(displayResponse.status).toBe(200);
+    const displayBody = await displayResponse.json() as {
+      plans: Array<{ description?: string; features?: string[] }>;
+    };
+    expect(displayBody.plans).toMatchObject([
+      {
+        description: "For solo builders",
+        features: [
+          "1 seat included",
+          "Unlimited artifacts",
+          "Public share link for each artifact",
+          "Share artifacts with your organization",
+          "CLI, REST API, and MCP server access",
+          "Unlimited API keys",
+        ],
+      },
+      {
+        description: "For teams sharing and collaborating",
+        features: [
+          "10 seats included, plus optional extra seats",
+          "Everything in Standard",
+          "Password-protected share links",
+          "Invite teammates up to your seat count",
+          "Manage team members and invitations",
+        ],
+      },
+    ]);
   });
 
   it("answers BILLING_NOT_CONFIGURED across billing routes and the webhook without a provider", async () => {

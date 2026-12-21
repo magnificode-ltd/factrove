@@ -109,6 +109,7 @@
   html {
     @apply font-sans;
     color-scheme: light;
+    scrollbar-gutter: stable;
   }
 
   body {
@@ -125,6 +126,13 @@
   :where(button, input, [aria-label="Artifact lists"] a, .ft-card a, .wm):focus-visible {
     outline: 2px solid var(--peri-d);
     outline-offset: 2px;
+  }
+}
+
+@supports (scrollbar-gutter: stable) {
+  html body[data-scroll-locked] {
+    margin-right: 0 !important;
+    padding-right: 0 !important;
   }
 }
 

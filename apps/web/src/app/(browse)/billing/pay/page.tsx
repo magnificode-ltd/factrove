@@ -4,10 +4,9 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { FactroveApiError } from "@factrove/api-client";
 import { createWebClient } from "@/api/client";
 import { authPageHref } from "@/auth/return-path";
-import { browserApiUrl } from "@/public-config";
-import { AppBar, headerLinkClass } from "@/components/chrome";
+import { SecondaryPageShell, secondaryPageMainClassNoPadding } from "@/components/chrome";
+import { billingEnabledForInstance } from "@/components/billing/availability";
 import { NotFoundNotice } from "@/components/not-found-notice";
-import { SignOutButton } from "@/components/sign-out-button";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -46,40 +45,6 @@ type PageState =
   | { status: "ready"; transactionId: string }
   | { status: "closed"; transactionId: string }
   | { status: "completed" };
-
-async function billingEnabledForInstance(): Promise<boolean> {
-  try {
-    const response = await fetch(
-      `${browserApiUrl()}/api/v1/billing/availability`,
-      {
-        credentials: "omit",
-        cache: "no-store",
-      },
-    );
-
-    if (!response.ok) {
-      return false;
-    }
-
-    const availability = (await response.json()) as unknown;
-    if (
-      typeof availability !== "object" ||
-      availability === null ||
-      Array.isArray(availability)
-    ) {
-      return false;
-    }
-
-    const keys = Object.keys(availability);
-    return (
-      keys.length === 1 &&
-      keys[0] === "enabled" &&
-      (availability as { enabled?: unknown }).enabled === true
-    );
-  } catch {
-    return false;
-  }
-}
 
 function getErrorMessage(error: unknown): string {
   if (error instanceof FactroveApiError) {
@@ -337,91 +302,96 @@ export default function BillingPayPage() {
     };
   }, []);
 
+  const headerBackLink =
+    state.status === "loading"
+      ? { href: "/", label: "Back to library" }
+      : state.status === "ready" ||
+          state.status === "closed" ||
+          state.status === "invalid-transaction" ||
+          state.status === "error"
+        ? { href: "/billing", label: "Back to billing" }
+        : null;
+  const mainClassName =
+    state.status === "not-found" ? secondaryPageMainClassNoPadding : undefined;
+
   return (
-    <div className="ft-canvas min-h-dvh">
-      <div className="ft-hero">
-        <AppBar>
-          {(state.status === "ready" ||
-            state.status === "closed" ||
-            state.status === "completed" ||
-            state.status === "invalid-transaction" ||
-            state.status === "error") && (
-            <a className={headerLinkClass} href="/billing">
-              Back to billing
-            </a>
-          )}
-          <a className={headerLinkClass} href="/">
-            Back to library
-          </a>
-          <SignOutButton />
-        </AppBar>
+    <SecondaryPageShell back={headerBackLink} mainClassName={mainClassName}>
+      {state.status === "loading" && (
+        <Card className="mx-auto w-full max-w-xl py-6">
+          <CardContent className="space-y-4 px-6">
+            <Skeleton className="h-6 w-2/5" />
+            <p className="text-sm leading-relaxed text-muted-foreground">
+              Loading…
+            </p>
+          </CardContent>
+        </Card>
+      )}
 
-        {state.status === "loading" && (
-          <Card className="mx-auto w-full max-w-xl">
-            <CardContent>
-              <Skeleton className="h-6 w-full" />
-              <p className="mt-2">Loading…</p>
-            </CardContent>
-          </Card>
-        )}
+      {state.status === "not-found" && (
+        <NotFoundNotice
+          heading="Page not found"
+          body="This page is not available on this server."
+          statusLine="page not found"
+          action={{ href: "/", label: "Back to library" }}
+        />
+      )}
 
-        {state.status === "not-found" && (
-          <NotFoundNotice
-            heading="Page not found"
-            body="This page is not available on this server."
-            statusLine="page not found"
-            action={{ href: "/", label: "Back to library" }}
-          />
-        )}
+      {(state.status === "invalid-transaction" ||
+        state.status === "error") && (
+        <Card className="mx-auto w-full max-w-xl py-6">
+          <CardContent className="space-y-4 px-6">
+            <h1 className="text-lg font-semibold text-foreground">
+              Checkout unavailable
+            </h1>
+            <Alert variant="destructive">
+              <AlertDescription>{state.message}</AlertDescription>
+            </Alert>
+          </CardContent>
+        </Card>
+      )}
 
-        {(state.status === "invalid-transaction" ||
-          state.status === "error") && (
-          <Card className="mx-auto w-full max-w-xl">
-            <CardContent className="space-y-4">
-              <Alert variant="destructive">
-                <AlertDescription>{state.message}</AlertDescription>
-              </Alert>
-              <Button asChild variant="outline">
-                <a href="/billing">Back to billing</a>
-              </Button>
-            </CardContent>
-          </Card>
-        )}
-
-        {(state.status === "ready" || state.status === "closed") && (
-          <Card className="mx-auto w-full max-w-xl">
-            <CardContent className="space-y-4">
-              <p>
-                {state.status === "ready"
-                  ? "Checkout is open"
-                  : "Checkout closed"}
-              </p>
+      {(state.status === "ready" || state.status === "closed") && (
+        <Card className="mx-auto w-full max-w-xl py-6">
+          <CardContent className="space-y-4 px-6">
+            <h1 className="text-lg font-semibold text-foreground">
+              {state.status === "ready"
+                ? "Checkout is open"
+                : "Checkout closed"}
+            </h1>
+            <p className="text-sm leading-relaxed text-muted-foreground">
+              {state.status === "ready"
+                ? "Complete your purchase in the checkout window."
+                : "Reopen the checkout to finish your purchase."}
+            </p>
+            <div className="flex flex-wrap items-center gap-3">
               <Button
                 type="button"
                 onClick={() => reopenCheckout(state.transactionId)}
               >
                 Reopen checkout
               </Button>
-              <Button asChild variant="outline">
-                <a href="/billing">Back to billing</a>
-              </Button>
-            </CardContent>
-          </Card>
-        )}
+            </div>
+          </CardContent>
+        </Card>
+      )}
 
-        {state.status === "completed" && (
-          <Card className="mx-auto w-full max-w-xl">
-            <CardContent className="space-y-4">
-              <p>
-                Payment completed. Your subscription will update shortly.
-              </p>
+      {state.status === "completed" && (
+        <Card className="mx-auto w-full max-w-xl py-6">
+          <CardContent className="space-y-4 px-6">
+            <h1 className="text-lg font-semibold text-foreground">
+              Payment completed
+            </h1>
+            <p className="text-sm leading-relaxed text-muted-foreground">
+              Your subscription will update shortly.
+            </p>
+            <div className="flex flex-wrap items-center gap-3">
               <Button asChild variant="default">
                 <a href="/billing?checkout=completed">Return to billing</a>
               </Button>
-            </CardContent>
-          </Card>
-        )}
-      </div>
-    </div>
+            </div>
+          </CardContent>
+        </Card>
+      )}
+    </SecondaryPageShell>
   );
 }

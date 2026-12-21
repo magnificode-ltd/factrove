@@ -1509,7 +1509,7 @@ export const httpOperations: HttpOperation[] = [
     tags: ["Billing"],
     summary: "List plans the server offers",
     description:
-      "Session cookie only. An API key is rejected. Any member of the current organization can call it. Each plan has `key`, `interval`, `includedSeats`, `allowsExtraSeats`, `price`, and a nullable `extraSeatPrice`, in minor units. A session with no organization is `403 ORGANIZATION_SETUP_REQUIRED`. This route is unpublished and is not part of the public OpenAPI reference.",
+      "Session cookie only. An API key is rejected. Any member of the current organization can call it. Each plan has `key`, `interval`, `includedSeats`, `allowsExtraSeats`, `price`, and a nullable `extraSeatPrice`, in minor units. When the request includes `display=1`, each plan also includes a plain-text `description` and a `features` list of plain-text strings; any other value returns the default shape. A session with no organization is `403 ORGANIZATION_SETUP_REQUIRED`. This route is unpublished and is not part of the public OpenAPI reference.",
     security: "session",
     published: false,
     responses: {

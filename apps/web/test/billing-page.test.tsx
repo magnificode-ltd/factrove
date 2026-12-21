@@ -5,8 +5,12 @@ import { act } from "react";
 Reflect.set(globalThis, "IS_REACT_ACT_ENVIRONMENT", true);
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { BillingSubscription } from "@factrove/contracts";
+import type { BillingSubscription, OfferedPlansResponse } from "@factrove/contracts";
 import { FactroveApiError } from "@factrove/api-client";
+
+import { authPageHref } from "../src/auth/return-path";
+import { browserApiUrl } from "../src/public-config";
+import { expectSecondaryHeader } from "./secondary-header";
 
 const getEntitlements = vi.fn();
 const getBillingSubscription = vi.fn();
@@ -57,6 +61,13 @@ function forbiddenError(message: string) {
   return new FactroveApiError(message, { status: 403, code: "FORBIDDEN" });
 }
 
+function availabilityResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
 let container: HTMLElement;
 let root: Root;
 
@@ -90,13 +101,19 @@ afterEach(() => {
     configurable: true,
     value: originalLocation,
   });
+  vi.unstubAllGlobals();
 });
 
-const offeredPlans = {
+const offeredPlans: OfferedPlansResponse = {
   plans: [
     {
       key: "cobalt_starter",
       interval: "month",
+      description: "Fixture tagline cobalt",
+      features: [
+        "Fixture capability cobalt one",
+        "Fixture capability cobalt two",
+      ],
       includedSeats: 4,
       allowsExtraSeats: false,
       price: { amount: 1700, currency: "EUR" },
@@ -105,6 +122,11 @@ const offeredPlans = {
     {
       key: "cobalt_starter",
       interval: "year",
+      description: "Fixture tagline cobalt",
+      features: [
+        "Fixture capability cobalt one",
+        "Fixture capability cobalt two",
+      ],
       includedSeats: 4,
       allowsExtraSeats: false,
       price: { amount: 17000, currency: "EUR" },
@@ -113,6 +135,12 @@ const offeredPlans = {
     {
       key: "amber_guild",
       interval: "month",
+      description: "Fixture tagline amber",
+      features: [
+        "Fixture capability amber one",
+        "Fixture capability amber two",
+        "Fixture capability amber three",
+      ],
       includedSeats: 12,
       allowsExtraSeats: true,
       price: { amount: 6300, currency: "EUR" },
@@ -121,10 +149,29 @@ const offeredPlans = {
     {
       key: "amber_guild",
       interval: "year",
+      description: "Fixture tagline amber",
+      features: [
+        "Fixture capability amber one",
+        "Fixture capability amber two",
+        "Fixture capability amber three",
+      ],
       includedSeats: 12,
       allowsExtraSeats: true,
       price: { amount: 63000, currency: "EUR" },
       extraSeatPrice: { amount: 9000, currency: "EUR" },
+    },
+  ],
+};
+
+const offeredPlansWithoutDisplay: OfferedPlansResponse = {
+  plans: [
+    {
+      key: "cobalt_starter",
+      interval: "month",
+      includedSeats: 4,
+      allowsExtraSeats: false,
+      price: { amount: 1700, currency: "EUR" },
+      extraSeatPrice: null,
     },
   ],
 };
@@ -169,6 +216,7 @@ function mockEnabledBilling({
   callerRole = "owner",
   canManage = callerRole === "owner",
   subscription = activeProviderSubscription,
+  plans = offeredPlans,
 }: {
   status?: string;
   billingEnabled?: boolean;
@@ -177,6 +225,7 @@ function mockEnabledBilling({
   callerRole?: "owner" | "member";
   canManage?: boolean;
   subscription?: BillingSubscription | null;
+  plans?: OfferedPlansResponse;
 } = {}) {
   vi.mocked(getEntitlements).mockResolvedValue({
     status,
@@ -190,7 +239,7 @@ function mockEnabledBilling({
     canManage,
   });
 
-  vi.mocked(listOfferedPlans).mockResolvedValue(offeredPlans);
+  vi.mocked(listOfferedPlans).mockResolvedValue(plans);
 
   vi.mocked(createCheckoutSession).mockResolvedValue({
     url: checkoutUrl,
@@ -219,6 +268,25 @@ async function renderBillingPage(props: Record<string, unknown>) {
 function buttonLabels() {
   return [...document.querySelectorAll("button")].map((button) =>
     button.textContent?.trim(),
+  );
+}
+
+function headerLabels() {
+  const header = container.querySelector("header");
+  return header
+    ? [...header.querySelectorAll("a, button")]
+        .map((element) => element.textContent?.trim())
+        .filter((label): label is string => Boolean(label))
+    : [];
+}
+
+function expectSharedHeader() {
+  expectSecondaryHeader(container, { href: "/", label: "Back to library" });
+}
+
+function anchorsByText(label: string) {
+  return [...container.querySelectorAll("a")].filter(
+    (anchor) => anchor.textContent?.trim() === label,
   );
 }
 
@@ -261,6 +329,16 @@ it("renders Page not found without fetching billing data when billing is disable
   await renderBillingPage(billingProps("owner"));
 
   expect(container.textContent).toContain("Page not found");
+  expect(headerLabels()).toEqual(["factrove", "Back to library", "Sign out"]);
+  expectSharedHeader();
+  expect(anchorsByText("Back to library")).toHaveLength(1);
+  expect(anchorsByText("Docs")).toHaveLength(0);
+  expect(container.querySelector('main a[href="/"]')).toBeNull();
+  expect(container.querySelector("main")?.className).not.toContain("px-5");
+  expect(
+    container.querySelector('[data-testid="not-found-notice"]')?.parentElement
+      ?.className,
+  ).toContain("px-5 py-10 sm:px-8");
   expect(getBillingSubscription).not.toHaveBeenCalled();
   expect(listOfferedPlans).not.toHaveBeenCalled();
 });
@@ -278,16 +356,173 @@ it("renders trial billing with offered plans, interval toggle, and checkout flow
   expect(container.textContent).toContain("€17.00");
   expect(container.textContent).toContain("Amber Guild");
   expect(container.textContent).toContain("€63.00");
+  expect(container.textContent).toContain("Fixture tagline cobalt");
+  expect(container.textContent).toContain("Fixture tagline amber");
+  expect(container.textContent).toContain("Fixture capability cobalt one");
+  expect(container.textContent).toContain("Fixture capability cobalt two");
+  expect(container.textContent).toContain("Fixture capability amber one");
+  expect(container.textContent).toContain("Fixture capability amber two");
+  expect(container.textContent).toContain("Fixture capability amber three");
+  expect(headerLabels()).toEqual(["factrove", "Back to library", "Sign out"]);
+  expectSharedHeader();
+  expect(anchorsByText("Docs")).toHaveLength(0);
+  expect(buttonByText("Monthly")?.getAttribute("aria-pressed")).toBe("true");
+  expect(buttonByText("Yearly")?.getAttribute("aria-pressed")).toBe("false");
+
+  expect(container.querySelector("main")?.className).toContain(
+    "mx-auto w-full max-w-4xl px-5 py-10 sm:px-8 sm:py-14",
+  );
+  const billingCards = [...container.querySelectorAll('[data-slot="card"]')];
+  expect(billingCards).toHaveLength(3);
+  expect(billingCards.every((card) => card.className.includes("py-6"))).toBe(
+    true,
+  );
+  expect(
+    billingCards.every((card) =>
+      card.querySelector('[data-slot="card-content"]')?.className.includes(
+        "px-6",
+      ),
+    ),
+  ).toBe(true);
+
+  const plansSection = container.querySelector("section");
+  expect(plansSection?.className).toContain("mt-10");
+  expect(plansSection?.className).toContain("space-y-6");
+  const planGrid = [
+    ...(plansSection?.querySelectorAll(".grid") ?? []),
+  ].find((grid) => grid.className.includes("sm:grid-cols-2"));
+  expect(planGrid?.className).toContain("gap-4");
+  expect(planGrid?.className).not.toContain("items-start");
+
+  const planCards = billingCards.filter((card) => card.querySelector("h3"));
+  expect(planCards).toHaveLength(2);
+  expect(planCards.every((card) => card.className.includes("h-full"))).toBe(
+    true,
+  );
+  expect(planCards.every((card) => card.className.includes("flex-col"))).toBe(
+    true,
+  );
+  expect(
+    planCards.every((card) => {
+      const content = card.querySelector('[data-slot="card-content"]');
+      return (
+        content?.className.includes("flex flex-col") &&
+        content.className.includes("flex-1") &&
+        content.className.includes("gap-5")
+      );
+    }),
+  ).toBe(true);
+
+  const subscribeButtons = [...container.querySelectorAll("button")].filter(
+    (button) => button.textContent?.trim() === "Subscribe",
+  );
+  expect(subscribeButtons).toHaveLength(2);
+  expect(
+    subscribeButtons.every((button) =>
+      button.parentElement?.className.includes("mt-auto"),
+    ),
+  ).toBe(true);
+
+  for (const tagline of ["Fixture tagline cobalt", "Fixture tagline amber"]) {
+    const description = [...container.querySelectorAll("p")].find(
+      (paragraph) => paragraph.textContent?.trim() === tagline,
+    );
+    expect(description?.className).toContain("text-sm");
+    expect(description?.className).toContain("text-muted-foreground");
+  }
+
+  const featureLists = planCards.flatMap((card) => [
+    ...card.querySelectorAll("ul"),
+  ]);
+  expect(featureLists).toHaveLength(2);
+  expect(
+    featureLists.every((list) => list.getAttribute("role") === "list"),
+  ).toBe(true);
+  expect(
+    featureLists.map((list) => list.querySelectorAll("li").length),
+  ).toEqual([2, 3]);
+  expect(
+    featureLists.every((list) =>
+      [...list.querySelectorAll("li")].every((item) => {
+        const icon = item.querySelector("svg");
+        return (
+          item.className.includes("flex") &&
+          item.className.includes("items-start") &&
+          item.className.includes("text-sm") &&
+          item.className.includes("leading-relaxed") &&
+          item.className.includes("text-muted-foreground") &&
+          icon?.getAttribute("aria-hidden") === "true" &&
+          icon?.getAttribute("class")?.includes("text-peri-d") === true
+        );
+      }),
+    ),
+  ).toBe(true);
+  expect(
+    planCards.every((card) =>
+      [...card.querySelectorAll("p")].every(
+        (paragraph) =>
+          !/^\d+ seats? included$/.test(paragraph.textContent?.trim() ?? ""),
+      ),
+    ),
+  ).toBe(true);
+
+  const monthlyPrice = [...container.querySelectorAll("p")].find(
+    (paragraph) => paragraph.textContent?.trim() === "€17.00 / month",
+  );
+  expect(monthlyPrice?.className).toContain("text-2xl");
+  expect(monthlyPrice?.className).toContain("font-semibold");
+  expect(monthlyPrice?.className).toContain("text-foreground");
+  const monthlyPriceInterval = monthlyPrice?.querySelector("span");
+  expect(monthlyPriceInterval?.textContent?.trim()).toBe("/ month");
+  expect(monthlyPriceInterval?.className).toContain("text-sm");
+  expect(monthlyPriceInterval?.className).toContain("font-normal");
+  expect(monthlyPriceInterval?.className).toContain("text-muted-foreground");
+
+  const amberHeading = [...container.querySelectorAll("h3")].find(
+    (heading) => heading.textContent?.trim() === "Amber Guild",
+  );
+  expect(amberHeading?.className).toContain("text-lg");
+  expect(amberHeading?.className).toContain("font-semibold");
+
+  const extraSeatsInput = container.querySelector<HTMLInputElement>(
+    "#extra-seats-amber_guild-month",
+  );
+  expect(extraSeatsInput?.className).toContain("w-28");
+  expect(
+    container.querySelector(
+      'label[for="extra-seats-amber_guild-month"]',
+    )?.textContent?.trim(),
+  ).toBe("Extra seats");
 
   await clickButton("Yearly");
 
   expect(container.textContent).toContain("€170.00");
   expect(container.textContent).toContain("€630.00");
+  expect(buttonByText("Monthly")?.getAttribute("aria-pressed")).toBe("false");
+  expect(buttonByText("Yearly")?.getAttribute("aria-pressed")).toBe("true");
 
   await clickButton("Subscribe");
 
   expect(createCheckoutSession).toHaveBeenCalledTimes(1);
   expect(assignSpy).toHaveBeenCalledWith(checkoutUrl);
+});
+
+it("keeps the seat line and omits the feature list when display fields are absent", async () => {
+  mockEnabledBilling({
+    subscription: null,
+    plans: offeredPlansWithoutDisplay,
+  });
+
+  await renderBillingPage(billingProps("owner"));
+
+  const billingCards = [...container.querySelectorAll('[data-slot="card"]')];
+  const planCard = billingCards.find((card) => card.querySelector("h3"));
+  expect(planCard).toBeTruthy();
+  expect(planCard?.textContent).toContain("4 seats included");
+  expect(planCard?.querySelectorAll("ul")).toHaveLength(0);
+  expect(planCard?.querySelectorAll("li")).toHaveLength(0);
+  expect(planCard?.querySelector("svg")).toBeNull();
+  expect(planCard?.textContent).not.toContain("Fixture tagline cobalt");
 });
 
 it("renders provider billing controls for an owner", async () => {
@@ -418,7 +653,63 @@ it("renders Page not found without redirecting or fetching billing data when ent
   await renderBillingPage(billingProps("owner"));
 
   expect(container.textContent).toContain("Page not found");
+  expect(headerLabels()).toEqual(["factrove", "Back to library", "Sign out"]);
+  expectSharedHeader();
+  expect(anchorsByText("Back to library")).toHaveLength(1);
+  expect(container.querySelector('main a[href="/"]')).toBeNull();
   expect(assignSpy).not.toHaveBeenCalled();
+  expect(getBillingSubscription).not.toHaveBeenCalled();
+  expect(listOfferedPlans).not.toHaveBeenCalled();
+});
+
+it("redirects an initial entitlements 401 to login when billing is enabled", async () => {
+  vi.mocked(getEntitlements).mockRejectedValue(
+    new FactroveApiError("Sign in to continue.", {
+      status: 401,
+      code: "UNAUTHENTICATED",
+    }),
+  );
+  const fetchMock = vi.fn(async () =>
+    availabilityResponse({ enabled: true }),
+  );
+  vi.stubGlobal("fetch", fetchMock);
+
+  await renderBillingPage(billingProps("owner"));
+
+  expect(fetchMock).toHaveBeenCalledWith(
+    `${browserApiUrl()}/api/v1/billing/availability`,
+    {
+      credentials: "omit",
+      cache: "no-store",
+    },
+  );
+  expect(assignSpy).toHaveBeenCalledWith(authPageHref("login", "/billing"));
+  expect(getBillingSubscription).not.toHaveBeenCalled();
+  expect(listOfferedPlans).not.toHaveBeenCalled();
+});
+
+it("renders Page not found for an initial entitlements 401 when billing is disabled", async () => {
+  vi.mocked(getEntitlements).mockRejectedValue(
+    new FactroveApiError("Sign in to continue.", {
+      status: 401,
+      code: "UNAUTHENTICATED",
+    }),
+  );
+  const fetchMock = vi.fn(async () =>
+    availabilityResponse({ enabled: false }),
+  );
+  vi.stubGlobal("fetch", fetchMock);
+
+  await renderBillingPage(billingProps("owner"));
+
+  expect(container.textContent).toContain("Page not found");
+  expect(assignSpy).not.toHaveBeenCalled();
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+  expect(container.querySelector("main")?.className).not.toContain("px-5");
+  expect(
+    container.querySelector('[data-testid="not-found-notice"]')?.parentElement
+      ?.className,
+  ).toContain("px-5 py-10 sm:px-8");
   expect(getBillingSubscription).not.toHaveBeenCalled();
   expect(listOfferedPlans).not.toHaveBeenCalled();
 });

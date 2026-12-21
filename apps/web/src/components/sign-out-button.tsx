@@ -2,6 +2,7 @@
 
 import { authClient } from "@/auth/client";
 import { Button } from "@/components/ui/button";
+import { cn } from "@/lib/utils";
 
 export function signOutAndReturnHome() {
   void authClient.signOut().then(() => {
@@ -9,9 +10,9 @@ export function signOutAndReturnHome() {
   });
 }
 
-export function SignOutButton() {
+export function SignOutButton({ className }: { className?: string }) {
   return (
-    <Button variant="outline" className="h-8 bg-white" type="button" onClick={signOutAndReturnHome}>
+    <Button variant="outline" className={cn("h-8 bg-white", className)} type="button" onClick={signOutAndReturnHome}>
       Sign out
     </Button>
   );
