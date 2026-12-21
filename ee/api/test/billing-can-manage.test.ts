@@ -4,7 +4,7 @@ import type { ActorService, ActorWithOrganization } from "@factrove/api/dist/aut
 import type { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
 import { BillingController } from "../src/billing/billing.controller.js";
 import type { Clock } from "../src/billing/clock.js";
-import type { BillingProvider } from "../src/billing/provider/billing-provider.js";
+import type { BillingProvider, OfferedPrice } from "../src/billing/provider/billing-provider.js";
 
 const request = { headers: {} };
 
@@ -22,6 +22,7 @@ function sessionActor(organizationId: string, membershipId: string | null): Acto
 function createController(
   actor: ActorWithOrganization,
   memberRole: "owner" | "member" | null,
+  provider: BillingProvider = {} as unknown as BillingProvider,
 ) {
   const memberFindUnique = vi.fn(async () => (memberRole === null ? null : { role: memberRole }));
   const subscriptionFindUnique = vi.fn(async () => null);
@@ -36,7 +37,7 @@ function createController(
   const controller = new BillingController(
     actors,
     prisma,
-    {} as unknown as BillingProvider,
+    provider,
     {} as unknown as Clock,
   );
 
@@ -97,6 +98,70 @@ describe("BillingController.getSubscription canManage", () => {
     expect(memberFindUnique).toHaveBeenCalledWith({
       where: { id: "membership_missing" },
       select: { role: true },
+    });
+  });
+});
+
+describe("BillingController.listPlans", () => {
+  it("includes description and features for each offered plan", async () => {
+    const offeredPrices: OfferedPrice[] = [
+      {
+        plan: "standard",
+        interval: "month",
+        price: { amount: 1200, currency: "USD" },
+        extraSeatPrice: null,
+      },
+      {
+        plan: "team",
+        interval: "year",
+        price: { amount: 12000, currency: "USD" },
+        extraSeatPrice: { amount: 600, currency: "USD" },
+      },
+    ];
+    const provider = {
+      listOfferedPrices: async () => offeredPrices,
+    } as unknown as BillingProvider;
+    const { controller } = createController(
+      sessionActor("org_active", "membership_member"),
+      "member",
+      provider,
+    );
+
+    await expect(controller.listPlans(request)).resolves.toEqual({
+      plans: [
+        {
+          key: "standard",
+          interval: "month",
+          description: "For solo builders",
+          features: [
+            "1 seat included",
+            "Unlimited artifacts",
+            "Unlimited public share links",
+            "CLI, REST API, and MCP server access",
+            "Unlimited API keys",
+          ],
+          includedSeats: 1,
+          allowsExtraSeats: false,
+          price: { amount: 1200, currency: "USD" },
+          extraSeatPrice: null,
+        },
+        {
+          key: "team",
+          interval: "year",
+          description: "For teams sharing and collaborating",
+          features: [
+            "10 seats included, add extra seats anytime",
+            "Everything in Standard",
+            "Password-protected share links",
+            "Share artifacts with your organization",
+            "Invite and manage team members",
+          ],
+          includedSeats: 10,
+          allowsExtraSeats: true,
+          price: { amount: 12000, currency: "USD" },
+          extraSeatPrice: { amount: 600, currency: "USD" },
+        },
+      ],
     });
   });
 });

@@ -86,10 +86,20 @@ export const billingPriceSchema = z
   })
   .strict();
 
+const PLAN_TEXT_MAX_LENGTH = 120;
+const PLAN_FEATURES_MAX_COUNT = 20;
+
+const plainText = (maxLength: number) =>
+  z.string().min(1).max(maxLength).refine((value) => !/[\u0000-\u001F\u007F\u0080-\u009F]/.test(value), {
+    message: "Must be plain text."
+  });
+
 export const offeredPlanSchema = z
   .object({
     key: billingPlanKeySchema,
     interval: billingIntervalSchema,
+    description: plainText(PLAN_TEXT_MAX_LENGTH).optional(),
+    features: z.array(plainText(PLAN_TEXT_MAX_LENGTH)).max(PLAN_FEATURES_MAX_COUNT).optional(),
     includedSeats: z.number().int().min(1),
     allowsExtraSeats: z.boolean(),
     price: billingPriceSchema,

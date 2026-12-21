@@ -19,7 +19,7 @@ import { BILLING_PROVIDER, type BillingProvider, type CheckoutSessionResult, typ
 import { CLOCK, type Clock } from "./clock.js";
 import { countSeatsInUse } from "./plan-entitlements.js";
 import { lockOrganization } from "./purge-port.js";
-import { isPlanKey, plans, seatCount, type PlanKey } from "./plans.js";
+import { isPlanKey, planDisplay, plans, seatCount, type PlanKey } from "./plans.js";
 
 type JsonRequest = {
   headers: Record<string, string | string[] | undefined>;
@@ -183,6 +183,8 @@ export class BillingController {
       const offered = prices.map((price) => ({
         key: price.plan,
         interval: price.interval,
+        description: planDisplay[price.plan].description,
+        features: planDisplay[price.plan].features,
         includedSeats: plans[price.plan].includedSeats,
         allowsExtraSeats: plans[price.plan].extraSeats,
         price: price.price,

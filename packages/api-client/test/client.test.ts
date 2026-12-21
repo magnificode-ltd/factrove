@@ -559,6 +559,8 @@ describe("Factrove API client", () => {
             {
               key: "team_v2",
               interval: "month",
+              description: "Fixture tagline alpha",
+              features: ["Fixture capability one", "Fixture capability two"],
               includedSeats: 5,
               allowsExtraSeats: true,
               price: { amount: 2000, currency: "USD" },
@@ -577,6 +579,8 @@ describe("Factrove API client", () => {
         {
           key: "team_v2",
           interval: "month",
+          description: "Fixture tagline alpha",
+          features: ["Fixture capability one", "Fixture capability two"],
           includedSeats: 5,
           allowsExtraSeats: true,
           price: { amount: 2000, currency: "USD" },
@@ -589,6 +593,33 @@ describe("Factrove API client", () => {
       "GET http://localhost:3001/api/v1/billing/subscription",
       "GET http://localhost:3001/api/v1/billing/plans"
     ]);
+  });
+
+  it("rejects invalid offered plan display fields", async () => {
+    const plan = {
+      key: "team_v2",
+      interval: "month",
+      includedSeats: 5,
+      allowsExtraSeats: true,
+      price: { amount: 2000, currency: "USD" },
+      extraSeatPrice: null
+    };
+    const invalidPlans = [
+      { ...plan, description: "a".repeat(121) },
+      { ...plan, description: "Line one\nLine two" },
+      { ...plan, description: 42 },
+      { ...plan, features: Array.from({ length: 21 }, () => "Feature") },
+      { ...plan, features: ["a".repeat(121)] },
+      { ...plan, features: ["Feature\u0007text"] },
+      { ...plan, features: "Feature" },
+      { ...plan, features: [42] }
+    ];
+
+    for (const invalidPlan of invalidPlans) {
+      const fetchStub = vi.fn(async () => jsonResponse({ plans: [invalidPlan] }));
+      const client = createFactroveClient({ baseUrl: "http://localhost:3001", cookie: "session=1", fetch: fetchStub as typeof fetch });
+      await expect(client.listOfferedPlans()).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+    }
   });
 
   it("reads the checkout configuration", async () => {
