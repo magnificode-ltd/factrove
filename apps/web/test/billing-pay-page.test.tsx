@@ -169,8 +169,10 @@ describe("BillingPayPage", () => {
     ]);
     expect(anchorsByText(container, "Back to library")).toHaveLength(1);
     expect(anchorsByText(container, "Back to billing")).toHaveLength(0);
+    expect(
+      anchorsByText(container, "Back to library")[0]?.getAttribute("href"),
+    ).toBe("/");
     expect(container.querySelector('header a[href="/billing"]')).toBeNull();
-    expect(container.querySelector('header a[href="/"]')).not.toBeNull();
     expect(anchorsByText(container, "Docs")).toHaveLength(0);
     expect(anchorsByText(container, "Source code")).toHaveLength(0);
     expect(container.querySelector("main")?.className).toContain(

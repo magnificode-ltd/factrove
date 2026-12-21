@@ -8,6 +8,9 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { BillingSubscription } from "@factrove/contracts";
 import { FactroveApiError } from "@factrove/api-client";
 
+import { authPageHref } from "../src/auth/return-path";
+import { browserApiUrl } from "../src/public-config";
+
 const getEntitlements = vi.fn();
 const getBillingSubscription = vi.fn();
 const listOfferedPlans = vi.fn();
@@ -57,6 +60,13 @@ function forbiddenError(message: string) {
   return new FactroveApiError(message, { status: 403, code: "FORBIDDEN" });
 }
 
+function availabilityResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
 let container: HTMLElement;
 let root: Root;
 
@@ -90,6 +100,7 @@ afterEach(() => {
     configurable: true,
     value: originalLocation,
   });
+  vi.unstubAllGlobals();
 });
 
 const offeredPlans = {
@@ -280,6 +291,11 @@ it("renders Page not found without fetching billing data when billing is disable
   expect(anchorsByText("Back to library")).toHaveLength(1);
   expect(anchorsByText("Docs")).toHaveLength(0);
   expect(container.querySelector('main a[href="/"]')).toBeNull();
+  expect(container.querySelector("main")?.className).not.toContain("px-5");
+  expect(
+    container.querySelector('[data-testid="not-found-notice"]')?.parentElement
+      ?.className,
+  ).toContain("px-5 py-10 sm:px-8");
   expect(getBillingSubscription).not.toHaveBeenCalled();
   expect(listOfferedPlans).not.toHaveBeenCalled();
 });
@@ -529,6 +545,58 @@ it("renders Page not found without redirecting or fetching billing data when ent
   expect(anchorsByText("Back to library")).toHaveLength(1);
   expect(container.querySelector('main a[href="/"]')).toBeNull();
   expect(assignSpy).not.toHaveBeenCalled();
+  expect(getBillingSubscription).not.toHaveBeenCalled();
+  expect(listOfferedPlans).not.toHaveBeenCalled();
+});
+
+it("redirects an initial entitlements 401 to login when billing is enabled", async () => {
+  vi.mocked(getEntitlements).mockRejectedValue(
+    new FactroveApiError("Sign in to continue.", {
+      status: 401,
+      code: "UNAUTHENTICATED",
+    }),
+  );
+  const fetchMock = vi.fn(async () =>
+    availabilityResponse({ enabled: true }),
+  );
+  vi.stubGlobal("fetch", fetchMock);
+
+  await renderBillingPage(billingProps("owner"));
+
+  expect(fetchMock).toHaveBeenCalledWith(
+    `${browserApiUrl()}/api/v1/billing/availability`,
+    {
+      credentials: "omit",
+      cache: "no-store",
+    },
+  );
+  expect(assignSpy).toHaveBeenCalledWith(authPageHref("login", "/billing"));
+  expect(getBillingSubscription).not.toHaveBeenCalled();
+  expect(listOfferedPlans).not.toHaveBeenCalled();
+});
+
+it("renders Page not found for an initial entitlements 401 when billing is disabled", async () => {
+  vi.mocked(getEntitlements).mockRejectedValue(
+    new FactroveApiError("Sign in to continue.", {
+      status: 401,
+      code: "UNAUTHENTICATED",
+    }),
+  );
+  const fetchMock = vi.fn(async () =>
+    availabilityResponse({ enabled: false }),
+  );
+  vi.stubGlobal("fetch", fetchMock);
+
+  await renderBillingPage(billingProps("owner"));
+
+  expect(container.textContent).toContain("Page not found");
+  expect(assignSpy).not.toHaveBeenCalled();
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+  expect(container.querySelector("main")?.className).not.toContain("px-5");
+  expect(
+    container.querySelector('[data-testid="not-found-notice"]')?.parentElement
+      ?.className,
+  ).toContain("px-5 py-10 sm:px-8");
   expect(getBillingSubscription).not.toHaveBeenCalled();
   expect(listOfferedPlans).not.toHaveBeenCalled();
 });

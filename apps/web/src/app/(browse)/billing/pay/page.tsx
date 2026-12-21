@@ -4,8 +4,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { FactroveApiError } from "@factrove/api-client";
 import { createWebClient } from "@/api/client";
 import { authPageHref } from "@/auth/return-path";
-import { browserApiUrl } from "@/public-config";
 import { AppBar, headerLinkClass } from "@/components/chrome";
+import { billingEnabledForInstance } from "@/components/billing/availability";
 import { NotFoundNotice } from "@/components/not-found-notice";
 import { SignOutButton } from "@/components/sign-out-button";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -46,40 +46,6 @@ type PageState =
   | { status: "ready"; transactionId: string }
   | { status: "closed"; transactionId: string }
   | { status: "completed" };
-
-async function billingEnabledForInstance(): Promise<boolean> {
-  try {
-    const response = await fetch(
-      `${browserApiUrl()}/api/v1/billing/availability`,
-      {
-        credentials: "omit",
-        cache: "no-store",
-      },
-    );
-
-    if (!response.ok) {
-      return false;
-    }
-
-    const availability = (await response.json()) as unknown;
-    if (
-      typeof availability !== "object" ||
-      availability === null ||
-      Array.isArray(availability)
-    ) {
-      return false;
-    }
-
-    const keys = Object.keys(availability);
-    return (
-      keys.length === 1 &&
-      keys[0] === "enabled" &&
-      (availability as { enabled?: unknown }).enabled === true
-    );
-  } catch {
-    return false;
-  }
-}
 
 function getErrorMessage(error: unknown): string {
   if (error instanceof FactroveApiError) {

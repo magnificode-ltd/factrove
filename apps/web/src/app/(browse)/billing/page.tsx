@@ -10,6 +10,7 @@ import type {
 } from "@factrove/contracts";
 import { createWebClient } from "@/api/client";
 import { authPageHref } from "@/auth/return-path";
+import { billingEnabledForInstance } from "@/components/billing/availability";
 import { BillingChangeDialog } from "@/components/billing/billing-change-dialog";
 import {
   formatDateUtc,
@@ -126,8 +127,18 @@ export default function BillingPage() {
     let entitlementsResponse: EntitlementsResponse;
     try {
       entitlementsResponse = await client.getEntitlements();
-    } catch {
+    } catch (caught) {
       if (!mountedRef.current || seq !== loadSeqRef.current) return;
+
+      if (caught instanceof FactroveApiError && caught.status === 401) {
+        const enabled = await billingEnabledForInstance();
+        if (!mountedRef.current || seq !== loadSeqRef.current) return;
+
+        if (enabled) {
+          window.location.assign(authPageHref("login", "/billing"));
+          return;
+        }
+      }
 
       setDisabled(true);
       setEntitlements(null);
@@ -269,6 +280,9 @@ export default function BillingPage() {
     subscription.status !== "past_due" &&
     subscription.status !== "paused" &&
     !subscription.cancelAtPeriodEnd;
+  const mainClassName = disabled
+    ? "mx-auto w-full max-w-4xl"
+    : "mx-auto w-full max-w-4xl px-5 py-10 sm:px-8 sm:py-14";
 
   return (
     <div className="ft-canvas min-h-dvh">
@@ -283,7 +297,7 @@ export default function BillingPage() {
             </div>
           }
         />
-        <main className="mx-auto w-full max-w-4xl px-5 py-10 sm:px-8 sm:py-14">
+        <main className={mainClassName}>
           {disabled ? (
             <NotFoundNotice
               heading="Page not found"
