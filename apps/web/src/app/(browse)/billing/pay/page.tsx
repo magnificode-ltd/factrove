@@ -279,9 +279,15 @@ export default function BillingPayPage() {
     <div className="ft-canvas min-h-dvh">
       <div className="ft-hero">
         <AppBar>
-          <a className={headerLinkClass} href="/billing">
-            Back to billing
-          </a>
+          {(state.status === "ready" ||
+            state.status === "closed" ||
+            state.status === "completed" ||
+            state.status === "invalid-transaction" ||
+            state.status === "error") && (
+            <a className={headerLinkClass} href="/billing">
+              Back to billing
+            </a>
+          )}
           <a className={headerLinkClass} href="/">
             Back to library
           </a>

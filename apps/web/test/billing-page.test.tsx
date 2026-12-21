@@ -498,8 +498,9 @@ it("closes the dialog, hides owner controls, and shows the server error when pre
 
 it("keeps the latest disabled billing state when overlapping refreshes resolve out of order", async () => {
   setCheckoutCompleted();
+  mockEnabledBilling();
 
-  const firstLoad = deferred<{
+  const lateRefresh = deferred<{
     status: string;
     limits: { members: number | null };
     banner: { text: string } | null;
@@ -507,7 +508,13 @@ it("keeps the latest disabled billing state when overlapping refreshes resolve o
   }>();
 
   vi.mocked(getEntitlements)
-    .mockImplementationOnce(() => firstLoad.promise)
+    .mockResolvedValueOnce({
+      status: "active",
+      limits: { members: 4 },
+      banner: null,
+      billing: { enabled: true },
+    })
+    .mockImplementationOnce(() => lateRefresh.promise)
     .mockResolvedValueOnce({
       status: "active",
       limits: { members: 4 },
@@ -515,26 +522,18 @@ it("keeps the latest disabled billing state when overlapping refreshes resolve o
       billing: { enabled: false },
     });
 
-  vi.mocked(getBillingSubscription).mockResolvedValue({
-    subscription: activeProviderSubscription,
-    canManage: true,
-  });
-  vi.mocked(listOfferedPlans).mockResolvedValue(offeredPlans);
-  vi.mocked(createCheckoutSession).mockResolvedValue({ url: checkoutUrl });
-  vi.mocked(createPortalSession).mockResolvedValue({ url: portalUrl });
-  vi.mocked(previewPlanChange).mockResolvedValue({
-    amountDueNow: 1500,
-    currency: "EUR",
-    nextBilledAt: "2027-02-01T00:00:00.000Z",
-  });
-  vi.mocked(changeSubscription).mockResolvedValue({ status: "pending" });
-
   await renderBillingPage(billingProps("owner"));
 
-  await clickButton("Refresh");
+  expect(buttonByText("Refresh")).toBeTruthy();
+
+  act(() => {
+    buttonByText("Refresh")?.click();
+    buttonByText("Refresh")?.click();
+  });
+  await flush();
   expect(container.textContent).toContain("Page not found");
 
-  firstLoad.resolve({
+  lateRefresh.resolve({
     status: "active",
     limits: { members: 4 },
     banner: null,
@@ -606,7 +605,7 @@ it("does not show renewal wording or null for a canceled subscription without a 
   expect(container.textContent).not.toContain("null");
 });
 
-it("shows the ended date instead of renewal wording for a canceled subscription", async () => {
+it("does not show ended or renewal wording for a canceled subscription with a period end", async () => {
   mockEnabledBilling({
     subscription: {
       plan: "cobalt_starter",
@@ -621,7 +620,7 @@ it("shows the ended date instead of renewal wording for a canceled subscription"
 
   await renderBillingPage(billingProps("owner"));
 
-  expect(container.textContent).toContain("Ended on");
+  expect(container.textContent).not.toContain("Ended on");
   expect(container.textContent).not.toContain("Renews on");
 });
 
@@ -647,4 +646,131 @@ it("shows portal-only management for past-due subscriptions scheduled to cancel"
   expect(labels).not.toContain("Change plan or seats");
   expect(labels).not.toContain("Change to this plan");
   expect(labels).not.toContain("Adjust seats");
+});
+
+it("fails closed when refreshing the subscription fails", async () => {
+  setCheckoutCompleted();
+  mockEnabledBilling({
+    subscription: activeProviderSubscription,
+    canManage: true,
+  });
+
+  await renderBillingPage(billingProps("owner"));
+
+  expect(buttonByText("Manage billing")).toBeTruthy();
+  expect(buttonByText("Change plan or seats")).toBeTruthy();
+  expect(buttonByText("Change to this plan")).toBeTruthy();
+
+  buttonByText("Change plan or seats")?.click();
+  await flush();
+  expect(document.querySelector('[role="dialog"]')).not.toBeNull();
+
+  vi.mocked(getBillingSubscription).mockRejectedValueOnce(new Error("network"));
+
+  await clickButton("Refresh");
+
+  const labels = buttonLabels();
+  expect(labels).not.toContain("Manage billing");
+  expect(labels).not.toContain("Change plan or seats");
+  expect(labels).not.toContain("Change to this plan");
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
+});
+
+it("hides the checkout completed banner while entitlements are pending, then shows it when enabled", async () => {
+  setCheckoutCompleted();
+  mockEnabledBilling();
+
+  const entitlements = deferred<{
+    status: string;
+    limits: { members: number | null };
+    banner: { text: string } | null;
+    billing: { enabled: boolean };
+  }>();
+  vi.mocked(getEntitlements).mockImplementationOnce(() => entitlements.promise);
+
+  await renderBillingPage(billingProps("owner"));
+
+  expect(container.textContent).not.toContain("Checkout completed");
+  expect(buttonLabels()).not.toContain("Refresh");
+
+  entitlements.resolve({
+    status: "active",
+    limits: { members: 4 },
+    banner: null,
+    billing: { enabled: true },
+  });
+  await flush();
+
+  expect(container.textContent).toContain("Checkout completed");
+  expect(buttonLabels()).toContain("Refresh");
+});
+
+it("keeps the checkout completed banner hidden and shows Page not found when pending entitlements resolve disabled", async () => {
+  setCheckoutCompleted();
+  mockEnabledBilling({ billingEnabled: false });
+
+  const entitlements = deferred<{
+    status: string;
+    limits: { members: number | null };
+    banner: { text: string } | null;
+    billing: { enabled: boolean };
+  }>();
+  vi.mocked(getEntitlements).mockImplementationOnce(() => entitlements.promise);
+
+  await renderBillingPage(billingProps("owner"));
+
+  expect(container.textContent).not.toContain("Checkout completed");
+  expect(buttonLabels()).not.toContain("Refresh");
+
+  entitlements.resolve({
+    status: "active",
+    limits: { members: null },
+    banner: null,
+    billing: { enabled: false },
+  });
+  await flush();
+
+  expect(container.textContent).not.toContain("Checkout completed");
+  expect(container.textContent).toContain("Page not found");
+});
+
+it("does not show renewal wording for a paused subscription", async () => {
+  mockEnabledBilling({
+    subscription: {
+      plan: "cobalt_starter",
+      interval: "month",
+      status: "paused",
+      extraSeats: 0,
+      currentPeriodEnd: "2027-02-01T00:00:00.000Z",
+      cancelAtPeriodEnd: false,
+      source: "provider",
+    },
+  });
+
+  await renderBillingPage(billingProps("owner"));
+
+  expect(container.textContent).not.toContain("Renews on");
+  expect(container.textContent).not.toContain("Ends on");
+});
+
+it("restores focus to the dialog opener when the change dialog closes", async () => {
+  mockEnabledBilling({
+    subscription: activeProviderSubscription,
+    canManage: true,
+  });
+
+  await renderBillingPage(billingProps("owner"));
+
+  const opener = buttonByText("Change plan or seats");
+  expect(opener).toBeTruthy();
+  opener?.focus();
+  expect(document.activeElement).toBe(opener);
+
+  opener?.click();
+  await flush();
+  expect(document.querySelector('[role="dialog"]')).not.toBeNull();
+
+  await clickButton("Cancel");
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
+  expect(document.activeElement).toBe(opener);
 });

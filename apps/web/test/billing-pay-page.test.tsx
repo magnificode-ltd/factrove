@@ -96,6 +96,7 @@ describe("BillingPayPage", () => {
     const container = await renderPage();
 
     expect(container.textContent).toContain("Page not found");
+    expect(document.querySelector('a[href="/billing"]')).toBeNull();
     expect(getCheckoutConfig).not.toHaveBeenCalled();
     expect(document.querySelector('script[src*="paddle"]')).toBeNull();
   });
@@ -106,8 +107,20 @@ describe("BillingPayPage", () => {
     const container = await renderPage();
 
     expect(container.textContent).toContain("Page not found");
+    expect(document.querySelector('a[href="/billing"]')).toBeNull();
     expect(getCheckoutConfig).not.toHaveBeenCalled();
     expect(document.querySelector('script[src*="paddle"]')).toBeNull();
+  });
+
+  it("does not show a link to /billing while entitlements are still loading", async () => {
+    getEntitlements.mockImplementationOnce(
+      () => new Promise(() => {}),
+    );
+
+    const container = await renderPage();
+
+    expect(container.textContent).toContain("Loading checkout...");
+    expect(document.querySelector('a[href="/billing"]')).toBeNull();
   });
 
   it("shows an error with Back to billing for missing or invalid _ptxn without loading Paddle", async () => {

@@ -47,6 +47,11 @@ export function BillingChangeDialog({
   const extraSeatsId = useId();
   const mountedRef = useRef(true);
   const previewSeqRef = useRef(0);
+  const opener =
+    document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null;
+  const openerRef = useRef(opener);
 
   const planKeys = useMemo(() => {
     const seen = new Set<string>();
@@ -292,6 +297,9 @@ export function BillingChangeDialog({
     return () => {
       mountedRef.current = false;
       previewSeqRef.current += 1;
+      if (openerRef.current?.isConnected) {
+        openerRef.current.focus();
+      }
     };
   }, []);
 
@@ -307,6 +315,10 @@ export function BillingChangeDialog({
         <Dialog.Overlay className="fixed inset-0 z-50 bg-ink/40" />
         <Dialog.Content
           aria-describedby={undefined}
+          onCloseAutoFocus={(event) => {
+            event.preventDefault();
+            openerRef.current?.focus();
+          }}
           onEscapeKeyDown={(event) => { if (submitting) event.preventDefault(); }}
           onPointerDownOutside={(event) => { if (submitting) event.preventDefault(); }}
           className="fixed top-1/2 left-1/2 z-50 w-[calc(100%-2rem)] max-w-lg -translate-x-1/2 -translate-y-1/2 rounded-2xl bg-white p-6 shadow-xl ring-1 ring-foreground/10 focus:outline-none"

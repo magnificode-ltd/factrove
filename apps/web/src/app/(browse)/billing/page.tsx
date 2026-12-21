@@ -113,6 +113,8 @@ export default function BillingPage() {
 
   const loadData = useCallback(async () => {
     const seq = ++loadSeqRef.current;
+    setCanManage(false);
+    setChangeDialog(null);
     setIsLoading(true);
     setActionError(null);
 
@@ -168,6 +170,11 @@ export default function BillingPage() {
       if (!mountedRef.current || seq !== loadSeqRef.current) return;
 
       handleActionError(caught);
+      setCanManage(false);
+      setChangeDialog(null);
+      setSubscription(null);
+      setOfferedPlans([]);
+      setEntitlements(null);
       setIsLoading(false);
     }
   }, [handleActionError]);
@@ -280,7 +287,11 @@ export default function BillingPage() {
             />
           ) : (
             <>
-              {checkoutCompleted && (
+              {checkoutCompleted &&
+                !isLoading &&
+                !disabled &&
+                entitlements !== null &&
+                entitlements.billing?.enabled === true && (
                 <Alert>
                   <AlertDescription>
                     Checkout completed. Your subscription will update shortly.
@@ -385,11 +396,13 @@ export default function BillingPage() {
                               } included`}
                             </p>
                           )}
-                          {periodDate !== null && (
-                            <p className="text-sm text-muted-foreground">
-                              {`Ends on ${periodDate}`}
-                            </p>
-                          )}
+                          {periodDate !== null &&
+                            subscription.status !== "canceled" &&
+                            subscription.status !== "paused" && (
+                              <p className="text-sm text-muted-foreground">
+                                {`Ends on ${periodDate}`}
+                              </p>
+                            )}
                           {bannerText && (
                             <p className="text-sm text-muted-foreground">
                               {bannerText}
@@ -431,15 +444,15 @@ export default function BillingPage() {
                               {`includes ${subscription.extraSeats} extra`}
                             </p>
                           )}
-                          {periodDate !== null && (
-                            <p className="text-sm text-muted-foreground">
-                              {subscription.status === "canceled"
-                                ? `Ended on ${periodDate}`
-                                : subscription.cancelAtPeriodEnd
+                          {periodDate !== null &&
+                            subscription.status !== "canceled" &&
+                            subscription.status !== "paused" && (
+                              <p className="text-sm text-muted-foreground">
+                                {subscription.cancelAtPeriodEnd
                                   ? `Ends on ${periodDate}`
                                   : `Renews on ${periodDate}`}
-                            </p>
-                          )}
+                              </p>
+                            )}
                           {subscription.status === "past_due" && (
                             <Alert variant="destructive">
                               <AlertDescription>
@@ -645,7 +658,9 @@ export default function BillingPage() {
                     </div>
                   </section>
 
-                  {changeDialog !== null && subscription !== null && (
+                  {changeDialog !== null &&
+                    subscription !== null &&
+                    canManage === true && (
                     <BillingChangeDialog
                       plans={offeredPlans}
                       subscription={subscription}
