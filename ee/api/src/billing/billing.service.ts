@@ -1339,12 +1339,13 @@ export class BillingService {
     }
     const row = await tx.subscription.findUnique({ where: { organizationId } });
     // A fresh read can differ from the row at the same revision, if the provider changed the terms
-    // without bumping it. The row cannot be trusted to judge a pending change then. If the read shows
-    // the requested terms (or a cancellation) it is applied below; otherwise the marker stays until
-    // a later revision arrives.
+    // without bumping it. The row cannot be trusted to judge a pending change then, so once the read
+    // can decide it (requested terms, a cancellation, or the window has passed) the read is applied
+    // below. A canceled row is not revived this way.
     const unrevisedDifference =
       freshReadAt !== null &&
       row !== null &&
+      row.status !== "canceled" &&
       row.providerSubscriptionId === s.providerSubscriptionId &&
       s.occurredAt.getTime() === row.providerUpdatedAt.getTime() &&
       (s.plan !== row.plan ||
@@ -1352,7 +1353,7 @@ export class BillingService {
         s.extraSeats !== row.extraSeats ||
         s.status !== row.status);
     const unrevisedChangeLanded =
-      unrevisedDifference && (row.pendingSeatLimit ?? null) !== null && resolvesPendingChange(row, s, null);
+      unrevisedDifference && (row.pendingSeatLimit ?? null) !== null && resolvesPendingChange(row, s, freshReadAt);
     if (
       row &&
       row.provider === provider &&

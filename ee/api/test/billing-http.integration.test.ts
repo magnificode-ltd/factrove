@@ -1354,18 +1354,84 @@ describe("billing HTTP pending plan changes", () => {
     expect(await org.seatLimit()).toBe(seats(0));
   });
 
-  it("keeps the marker for unexpected terms at the same revision until a newer one arrives", async () => {
+  it("applies unexpected terms at the same revision once the window has passed", async () => {
     const org = await setup(5);
     failChangeWith();
     expect(await org.change(0)).toBe(502);
     org.live.extraSeats = 2;
-    advance(16);
+    advance(14);
     await org.reconcile();
     expect(await org.row()).toMatchObject({ extraSeats: 5, pendingSeatLimit: seats(0) });
 
-    org.live.occurredAt = clock.current;
+    advance(2);
     await org.reconcile();
     expect(await org.row()).toMatchObject({ extraSeats: 2, pendingSeatLimit: null });
+  });
+
+  it("applies a status-only difference at the same revision once the window has passed", async () => {
+    const org = await setup(5);
+    failChangeWith();
+    expect(await org.change(0)).toBe(502);
+    org.live.status = "past_due";
+    advance(16);
+    await org.reconcile();
+    expect(await org.row()).toMatchObject({ status: "past_due", extraSeats: 5, pendingSeatLimit: null });
+  });
+
+  it("recovers when a change sent despite a matching row times out", async () => {
+    const org = await setup(5);
+    org.live.extraSeats = 0;
+    failChangeWith();
+    expect(await org.change(5)).toBe(502);
+    provider.changePlan = originalChangePlan;
+    advance(16);
+    expect(await org.change(3)).toBe(202);
+    expect(await org.row()).toMatchObject({ extraSeats: 0, pendingExtraSeats: 3 });
+  });
+
+  it("clears a marker on a canceled row without reviving it from a live read", async () => {
+    const org = await setup(0);
+    await prisma.subscription.update({
+      where: { organizationId: org.organizationId },
+      data: {
+        status: "canceled",
+        pendingSeatLimit: seats(0),
+        pendingSeatLimitAt: clock.current,
+        pendingPlan: "team",
+        pendingInterval: "month",
+        pendingExtraSeats: 0,
+      },
+    });
+    advance(16);
+    await org.reconcile();
+    expect(await org.row()).toMatchObject({ status: "canceled", pendingSeatLimit: null, pendingPlan: null });
+  });
+
+  it("does not undo another owner's change that landed while an unchanged request was being confirmed", async () => {
+    const org = await setup(0);
+    const read = provider.getSubscription;
+    let release: (() => void) | undefined;
+    provider.getSubscription = async (id?: string) => {
+      // Hold the first read, and answer it with what the provider says once released.
+      if (release === undefined) {
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+      }
+      return read(id);
+    };
+    const unchanged = org.change(0);
+    await vi.waitFor(() => expect(release).toBeDefined());
+    expect(await org.change(3)).toBe(202);
+    Object.assign(org.live, { extraSeats: 3, occurredAt: clock.current });
+    expect(await org.webhook({ ...org.live })).toBe("applied");
+    release?.();
+
+    expect(await unchanged).toBe(409);
+    expect(provider.changePlanRequests.map((sent) => sent.extraSeats)).toEqual([3]);
+    expect((await org.row()).pendingSeatLimit).toBeNull();
+    expect(await org.change(0)).toBe(202);
+    expect(provider.changePlanRequests.map((sent) => sent.extraSeats)).toEqual([3, 0]);
   });
 
   it("does not let a reconciliation read that started before a change drop its marker", async () => {
@@ -1437,9 +1503,13 @@ describe("billing HTTP pending plan changes", () => {
     expect(await org.seatLimit()).toBe(seats(5));
   });
 
-  it("sends a change that only looks unchanged because the stored row is behind", async () => {
+  it("asks for a resubmit when the fresh read shows the stored row was behind", async () => {
     const org = await setup(5);
     Object.assign(org.live, { extraSeats: 0, occurredAt: clock.current });
+    expect(await org.change(5)).toBe(409);
+    expect(provider.changePlanRequests).toEqual([]);
+    expect(await org.row()).toMatchObject({ extraSeats: 0, pendingSeatLimit: null });
+
     expect(await org.change(5)).toBe(202);
     expect(provider.changePlanRequests).toHaveLength(1);
     expect(await org.row()).toMatchObject({ extraSeats: 0, pendingExtraSeats: 5, pendingSeatLimit: seats(0) });

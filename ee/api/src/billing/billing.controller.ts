@@ -62,6 +62,7 @@ const NOT_CONFIGURED_MESSAGE = "Billing is not configured.";
 const SUBSCRIPTION_EXISTS_MESSAGE = "The organization already has an active subscription.";
 const SUBSCRIPTION_NOT_FOUND_MESSAGE = "No active subscription was found.";
 const PREVIOUS_PLAN_CHANGE_MESSAGE = "A previous subscription change is still being applied. Try again in about 15 minutes.";
+const SUBSCRIPTION_CHANGED_MESSAGE = "The subscription has changed. Review it and try again.";
 const SEATS_FULL_MESSAGE = "This change does not include enough seats for the organization.";
 const PROVIDER_ERROR_MESSAGE = "Billing provider request failed. Try again.";
 
@@ -562,13 +563,15 @@ export class BillingController {
         throw billingError(409, "PLAN_CHANGE_IN_PROGRESS", PREVIOUS_PLAN_CHANGE_MESSAGE);
       }
       // Nothing to change: a marker would have no provider update to settle it.
-      if (
-        providerSeats === undefined &&
-        subscription.plan === change.plan &&
-        subscription.interval === change.interval &&
-        subscription.extraSeats === change.extraSeats
-      ) {
+      const matchesRow = subscription.plan === change.plan &&
+        subscription.interval === change.interval && subscription.extraSeats === change.extraSeats;
+      if (providerSeats === undefined && matchesRow) {
         return null;
+      }
+      // The row moved while the provider was being asked, for example another owner's change
+      // landed. Sending the request now would undo that.
+      if (providerSeats !== undefined && !matchesRow) {
+        throw billingError(409, "PLAN_CHANGE_IN_PROGRESS", SUBSCRIPTION_CHANGED_MESSAGE);
       }
       const storedSeats = isPlanKey(subscription.plan)
         ? seatCount(subscription.plan, subscription.extraSeats)
