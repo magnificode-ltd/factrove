@@ -227,6 +227,7 @@ export class BillingReconciliation {
       }
       handledProviderSubscriptionIds.add(providerSubscriptionId);
       let snapshot: SubscriptionSnapshot | null;
+      const readAt = this.clock.now();
       try {
         snapshot = await this.provider.getSubscription(
           providerSubscriptionId,
@@ -281,7 +282,7 @@ export class BillingReconciliation {
           this.provider.name,
           resolved,
           false,
-          true,
+          readAt,
           options.deadline,
         );
         if (outcome === "applied") {
@@ -432,7 +433,7 @@ export class BillingReconciliation {
             this.provider.name,
             chosen,
             confirmCandidate,
-            false,
+            null,
             options.deadline,
           );
           if (outcome === "applied") {

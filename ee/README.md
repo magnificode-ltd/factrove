@@ -45,6 +45,18 @@ The subscription routes are unpublished and absent from the public OpenAPI refer
 
 The daily lifecycle job reconciles subscription rows with the provider and alerts when billing events remain unprocessed for over an hour.
 
+### Pending plan changes
+
+`PUT /api/v1/billing/subscription` stores a pending marker before it calls the provider. While it is set, seats are capped at the lower of the old and new counts and other changes get `409 PLAN_CHANGE_IN_PROGRESS`. A request for the current plan, interval and extra seats returns without a marker or a provider call.
+
+The marker is removed when:
+
+- the provider rejects the request with a 4xx other than 408;
+- a webhook or a read shows the requested terms, or a canceled subscription;
+- 15 minutes have passed and a fresh read from the provider shows other terms, so the change did not happen. The reads are daily reconciliation (when the lifecycle job is on) and the next `PUT` for that organization.
+
+Age alone never removes it: if the provider cannot be read, the cap stays. A webhook that does not show the requested terms never removes it, because it can be late. If an applied change leaves fewer seats than are in use, the operator gets a `subscription.seats_exceeded` alert.
+
 ## Settings
 
 `ee/api/.env.example` lists every setting, all empty:

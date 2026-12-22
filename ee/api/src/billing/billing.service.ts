@@ -9,6 +9,7 @@ import { BillingAlerts, type AlertDetails } from "./alerts.js";
 import { attributeSnapshot, bindSnapshotIntent, completeSnapshotIntent, type SnapshotAttribution, type SnapshotIntentBinding } from "./checkout-intents.js";
 import { CLOCK, type Clock } from "./clock.js";
 import { lockOrganization } from "./purge-port.js";
+import { countSeatsInUse } from "./plan-entitlements.js";
 import { isPlanKey, seatCount } from "./plans.js";
 import { BILLING_PROVIDER, type BillingProvider, type PaidHistoryScanCursor, type PaidHistoryScanStepResult, type SubscriptionSnapshot, type WebhookResult } from "./provider/billing-provider.js";
 
@@ -77,6 +78,47 @@ const INITIAL_PAID_HISTORY_SCAN_CURSOR: PaidHistoryScanCursor = {
 };
 const ACTIVE_STATUSES: readonly string[] = ["active", "trialing", "past_due"];
 const LIVE_STATUSES: readonly string[] = [...ACTIVE_STATUSES, "paused"];
+
+// How long a plan change may still land after its pending marker is written. The provider request
+// is aborted after 10 seconds (the catalog reads before it have the same limit each), so this leaves
+// many minutes for a request the provider accepted late. Once it has passed, a fresh provider read
+// that does not show the requested terms means the change did not happen.
+export const PENDING_CHANGE_SETTLE_MS = 15 * 60 * 1000;
+
+const NO_PENDING_CHANGE = {
+  pendingSeatLimit: null,
+  pendingSeatLimitAt: null,
+  pendingPlan: null,
+  pendingInterval: null,
+  pendingExtraSeats: null,
+};
+
+type PendingChange = {
+  pendingSeatLimitAt?: Date | null;
+  pendingPlan?: string | null;
+  pendingInterval?: string | null;
+  pendingExtraSeats?: number | null;
+};
+
+type Terms = { plan: string; interval: string; status: string; extraSeats: number };
+
+// Whether the provider's terms decide a pending change. freshReadAt is when we asked the provider
+// for them, or null for a webhook, which can be late and so can only confirm the change. Both times
+// compared here come from our own clock, so skew against the provider's clock does not matter.
+function resolvesPendingChange(pending: PendingChange, terms: Terms, freshReadAt: Date | null): boolean {
+  if (
+    terms.status === "canceled" ||
+    (terms.plan === pending.pendingPlan &&
+      terms.interval === pending.pendingInterval &&
+      terms.extraSeats === pending.pendingExtraSeats)
+  ) {
+    return true;
+  }
+  return (
+    freshReadAt !== null &&
+    freshReadAt.getTime() - (pending.pendingSeatLimitAt?.getTime() ?? 0) >= PENDING_CHANGE_SETTLE_MS
+  );
+}
 
 function isUniqueViolation(error: unknown): boolean {
   return error instanceof Error && (error as { code?: unknown }).code === "P2002";
@@ -1018,7 +1060,7 @@ export class BillingService {
       provider,
       result.snapshot,
       false,
-      false,
+      null,
       verifiedPaidEnd,
       deadlineMs,
       preAttribution,
@@ -1051,12 +1093,14 @@ export class BillingService {
     return settled.outcome;
   }
 
-  // Same rules as recordAndApply without the billing_event insert; used by reconciliation.
+  // Same rules as recordAndApply without the billing_event insert; used by reconciliation and plan
+  // changes. freshReadAt is when the snapshot was requested from the provider, when the caller did
+  // so just now: only such a read can show that a pending change did not happen.
   async applySnapshot(
     provider: string,
     snapshot: SubscriptionSnapshot,
     currentSnapshot = true,
-    resolvePendingSeatLimit = false,
+    freshReadAt: Date | null = null,
     deadlineMs?: number,
   ): Promise<ApplyOutcome> {
     const verifiedPaidEnd = await this.verifyCanceledPaidThrough(snapshot, deadlineMs);
@@ -1086,7 +1130,7 @@ export class BillingService {
         provider,
         snapshot,
         currentSnapshot,
-        resolvePendingSeatLimit,
+        freshReadAt,
         verifiedPaidEnd,
         deadlineMs,
         preAttribution,
@@ -1246,7 +1290,7 @@ export class BillingService {
     provider: string,
     s: SubscriptionSnapshot,
     currentSnapshot: boolean,
-    resolvePendingSeatLimit = false,
+    freshReadAt: Date | null = null,
     verifiedPaidEnd: Date | null = null,
     deadlineMs?: number,
     preAttribution?: SnapshotAttribution,
@@ -1300,63 +1344,22 @@ export class BillingService {
       (row.providerSubscriptionId === null || row.providerSubscriptionId === s.providerSubscriptionId) &&
       s.occurredAt <= row.providerUpdatedAt
     ) {
-      if (resolvePendingSeatLimit && row.pendingSeatLimit !== null) {
-        const pendingPlan = row.pendingPlan ?? null;
-        const pendingInterval = row.pendingInterval ?? null;
-        const pendingExtraSeats = row.pendingExtraSeats ?? null;
-        const hasPendingTarget =
-          pendingPlan !== null || pendingInterval !== null || pendingExtraSeats !== null;
-        const storedMatchesPendingTarget =
-          pendingPlan !== null &&
-          pendingInterval !== null &&
-          pendingExtraSeats !== null &&
-          row.plan === pendingPlan &&
-          row.interval === pendingInterval &&
-          row.extraSeats === pendingExtraSeats;
-        const storedSeats =
-          isPlanKey(row.plan) ? seatCount(row.plan, row.extraSeats) : row.pendingSeatLimit;
-        const storedGuardsLowerLimit = row.pendingSeatLimit < storedSeats;
-        const storedSeatRule =
-          storedGuardsLowerLimit
-            ? storedSeats <= row.pendingSeatLimit
-            : row.pendingSeatLimitAt !== null &&
-              row.providerUpdatedAt > row.pendingSeatLimitAt &&
-              storedSeats >= row.pendingSeatLimit;
-        const storedSettled =
-          row.status === "canceled" ||
-          (hasPendingTarget ? storedMatchesPendingTarget && storedSeatRule : storedSeatRule);
-        if (storedSettled) {
-          await tx.subscription.upsert({
-            where: { organizationId },
-            create: {
-              organizationId,
-              plan: s.plan,
-              interval: s.interval,
-              status: s.status,
-              extraSeats: s.extraSeats,
-              currentPeriodEnd: s.currentPeriodEnd,
-              cancelAtPeriodEnd: s.cancelAtPeriodEnd,
-              provider,
-              providerCustomerId: s.providerCustomerId,
-              providerSubscriptionId: s.providerSubscriptionId,
-              providerUpdatedAt: s.occurredAt,
-              pausedAt: s.status !== "paused" ? null : s.occurredAt,
-              deletesAt: null,
-              pendingSeatLimit: null,
-              pendingSeatLimitAt: null,
-              pendingPlan: null,
-              pendingInterval: null,
-              pendingExtraSeats: null,
-            },
-            update: {
-              pendingSeatLimit: null,
-              pendingSeatLimitAt: null,
-              pendingPlan: null,
-              pendingInterval: null,
-              pendingExtraSeats: null,
-            },
-          });
-        }
+      // The row is at least as new as this read, so its terms are the ones to judge by.
+      if (
+        freshReadAt !== null &&
+        (row.pendingSeatLimit ?? null) !== null &&
+        resolvesPendingChange(row, row, freshReadAt)
+      ) {
+        await tx.subscription.updateMany({
+          where: {
+            organizationId,
+            provider,
+            providerSubscriptionId: row.providerSubscriptionId,
+            status: row.status,
+            providerUpdatedAt: row.providerUpdatedAt,
+          },
+          data: NO_PENDING_CHANGE,
+        });
       }
       if (
         s.status === "canceled" &&
@@ -1471,50 +1474,16 @@ export class BillingService {
             row.pausedAt !== null
             ? row.pausedAt
             : s.occurredAt;
-    const pendingSeatLimit = row?.pendingSeatLimit ?? null;
-    const pendingSeatLimitAt = row?.pendingSeatLimitAt ?? null;
-    const pendingPlan = row?.pendingPlan ?? null;
-    const pendingInterval = row?.pendingInterval ?? null;
-    const pendingExtraSeats = row?.pendingExtraSeats ?? null;
-    const hasPendingTarget =
-      pendingPlan !== null || pendingInterval !== null || pendingExtraSeats !== null;
-    const matchesPendingTarget =
-      pendingPlan !== null &&
-      pendingInterval !== null &&
-      pendingExtraSeats !== null &&
-      s.plan === pendingPlan &&
-      s.interval === pendingInterval &&
-      s.extraSeats === pendingExtraSeats;
-    const seats = seatCount(s.plan, s.extraSeats);
-    const rowSeats =
-      row !== null && isPlanKey(row.plan)
-        ? seatCount(row.plan, row.extraSeats)
-        : pendingSeatLimit ?? seats;
-    const guardsLowerLimit = pendingSeatLimit !== null && pendingSeatLimit < rowSeats;
-    const reflectsChange =
-      row !== null &&
-      (
-        seats !== rowSeats ||
-        s.plan !== row.plan ||
-        s.interval !== row.interval ||
-        s.extraSeats !== row.extraSeats
-      );
-    const pendingSeatRule =
-      pendingSeatLimit !== null &&
-      (
-        pendingSeatLimitAt === null
-          ? seats <= pendingSeatLimit
-          : (resolvePendingSeatLimit ? this.clock.now() : s.occurredAt) > pendingSeatLimitAt &&
-            (guardsLowerLimit
-              ? seats <= pendingSeatLimit
-              : seats >= pendingSeatLimit && reflectsChange)
-      );
-    const pendingSettled =
-      pendingSeatLimit !== null &&
-      (hasPendingTarget ? matchesPendingTarget : true) &&
-      pendingSeatRule;
-    const clearPending =
-      pendingSeatLimit !== null && (s.status === "canceled" || pendingSettled);
+    const pending =
+      row !== null && (row.pendingSeatLimit ?? null) !== null && !resolvesPendingChange(row, s, freshReadAt)
+        ? {
+            pendingSeatLimit: row.pendingSeatLimit,
+            pendingSeatLimitAt: row.pendingSeatLimitAt,
+            pendingPlan: row.pendingPlan,
+            pendingInterval: row.pendingInterval,
+            pendingExtraSeats: row.pendingExtraSeats,
+          }
+        : NO_PENDING_CHANGE;
     const data = {
       plan: s.plan,
       interval: s.interval,
@@ -1529,11 +1498,7 @@ export class BillingService {
       providerUpdatedAt: s.occurredAt,
       pausedAt,
       deletesAt: null,
-      pendingSeatLimit: clearPending ? null : pendingSeatLimit,
-      pendingSeatLimitAt: clearPending ? null : pendingSeatLimitAt,
-      pendingPlan: pendingSeatLimit !== null && !clearPending ? pendingPlan : null,
-      pendingInterval: pendingSeatLimit !== null && !clearPending ? pendingInterval : null,
-      pendingExtraSeats: pendingSeatLimit !== null && !clearPending ? pendingExtraSeats : null,
+      ...pending,
     };
     await tx.subscription.upsert({
       where: { organizationId },
@@ -1541,6 +1506,23 @@ export class BillingService {
       update: data,
     });
     await completeSnapshotIntent(tx, provider, organizationId, s.providerSubscriptionId);
+    // Seats can drop below the people using them, for example if a plan change lands after it was
+    // given up on. Nobody is removed, so tell the operator.
+    if (
+      s.status !== "canceled" &&
+      row !== null &&
+      row.providerSubscriptionId === s.providerSubscriptionId &&
+      isPlanKey(row.plan) &&
+      seatCount(s.plan, s.extraSeats) < seatCount(row.plan, row.extraSeats)
+    ) {
+      const used = await countSeatsInUse(tx, organizationId);
+      if (used.members + used.pending > seatCount(s.plan, s.extraSeats)) {
+        return {
+          outcome: "applied",
+          alert: { condition: "subscription.seats_exceeded", subjectId: organizationId, details: { organizationId } },
+        };
+      }
+    }
     return { outcome: "applied" };
   }
 

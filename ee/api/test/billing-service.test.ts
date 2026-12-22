@@ -691,6 +691,9 @@ describe("BillingService.recordAndApply", () => {
       providerUpdatedAt: new Date("2026-01-01T00:00:00Z"),
       pendingSeatLimit: 12,
       pendingSeatLimitAt: new Date("2026-01-16T00:00:00Z"),
+      pendingPlan: "team",
+      pendingInterval: "month",
+      pendingExtraSeats: 2,
     });
     const outcome = await service.applySnapshot(
       "paddle",
@@ -712,6 +715,9 @@ describe("BillingService.recordAndApply", () => {
       providerUpdatedAt: new Date("2026-01-15T00:00:00Z"),
       pendingSeatLimit: 1,
       pendingSeatLimitAt: new Date("2026-01-16T00:00:00Z"),
+      pendingPlan: "team",
+      pendingInterval: "month",
+      pendingExtraSeats: 5,
     });
     const outcome = await service.applySnapshot(
       "paddle",
@@ -746,7 +752,7 @@ describe("BillingService.recordAndApply", () => {
         occurredAt: new Date("2026-01-17T00:00:00Z"),
       }),
       false,
-      true,
+      new Date("2026-01-16T00:00:00Z"),
     );
     expect(outcome).toBe("stale");
     const row = prisma.subscriptions.get("org_1");
@@ -882,7 +888,7 @@ describe("BillingService.recordAndApply", () => {
         occurredAt: new Date("2026-01-17T00:00:00Z"),
       }),
       false,
-      true,
+      new Date("2026-01-16T00:00:00Z"),
     );
     expect(outcome).toBe("stale");
     const row = prisma.subscriptions.get("org_1");
@@ -915,7 +921,7 @@ describe("BillingService.recordAndApply", () => {
         occurredAt: new Date("2026-01-17T00:00:00Z"),
       }),
       false,
-      true,
+      new Date("2026-01-16T00:00:00Z"),
     );
     expect(outcome).toBe("stale");
     const row = prisma.subscriptions.get("org_1");
@@ -941,7 +947,7 @@ describe("BillingService.recordAndApply", () => {
       "paddle",
       snapshot({ extraSeats: 2, occurredAt: new Date("2026-01-15T00:00:00Z") }),
       true,
-      true,
+      new Date("2026-01-16T00:00:00Z"),
     );
     expect(outcome).toBe("stale");
     const row = prisma.subscriptions.get("org_1");
@@ -2146,7 +2152,8 @@ describe("BillingController.createCheckoutSession", () => {
       },
     } as unknown as BillingProvider;
     return {
-      controller: new BillingController(actors, prisma, provider, new FixedClock()),
+      // Checkout routes never reach the billing service.
+      controller: new BillingController(actors, prisma, provider, new FixedClock(), undefined as unknown as BillingService),
       checkoutRequests,
       intentRequests,
       cancelRequests,
@@ -2504,6 +2511,12 @@ describe("BillingController.changeSubscription", () => {
       requireOrganizationActor: async () => actor,
     } as unknown as ActorService;
     const rawPrisma = {
+      organization: {
+        findUnique: async () => ({ id: "org_1" }),
+      },
+      billingCheckoutIntent: {
+        findUnique: async () => null,
+      },
       member: {
         findUnique: async () => ({ role: "owner", user: { email: "owner@example.com" } }),
       },
@@ -2514,6 +2527,12 @@ describe("BillingController.changeSubscription", () => {
           const row = subscriptions.get(where.organizationId);
           if (!row) throw new Error("subscription not found");
           Object.assign(row, data);
+          return row;
+        },
+        upsert: async ({ where, update }: { where: { organizationId: string }; update: Partial<Row> }) => {
+          const row = subscriptions.get(where.organizationId);
+          if (!row) throw new Error("subscription not found");
+          Object.assign(row, update);
           return row;
         },
         updateMany: async ({
@@ -2560,11 +2579,13 @@ describe("BillingController.changeSubscription", () => {
     } as unknown as BillingProvider;
     const clock = new FixedClock();
     if (options.now !== undefined) clock.current = options.now;
+    const prisma = rawPrisma as unknown as PrismaService;
     const controller = new BillingController(
       actors,
-      rawPrisma as unknown as PrismaService,
+      prisma,
       provider,
       clock,
+      new BillingService(prisma, clock, { send: async () => true } as unknown as BillingAlerts, provider),
     );
     return { controller, requests, subscriptions, lockQueries };
   }
@@ -2821,7 +2842,7 @@ describe("BillingController.changeSubscription", () => {
     expect(requests).toHaveLength(1);
   });
 
-  it("allows an identical retry after the recovery window when the provider still shows the original terms", async () => {
+  it("allows the change again after the settling window when the provider still shows the original terms", async () => {
     const pendingSeatLimitAt = new Date("2026-01-16T00:00:00Z");
     const retryAt = new Date("2026-01-16T00:15:01Z");
     const { controller, requests, subscriptions } = setup({
@@ -2863,7 +2884,7 @@ describe("BillingController.changeSubscription", () => {
     });
   });
 
-  it("keeps the pending marker when a definitive rejection follows an identical retry", async () => {
+  it("clears the pending marker when a definitive rejection follows an identical retry", async () => {
     const rejection = new Error("provider rejected the request");
     (rejection as { status?: number }).status = 400;
     const pendingSeatLimitAt = new Date("2026-01-16T00:00:00Z");
@@ -2895,11 +2916,11 @@ describe("BillingController.changeSubscription", () => {
       code: "PROVIDER_ERROR",
     });
     expect(subscriptions.get("org_1")).toMatchObject({
-      pendingSeatLimit: 1,
-      pendingSeatLimitAt: retryAt,
-      pendingPlan: "standard",
-      pendingInterval: "month",
-      pendingExtraSeats: 0,
+      pendingSeatLimit: null,
+      pendingSeatLimitAt: null,
+      pendingPlan: null,
+      pendingInterval: null,
+      pendingExtraSeats: null,
     });
     expect(requests).toHaveLength(1);
   });

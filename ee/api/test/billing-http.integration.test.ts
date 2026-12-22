@@ -7,12 +7,15 @@ import { promisify } from "node:util";
 import { type INestApplication } from "@nestjs/common";
 import { Test } from "@nestjs/testing";
 import { PrismaClient } from "@prisma/client";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { AppModule } from "@factrove/api/dist/app.module.js";
 import { configureHttpApp } from "@factrove/api/dist/configure-http-app.js";
 import { API_CONFIG, type ApiConfig } from "@factrove/api/dist/services/api-config.js";
 import { BLOB_STORE, type BlobStore } from "@factrove/api/dist/storage/blob-store.js";
+import { BillingAlerts } from "../src/billing/alerts.js";
 import { billingApiOptions } from "../src/billing/billing.module.js";
+import { BillingService } from "../src/billing/billing.service.js";
+import { BillingReconciliation } from "../src/billing/reconciliation.js";
 import { CLOCK } from "../src/billing/clock.js";
 import { seatCount } from "../src/billing/plans.js";
 import {
@@ -1105,5 +1108,256 @@ describe("billing HTTP", () => {
     expect(intent?.expectedItems).toEqual([
       { priceId: "pri_01hvteam_month_base", quantity: 1 },
     ]);
+  });
+});
+
+describe("billing HTTP pending plan changes", () => {
+  const start = clock.current;
+  const hoursAgo = new Date(start.getTime() - 60 * 60 * 1000);
+  const originalChangePlan = provider.changePlan;
+  const originalGetSubscription = provider.getSubscription;
+
+  beforeEach(async () => {
+    provider.reset();
+    const { organizationId } = sharedOwner;
+    await prisma.subscription.deleteMany({ where: { organizationId } });
+    await prisma.billingCheckoutIntent.deleteMany({ where: { organizationId } });
+    await prisma.member.deleteMany({ where: { organizationId, role: "member" } });
+  });
+
+  afterEach(() => {
+    clock.current = start;
+    provider.changePlan = originalChangePlan;
+    provider.getSubscription = originalGetSubscription;
+    vi.restoreAllMocks();
+  });
+
+  function advance(minutes: number): void {
+    clock.current = new Date(clock.current.getTime() + minutes * 60_000);
+  }
+
+  function failChangeWith(status?: number): void {
+    provider.changePlan = async (input) => {
+      provider.changePlanRequests.push(input);
+      throw Object.assign(new Error("provider failed"), { status });
+    };
+  }
+
+  // An organization on Team monthly, plus what the provider currently says about it.
+  async function setup(extraSeats: number) {
+    const owner = sharedOwner;
+    const providerSubscriptionId = `sub_${randomUUID()}`;
+    await seedSubscription(owner.organizationId, {
+      plan: "team",
+      interval: "month",
+      extraSeats,
+      providerSubscriptionId,
+      providerUpdatedAt: hoursAgo,
+    });
+    const live: SubscriptionSnapshot = {
+      providerSubscriptionId,
+      providerCustomerId: "customer_pending",
+      organizationId: owner.organizationId,
+      plan: "team",
+      interval: "month",
+      status: "active",
+      currentPeriodEnd: null,
+      cancelAtPeriodEnd: false,
+      extraSeats,
+      occurredAt: hoursAgo,
+    };
+    const reads = { fail: false };
+    provider.getSubscription = async (id?: string) => {
+      if (reads.fail) throw new Error("provider unreadable");
+      return id === providerSubscriptionId ? { ...live } : null;
+    };
+    const change = async (extra: number, interval: "month" | "year" = "month") => {
+      const response = await request(
+        baseUrl,
+        CHANGE_SUBSCRIPTION_ROUTE,
+        owner.cookie,
+        undefined,
+        JSON.stringify({ plan: "team", interval, extraSeats: extra }),
+      );
+      return response.status;
+    };
+    const seatLimit = async () => {
+      const response = await request(baseUrl, "GET /api/v1/entitlements", owner.cookie);
+      return ((await response.json()) as { limits: { members: number } }).limits.members;
+    };
+    const row = () => prisma.subscription.findUniqueOrThrow({ where: { organizationId: owner.organizationId } });
+    const webhook = (snapshot: SubscriptionSnapshot) =>
+      app.get(BillingService).recordAndApply(
+        "paddle",
+        { eventId: `evt_${randomUUID()}`, type: "subscription.updated", payload: {} },
+        { kind: "subscription", eventId: "evt", type: "subscription.updated", snapshot },
+      );
+    const reconcile = () => app.get(BillingReconciliation).reconcileAll();
+    return { ...owner, live, reads, change, seatLimit, row, webhook, reconcile };
+  }
+
+  const seats = (extra: number) => seatCount("team", extra);
+
+  it("allows a different change once a fresh read shows a timed-out one never happened", async () => {
+    const org = await setup(5);
+    failChangeWith();
+    expect(await org.change(0)).toBe(502);
+    expect(await org.seatLimit()).toBe(seats(0));
+
+    provider.changePlan = originalChangePlan;
+    advance(14);
+    expect(await org.change(3)).toBe(409);
+    expect(await org.change(0)).toBe(409);
+    advance(2);
+    expect(await org.change(3)).toBe(202);
+    expect(await org.row()).toMatchObject({ pendingExtraSeats: 3, pendingSeatLimit: seats(3) });
+  });
+
+  it("releases the seat limit when reconciliation shows a timed-out downgrade never happened", async () => {
+    const org = await setup(5);
+    failChangeWith();
+    expect(await org.change(0)).toBe(502);
+
+    await org.reconcile();
+    expect(await org.seatLimit()).toBe(seats(0));
+    advance(16);
+    await org.reconcile();
+    expect(await org.seatLimit()).toBe(seats(5));
+    expect(await org.row()).toMatchObject({ pendingSeatLimit: null, pendingPlan: null });
+  });
+
+  it("keeps the marker while the provider cannot be read, however old it is", async () => {
+    const org = await setup(5);
+    failChangeWith();
+    expect(await org.change(0)).toBe(502);
+
+    provider.changePlan = originalChangePlan;
+    org.reads.fail = true;
+    advance(7 * 24 * 60);
+    await org.reconcile();
+    expect(await org.change(3)).toBe(409);
+    expect(await org.seatLimit()).toBe(seats(0));
+    expect((await org.row()).pendingExtraSeats).toBe(0);
+
+    org.reads.fail = false;
+    expect(await org.change(3)).toBe(202);
+  });
+
+  it("clears the marker when the provider's revision time is behind our clock", async () => {
+    const org = await setup(0);
+    expect(await org.change(5)).toBe(202);
+    Object.assign(org.live, { extraSeats: 5, occurredAt: new Date(start.getTime() - 2000) });
+    expect(await org.webhook({ ...org.live })).toBe("applied");
+    expect(await org.row()).toMatchObject({ extraSeats: 5, pendingSeatLimit: null });
+    expect(await org.seatLimit()).toBe(seats(5));
+  });
+
+  it("settles from a fresh read when the provider never bumps its revision time", async () => {
+    const org = await setup(0);
+    expect(await org.change(5)).toBe(202);
+    org.live.extraSeats = 5;
+    org.live.occurredAt = new Date(hoursAgo.getTime() + 1);
+    expect(await org.change(7)).toBe(202);
+    expect(await org.row()).toMatchObject({ extraSeats: 5, pendingExtraSeats: 7, pendingSeatLimit: seats(5) });
+  });
+
+  it("does nothing for a request that matches the current terms, including the interval", async () => {
+    const org = await setup(2);
+    expect(await org.change(2)).toBe(202);
+    expect(provider.changePlanRequests).toEqual([]);
+    expect((await org.row()).pendingSeatLimit).toBeNull();
+
+    expect(await org.change(2, "year")).toBe(202);
+    expect(provider.changePlanRequests).toHaveLength(1);
+    expect((await org.row()).pendingInterval).toBe("year");
+  });
+
+  it.each([400, 409, 429])("clears the marker on a %i from a change made after an abandoned one", async (status) => {
+    const org = await setup(5);
+    failChangeWith();
+    expect(await org.change(0)).toBe(502);
+    advance(16);
+    failChangeWith(status);
+    expect(await org.change(0)).toBe(502);
+    expect((await org.row()).pendingSeatLimit).toBeNull();
+    expect(await org.seatLimit()).toBe(seats(5));
+  });
+
+  it.each([408, 500])("keeps the marker on a %i", async (status) => {
+    const org = await setup(5);
+    failChangeWith(status);
+    expect(await org.change(0)).toBe(502);
+    expect((await org.row()).pendingSeatLimit).toBe(seats(0));
+  });
+
+  it("does not let stale or out-of-order webhooks clear a pending change", async () => {
+    const org = await setup(5);
+    failChangeWith();
+    expect(await org.change(0)).toBe(502);
+
+    // Older than the stored row, even though it shows the requested terms.
+    expect(await org.webhook({ ...org.live, extraSeats: 0, occurredAt: new Date(hoursAgo.getTime() - 1000) })).toBe("stale");
+    expect((await org.row()).pendingSeatLimit).toBe(seats(0));
+    // Newer and long after the window, but not the requested terms: a webhook may be late.
+    advance(60);
+    expect(await org.webhook({ ...org.live, occurredAt: clock.current })).toBe("applied");
+    expect((await org.row()).pendingSeatLimit).toBe(seats(0));
+  });
+
+  it("holds the lower seat count until a timed-out change lands late", async () => {
+    const org = await setup(5);
+    failChangeWith();
+    expect(await org.change(0)).toBe(502);
+    advance(10);
+    await org.reconcile();
+    expect(await org.seatLimit()).toBe(seats(0));
+
+    Object.assign(org.live, { extraSeats: 0, occurredAt: clock.current });
+    await org.reconcile();
+    expect(await org.row()).toMatchObject({ extraSeats: 0, pendingSeatLimit: null });
+    expect(await org.seatLimit()).toBe(seats(0));
+  });
+
+  it("alerts when a change lands after it was given up on and leaves too few seats", async () => {
+    const org = await setup(5);
+    failChangeWith();
+    expect(await org.change(0)).toBe(502);
+    advance(16);
+    await org.reconcile();
+    for (let index = 0; index < seats(0); index += 1) {
+      await addMember(org.organizationId);
+    }
+    const send = vi.spyOn(app.get(BillingAlerts), "send");
+
+    await org.webhook({ ...org.live, extraSeats: 0, occurredAt: clock.current });
+
+    expect(send).toHaveBeenCalledWith("subscription.seats_exceeded", org.organizationId, {
+      organizationId: org.organizationId,
+    });
+  });
+
+  it("sends only one of two concurrent changes", async () => {
+    const org = await setup(0);
+    const statuses = await Promise.all([org.change(3), org.change(5)]);
+    expect([...statuses].sort()).toEqual([202, 409]);
+    expect(provider.changePlanRequests).toHaveLength(1);
+    expect((await org.row()).pendingExtraSeats).toBe(statuses[0] === 202 ? 3 : 5);
+  });
+
+  it("does not let a late rejection clear a newer change's marker", async () => {
+    const org = await setup(5);
+    let rejectFirst!: (error: unknown) => void;
+    provider.changePlan = () => new Promise<void>((_resolve, reject) => {
+      rejectFirst = reject;
+    });
+    const first = org.change(0);
+    await vi.waitFor(() => expect(rejectFirst).toBeDefined());
+    provider.changePlan = originalChangePlan;
+    advance(16);
+    expect(await org.change(3)).toBe(202);
+
+    rejectFirst(Object.assign(new Error("rejected"), { status: 400 }));
+    expect(await first).toBe(502);
+    expect(await org.row()).toMatchObject({ pendingExtraSeats: 3, pendingSeatLimit: seats(3) });
   });
 });
