@@ -109,6 +109,8 @@ export interface FactroveClient {
   getCheckoutConfig(): Promise<CheckoutConfigResponse>;
   /** Creates a checkout session for the caller's current organization. Session owner only. */
   createCheckoutSession(body: BillingChangeRequest): Promise<BillingRedirectResponse>;
+  /** Cancels the organization's open checkout. Session owner only. */
+  cancelCheckoutSession(): Promise<void>;
   /** Creates a billing portal session. Session owner only. */
   createPortalSession(): Promise<BillingRedirectResponse>;
   /** Previews a subscription plan change. Session owner only. Writes nothing. */
@@ -325,6 +327,7 @@ export function createFactroveClient(options: FactroveClientOptions): FactroveCl
         },
         billingRedirectResponseSchema
       ),
+    cancelCheckoutSession: () => requestEmpty("/billing/checkout-sessions", { method: "DELETE" }),
     createPortalSession: () =>
       request("/billing/portal-sessions", { method: "POST" }, billingRedirectResponseSchema),
     previewPlanChange: (body) =>

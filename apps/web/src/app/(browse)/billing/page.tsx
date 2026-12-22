@@ -45,6 +45,10 @@ export default function BillingPage() {
     useState<BillingSubscription | null>(null);
   const [offeredPlans, setOfferedPlans] = useState<OfferedPlan[]>([]);
   const [canManage, setCanManage] = useState(false);
+  const [openCheckout, setOpenCheckout] = useState(false);
+  const [canceling, setCanceling] = useState(false);
+  const [checkoutCanceled, setCheckoutCanceled] = useState(false);
+  const canceledRef = useRef<HTMLParagraphElement>(null);
   const [disabled, setDisabled] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [checkoutCompleted, setCheckoutCompleted] = useState(false);
@@ -165,7 +169,11 @@ export default function BillingPage() {
 
     try {
       const [
-        { subscription: subscriptionResponse, canManage: canManageResponse },
+        {
+          subscription: subscriptionResponse,
+          canManage: canManageResponse,
+          openCheckout: openCheckoutResponse,
+        },
         { plans: offeredPlansResponse },
       ] = await Promise.all([
         client.getBillingSubscription(),
@@ -178,6 +186,7 @@ export default function BillingPage() {
       setSubscription(subscriptionResponse);
       setOfferedPlans(offeredPlansResponse);
       setCanManage(canManageResponse === true);
+      setOpenCheckout(openCheckoutResponse === true);
       setDisabled(false);
       setLoadFailedAfterEnabled(false);
       setIsLoading(false);
@@ -247,6 +256,30 @@ export default function BillingPage() {
     }
   }, [handleActionError, redirectToSafeUrl]);
 
+  const cancelCheckout = useCallback(async () => {
+    const client = createWebClient();
+    setActionError(null);
+    setCanceling(true);
+    setCheckoutCanceled(false);
+
+    try {
+      await client.cancelCheckoutSession();
+      await loadData();
+      if (mountedRef.current) setCheckoutCanceled(true);
+    } catch (caught) {
+      if (caught instanceof FactroveApiError && caught.code === "SUBSCRIPTION_EXISTS") {
+        // The checkout was paid meanwhile. Show what the server has now, with its reason.
+        await loadData();
+        if (mountedRef.current) setActionError(caught.message);
+        return;
+      }
+
+      handleActionError(caught);
+    } finally {
+      if (mountedRef.current) setCanceling(false);
+    }
+  }, [handleActionError, loadData]);
+
   useEffect(() => {
     const query = new URLSearchParams(window.location.search);
     setCheckoutCompleted(query.get("checkout") === "completed");
@@ -255,6 +288,13 @@ export default function BillingPage() {
   useEffect(() => {
     void loadData();
   }, [loadData]);
+
+  // The Cancel checkout button is gone by now, so focus moves to the result.
+  useEffect(() => {
+    if (checkoutCanceled && !isLoading) {
+      canceledRef.current?.focus();
+    }
+  }, [checkoutCanceled, isLoading]);
 
   const bannerText = entitlements?.banner?.text;
   const matchingPlan =
@@ -312,6 +352,17 @@ export default function BillingPage() {
                 Refresh
               </Button>
             </Alert>
+          )}
+
+          {checkoutCanceled && !isLoading && !openCheckout && (
+            <p
+              ref={canceledRef}
+              tabIndex={-1}
+              role="status"
+              className="mb-4 rounded-2xl bg-white px-5 py-4 text-sm shadow-sm ring-1 ring-foreground/10 outline-none"
+            >
+              No checkout is open now.
+            </p>
           )}
 
           {actionError !== null && (
@@ -524,6 +575,23 @@ export default function BillingPage() {
                           : "Use Manage billing to manage this subscription in the billing portal."}
                       </p>
                     )}
+
+                  {canManage && openCheckout && !checkoutCompleted && (
+                    <div className="flex flex-wrap items-center gap-3">
+                      <p className="text-sm text-muted-foreground">
+                        A checkout is still open. Until you pay or cancel it, seats are limited to its plan.
+                      </p>
+                      <Button
+                        variant="outline"
+                        disabled={canceling}
+                        onClick={() => {
+                          void cancelCheckout();
+                        }}
+                      >
+                        Cancel checkout
+                      </Button>
+                    </div>
+                  )}
 
                   {!canManage && (
                     <p className="text-sm text-muted-foreground">

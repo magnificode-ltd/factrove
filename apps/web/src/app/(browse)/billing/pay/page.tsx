@@ -44,7 +44,8 @@ type PageState =
   | { status: "error"; message: string }
   | { status: "ready"; transactionId: string }
   | { status: "closed"; transactionId: string }
-  | { status: "completed" };
+  | { status: "completed" }
+  | { status: "canceled" };
 
 function getErrorMessage(error: unknown): string {
   if (error instanceof FactroveApiError) {
@@ -61,11 +62,42 @@ function getErrorMessage(error: unknown): string {
 export default function BillingPayPage() {
   const [state, setState] = useState<PageState>({ status: "loading" });
   const initializedTokenRef = useRef<string | null>(null);
+  const canceledRef = useRef<HTMLParagraphElement>(null);
+  const [canceling, setCanceling] = useState(false);
+  const [cancelError, setCancelError] = useState<string | null>(null);
+
+  const cancelCheckout = useCallback(async (transactionId: string) => {
+    setCanceling(true);
+    setCancelError(null);
+    try {
+      await createWebClient().cancelCheckoutSession();
+      setState({ status: "canceled" });
+    } catch (error) {
+      if (error instanceof FactroveApiError) {
+        if (error.status === 401) {
+          window.location.assign(
+            authPageHref("login", `/billing/pay?_ptxn=${transactionId}`),
+          );
+          return;
+        }
+      }
+      // SUBSCRIPTION_EXISTS means it was paid: the server's message says so, and billing shows it.
+      setCancelError(getErrorMessage(error));
+    } finally {
+      setCanceling(false);
+    }
+  }, []);
 
   const reopenCheckout = useCallback((transactionId: string) => {
     const paddle = (window as unknown as { Paddle?: PaddleGlobal }).Paddle;
     paddle?.Checkout?.open({ transactionId });
   }, []);
+
+  useEffect(() => {
+    if (state.status === "canceled") {
+      canceledRef.current?.focus();
+    }
+  }, [state.status]);
 
   useEffect(() => {
     let cancelled = false;
@@ -181,7 +213,7 @@ export default function BillingPayPage() {
                 break;
               case "checkout.closed":
                 setState((current) =>
-                  current.status === "completed"
+                  current.status === "completed" || current.status === "canceled"
                     ? current
                     : { status: "closed", transactionId },
                 );
@@ -363,12 +395,51 @@ export default function BillingPayPage() {
                 ? "Complete your purchase in the checkout window."
                 : "Reopen the checkout to finish your purchase."}
             </p>
+            {state.status === "closed" && cancelError !== null && (
+              <Alert variant="destructive">
+                <AlertDescription>{cancelError}</AlertDescription>
+              </Alert>
+            )}
             <div className="flex flex-wrap items-center gap-3">
               <Button
                 type="button"
+                disabled={canceling}
                 onClick={() => reopenCheckout(state.transactionId)}
               >
                 Reopen checkout
+              </Button>
+              {state.status === "closed" && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  disabled={canceling}
+                  onClick={() => void cancelCheckout(state.transactionId)}
+                >
+                  Cancel checkout
+                </Button>
+              )}
+            </div>
+          </CardContent>
+        </Card>
+      )}
+
+      {state.status === "canceled" && (
+        <Card className="mx-auto w-full max-w-xl py-6">
+          <CardContent className="space-y-4 px-6">
+            <h1 className="text-lg font-semibold text-foreground">
+              No open checkout
+            </h1>
+            <p
+              ref={canceledRef}
+              tabIndex={-1}
+              role="status"
+              className="text-sm leading-relaxed text-muted-foreground outline-none"
+            >
+              Your organization has no open checkout now. Check billing for your current plan.
+            </p>
+            <div className="flex flex-wrap items-center gap-3">
+              <Button asChild variant="default">
+                <a href="/billing">Return to billing</a>
               </Button>
             </div>
           </CardContent>

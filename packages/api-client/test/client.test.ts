@@ -549,6 +549,21 @@ describe("Factrove API client", () => {
     expect(JSON.parse(String(captured?.init?.body))).toEqual({ artifacts: "delete", version: "a".repeat(64) });
   });
 
+  it("cancels the open checkout with an empty success response", async () => {
+    let captured: { url: string; method?: string } | undefined;
+    const client = createFactroveClient({
+      baseUrl: "http://localhost:3001",
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        captured = { url: String(input), method: init?.method };
+        return new Response(null, { status: 204 });
+      }) as typeof fetch
+    });
+
+    await expect(client.cancelCheckoutSession()).resolves.toBeUndefined();
+
+    expect(captured).toEqual({ url: "http://localhost:3001/api/v1/billing/checkout-sessions", method: "DELETE" });
+  });
+
   it("reads the billing subscription and offered plans", async () => {
     const calls: Array<{ url: string; init?: RequestInit }> = [];
     const fetchStub = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
