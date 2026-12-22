@@ -12,6 +12,8 @@ import { API_CONFIG, type ApiConfig } from "@factrove/api/dist/services/api-conf
 import { BLOB_STORE, type BlobStore } from "@factrove/api/dist/storage/blob-store.js";
 import { EMAIL_SENDER, type OutboundEmail } from "@factrove/api/dist/mail/email-sender.js";
 import { BILLING_ALERT_EMAIL, BillingAlerts } from "../src/billing/alerts.js";
+import { BillingService } from "../src/billing/billing.service.js";
+import { BILLING_PROVIDER, type SubscriptionSnapshot } from "../src/billing/provider/billing-provider.js";
 import { billingApiOptions } from "../src/billing/billing.module.js";
 import { CLOCK } from "../src/billing/clock.js";
 import { GRANT_ENDS_AT } from "../src/billing/grant.js";
@@ -96,6 +98,20 @@ const lifecycleConfig: LifecycleConfig = {
   runBudgetMs: 20 * 60 * 1000,
 };
 
+// Answers the cancellation and purge confirmation reads. Only subscriptions set here exist.
+const paddle = {
+  paidThrough: new Date(0),
+  snapshot: null as SubscriptionSnapshot | null,
+  name: "paddle",
+  async getSubscription() { return this.snapshot; },
+  async getLastPaidPeriodEnd() { return this.paidThrough; },
+  async listSubscriptionTransactionIds() { return []; },
+  async listSubscriptions() { return []; },
+  async listCustomerSubscriptionStates() {
+    return this.snapshot === null ? [] : [{ providerSubscriptionId: this.snapshot.providerSubscriptionId, status: this.snapshot.status }];
+  },
+};
+
 const previousDatabaseUrl = process.env.DATABASE_URL;
 let isolated: IsolatedDatabase;
 let prisma: PrismaClient;
@@ -164,6 +180,51 @@ async function noticeKinds(organizationId: string): Promise<string[]> {
   return rows.map((row) => row.kind).sort();
 }
 
+// A deletion notice the owners received at sentAt, for the access period ending at periodEndsAt.
+async function addWarning(organizationId: string, periodEndsAt: Date, sentAt: Date = periodEndsAt): Promise<void> {
+  await prisma.billingNotice.create({ data: { id: randomUUID(), organizationId, kind: "access_ended", periodEndsAt, sentAt } });
+}
+
+// Runs the job an hour into each day and returns what each run that did something did.
+async function runDays(org: { organizationId: string; ownerEmails: string[] }, from: number, to: number, before?: (day: number) => Promise<void>): Promise<[number, string][]> {
+  const events: [number, string][] = [];
+  for (let day = from; day <= to; day += 1) {
+    clock.current = new Date(at(day).getTime() + 60 * 60 * 1000);
+    await before?.(day);
+    const sent = noticesTo(org.ownerEmails).length;
+    const purged = purgeFake.purged.length;
+    await job.run();
+    for (const message of noticesTo(org.ownerEmails).slice(sent)) events.push([day, message.subject]);
+    if (purgeFake.purged.slice(purged).includes(org.organizationId)) {
+      events.push([day, "purged"]);
+      // The real purge removes the content, so the organization stops being a candidate.
+      await prisma.artifact.deleteMany({ where: { organizationId: org.organizationId } });
+    }
+  }
+  return events;
+}
+
+async function cancelAfterDunning(label: string, renewal: number, cancel: number) {
+  const org = await seedOrganization(label, CREATED, 1, 0);
+  await addArtifact(org.organizationId, org.ownerUserId);
+  const snapshot = (status: "past_due" | "canceled", when: Date): SubscriptionSnapshot => ({
+    providerSubscriptionId: "sub-" + label, providerCustomerId: "ctm-" + label, organizationId: org.organizationId, plan: "team", interval: "year", status,
+    currentPeriodEnd: at(renewal + 365), cancelAtPeriodEnd: false, extraSeats: 0, occurredAt: when,
+  });
+  const billing = app.get(BillingService);
+  paddle.paidThrough = at(renewal);
+  paddle.snapshot = snapshot("past_due", at(renewal - 1));
+  await billing.applySnapshot("paddle", paddle.snapshot);
+  const before = async (day: number): Promise<void> => {
+    if (day !== cancel) return;
+    paddle.snapshot = snapshot("canceled", at(day));
+    await billing.applySnapshot("paddle", paddle.snapshot);
+  };
+  return { org, before };
+}
+
+const day = (value: number): string => at(value).toISOString().slice(0, 10);
+
 async function addMarker(): Promise<void> {
   await prisma.billingGrantRun.create({ data: { id: randomUUID(), ranAt: new Date("2027-05-01T00:00:00Z") } });
 }
@@ -182,6 +243,8 @@ beforeAll(async () => {
     .useValue(config)
     .overrideProvider(BLOB_STORE)
     .useValue(store)
+    .overrideProvider(BILLING_PROVIDER)
+    .useValue(paddle)
     .overrideProvider(CLOCK)
     .useValue(clock)
     .overrideProvider(EMAIL_SENDER)
@@ -220,6 +283,7 @@ beforeEach(async () => {
   lifecycleConfig.runBudgetMs = 20 * 60 * 1000;
   purgeFake.beforeRecheck = null;
   clock.current = CREATED;
+  paddle.snapshot = null;
   // The alert sender remembers recent alerts per process; start each test clean.
   (app.get(BillingAlerts) as unknown as { lastSent: Map<string, number> }).lastSent.clear();
   await prisma.billingGrantRun.deleteMany();
@@ -331,6 +395,7 @@ describe("lifecycle job", () => {
   it("does not delete anything without the marker, and only reports in dry run", async () => {
     const org = await seedOrganization("purge-dry", CREATED, 1, 0);
     await addArtifact(org.organizationId, org.ownerUserId);
+    await addWarning(org.organizationId, at(14));
     clock.current = at(45);
     lifecycleConfig.purgeLive = true;
     await job.run();
@@ -358,9 +423,11 @@ describe("lifecycle job", () => {
     await addArtifact(paying.organizationId, paying.ownerUserId);
     const early = await seedOrganization("keep-early", new Date("2027-04-01T00:00:00Z"), 1, 0);
     await addArtifact(early.organizationId, early.ownerUserId);
+    await addWarning(early.organizationId, new Date("2027-04-15T00:00:00Z"));
     const earlyGrant = await seedOrganization("grant-too-early", CREATED, 1, 0);
     await addSubscription(earlyGrant.organizationId, "grant", new Date("2027-05-15T00:00:00Z"));
     await addArtifact(earlyGrant.organizationId, earlyGrant.ownerUserId);
+    await addWarning(earlyGrant.organizationId, new Date("2027-05-15T00:00:00Z"));
     clock.current = at(45);
     await job.run();
     expect(purgeFake.purged).not.toContain(paying.organizationId);
@@ -372,6 +439,7 @@ describe("lifecycle job", () => {
     const expiredGrant = await seedOrganization("purge-grant", CREATED, 1, 0);
     await addSubscription(expiredGrant.organizationId, "grant", GRANT_ENDS_AT);
     await addArtifact(expiredGrant.organizationId, expiredGrant.ownerUserId);
+    await addWarning(expiredGrant.organizationId, GRANT_ENDS_AT);
     clock.current = new Date("2028-02-01T00:00:00Z");
     await job.run();
     expect(purgeFake.purged).toContain(expiredGrant.organizationId);
@@ -394,6 +462,7 @@ describe("lifecycle job", () => {
     for (const label of ["cap-a", "cap-b"]) {
       const org = await seedOrganization(label, CREATED, 1, 0);
       await addArtifact(org.organizationId, org.ownerUserId);
+      await addWarning(org.organizationId, at(14));
       ids.push(org.organizationId);
     }
     clock.current = at(45);
@@ -407,6 +476,7 @@ describe("lifecycle job", () => {
     lifecycleConfig.purgeLive = true;
     const org = await seedOrganization("restored", CREATED, 1, 0);
     await addArtifact(org.organizationId, org.ownerUserId);
+    await addWarning(org.organizationId, at(14));
     purgeFake.beforeRecheck = async (id) => {
       if (id === org.organizationId) await addSubscription(id, "paddle", new Date("2028-06-01T00:00:00Z"));
     };
@@ -450,12 +520,117 @@ describe("lifecycle job", () => {
     lifecycleConfig.purgeLive = true;
     const org = await seedOrganization("lock-lost", CREATED, 1, 0);
     await addArtifact(org.organizationId, org.ownerUserId);
+    await addWarning(org.organizationId, at(14));
     purgeFake.beforeRecheck = async () => {
       (job as unknown as { lockPid: number }).lockPid = -1;
     };
     clock.current = at(45);
     await job.run();
     expect(purgeFake.purged).not.toContain(org.organizationId);
+  });
+
+  it.each([29, 30])("gives the full deletion delay after a failed renewal is canceled on day %i", async (cancelDay) => {
+    await addMarker();
+    lifecycleConfig.purgeLive = true;
+    const cancel = 100 + cancelDay;
+    const { org, before } = await cancelAfterDunning("dunning-" + cancelDay, 100, cancel);
+    const events = await runDays(org, 100, cancel + 32, before);
+    expect(events.map(([d]) => d)).toEqual([cancel, cancel + 23, cancel + 29, cancel + 30]);
+    expect(events[0][1]).toContain("has ended");
+    expect(events[1][1]).toContain(day(cancel + 30));
+    expect(events[3][1]).toBe("purged");
+  });
+
+  it("keeps the schedule of a cancellation at the period end", async () => {
+    await addMarker();
+    lifecycleConfig.purgeLive = true;
+    const { org, before } = await cancelAfterDunning("period-end", 100, 100);
+    const events = await runDays(org, 100, 132, before);
+    expect(events.map(([d]) => d)).toEqual([100, 123, 129, 130]);
+    expect(events[3][1]).toBe("purged");
+  });
+
+  it("purges a warned trial on the normal schedule", async () => {
+    await addMarker();
+    lifecycleConfig.purgeLive = true;
+    const org = await seedOrganization("normal-purge", CREATED, 1, 0);
+    await addArtifact(org.organizationId, org.ownerUserId);
+    const events = await runDays(org, 10, 46);
+    expect(events.map(([d]) => d)).toEqual([11, 14, 37, 43, 44]);
+    expect(events[4][1]).toBe("purged");
+  });
+
+  it.each([
+    ["long after the deletion date", 60],
+    ["a few days before the deletion date", 40],
+  ])("warns first and waits a week when the job is enabled %s", async (_name, start) => {
+    await addMarker();
+    lifecycleConfig.purgeLive = true;
+    const org = await seedOrganization("late-" + start, CREATED, 1, 0);
+    await addArtifact(org.organizationId, org.ownerUserId);
+    const events = await runDays(org, start, start + 10);
+    expect(events.map(([d]) => d)).toEqual([start, start + 6, start + 7]);
+    const stated = day(start + 7) + " 01:00:00 UTC";
+    expect(events[0][1]).toContain(stated);
+    expect(events[1][1]).toContain(stated);
+    expect(events[2][1]).toBe("purged");
+    const [first] = await prisma.billingNotice.findMany({ where: { organizationId: org.organizationId }, orderBy: { sentAt: "asc" } });
+    expect(first.sentAt).toEqual(new Date(at(start).getTime() + 60 * 60 * 1000));
+  });
+
+  it("counts only warned organizations in a dry run", async () => {
+    await addMarker();
+    const org = await seedOrganization("dry-unwarned", CREATED, 1, 0);
+    await addArtifact(org.organizationId, org.ownerUserId);
+    clock.current = at(60);
+    expect((await job.run()).purgeCandidates).toBe(0);
+    expect(alertWith("purge.dry_run")).toHaveLength(0);
+    clock.current = at(66);
+    expect((await job.run()).purgeCandidates).toBe(0);
+    clock.current = at(67);
+    expect((await job.run()).purgeCandidates).toBe(1);
+  });
+
+  it("never purges while no owner has received the warning", async () => {
+    await addMarker();
+    lifecycleConfig.purgeLive = true;
+    const unowned = await seedOrganization("unwarned-no-owner", CREATED, 0, 1);
+    const [member] = await prisma.member.findMany({ where: { organizationId: unowned.organizationId } });
+    await addArtifact(unowned.organizationId, member.userId);
+    const org = await seedOrganization("unwarned-send-fail", CREATED, 1, 0);
+    await addArtifact(org.organizationId, org.ownerUserId);
+    mailbox.failFor.add(org.ownerEmails[0]);
+    expect(await runDays(org, 60, 70)).toEqual([]);
+    expect(purgeFake.purged).toEqual([]);
+    expect(await noticeKinds(org.organizationId)).toEqual([]);
+    expect(await noticeKinds(unowned.organizationId)).toEqual([]);
+    mailbox.failFor.clear();
+    expect((await runDays(org, 71, 80)).map(([d]) => d)).toEqual([71, 77, 78]);
+    expect(purgeFake.purged).toEqual([org.organizationId]);
+  });
+
+  it("sends a notice again when an interrupted run left it claimed but unsent", async () => {
+    await addMarker();
+    lifecycleConfig.purgeLive = true;
+    const org = await seedOrganization("stale-claim", CREATED, 1, 0);
+    await addArtifact(org.organizationId, org.ownerUserId);
+    await prisma.billingNotice.create({ data: { id: randomUUID(), organizationId: org.organizationId, kind: "deletion_7d", periodEndsAt: at(14), sentAt: new Date("9999-01-01T00:00:00Z") } });
+    expect((await runDays(org, 60, 68)).map(([d]) => d)).toEqual([60, 66, 67]);
+  });
+
+  it("does not purge when the warning is gone by the time of the claim", async () => {
+    await addMarker();
+    lifecycleConfig.purgeLive = true;
+    const org = await seedOrganization("warning-gone", CREATED, 1, 0);
+    await addArtifact(org.organizationId, org.ownerUserId);
+    await addWarning(org.organizationId, at(14));
+    purgeFake.beforeRecheck = async (id) => {
+      await prisma.billingNotice.deleteMany({ where: { organizationId: id } });
+    };
+    clock.current = at(45);
+    const summary = await job.run();
+    expect(summary.purgeCandidates).toBe(1);
+    expect(purgeFake.purged).toEqual([]);
   });
 
   it("stops starting work when the run budget is spent", async () => {
@@ -474,6 +649,7 @@ describe("lifecycle job", () => {
     const org = await seedOrganization("intent-after-confirm", CREATED, 1, 0);
     await addSubscription(org.organizationId, "grant", GRANT_ENDS_AT);
     await addArtifact(org.organizationId, org.ownerUserId);
+    await addWarning(org.organizationId, GRANT_ENDS_AT);
     clock.current = new Date("2028-02-01T00:00:00Z");
     purgeFake.beforeRecheck = async (id) => {
       if (id !== org.organizationId) return;

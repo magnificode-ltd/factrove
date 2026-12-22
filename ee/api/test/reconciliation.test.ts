@@ -1690,11 +1690,29 @@ describe("BillingReconciliation.confirmForPurge", () => {
     expect(order).toEqual(["getSubscription", "provider_listing", "transaction"]);
   });
 
+  it.each([
+    ["the stored row", "2026-01-01T00:00:00Z", "2025-10-15T00:00:00Z"],
+    ["the provider snapshot", "2025-10-15T00:00:00Z", "2026-01-01T00:00:00Z"],
+  ])("counts the grace period from a late cancellation known from %s", async (_source, stored, fetched) => {
+    const provider = new FakeProvider();
+    const { prisma, reconciliation } = makeReconciliation(provider);
+    prisma.subscriptions.set("org_1", subscriptionRow("org_1", "sub_1"));
+    prisma.subscriptions.get("org_1")!.status = "canceled";
+    prisma.subscriptions.get("org_1")!.verifiedPaidThrough = new Date("2025-11-01T00:00:00Z");
+    prisma.subscriptions.get("org_1")!.providerUpdatedAt = new Date(stored);
+    seedIntent(prisma, { organizationId: "org_1", providerSubscriptionId: "sub_1" });
+    provider.replies.set("sub_1", snapshot({ providerSubscriptionId: "sub_1", status: "canceled", currentPeriodEnd: new Date("2025-11-01T00:00:00Z"), occurredAt: new Date(fetched) }));
+
+    expect(await reconciliation.confirmForPurge("org_1")).toBe(false);
+  });
+
   it("confirms a canceled row without refreshing subscription state", async () => {
     const provider = new FakeProvider();
     const { prisma, billing, reconciliation } = makeReconciliation(provider);
     prisma.subscriptions.set("org_1", subscriptionRow("org_1", "sub_1"));
     prisma.subscriptions.get("org_1")!.status = "canceled";
+    // The stored revision is the cancellation itself, long enough ago for the grace period to be over.
+    prisma.subscriptions.get("org_1")!.providerUpdatedAt = new Date("2025-10-15T00:00:00Z");
     prisma.subscriptions.get("org_1")!.verifiedPaidThrough = new Date("2025-11-01T00:00:00Z");
     seedIntent(prisma, { organizationId: "org_1", providerSubscriptionId: "sub_1" });
     provider.replies.set("sub_1", snapshot({ providerSubscriptionId: "sub_1", status: "canceled", extraSeats: 2, currentPeriodEnd: new Date("2025-11-01T00:00:00Z"), occurredAt: new Date("2025-10-15T00:00:00Z") }));
@@ -2005,6 +2023,8 @@ describe("BillingReconciliation.confirmForPurgeWithFingerprint", () => {
     const { prisma, reconciliation } = makeReconciliation(provider);
     prisma.subscriptions.set("org_1", subscriptionRow("org_1", "sub_1"));
     prisma.subscriptions.get("org_1")!.status = "canceled";
+    // The stored revision is the cancellation itself, long enough ago for the grace period to be over.
+    prisma.subscriptions.get("org_1")!.providerUpdatedAt = new Date("2025-10-15T00:00:00Z");
     prisma.subscriptions.get("org_1")!.verifiedPaidThrough = new Date("2025-11-01T00:00:00Z");
     seedIntent(prisma, { organizationId: "org_1", providerSubscriptionId: "sub_1" });
     provider.replies.set("sub_1", snapshot({ providerSubscriptionId: "sub_1", status: "canceled", extraSeats: 2, currentPeriodEnd: new Date("2025-11-01T00:00:00Z"), occurredAt: new Date("2025-10-15T00:00:00Z") }));
@@ -2101,6 +2121,8 @@ describe("BillingReconciliation.confirmForPurgeWithFingerprint", () => {
     const { prisma, reconciliation } = makeReconciliation(provider);
     prisma.subscriptions.set("org_1", subscriptionRow("org_1", "sub_1"));
     prisma.subscriptions.get("org_1")!.status = "canceled";
+    // The stored revision is the cancellation itself, long enough ago for the grace period to be over.
+    prisma.subscriptions.get("org_1")!.providerUpdatedAt = new Date("2025-10-15T00:00:00Z");
     prisma.subscriptions.get("org_1")!.verifiedPaidThrough = new Date("2025-11-01T00:00:00Z");
     seedIntent(prisma, { organizationId: "org_1", providerSubscriptionId: "sub_1" });
     provider.replies.set(
@@ -2233,6 +2255,8 @@ describe("BillingReconciliation.confirmForPurgeWithFingerprint", () => {
     const { prisma, reconciliation } = makeReconciliation(provider);
     prisma.subscriptions.set("org_1", subscriptionRow("org_1", "sub_new"));
     prisma.subscriptions.get("org_1")!.status = "canceled";
+    // The stored revision is the cancellation itself, long enough ago for the grace period to be over.
+    prisma.subscriptions.get("org_1")!.providerUpdatedAt = new Date("2025-10-15T00:00:00Z");
     prisma.subscriptions.get("org_1")!.verifiedPaidThrough = new Date("2025-11-01T00:00:00Z");
     seedIntent(prisma, {
       organizationId: "org_1",

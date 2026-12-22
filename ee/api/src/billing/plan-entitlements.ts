@@ -27,6 +27,13 @@ export function addDays(date: Date, days: number): Date {
   return new Date(date.getTime() + days * DAY_MS);
 }
 
+// A canceled subscription loses access at the later of its paid-through date and the cancellation: a
+// failed renewal keeps access (past_due) long after the last paid period. The provider's revision time
+// stands in for the cancellation time; a later provider update can only move this forward.
+export function canceledAccessEnd(verifiedPaidThrough: Date, canceledAt: Date): Date {
+  return canceledAt.getTime() > verifiedPaidThrough.getTime() ? canceledAt : verifiedPaidThrough;
+}
+
 export function daysLeft(endsAt: Date, now: Date): number {
   return Math.max(1, Math.ceil((endsAt.getTime() - now.getTime()) / DAY_MS));
 }
@@ -70,10 +77,10 @@ export function resolveState(organization: { createdAt: Date }, subscription: Su
     case "canceled": {
       // Access lasts only to the provider-verified paid-through date. Without verification there is none.
       const verifiedPaidThrough = subscription.verifiedPaidThrough ?? null;
-      const endsAt = verifiedPaidThrough ?? subscription.providerUpdatedAt;
-      if (verifiedPaidThrough !== null && now.getTime() < endsAt.getTime()) {
+      if (verifiedPaidThrough !== null && now.getTime() < verifiedPaidThrough.getTime()) {
         return paying;
       }
+      const endsAt = canceledAccessEnd(verifiedPaidThrough ?? subscription.providerUpdatedAt, subscription.providerUpdatedAt);
       return expired(endsAt, subscription.deletesAt);
     }
     default:

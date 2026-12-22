@@ -10,7 +10,7 @@ import { attributeSnapshot, bindSnapshotIntent, type SnapshotAttribution } from 
 import { BillingService } from "./billing.service.js";
 import { CLOCK, type Clock } from "./clock.js";
 import { lockOrganization } from "./purge-port.js";
-import { addDays } from "./plan-entitlements.js";
+import { addDays, canceledAccessEnd } from "./plan-entitlements.js";
 import { DELETE_AFTER_DAYS } from "./plans.js";
 import {
   BILLING_PROVIDER,
@@ -99,12 +99,17 @@ function canceledPurgeDeferred(
   if (verifiedEnd === null) {
     return true;
   }
-  const graceEndsAt = addDays(verifiedEnd, DELETE_AFTER_DAYS);
   const storedMatches =
     storedRow !== null &&
     storedRow.provider === providerName &&
     storedRow.providerSubscriptionId === snapshot.providerSubscriptionId &&
     storedRow.status === snapshot.status;
+  // The same access end as resolveState, taking the newest cancellation time either side knows.
+  let accessEndedAt = canceledAccessEnd(verifiedEnd, snapshot.occurredAt);
+  if (storedRow !== null && storedMatches) {
+    accessEndedAt = canceledAccessEnd(accessEndedAt, storedRow.providerUpdatedAt);
+  }
+  const graceEndsAt = addDays(accessEndedAt, DELETE_AFTER_DAYS);
   const storedDeletesAt =
     storedRow !== null && storedMatches && storedRow.deletesAt instanceof Date
       ? storedRow.deletesAt
