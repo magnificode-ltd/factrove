@@ -1565,7 +1565,7 @@ export const httpOperations: HttpOperation[] = [
     tags: ["Billing"],
     summary: "Create a checkout session",
     description:
-      "Session cookie only. An API key is rejected. Only an owner of the current organization can call it. The body is `{ \"plan\", \"interval\", \"extraSeats\" }` and nothing else. `plan` is a server plan key. `extraSeats` is 0 to 1000. A checkout session returns a redirect URL and does not create a subscription yet. An organization that already has a live provider subscription (active, trialing, past_due, or paused) is `409 SUBSCRIPTION_EXISTS`. Cookie writes require an allowed Origin. This route is unpublished and is not part of the public OpenAPI reference.",
+      "Session cookie only. An API key is rejected. Only an owner of the current organization can call it. The body is `{ \"plan\", \"interval\", \"extraSeats\" }` and nothing else. `plan` is a server plan key. `extraSeats` is 0 to 1000. A checkout session returns a redirect URL and does not create a subscription yet. The owner account email must be verified; otherwise the response is `403 EMAIL_VERIFICATION_REQUIRED`. An organization that already has a live provider subscription (active, trialing, past_due, or paused) is `409 SUBSCRIPTION_EXISTS`. Cookie writes require an allowed Origin. This route is unpublished and is not part of the public OpenAPI reference.",
     security: "session",
     published: false,
     requestBody: {
@@ -1584,7 +1584,7 @@ export const httpOperations: HttpOperation[] = [
       "400": { description: "Wrong JSON shape. Code `INVALID_REQUEST`.", schemaName: "ApiError" },
       "401": { description: "No session, or the caller sent an API key. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
       "403": {
-        description: "The caller is not an owner, has no organization, or the cookie origin is not allowed. Codes `FORBIDDEN` and `ORGANIZATION_SETUP_REQUIRED`.",
+        description: "The caller is not an owner, has no organization, the owner email is not verified, or the cookie origin is not allowed. Codes `FORBIDDEN`, `EMAIL_VERIFICATION_REQUIRED`, and `ORGANIZATION_SETUP_REQUIRED`.",
         schemaName: "ApiError"
       },
       "404": { description: "Billing is not configured on this server. Code `BILLING_NOT_CONFIGURED`.", schemaName: "ApiError" },

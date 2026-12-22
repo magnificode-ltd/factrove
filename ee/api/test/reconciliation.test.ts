@@ -10,6 +10,7 @@ import { completeSnapshotIntent } from "../src/billing/checkout-intents.js";
 import type { Clock } from "../src/billing/clock.js";
 import {
   BillingReconciliation,
+  CHECKOUT_EXPIRY_MS,
   purgeStateFingerprint,
   RECONCILIATION_TRACKED_ROW_BATCH_SIZE,
 } from "../src/billing/reconciliation.js";
@@ -80,13 +81,34 @@ class FakePrisma {
     findMany: async ({
       where,
     }: {
-      where: { organizationId?: string; provider?: string };
-    }): Promise<IntentRow[]> =>
-      [...this.intents.values()].filter(
+      where: {
+        organizationId?: string;
+        provider?: string;
+        status?: string | string[] | { in: string[] };
+        createdAt?: { lte?: Date; gt?: Date };
+      };
+    }): Promise<IntentRow[]> => {
+      const statuses =
+        where.status === undefined
+          ? undefined
+          : typeof where.status === "string"
+            ? [where.status]
+            : Array.isArray(where.status)
+              ? where.status
+              : where.status.in;
+      return [...this.intents.values()].filter(
         (intent) =>
           (where.organizationId === undefined || intent.organizationId === where.organizationId) &&
-          (where.provider === undefined || intent.provider === where.provider),
-      ),
+          (where.provider === undefined || intent.provider === where.provider) &&
+          (statuses === undefined || statuses.includes(intent.status)) &&
+          (where.createdAt?.lte === undefined ||
+            (intent.createdAt instanceof Date &&
+              intent.createdAt.getTime() <= where.createdAt.lte.getTime())) &&
+          (where.createdAt?.gt === undefined ||
+            (intent.createdAt instanceof Date &&
+              intent.createdAt.getTime() > where.createdAt.gt.getTime())),
+      );
+    },
     findUnique: async ({
       where,
     }: {
@@ -1791,6 +1813,37 @@ describe("BillingReconciliation.confirmForPurge", () => {
     expect(billing.calls).toEqual([]);
   });
 
+  it("defers purge while a checkout attempt is creating and never reads its placeholder", async () => {
+    const provider = new FakeProvider();
+    const { prisma, billing, reconciliation } = makeReconciliation(provider);
+    seedIntent(prisma, {
+      organizationId: "org_missing",
+      providerTransactionId: "creating_placeholder",
+      providerSubscriptionId: null,
+      providerCustomerId: null,
+      status: "creating",
+    });
+
+    expect(await reconciliation.confirmForPurge("org_missing")).toBe(false);
+    expect(provider.checkoutTransactionReads).toEqual([]);
+    expect(billing.calls).toEqual([]);
+  });
+
+  it("ignores a closed stale attempt without reading its placeholder transaction", async () => {
+    const provider = new FakeProvider();
+    const { prisma, reconciliation } = makeReconciliation(provider);
+    seedIntent(prisma, {
+      organizationId: "org_missing",
+      providerTransactionId: "creating_stale",
+      providerSubscriptionId: null,
+      providerCustomerId: null,
+      status: "closed",
+    });
+
+    expect(await reconciliation.confirmForPurge("org_missing")).toBe(true);
+    expect(provider.checkoutTransactionReads).toEqual([]);
+  });
+
   it("allows a missing row with no checkout intents", async () => {
     const provider = new FakeProvider();
     const { billing, reconciliation } = makeReconciliation(provider);
@@ -2400,6 +2453,21 @@ describe("BillingReconciliation.confirmForPurgeWithFingerprint", () => {
     expect(await reconciliation.confirmForPurgeWithFingerprint("org_1")).toEqual({ ok: false });
   });
 
+  it("includes creating attempts in the purge fingerprint", async () => {
+    const provider = new FakeProvider();
+    const { prisma, reconciliation } = makeReconciliation(provider);
+    const before = await purgeStateFingerprint(prisma.asService(), "org_missing");
+    seedIntent(prisma, {
+      organizationId: "org_missing",
+      providerTransactionId: "creating_attempt",
+      status: "creating",
+    });
+
+    const after = await purgeStateFingerprint(prisma.asService(), "org_missing");
+    expect(after).not.toBe(before);
+    expect(await reconciliation.confirmForPurgeWithFingerprint("org_missing")).toEqual({ ok: false });
+  });
+
   it("fails the recheck when an intent is created after confirmation", async () => {
     const provider = new FakeProvider();
     const { prisma, reconciliation } = makeReconciliation(provider);
@@ -2510,6 +2578,90 @@ describe("BillingReconciliation abandoned checkouts", () => {
     expect(result.truncated).toBe(true);
     expect(provider.checkoutTransactionReads).toEqual(["txn_1"]);
     expect(prisma.intents.get("intent_1")?.status).toBe("open");
+    vi.restoreAllMocks();
+  });
+
+  it("expires an old unpaid intent before subscription reconciliation exhausts the deadline", async () => {
+    const { reconciliation, prisma, provider, canceled } = abandoned("ready");
+    prisma.subscriptions.set("org_1", subscriptionRow("org_1"));
+    const deadline = Date.now() + 60_000;
+    const getSubscription = provider.getSubscription.bind(provider);
+    provider.getSubscription = async (providerSubscriptionId: string) => {
+      vi.spyOn(Date, "now").mockReturnValue(deadline + 1);
+      return getSubscription(providerSubscriptionId);
+    };
+
+    const result = await reconciliation.reconcileAll({ deadline });
+
+    expect(canceled).toEqual(["txn_1"]);
+    expect(prisma.intents.get("intent_1")?.status).toBe("closed");
+    expect(provider.subscriptionReads).toEqual(["sub_1"]);
+    expect(result).toEqual({ checked: 1, repaired: 1, failed: 0, truncated: true });
+    vi.restoreAllMocks();
+  });
+
+  it("closes stale creating attempts after expiry, alerts, and never reads the placeholder", async () => {
+    const provider = new FakeProvider();
+    const { prisma, sent, reconciliation } = makeReconciliation(provider);
+    seedIntent(prisma, {
+      status: "creating",
+      providerTransactionId: "creating_stale",
+      providerSubscriptionId: null,
+      providerCustomerId: null,
+      createdAt: hoursAgo(25),
+    });
+
+    const result = await reconciliation.reconcileAll();
+
+    expect(prisma.intents.get("intent_1")?.status).toBe("closed");
+    expect(sent).toEqual([
+      {
+        condition: "checkout.creating_expired",
+        subjectId: "intent_1",
+        details: { organizationId: "org_1" },
+      },
+    ]);
+    expect(provider.checkoutTransactionReads).toEqual([]);
+    expect(result.repaired).toBe(1);
+    expect(result.failed).toBe(0);
+  });
+
+  it("keeps a recent creating attempt unresolved", async () => {
+    const provider = new FakeProvider();
+    const { prisma, sent, reconciliation } = makeReconciliation(provider);
+    seedIntent(prisma, {
+      status: "creating",
+      providerTransactionId: "creating_recent",
+      providerSubscriptionId: null,
+      providerCustomerId: null,
+      createdAt: hoursAgo(23),
+    });
+
+    await reconciliation.reconcileAll();
+
+    expect(prisma.intents.get("intent_1")?.status).toBe("creating");
+    expect(sent).toEqual([]);
+    expect(provider.checkoutTransactionReads).toEqual([]);
+  });
+
+  it("queries stale open intents oldest first in a bounded batch", async () => {
+    const provider = new FakeProvider();
+    const { prisma, reconciliation } = makeReconciliation(provider);
+    const findMany = vi.spyOn(prisma.billingCheckoutIntent, "findMany");
+    const cutoff = new Date(new FixedClock().current.getTime() - CHECKOUT_EXPIRY_MS);
+
+    await reconciliation.reconcileAll();
+
+    expect(findMany).toHaveBeenCalledWith({
+      where: {
+        provider: "paddle",
+        status: "open",
+        createdAt: { lte: cutoff },
+      },
+      select: { id: true, providerTransactionId: true, createdAt: true },
+      orderBy: { createdAt: "asc" },
+      take: 50,
+    });
     vi.restoreAllMocks();
   });
 });

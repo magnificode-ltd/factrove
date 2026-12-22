@@ -67,8 +67,9 @@ type PurgeVerdict = "eligible" | "not_due" | "predates_marker" | "inconsistent";
 const DELETION_KINDS = ["access_ended", "deletion_7d", "deletion_1d"];
 const DAY_MS = 24 * 60 * 60 * 1000;
 export const WARNING_LEAD_DAYS = 7;
-// sentAt of a claimed notice that no owner is known to have received. It never counts as a warning,
-// so a run that dies mid-send cannot make an organization purgeable.
+// sentAt of a claimed notice that no owner is known to have received. A notice counts as a
+// warning only once deliveredAt is set after the sends, so a run that dies mid-send cannot make an
+// organization purgeable.
 const UNSENT_AT = new Date("9999-01-01T00:00:00Z");
 // No purge this soon after a deletion notice, so a final notice sent late still comes well ahead of it.
 const NOTICE_HOLD_MS = 20 * 60 * 60 * 1000;
@@ -246,14 +247,20 @@ export class LifecycleJob {
     return "eligible";
   }
 
-  // When the owners were first warned about deletion for this access period, or null.
+  // When the owners were first sent a delivered deletion warning for this access period, or null.
   private async firstWarningAt(db: Pick<Prisma.TransactionClient, "billingNotice">, organizationId: string, periodEndsAt: Date): Promise<Date | null> {
     const notice = await db.billingNotice.findFirst({
-      where: { organizationId, periodEndsAt, kind: { in: DELETION_KINDS }, sentAt: { lt: UNSENT_AT } },
-      orderBy: { sentAt: "asc" },
-      select: { sentAt: true },
+      where: {
+        organizationId,
+        periodEndsAt,
+        kind: { in: DELETION_KINDS },
+        deliveredAt: { not: null },
+        sentAt: { lt: UNSENT_AT },
+      },
+      orderBy: { deliveredAt: "asc" },
+      select: { deliveredAt: true },
     });
-    return notice?.sentAt ?? null;
+    return notice?.deliveredAt ?? null;
   }
 
   // verdict, plus the requirement that the owners were warned long enough ago.
@@ -268,7 +275,13 @@ export class LifecycleJob {
       return "not_due";
     }
     const recent = await db.billingNotice.findFirst({
-      where: { organizationId: org.id, periodEndsAt: endsAt, kind: { in: DELETION_KINDS }, sentAt: { gt: new Date(now.getTime() - NOTICE_HOLD_MS), lt: UNSENT_AT } },
+      where: {
+        organizationId: org.id,
+        periodEndsAt: endsAt,
+        kind: { in: DELETION_KINDS },
+        deliveredAt: { not: null, gt: new Date(now.getTime() - NOTICE_HOLD_MS) },
+        sentAt: { lt: UNSENT_AT },
+      },
       select: { id: true },
     });
     return recent === null ? "eligible" : "not_due";
@@ -325,6 +338,17 @@ export class LifecycleJob {
       // Clear a claim that an interrupted run left unsent, so it is tried again.
       await this.prisma.billingNotice.deleteMany({
         where: { organizationId: org.id, kind: due.kind, periodEndsAt: due.periodEndsAt, sentAt: UNSENT_AT },
+      });
+      // A legacy row has no delivery confirmation and blocks the unique key. Remove that one
+      // unconfirmed row before claiming the notice so the owners are warned again.
+      await this.prisma.billingNotice.deleteMany({
+        where: {
+          organizationId: org.id,
+          kind: due.kind,
+          periodEndsAt: due.periodEndsAt,
+          deliveredAt: null,
+          sentAt: { not: UNSENT_AT },
+        },
       });
       const claimed = await this.prisma.billingNotice.createMany({
         data: [{ id: claimId, organizationId: org.id, kind: due.kind, periodEndsAt: due.periodEndsAt, sentAt: UNSENT_AT }],
@@ -388,10 +412,14 @@ export class LifecycleJob {
         }
         continue;
       }
+      const deliveredAt = this.clock.now();
       try {
-        await this.prisma.billingNotice.updateMany({ where: { id: claimId, organizationId: org.id }, data: { sentAt: now } });
+        await this.prisma.billingNotice.updateMany({
+          where: { id: claimId, organizationId: org.id },
+          data: { sentAt: deliveredAt, deliveredAt },
+        });
       } catch {
-        // The claim stays unsent: the next run sends again, and nothing is purged on it.
+        // The claim stays unconfirmed: the next run sends again, and nothing is purged on it.
         await this.alerts.send("notice.claim_stuck", org.id, { organizationId: org.id });
       }
       summary.noticesSent += sent;
@@ -489,6 +517,13 @@ export class LifecycleJob {
         // Checkout and subscription writes take the same organization advisory lock, so once the
         // fingerprint matches under the claim lock no checkout can commit until the claim ends.
         try {
+          const creating = await db.billingCheckoutIntent.findFirst({
+            where: { organizationId: id, status: "creating" },
+            select: { id: true },
+          });
+          if (creating !== null) {
+            return false;
+          }
           return (await purgeStateFingerprint(db, id)) === fingerprint;
         } catch {
           return false;

@@ -70,7 +70,7 @@ export default function BillingPayPage() {
     setCanceling(true);
     setCancelError(null);
     try {
-      await createWebClient().cancelCheckoutSession();
+      await createWebClient().cancelCheckoutSession(transactionId);
       setState({ status: "canceled" });
     } catch (error) {
       if (error instanceof FactroveApiError) {
@@ -160,6 +160,24 @@ export default function BillingPayPage() {
           setState({
             status: "invalid-transaction",
             message: "Missing or invalid checkout transaction.",
+          });
+          return;
+        }
+
+        const subscription = await createWebClient().getBillingSubscription();
+
+        if (cancelled) {
+          return;
+        }
+
+        if (
+          subscription.canManage !== true ||
+          subscription.openCheckout !== true ||
+          subscription.openCheckoutTransactionId !== transactionId
+        ) {
+          setState({
+            status: "invalid-transaction",
+            message: "This checkout is not available for your organization.",
           });
           return;
         }

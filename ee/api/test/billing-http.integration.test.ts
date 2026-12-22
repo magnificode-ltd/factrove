@@ -390,6 +390,7 @@ async function createOwnerOrganization(
     password: "billing-http-test-password-1",
     name: `${label} owner`,
   });
+  await prisma.user.update({ where: { id: owner.userId }, data: { emailVerified: true } });
   const organization = await createFirstOrganization(
     authBaseUrl,
     owner.cookie,
@@ -1126,6 +1127,7 @@ describe("billing HTTP", () => {
       JSON.stringify({ email, password: "billing-http-test-password-1", name: `${label} owner` }),
     );
     expect(response.status).toBe(200);
+    await prisma.user.update({ where: { email }, data: { emailVerified: true } });
     const cookie = response.headers.getSetCookie().map((value) => value.split(";")[0]).join("; ");
     const created = await request(
       baseUrl,

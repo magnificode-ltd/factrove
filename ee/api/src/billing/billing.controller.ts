@@ -23,6 +23,10 @@ import { countSeatsInUse } from "./plan-entitlements.js";
 import { lockOrganization } from "./purge-port.js";
 import { isPlanKey, planDisplay, plans, seatCount, type PlanKey } from "./plans.js";
 import { CHECKOUT_EXPIRY_MS } from "./reconciliation.js";
+import {
+  checkoutAttemptTransactionId,
+  isCheckoutAttemptTransactionId,
+} from "./checkout-intents.js";
 
 type JsonRequest = {
   headers: Record<string, string | string[] | undefined>;
@@ -47,8 +51,15 @@ type CheckoutOutcome =
   | { result: "subscription_exists" }
   | { result: "provider_error" }
   | { result: "seats_full" }
+  | { result: "purge_claimed" }
   // What the attempt read changed while it was talking to the provider.
   | { result: "stale" };
+
+type CheckoutAttemptCreated = {
+  result: "attempt";
+  intentId: string;
+  providerTransactionId: string;
+};
 
 type CheckoutOwner = { organizationId: string; email: string };
 
@@ -66,7 +77,8 @@ type CheckoutState = {
   }>;
 };
 
-type CancelCheckoutOutcome = "canceled" | "subscription_exists" | "provider_error";
+type CancelProviderOutcome = "canceled" | "subscription_exists" | "provider_error";
+type CancelCheckoutOutcome = CancelProviderOutcome | "checkout_not_found";
 
 type BillingErrorCode =
   | ApiErrorCode
@@ -74,6 +86,7 @@ type BillingErrorCode =
   | "PLAN_CHANGE_IN_PROGRESS"
   | "SUBSCRIPTION_EXISTS"
   | "SUBSCRIPTION_NOT_FOUND"
+  | "CHECKOUT_NOT_FOUND"
   | "PROVIDER_ERROR";
 
 const INVALID_REQUEST_MESSAGE = "The request body is invalid.";
@@ -82,10 +95,13 @@ const OWNER_MESSAGE = "Only an owner can manage billing.";
 const NOT_CONFIGURED_MESSAGE = "Billing is not configured.";
 const SUBSCRIPTION_EXISTS_MESSAGE = "The organization already has an active subscription.";
 const SUBSCRIPTION_NOT_FOUND_MESSAGE = "No active subscription was found.";
+const CHECKOUT_NOT_FOUND_MESSAGE = "No open checkout was found for that transaction.";
+const INVALID_CHECKOUT_TRANSACTION_MESSAGE = "The checkout transaction id is invalid.";
 const PREVIOUS_PLAN_CHANGE_MESSAGE = "A previous subscription change is still being applied. Try again in about 15 minutes.";
 const SUBSCRIPTION_CHANGED_MESSAGE = "The subscription has changed. Review it and try again.";
 const SEATS_FULL_MESSAGE = "This change does not include enough seats for the organization.";
 const PROVIDER_ERROR_MESSAGE = "Billing provider request failed. Try again.";
+const EMAIL_VERIFICATION_REQUIRED_MESSAGE = "Verify your email address before starting checkout.";
 
 function billingError(status: number, code: BillingErrorCode, message: string): ApiErrorException {
   return new ApiErrorException(status, code as ApiErrorCode, message);
@@ -110,6 +126,7 @@ function isDefinitiveProviderRejection(error: unknown): boolean {
   return typeof status === "number" && status >= 400 && status < 500 && status !== 408;
 }
 
+const CHECKOUT_TRANSACTION_ID_PATTERN = /^txn_[a-z0-9]{26}$/;
 const CHECKOUT_ATTEMPTS = 2;
 // An older checkout is replaced, not reused, so expiry cannot cancel it just after the buyer reopens it.
 const CHECKOUT_REUSE_MS = CHECKOUT_EXPIRY_MS - 60 * 60 * 1000;
@@ -157,7 +174,7 @@ async function discardProviderCheckout(provider: BillingProvider, providerTransa
 async function cancelProviderCheckout(
   provider: BillingProvider,
   providerTransactionId: string,
-): Promise<CancelCheckoutOutcome> {
+): Promise<CancelProviderOutcome> {
   if (typeof provider.cancelCheckoutTransaction === "function") {
     await provider.cancelCheckoutTransaction(providerTransactionId).catch(() => undefined);
   }
@@ -173,7 +190,7 @@ async function cancelProviderCheckout(
   return uncancelable(transaction.status);
 }
 
-function uncancelable(status: string): CancelCheckoutOutcome {
+function uncancelable(status: string): CancelProviderOutcome {
   return status === "paid" || status === "completed" || status === "billed"
     ? "subscription_exists"
     : "provider_error";
@@ -183,7 +200,7 @@ function uncancelable(status: string): CancelCheckoutOutcome {
 async function cancelUnpaidCheckout(
   provider: BillingProvider,
   providerTransactionId: string,
-): Promise<CancelCheckoutOutcome> {
+): Promise<CancelProviderOutcome> {
   let transaction: CheckoutTransaction | null;
   try {
     transaction = await provider.getCheckoutTransaction(providerTransactionId);
@@ -249,13 +266,13 @@ export class BillingController {
           select: { role: true },
         });
     const canManage = membership?.role === "owner";
-    const openCheckout =
-      canManage &&
-      !hasLiveSubscription(row) &&
-      (await this.prisma.billingCheckoutIntent.findFirst({
-        where: { organizationId: actor.organization.id, provider: provider.name, status: "open" },
-        select: { id: true },
-      })) !== null;
+    const openIntent =
+      canManage && !hasLiveSubscription(row)
+        ? await this.prisma.billingCheckoutIntent.findFirst({
+            where: { organizationId: actor.organization.id, provider: provider.name, status: "open" },
+            select: { providerTransactionId: true },
+          })
+        : null;
     return billingSubscriptionResponseSchema.parse({
       subscription: row === null
         ? null
@@ -269,7 +286,9 @@ export class BillingController {
             source: row.provider === "grant" ? "grant" : "provider",
           },
       canManage,
-      ...(openCheckout ? { openCheckout } : {}),
+      ...(openIntent === null
+        ? {}
+        : { openCheckout: true, openCheckoutTransactionId: openIntent.providerTransactionId }),
     });
   }
 
@@ -317,6 +336,9 @@ export class BillingController {
   @HttpCode(201)
   async createCheckoutSession(@Req() request: JsonRequest): Promise<unknown> {
     const owner = await this.requireOwnerSession(request);
+    if (!owner.emailVerified) {
+      throw billingError(403, "EMAIL_VERIFICATION_REQUIRED", EMAIL_VERIFICATION_REQUIRED_MESSAGE);
+    }
     const provider = this.configuredProvider();
     const parsed = createCheckoutSessionRequestSchema.safeParse(jsonBody(request));
     if (!parsed.success) {
@@ -352,19 +374,44 @@ export class BillingController {
 
   @Delete("billing/checkout-sessions")
   @HttpCode(204)
-  async cancelCheckoutSession(@Req() request: JsonRequest): Promise<void> {
+  async cancelCheckoutSession(
+    @Req() request: JsonRequest,
+    @Query("transactionId") transactionId?: unknown,
+  ): Promise<void> {
     const owner = await this.requireOwnerSession(request);
     const provider = this.configuredProvider();
+    let targetTransactionId: string | undefined;
+    if (transactionId !== undefined) {
+      if (
+        typeof transactionId !== "string" ||
+        !CHECKOUT_TRANSACTION_ID_PATTERN.test(transactionId)
+      ) {
+        throw new ApiErrorException(400, "INVALID_REQUEST", INVALID_CHECKOUT_TRANSACTION_MESSAGE);
+      }
+      targetTransactionId = transactionId;
+    }
     const organizationId = owner.actor.organization.id;
     const outcome = await this.limits.run(organizationId, "cancel", async (): Promise<CancelCheckoutOutcome> => {
       const seen = await this.readCheckoutState(this.prisma, organizationId, provider.name);
+      const openIntents = seen.intents.filter(
+        (candidate) =>
+          candidate.status === "open" &&
+          !isCheckoutAttemptTransactionId(candidate.providerTransactionId),
+      );
+      const intents =
+        targetTransactionId === undefined
+          ? openIntents
+          : openIntents.filter((intent) => intent.providerTransactionId === targetTransactionId);
+      if (targetTransactionId !== undefined && intents.length === 0) {
+        return "checkout_not_found";
+      }
       // A paid checkout is no longer open, so an empty list alone does not mean nothing was bought.
       if (hasLiveSubscription(seen.row)) {
         return "subscription_exists";
       }
       const canceled: string[] = [];
-      let result: CancelCheckoutOutcome = "canceled";
-      for (const intent of seen.intents.filter((candidate) => candidate.status === "open")) {
+      let result: CancelProviderOutcome = "canceled";
+      for (const intent of intents) {
         result = await cancelUnpaidCheckout(provider, intent.providerTransactionId);
         if (result !== "canceled") {
           break;
@@ -384,6 +431,9 @@ export class BillingController {
     });
     if (outcome === "subscription_exists") {
       throw billingError(409, "SUBSCRIPTION_EXISTS", SUBSCRIPTION_EXISTS_MESSAGE);
+    }
+    if (outcome === "checkout_not_found") {
+      throw billingError(404, "CHECKOUT_NOT_FOUND", CHECKOUT_NOT_FOUND_MESSAGE);
     }
     if (outcome === "provider_error") {
       throw providerError();
@@ -595,6 +645,9 @@ export class BillingController {
       return { result: "subscription_exists" };
     }
     for (const intent of seen.intents.filter((candidate) => candidate.status === "completed")) {
+      if (isCheckoutAttemptTransactionId(intent.providerTransactionId)) {
+        return { result: "provider_error" };
+      }
       const needsProviderCheck =
         row === null ||
         row.provider === "grant" ||
@@ -652,6 +705,9 @@ export class BillingController {
     };
 
     for (const intent of seen.intents.filter((candidate) => candidate.status === "open")) {
+      if (isCheckoutAttemptTransactionId(intent.providerTransactionId)) {
+        return settle({ result: "provider_error" });
+      }
       let transaction: CheckoutTransaction | null;
       try {
         transaction = await provider.getCheckoutTransaction(intent.providerTransactionId);
@@ -688,21 +744,72 @@ export class BillingController {
       if (url === null) {
         return settle({ result: "subscription_exists" });
       }
-      return this.commitCheckout(organizationId, provider.name, canceled, async (tx, current) => {
+      const outcome = await this.commitCheckout<CheckoutOutcome>(
+        organizationId,
+        provider.name,
+        canceled,
+        async (tx, current) => {
+          if (await this.artifactsClaimedForPurge(tx, organizationId)) {
+            return { result: "purge_claimed" };
+          }
+          if (hasLiveSubscription(current.row)) {
+            return { result: "subscription_exists" };
+          }
+          const stillOpen = current.intents.some(
+            (candidate) => candidate.id === intent.id && candidate.status === "open",
+          );
+          if (!stillOpen || checkoutStateChanged(seen, current, canceled)) {
+            return { result: "stale" };
+          }
+          if (!(await this.hasSeatCapacity(organizationId, change.plan, change.extraSeats, tx))) {
+            return { result: "seats_full" };
+          }
+          return { result: "redirect", url };
+        },
+      );
+      if (outcome.result === "purge_claimed") {
+        await discardProviderCheckout(provider, intent.providerTransactionId);
+      }
+      return outcome;
+    }
+
+    const attempt = await this.commitCheckout<CheckoutAttemptCreated | CheckoutOutcome>(
+      organizationId,
+      provider.name,
+      canceled,
+      async (tx, current) => {
+        if (await this.artifactsClaimedForPurge(tx, organizationId)) {
+          return { result: "purge_claimed" };
+        }
         if (hasLiveSubscription(current.row)) {
           return { result: "subscription_exists" };
         }
-        const stillOpen = current.intents.some(
-          (candidate) => candidate.id === intent.id && candidate.status === "open",
-        );
-        if (!stillOpen || checkoutStateChanged(seen, current, canceled)) {
+        if (checkoutStateChanged(seen, current, canceled)) {
+          return { result: "stale" };
+        }
+        if (await this.freshCreatingAttemptExists(tx, organizationId, provider.name)) {
           return { result: "stale" };
         }
         if (!(await this.hasSeatCapacity(organizationId, change.plan, change.extraSeats, tx))) {
           return { result: "seats_full" };
         }
-        return { result: "redirect", url };
-      });
+        const providerTransactionId = checkoutAttemptTransactionId();
+        const created = await tx.billingCheckoutIntent.create({
+          data: {
+            organizationId,
+            provider: provider.name,
+            providerTransactionId,
+            plan: change.plan,
+            interval: change.interval,
+            extraSeats: change.extraSeats,
+            status: "creating",
+          },
+        });
+        return { result: "attempt", intentId: created.id, providerTransactionId };
+      },
+    );
+    if (attempt.result !== "attempt") {
+      return attempt;
     }
 
     let session: CheckoutSessionResult;
@@ -714,37 +821,65 @@ export class BillingController {
         interval: change.interval,
         extraSeats: change.extraSeats,
       });
-    } catch {
+    } catch (error) {
+      if (isDefinitiveProviderRejection(error)) {
+        await this.deleteCreatingAttempt(
+          organizationId,
+          provider.name,
+          attempt.intentId,
+          attempt.providerTransactionId,
+        );
+      }
       return settle({ result: "provider_error" });
     }
     let outcome: CheckoutOutcome;
     try {
-      outcome = await this.commitCheckout(organizationId, provider.name, canceled, async (tx, current) => {
-        if (hasLiveSubscription(current.row)) {
-          return { result: "subscription_exists" };
-        }
-        // Any open intent left here was committed by someone else, so only theirs stays payable.
-        if (checkoutStateChanged(seen, current, canceled)) {
-          return { result: "stale" };
-        }
-        if (!(await this.hasSeatCapacity(organizationId, change.plan, change.extraSeats, tx))) {
-          return { result: "seats_full" };
-        }
-        await tx.billingCheckoutIntent.create({
-          data: {
-            organizationId,
-            provider: provider.name,
-            providerTransactionId: session.providerTransactionId,
-            providerCustomerId: session.providerCustomerId,
-            plan: change.plan,
-            interval: change.interval,
-            extraSeats: change.extraSeats,
-            expectedItems: session.items as unknown as Prisma.InputJsonValue,
-            status: "open",
-          },
-        });
-        return { result: "redirect", url: session.url };
-      });
+      outcome = await this.commitCheckout<CheckoutOutcome>(
+        organizationId,
+        provider.name,
+        canceled,
+        async (tx, current) => {
+          if (await this.artifactsClaimedForPurge(tx, organizationId)) {
+            return { result: "purge_claimed" };
+          }
+          if (hasLiveSubscription(current.row)) {
+            return { result: "subscription_exists" };
+          }
+          const pending = await tx.billingCheckoutIntent.findUnique({
+            where: { id: attempt.intentId },
+            select: {
+              organizationId: true,
+              providerTransactionId: true,
+              status: true,
+            },
+          });
+          if (
+            pending === null ||
+            pending.organizationId !== organizationId ||
+            pending.providerTransactionId !== attempt.providerTransactionId ||
+            pending.status !== "creating"
+          ) {
+            return { result: "stale" };
+          }
+          // Any open intent left here was committed by someone else, so only theirs stays payable.
+          if (checkoutStateChanged(seen, current, canceled)) {
+            return { result: "stale" };
+          }
+          if (!(await this.hasSeatCapacity(organizationId, change.plan, change.extraSeats, tx))) {
+            return { result: "seats_full" };
+          }
+          await tx.billingCheckoutIntent.update({
+            where: { id: attempt.intentId },
+            data: {
+              providerTransactionId: session.providerTransactionId,
+              providerCustomerId: session.providerCustomerId,
+              expectedItems: session.items as unknown as Prisma.InputJsonValue,
+              status: "open",
+            },
+          });
+          return { result: "redirect", url: session.url };
+        },
+      );
     } catch {
       await discardProviderCheckout(provider, session.providerTransactionId);
       throw providerError();
@@ -809,6 +944,63 @@ export class BillingController {
     });
   }
 
+  private async artifactsClaimedForPurge(
+    db: Pick<Prisma.TransactionClient, "artifact">,
+    organizationId: string,
+  ): Promise<boolean> {
+    return (await db.artifact.findFirst({
+      where: { organizationId, deletionClaim: { not: null } },
+      select: { id: true },
+    })) !== null;
+  }
+
+  private async freshCreatingAttemptExists(
+    db: Pick<Prisma.TransactionClient, "billingCheckoutIntent">,
+    organizationId: string,
+    providerName: string,
+  ): Promise<boolean> {
+    const cutoff = new Date(this.clock.now().getTime() - CHECKOUT_EXPIRY_MS);
+    const attempts = await db.billingCheckoutIntent.findMany({
+      where: {
+        organizationId,
+        provider: providerName,
+        status: "creating",
+        createdAt: { gt: cutoff },
+      },
+      select: { id: true },
+      take: 1,
+    });
+    return attempts.length > 0;
+  }
+
+  private async deleteCreatingAttempt(
+    organizationId: string,
+    providerName: string,
+    intentId: string,
+    providerTransactionId: string,
+  ): Promise<void> {
+    try {
+      await this.prisma.$transaction(
+        async (tx) => {
+          await lockOrganization(tx, organizationId);
+          await tx.$queryRaw`SELECT id FROM organization WHERE id = ${organizationId} FOR UPDATE`;
+          await tx.billingCheckoutIntent.deleteMany({
+            where: {
+              id: intentId,
+              organizationId,
+              provider: providerName,
+              providerTransactionId,
+              status: "creating",
+            },
+          });
+        },
+        { maxWait: 10_000, timeout: 20_000 },
+      );
+    } catch {
+      // Leave the attempt unresolved; purge stays blocked until reconciliation resolves it.
+    }
+  }
+
   // Reads the subscription from the provider and applies it, which also settles or drops a pending
   // change when that read can decide it. Null, with nothing changed, when it cannot be read.
   private async refreshSubscription(
@@ -847,18 +1039,18 @@ export class BillingController {
     return actor;
   }
 
-  private async requireOwnerSession(request: JsonRequest): Promise<{ actor: ActorWithOrganization; email: string }> {
+  private async requireOwnerSession(request: JsonRequest): Promise<{ actor: ActorWithOrganization; email: string; emailVerified: boolean }> {
     const actor = await this.requireMemberSession(request);
     const membership = actor.membershipId === null
       ? null
       : await this.prisma.member.findUnique({
           where: { id: actor.membershipId },
-          select: { role: true, user: { select: { email: true } } },
+          select: { role: true, user: { select: { email: true, emailVerified: true } } },
         });
     if (membership === null || membership.role !== "owner") {
       throw new ApiErrorException(403, "FORBIDDEN", OWNER_MESSAGE);
     }
-    return { actor, email: membership.user.email };
+    return { actor, email: membership.user.email, emailVerified: membership.user.emailVerified };
   }
 
   private async requireProviderSubscription(organizationId: string, requireCustomer: boolean): Promise<ProviderSubscription> {

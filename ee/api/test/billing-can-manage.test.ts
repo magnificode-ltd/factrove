@@ -23,9 +23,11 @@ function createController(
   actor: ActorWithOrganization,
   memberRole: "owner" | "member" | null,
   provider: BillingProvider = {} as unknown as BillingProvider,
+  openCheckoutIntent: { providerTransactionId: string } | null = null,
 ) {
   const memberFindUnique = vi.fn(async () => (memberRole === null ? null : { role: memberRole }));
   const subscriptionFindUnique = vi.fn(async () => null);
+  const billingCheckoutIntentFindFirst = vi.fn(async () => openCheckoutIntent);
   const actors = {
     hasCredentialHeader: () => false,
     requireOrganizationActor: async () => actor,
@@ -33,7 +35,7 @@ function createController(
   const prisma = {
     subscription: { findUnique: subscriptionFindUnique },
     member: { findUnique: memberFindUnique },
-    billingCheckoutIntent: { findFirst: async () => null },
+    billingCheckoutIntent: { findFirst: billingCheckoutIntentFindFirst },
   } as unknown as PrismaService;
   const controller = new BillingController(
     actors,
@@ -42,7 +44,7 @@ function createController(
     {} as unknown as Clock,
   );
 
-  return { controller, memberFindUnique };
+  return { controller, memberFindUnique, billingCheckoutIntentFindFirst };
 }
 
 describe("BillingController.getSubscription canManage", () => {
@@ -99,6 +101,29 @@ describe("BillingController.getSubscription canManage", () => {
     expect(memberFindUnique).toHaveBeenCalledWith({
       where: { id: "membership_missing" },
       select: { role: true },
+    });
+  });
+
+  it("returns the provider transaction id for an owner's open checkout", async () => {
+    const transactionId = "txn_0123456789abcdefghjkmnpqrs";
+    const { controller, billingCheckoutIntentFindFirst } = createController(
+      sessionActor("org_active", "membership_owner"),
+      "owner",
+      { name: "paddle" } as unknown as BillingProvider,
+      { providerTransactionId: transactionId },
+    );
+
+    const result = await controller.getSubscription(request);
+
+    expect(result).toEqual({
+      subscription: null,
+      canManage: true,
+      openCheckout: true,
+      openCheckoutTransactionId: transactionId,
+    });
+    expect(billingCheckoutIntentFindFirst).toHaveBeenCalledWith({
+      where: { organizationId: "org_active", provider: "paddle", status: "open" },
+      select: { providerTransactionId: true },
     });
   });
 });

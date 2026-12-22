@@ -43,13 +43,13 @@ The subscription routes are unpublished and absent from the public OpenAPI refer
 - `POST /api/v1/billing/checkout-sessions`, `POST /api/v1/billing/portal-sessions`, `POST /api/v1/billing/plan-change-previews`, `PUT /api/v1/billing/subscription`, and `DELETE /api/v1/billing/checkout-sessions`: signed-in session, owner only.
 - `POST /api/v1/billing/webhooks/paddle`: signature-authenticated, with the raw request body.
 
-`GET /api/v1/billing/subscription` also returns `openCheckout: true` to an owner who has an open checkout and no live provider subscription. The billing page then offers Cancel checkout, as does the pay page after the checkout window closes.
+`GET /api/v1/billing/subscription` also returns `openCheckout: true` and `openCheckoutTransactionId` to an owner who has an open checkout and no live provider subscription. The billing page then offers Cancel checkout, as does the pay page after the checkout window closes. `DELETE /api/v1/billing/checkout-sessions` accepts an optional `transactionId` query parameter (a Paddle transaction id matching `txn_[a-z0-9]{26}`) and cancels only the open checkout with that id; when no open checkout matches, it returns `404 CHECKOUT_NOT_FOUND`. Without the parameter, it cancels the organization's open checkout as before.
 
 ### Checkout and the provider
 
-No route calls the provider inside a database transaction or while holding a connection. Checkout reads the subscription and intents, calls the provider, then commits in a short transaction under `lockOrganization` that rechecks what it read and the seat count. A checkout URL is returned only once its intent row is committed; a new transaction that loses that race is canceled and never shown. Do not record a placeholder intent: attribution and the purge checks expect every intent to name a real provider transaction.
+No route calls the provider inside a database transaction or while holding a connection. Checkout reads the subscription and intents. Before calling the provider for a new checkout it records a `creating` attempt in the same short transaction under `lockOrganization`; the attempt has a unique `creating_<uuid>` placeholder transaction id, and a fresh attempt prevents a second provider create. After the provider returns, the same row becomes `open` with the real transaction id, customer, and expected items; if the commit race is lost, the provider checkout is discarded and no URL is returned. Attribution and purge never send the placeholder to the provider.
 
-An open intent limits a trial or grant organization to that plan's seats and holds back a purge. The lifecycle job cancels a draft or ready checkout older than 24 hours and closes the intent once the provider reports it canceled. With the job off, an owner cancels it in the web app.
+An open intent limits a trial or grant organization to that plan's seats and holds back a purge. A `creating` attempt also holds back a purge and is refused if purge has already claimed an artifact. An ambiguous provider create stays `creating` and blocks purge; reconciliation closes a `creating` attempt only after 24 hours and alerts an operator to inspect the provider, because the provider interface has no cheap transaction listing by customer. The lifecycle job cancels a draft or ready checkout older than 24 hours and closes the intent once the provider reports it canceled. With the job off, an owner cancels it in the web app.
 
 ### Limits
 
@@ -73,7 +73,7 @@ Age alone never removes it: if the provider cannot be read, the cap stays. If a 
 
 Do these once, before setting `BILLING_PURGE_LIVE=true`:
 
-- Look in `billing_notice` for rows of kind `access_ended`, `deletion_7d` or `deletion_1d` written before this release. The old code set `sent_at` before sending, so those notices may never have been delivered. Delete the rows of organizations that have not been purged yet, so their owners are warned again.
+- Legacy notice rows have `delivered_at` NULL, are not treated as warnings, and are re-sent automatically.
 - Do not run old and new instances of the lifecycle job together.
 
 ## Settings

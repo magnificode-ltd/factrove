@@ -106,17 +106,20 @@ type Terms = { plan: string; interval: string; status: string; extraSeats: numbe
 // for them, or null for a webhook, which can be late and so can only confirm the change. Both times
 // compared here come from our own clock, so skew against the provider's clock does not matter.
 function resolvesPendingChange(pending: PendingChange, terms: Terms, freshReadAt: Date | null): boolean {
-  if (
+  const matches =
     terms.status === "canceled" ||
     (terms.plan === pending.pendingPlan &&
       terms.interval === pending.pendingInterval &&
-      terms.extraSeats === pending.pendingExtraSeats)
-  ) {
-    return true;
+      terms.extraSeats === pending.pendingExtraSeats);
+  if (freshReadAt === null) {
+    return matches;
+  }
+  if (pending.pendingSeatLimitAt == null || freshReadAt.getTime() < pending.pendingSeatLimitAt.getTime()) {
+    return false;
   }
   return (
-    freshReadAt !== null &&
-    freshReadAt.getTime() - (pending.pendingSeatLimitAt?.getTime() ?? 0) >= PENDING_CHANGE_SETTLE_MS
+    matches ||
+    freshReadAt.getTime() - pending.pendingSeatLimitAt.getTime() >= PENDING_CHANGE_SETTLE_MS
   );
 }
 
@@ -1375,6 +1378,7 @@ export class BillingService {
             providerSubscriptionId: row.providerSubscriptionId,
             status: row.status,
             providerUpdatedAt: row.providerUpdatedAt,
+            pendingSeatLimitAt: row.pendingSeatLimitAt,
           },
           data: NO_PENDING_CHANGE,
         });
@@ -1534,11 +1538,28 @@ export class BillingService {
       deletesAt,
       ...pending,
     };
-    await tx.subscription.upsert({
-      where: { organizationId },
-      create: { organizationId, ...data },
-      update: data,
-    });
+    if (row === null) {
+      await tx.subscription.upsert({
+        where: { organizationId },
+        create: { organizationId, ...data },
+        update: data,
+      });
+    } else {
+      const updated = await tx.subscription.updateMany({
+        where: {
+          organizationId,
+          provider: row.provider,
+          providerSubscriptionId: row.providerSubscriptionId,
+          status: row.status,
+          providerUpdatedAt: row.providerUpdatedAt,
+          pendingSeatLimitAt: row.pendingSeatLimitAt,
+        },
+        data,
+      });
+      if (updated.count !== 1) {
+        return { outcome: "stale" };
+      }
+    }
     await completeSnapshotIntent(tx, provider, organizationId, s.providerSubscriptionId);
     // Seats can drop below the people using them, for example if a plan change lands after it was
     // given up on. Nobody is removed, so tell the operator.

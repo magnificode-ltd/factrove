@@ -8,12 +8,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FactroveApiError } from "@factrove/api-client";
 
 const getEntitlements = vi.fn();
+const getBillingSubscription = vi.fn();
 const getCheckoutConfig = vi.fn();
 const cancelCheckoutSession = vi.fn();
 
 vi.mock("@/api/client", () => ({
   createWebClient: () => ({
     getEntitlements,
+    getBillingSubscription,
     getCheckoutConfig,
     cancelCheckoutSession,
   }),
@@ -25,6 +27,7 @@ import { browserApiUrl } from "../src/public-config";
 import { expectSecondaryHeader } from "./secondary-header";
 
 const PADDLE_SCRIPT_URL = "https://cdn.paddle.com/paddle/v2/paddle.js";
+const VALID_TRANSACTION_ID = "txn_0123456789abcdefghjkmnpqrs";
 
 let root: Root | undefined;
 
@@ -98,6 +101,12 @@ async function firePaddleOnload() {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  getBillingSubscription.mockResolvedValue({
+    subscription: null,
+    canManage: true,
+    openCheckout: true,
+    openCheckoutTransactionId: VALID_TRANSACTION_ID,
+  });
 });
 
 afterEach(() => {
@@ -378,6 +387,55 @@ describe("BillingPayPage", () => {
       authPageHref("login", `/billing/pay?_ptxn=${transactionId}`),
     );
     expect(document.querySelector('script[src*="paddle"]')).toBeNull();
+  });
+
+  it.each([
+    [
+      "the caller cannot manage billing",
+      {
+        subscription: null,
+        canManage: false,
+        openCheckout: true,
+        openCheckoutTransactionId: VALID_TRANSACTION_ID,
+      },
+    ],
+    [
+      "there is no open checkout",
+      {
+        subscription: null,
+        canManage: true,
+        openCheckout: false,
+      },
+    ],
+    [
+      "the transaction belongs to a different checkout",
+      {
+        subscription: null,
+        canManage: true,
+        openCheckout: true,
+        openCheckoutTransactionId: "txn_abcdefghijklmnopqrstuvwxyz",
+      },
+    ],
+  ])("does not load or open Paddle when %s", async (_reason, subscriptionResponse) => {
+    getEntitlements.mockResolvedValue({
+      status: "active",
+      limits: {},
+      billing: { enabled: true },
+    });
+    getBillingSubscription.mockResolvedValue(subscriptionResponse);
+    const paddle = mockPaddle();
+
+    const container = await renderPage(`?_ptxn=${VALID_TRANSACTION_ID}`);
+
+    expect(getBillingSubscription).toHaveBeenCalledTimes(1);
+    expect(getCheckoutConfig).not.toHaveBeenCalled();
+    expect(document.querySelector('script[src*="paddle"]')).toBeNull();
+    expect(paddle.initialize).not.toHaveBeenCalled();
+    expect(paddle.checkoutOpen).not.toHaveBeenCalled();
+    expect(container.textContent).toContain("Checkout unavailable");
+    expect(container.textContent).toContain(
+      "This checkout is not available for your organization.",
+    );
   });
 
   it("loads Paddle with the checkout config and does not open the checkout explicitly", async () => {
@@ -662,6 +720,7 @@ describe("BillingPayPage", () => {
     await clickCancel(container);
 
     expect(cancelCheckoutSession).toHaveBeenCalledTimes(1);
+    expect(cancelCheckoutSession).toHaveBeenCalledWith(VALID_TRANSACTION_ID);
     expect(container.textContent).toContain("No open checkout");
     expect(container.textContent).not.toContain("Nothing was charged");
     expect(document.activeElement).toBe(container.querySelector('[role="status"]'));
@@ -683,6 +742,7 @@ describe("BillingPayPage", () => {
 
     await clickCancel(container);
 
+    expect(cancelCheckoutSession).toHaveBeenCalledWith(VALID_TRANSACTION_ID);
     expect(container.textContent).toContain("The organization already has an active subscription.");
     expect(container.textContent).not.toContain("No open checkout");
   });

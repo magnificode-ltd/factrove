@@ -76,7 +76,8 @@ export const billingSubscriptionResponseSchema = z
     subscription: billingSubscriptionSchema.nullable(),
     canManage: z.boolean(),
     // Present, and true, only for an owner while an unpaid checkout can be canceled.
-    openCheckout: z.boolean().optional()
+    openCheckout: z.boolean().optional(),
+    openCheckoutTransactionId: z.string().optional()
   })
   .strict();
 

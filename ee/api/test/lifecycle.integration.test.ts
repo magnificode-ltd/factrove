@@ -182,7 +182,7 @@ async function noticeKinds(organizationId: string): Promise<string[]> {
 
 // A deletion notice the owners received at sentAt, for the access period ending at periodEndsAt.
 async function addWarning(organizationId: string, periodEndsAt: Date, sentAt: Date = periodEndsAt): Promise<void> {
-  await prisma.billingNotice.create({ data: { id: randomUUID(), organizationId, kind: "access_ended", periodEndsAt, sentAt } });
+  await prisma.billingNotice.create({ data: { id: randomUUID(), organizationId, kind: "access_ended", periodEndsAt, sentAt, deliveredAt: sentAt } });
 }
 
 // Runs the job an hour into each day and returns what each run that did something did.
@@ -579,6 +579,7 @@ describe("lifecycle job", () => {
     expect(events[2][1]).toBe("purged");
     const [first] = await prisma.billingNotice.findMany({ where: { organizationId: org.organizationId }, orderBy: { sentAt: "asc" } });
     expect(first.sentAt).toEqual(new Date(at(start).getTime() + 60 * 60 * 1000));
+    expect(first.deliveredAt).toEqual(first.sentAt);
   });
 
   it("counts only warned organizations in a dry run", async () => {

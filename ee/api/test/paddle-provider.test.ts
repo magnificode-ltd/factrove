@@ -165,6 +165,11 @@ describe("createCheckoutSession", () => {
         { priceId: "pri_01hvteam_year_seat", quantity: 3 },
       ],
     });
+    const customerCreate = findCall(calls, "POST", "/customers");
+    expect(customerCreate?.body).toEqual({
+      email: "user@example.com",
+      custom_data: { organization_id: "org_123" },
+    });
     const transaction = findCall(calls, "POST", "/transactions");
     expect(transaction?.body).toEqual({
       items: [
@@ -184,7 +189,17 @@ describe("createCheckoutSession", () => {
       pricesRoute(),
       (call) =>
         call.method === "GET" && call.url.includes("/customers?email=")
-          ? { status: 200, body: { data: [{ id: "ctm_existing" }] } }
+          ? {
+              status: 200,
+              body: {
+                data: [
+                  {
+                    id: "ctm_existing",
+                    custom_data: { organization_id: "org_123" },
+                  },
+                ],
+              },
+            }
           : undefined,
       (call) =>
         call.method === "POST" && call.url.endsWith("/transactions")
@@ -207,12 +222,21 @@ describe("createCheckoutSession", () => {
     });
   });
 
-  it("reuses an existing customer instead of creating one", async () => {
+  it("reuses only a customer bound to the same organization", async () => {
     const { fetchImpl, calls } = makeFetch([
       pricesRoute(),
       (call) =>
         call.method === "GET" && call.url.includes("/customers?email=")
-          ? { status: 200, body: { data: [{ id: "ctm_existing" }] } }
+          ? {
+              status: 200,
+              body: {
+                data: [
+                  { id: "ctm_unbound" },
+                  { id: "ctm_foreign", custom_data: { organization_id: "org_456" } },
+                  { id: "ctm_existing", custom_data: { organization_id: "org_123" } },
+                ],
+              },
+            }
           : undefined,
       (call) =>
         call.method === "POST" && call.url.endsWith("/transactions")
@@ -234,7 +258,48 @@ describe("createCheckoutSession", () => {
     expect(transaction?.body).toMatchObject({ customer_id: "ctm_existing" });
   });
 
-  it("recovers the existing customer after a 409 customer_already_exists", async () => {
+  it.each([
+    ["unbound", { id: "ctm_unbound" }],
+    ["foreign", { id: "ctm_foreign", custom_data: { organization_id: "org_456" } }],
+  ])(
+    "creates a new organization-scoped customer instead of reusing a %s customer",
+    async (_label, customer) => {
+      const { fetchImpl, calls } = makeFetch([
+        pricesRoute(),
+        (call) =>
+          call.method === "GET" && call.url.includes("/customers?email=")
+            ? { status: 200, body: { data: [customer] } }
+            : undefined,
+        (call) =>
+          call.method === "POST" && call.url.endsWith("/customers")
+            ? { status: 201, body: { data: { id: "ctm_new" } } }
+            : undefined,
+        (call) =>
+          call.method === "POST" && call.url.endsWith("/transactions")
+            ? { status: 201, body: { data: { id: "txn_5", checkout: { url: "https://pay.example.com/c" } } } }
+            : undefined,
+      ]);
+      const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+      await provider.createCheckoutSession({
+        organizationId: "org_123",
+        email: "user@example.com",
+        plan: "team",
+        interval: "month",
+        extraSeats: 0,
+      });
+
+      const customerCreate = findCall(calls, "POST", "/customers");
+      expect(customerCreate?.body).toEqual({
+        email: "user@example.com",
+        custom_data: { organization_id: "org_123" },
+      });
+      const transaction = findCall(calls, "POST", "/transactions");
+      expect(transaction?.body).toMatchObject({ customer_id: "ctm_new" });
+    },
+  );
+
+  it("recovers only the matching organization's customer after a 409 customer_already_exists", async () => {
     let customerLookups = 0;
     const { fetchImpl, calls } = makeFetch([
       pricesRoute(),
@@ -243,7 +308,15 @@ describe("createCheckoutSession", () => {
         customerLookups += 1;
         return {
           status: 200,
-          body: { data: customerLookups === 1 ? [] : [{ id: "ctm_raced" }] },
+          body: {
+            data: customerLookups === 1
+              ? []
+              : [
+                  { id: "ctm_foreign", custom_data: { organization_id: "org_456" } },
+                  { id: "ctm_unbound" },
+                  { id: "ctm_raced", custom_data: { organization_id: "org_123" } },
+                ],
+          },
         };
       },
       (call) =>
@@ -270,12 +343,65 @@ describe("createCheckoutSession", () => {
     expect(transaction?.body).toMatchObject({ customer_id: "ctm_raced" });
   });
 
+  it.each([
+    ["unbound", { id: "ctm_unbound" }],
+    ["foreign", { id: "ctm_foreign", custom_data: { organization_id: "org_456" } }],
+  ])(
+    "throws customer_email_conflict after a 409 when the existing customer is %s",
+    async (_label, customer) => {
+      let customerLookups = 0;
+      const { fetchImpl, calls } = makeFetch([
+        pricesRoute(),
+        (call) => {
+          if (call.method !== "GET" || !call.url.includes("/customers?email=")) return undefined;
+          customerLookups += 1;
+          return {
+            status: 200,
+            body: { data: customerLookups === 1 ? [] : [customer] },
+          };
+        },
+        (call) =>
+          call.method === "POST" && call.url.endsWith("/customers")
+            ? { status: 409, body: { error: { code: "customer_already_exists" } } }
+            : undefined,
+        (call) =>
+          call.method === "POST" && call.url.endsWith("/transactions")
+            ? { status: 201, body: { data: { id: "txn_conflict", checkout: { url: "https://pay.example.com/c" } } } }
+            : undefined,
+      ]);
+      const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+      await expect(
+        provider.createCheckoutSession({
+          organizationId: "org_123",
+          email: "user@example.com",
+          plan: "team",
+          interval: "month",
+          extraSeats: 0,
+        }),
+      ).rejects.toThrow(new PaddleApiError(409, "customer_email_conflict"));
+
+      expect(customerLookups).toBe(2);
+      expect(findCall(calls, "POST", "/transactions")).toBeUndefined();
+    },
+  );
+
   it("throws PaddleApiError when the transaction has no id", async () => {
     const { fetchImpl } = makeFetch([
       pricesRoute(),
       (call) =>
         call.method === "GET" && call.url.includes("/customers?email=")
-          ? { status: 200, body: { data: [{ id: "ctm_existing" }] } }
+          ? {
+              status: 200,
+              body: {
+                data: [
+                  {
+                    id: "ctm_existing",
+                    custom_data: { organization_id: "org_123" },
+                  },
+                ],
+              },
+            }
           : undefined,
       (call) =>
         call.method === "POST" && call.url.endsWith("/transactions")
@@ -300,7 +426,17 @@ describe("createCheckoutSession", () => {
       pricesRoute(),
       (call) =>
         call.method === "GET" && call.url.includes("/customers?email=")
-          ? { status: 200, body: { data: [{ id: "ctm_existing" }] } }
+          ? {
+              status: 200,
+              body: {
+                data: [
+                  {
+                    id: "ctm_existing",
+                    custom_data: { organization_id: "org_123" },
+                  },
+                ],
+              },
+            }
           : undefined,
       (call) =>
         call.method === "POST" && call.url.endsWith("/transactions")
@@ -397,6 +533,68 @@ describe("previewPlanChange", () => {
     expect(preview.amountDueNow).toBe(0);
     expect(preview.currency).toBe("EUR");
     expect(preview.nextBilledAt).toEqual(new Date("2027-02-01T00:00:00Z"));
+  });
+
+  it("returns amountDueNow: 0 when immediate_transaction is null", async () => {
+    const { fetchImpl } = makeFetch([
+      pricesRoute(),
+      (call) =>
+        call.method === "PATCH" && call.url.endsWith("/preview")
+          ? {
+              status: 200,
+              body: {
+                data: {
+                  immediate_transaction: null,
+                  currency_code: "USD",
+                },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    const preview = await provider.previewPlanChange({
+      providerSubscriptionId: "sub_1",
+      plan: "team",
+      interval: "month",
+      extraSeats: 0,
+    });
+
+    expect(preview.amountDueNow).toBe(0);
+  });
+
+  it("rejects a present immediate_transaction with missing or non-numeric grand_total", async () => {
+    const preview = async (totals: Record<string, unknown>) => {
+      const { fetchImpl } = makeFetch([
+        pricesRoute(),
+        (call) =>
+          call.method === "PATCH" && call.url.endsWith("/preview")
+            ? {
+                status: 200,
+                body: {
+                  data: {
+                    immediate_transaction: { details: { totals } },
+                    currency_code: "USD",
+                  },
+                },
+              }
+            : undefined,
+      ]);
+      const provider = new PaddleProvider(CONFIG, fetchImpl);
+      return provider.previewPlanChange({
+        providerSubscriptionId: "sub_1",
+        plan: "team",
+        interval: "month",
+        extraSeats: 0,
+      });
+    };
+
+    await expect(preview({ currency_code: "USD" })).rejects.toThrow(
+      new PaddleApiError(200, "invalid_preview_total"),
+    );
+    await expect(preview({ grand_total: "12.50", currency_code: "USD" })).rejects.toThrow(
+      new PaddleApiError(200, "invalid_preview_total"),
+    );
   });
 
   it("falls back to the subscription next_billed_at and returns null when neither exists", async () => {

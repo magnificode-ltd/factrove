@@ -371,7 +371,7 @@ export class PaddleProvider implements BillingProvider {
     extraSeats: number;
   }): Promise<CheckoutSessionResult> {
     const items = await this.buildItems(i.plan, i.interval, i.extraSeats);
-    const customerId = await this.findOrCreateCustomer(i.email);
+    const customerId = await this.findOrCreateCustomer(i.email, i.organizationId);
     const raw = await this.request("POST", this.baseUrl + "/transactions", {
       items,
       customer_id: customerId,
@@ -395,13 +395,16 @@ export class PaddleProvider implements BillingProvider {
     };
   }
 
-  private async findOrCreateCustomer(email: string): Promise<string> {
-    const existing = await this.customerIdByEmail(email);
+  private async findOrCreateCustomer(email: string, organizationId: string): Promise<string> {
+    const existing = await this.customerIdByEmail(email, organizationId);
     if (existing !== null) {
       return existing;
     }
     try {
-      const created = await this.request("POST", this.baseUrl + "/customers", { email });
+      const created = await this.request("POST", this.baseUrl + "/customers", {
+        email,
+        custom_data: { organization_id: organizationId },
+      });
       const id = stringField(asRecord(created.data), "id");
       if (id === null) {
         throw new PaddleApiError(200, "missing_customer_id");
@@ -413,21 +416,38 @@ export class PaddleProvider implements BillingProvider {
         error.status === 409 &&
         error.code === "customer_already_exists"
       ) {
-        const raced = await this.customerIdByEmail(email);
+        const raced = await this.customerIdByEmail(email, organizationId);
         if (raced !== null) {
           return raced;
         }
+        throw new PaddleApiError(409, "customer_email_conflict");
       }
       throw error;
     }
   }
 
-  private async customerIdByEmail(email: string): Promise<string | null> {
+  private async customerIdByEmail(email: string, organizationId: string): Promise<string | null> {
     const page = asRecord(
       await this.request("GET", this.baseUrl + "/customers?email=" + encodeURIComponent(email)),
     );
-    const first = Array.isArray(page?.data) ? asRecord(page.data[0]) : null;
-    return stringField(first, "id");
+    if (!Array.isArray(page?.data)) {
+      return null;
+    }
+    for (const value of page.data) {
+      const customer = asRecord(value);
+      if (customer === null) {
+        continue;
+      }
+      const customData = asRecord(customer.custom_data);
+      if (stringField(customData, "organization_id") !== organizationId) {
+        continue;
+      }
+      const id = stringField(customer, "id");
+      if (id !== null) {
+        return id;
+      }
+    }
+    return null;
   }
 
   async previewPlanChange(i: {
@@ -447,8 +467,13 @@ export class PaddleProvider implements BillingProvider {
     const next = asRecord(data.next_transaction);
     const immediateTotals = asRecord(asRecord(immediate?.details)?.totals);
     const grandTotal = stringField(immediateTotals, "grand_total");
-    const amountDueNow =
-      grandTotal !== null && /^\d+$/.test(grandTotal) ? Number.parseInt(grandTotal, 10) : 0;
+    let amountDueNow = 0;
+    if (data.immediate_transaction !== null && data.immediate_transaction !== undefined) {
+      if (immediate === null || grandTotal === null || !/^\d+$/.test(grandTotal)) {
+        throw new PaddleApiError(200, "invalid_preview_total");
+      }
+      amountDueNow = Number.parseInt(grandTotal, 10);
+    }
     const currency =
       stringField(immediateTotals, "currency_code") ??
       stringField(asRecord(asRecord(next?.details)?.totals), "currency_code") ??

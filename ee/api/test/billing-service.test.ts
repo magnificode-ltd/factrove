@@ -133,6 +133,23 @@ function matchesEventWhere(row: EventRow, where: EventWhere): boolean {
   return true;
 }
 
+function matchesSubscriptionWhere(
+  row: Record<string, unknown>,
+  where: Record<string, unknown>,
+): boolean {
+  for (const [key, value] of Object.entries(where)) {
+    const actual = row[key];
+    if (value == null) {
+      if (actual != null) return false;
+    } else if (value instanceof Date) {
+      if (!(actual instanceof Date) || actual.getTime() !== value.getTime()) return false;
+    } else if (actual !== value) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function applyEventMutation(row: EventRow, data: EventMutation): void {
   const { attempts: attemptsUpdate, verificationState, ...rest } = data;
   if (attemptsUpdate !== undefined) {
@@ -172,6 +189,10 @@ class FixedClock implements Clock {
   now(): Date {
     return this.current;
   }
+}
+
+function clockNow(): Date {
+  return new FixedClock().now();
 }
 
 class FakePrisma {
@@ -404,27 +425,22 @@ class FakePrisma {
       where,
       data,
     }: {
-      where: {
-        organizationId: string;
-        provider: string;
-        providerSubscriptionId: string;
-        status: SubscriptionRow["status"];
-        providerUpdatedAt: Date;
-      };
+      where: Partial<SubscriptionRow> & { organizationId: string };
       data: Partial<SubscriptionRow>;
     }) => {
-      const existing = this.subscriptions.get(where.organizationId);
-      if (
-        existing &&
-        existing.provider === where.provider &&
-        existing.providerSubscriptionId === where.providerSubscriptionId &&
-        existing.status === where.status &&
-        existing.providerUpdatedAt.getTime() === where.providerUpdatedAt.getTime()
-      ) {
-        Object.assign(existing, data);
-        return { count: 1 };
+      let count = 0;
+      for (const existing of this.subscriptions.values()) {
+        if (
+          matchesSubscriptionWhere(
+            existing as unknown as Record<string, unknown>,
+            where as unknown as Record<string, unknown>,
+          )
+        ) {
+          Object.assign(existing, data);
+          count += 1;
+        }
       }
-      return { count: 0 };
+      return { count };
     },
   };
 
@@ -789,6 +805,80 @@ describe("BillingService.recordAndApply", () => {
     const row = prisma.subscriptions.get("org_1");
     expect(row?.plan).toBe("team");
     expect(row?.extraSeats).toBe(5);
+    expect(row?.pendingSeatLimit).toBeNull();
+    expect(row?.pendingSeatLimitAt).toBeNull();
+    expect(row?.pendingPlan).toBeNull();
+    expect(row?.pendingInterval).toBeNull();
+    expect(row?.pendingExtraSeats).toBeNull();
+  });
+
+  it("does not settle a same-revision pending marker from a fresh read started before it", async () => {
+    const { prisma, service } = makeService();
+    prisma.organizations.add("org_1");
+    const revision = new Date("2026-01-20T00:00:00Z");
+    const pendingSeatLimitAt = new Date("2026-01-21T00:00:00Z");
+    prisma.subscriptions.set("org_1", {
+      ...snapshot({ plan: "team", interval: "month", extraSeats: 5 }),
+      provider: "paddle",
+      providerUpdatedAt: revision,
+      pendingSeatLimit: 1,
+      pendingSeatLimitAt,
+      pendingPlan: "standard",
+      pendingInterval: "month",
+      pendingExtraSeats: 0,
+    });
+    const outcome = await service.applySnapshot(
+      "paddle",
+      snapshot({
+        plan: "standard",
+        interval: "month",
+        extraSeats: 0,
+        occurredAt: revision,
+      }),
+      false,
+      new Date("2026-01-19T00:00:00Z"),
+    );
+    expect(outcome).toBe("stale");
+    const row = prisma.subscriptions.get("org_1");
+    expect(row?.plan).toBe("team");
+    expect(row?.extraSeats).toBe(5);
+    expect(row?.pendingSeatLimit).toBe(1);
+    expect(row?.pendingSeatLimitAt).toEqual(pendingSeatLimitAt);
+    expect(row?.pendingPlan).toBe("standard");
+    expect(row?.pendingInterval).toBe("month");
+    expect(row?.pendingExtraSeats).toBe(0);
+  });
+
+  it("settles a same-revision pending marker from a fresh read started after it", async () => {
+    const { prisma, service } = makeService();
+    prisma.organizations.add("org_1");
+    const revision = new Date("2026-01-20T00:00:00Z");
+    const pendingSeatLimitAt = new Date("2026-01-21T00:00:00Z");
+    prisma.subscriptions.set("org_1", {
+      ...snapshot({ plan: "team", interval: "month", extraSeats: 5 }),
+      provider: "paddle",
+      providerUpdatedAt: revision,
+      pendingSeatLimit: 1,
+      pendingSeatLimitAt,
+      pendingPlan: "standard",
+      pendingInterval: "month",
+      pendingExtraSeats: 0,
+    });
+    const outcome = await service.applySnapshot(
+      "paddle",
+      snapshot({
+        plan: "standard",
+        interval: "month",
+        extraSeats: 0,
+        occurredAt: revision,
+      }),
+      false,
+      new Date("2026-01-22T00:00:00Z"),
+    );
+    expect(outcome).toBe("applied");
+    const row = prisma.subscriptions.get("org_1");
+    expect(row?.plan).toBe("standard");
+    expect(row?.extraSeats).toBe(0);
     expect(row?.pendingSeatLimit).toBeNull();
     expect(row?.pendingSeatLimitAt).toBeNull();
     expect(row?.pendingPlan).toBeNull();
@@ -1996,14 +2086,18 @@ describe("BillingService checkout intent attribution", () => {
 
 describe("BillingController.createCheckoutSession", () => {
   type CheckoutSetupOptions = {
+    emailVerified?: boolean;
+    failAttempt?: boolean;
     failIntent?: boolean;
     failCommit?: boolean;
     // Runs while the provider cancels, as a payment webhook would.
     duringCancel?: (setRow: (next: { provider: string; status: string }) => void) => void;
     failCheckout?: boolean;
+    checkoutError?: unknown;
     failTransactionLookup?: boolean;
     failSubscriptionLookup?: boolean;
     cancelTransaction?: (providerTransactionId: string) => Promise<void> | void;
+    purgeClaimed?: boolean;
     intents?: IntentRow[];
     transactions?: Record<string, CheckoutTransaction | null>;
     subscriptionSnapshots?: Record<string, SubscriptionSnapshot | null>;
@@ -2012,6 +2106,8 @@ describe("BillingController.createCheckoutSession", () => {
       addIntent: (intent: IntentRow) => void;
       setRow: (next: { provider: string; status: string }) => void;
       fillSeats: (members: number) => void;
+      claimArtifacts: () => void;
+      intents: Map<string, IntentRow & { createdAt: Date }>;
     }) => void;
   };
 
@@ -2019,7 +2115,9 @@ describe("BillingController.createCheckoutSession", () => {
     row: { provider: string; status: string; providerSubscriptionId?: string | null } | null,
     options: CheckoutSetupOptions = {},
   ) {
+    const clock = new FixedClock();
     const checkoutRequests: unknown[] = [];
+    const attemptRequests: unknown[] = [];
     const intentRequests: unknown[] = [];
     const cancelRequests: string[] = [];
     const providerCalls: string[] = [];
@@ -2030,11 +2128,12 @@ describe("BillingController.createCheckoutSession", () => {
     };
     let storedRow: typeof row = row;
     let seatsUsed = 0;
+    let purgeClaimed = options.purgeClaimed ?? false;
     const transactions = options.transactions ?? {};
     const intentQueries: Array<{ organizationId: string; provider: string; status: string[] }> = [];
     const intents = new Map<string, IntentRow & { createdAt: Date }>();
     for (const intent of options.intents ?? []) {
-      const seeded = { ...intent, createdAt: intent.createdAt ?? new Date() };
+      const seeded = { ...intent, createdAt: intent.createdAt ?? clock.now() };
       intents.set(seeded.id, seeded);
     }
     const actor = {
@@ -2060,39 +2159,53 @@ describe("BillingController.createCheckoutSession", () => {
           where: {
             organizationId: string;
             provider: string;
-            status: string | string[] | { in: string[] };
+            status?: string | string[] | { in: string[] };
+            createdAt?: { gt?: Date; lte?: Date };
           };
         }) => {
           const statuses =
-            typeof where.status === "string"
-              ? [where.status]
-              : Array.isArray(where.status)
-                ? where.status
-                : where.status.in;
+            where.status === undefined
+              ? undefined
+              : typeof where.status === "string"
+                ? [where.status]
+                : Array.isArray(where.status)
+                  ? where.status
+                  : where.status.in;
           intentQueries.push({
             organizationId: where.organizationId,
             provider: where.provider,
-            status: statuses,
+            status: statuses ?? [],
           });
           return [...intents.values()]
             .filter(
               (intent) =>
                 intent.organizationId === where.organizationId &&
                 intent.provider === where.provider &&
-                statuses.includes(intent.status),
+                (statuses === undefined || statuses.includes(intent.status)) &&
+                (where.createdAt?.gt === undefined ||
+                  intent.createdAt.getTime() > where.createdAt.gt.getTime()) &&
+                (where.createdAt?.lte === undefined ||
+                  intent.createdAt.getTime() <= where.createdAt.lte.getTime()),
             )
             .sort((left, right) => right.createdAt.getTime() - left.createdAt.getTime());
         },
         create: async ({ data }: { data: Record<string, unknown> }) => {
-          intentRequests.push(data);
-          if (options.failIntent === true) {
-            throw new Error("intent store failed");
-          }
           const intent = {
             id: `intent_${intents.size + 1}`,
             ...data,
-            createdAt: new Date(),
+            createdAt: clock.now(),
           } as IntentRow & { createdAt: Date };
+          if (data.status === "creating") {
+            attemptRequests.push({ ...intent });
+            if (options.failAttempt === true) {
+              throw new Error("attempt store failed");
+            }
+          } else {
+            intentRequests.push(data);
+            if (options.failIntent === true) {
+              throw new Error("intent store failed");
+            }
+          }
           intents.set(intent.id, intent);
           return intent;
         },
@@ -2101,12 +2214,93 @@ describe("BillingController.createCheckoutSession", () => {
           if (intent === undefined) {
             throw new Error("intent not found");
           }
+          const next = { ...intent, ...data };
+          if (data.status === "open") {
+            intentRequests.push({
+              organizationId: next.organizationId,
+              provider: next.provider,
+              providerTransactionId: next.providerTransactionId,
+              providerCustomerId: next.providerCustomerId,
+              plan: next.plan,
+              interval: next.interval,
+              extraSeats: next.extraSeats,
+              expectedItems: next.expectedItems,
+              status: next.status,
+            });
+            if (options.failIntent === true) {
+              throw new Error("intent store failed");
+            }
+          }
           Object.assign(intent, data);
           return intent;
         },
+        findUnique: async ({
+          where,
+        }: {
+          where: {
+            id?: string;
+            provider_providerTransactionId?: { provider: string; providerTransactionId: string };
+          };
+        }) => {
+          if (where.id !== undefined) {
+            return intents.get(where.id) ?? null;
+          }
+          for (const intent of intents.values()) {
+            if (
+              where.provider_providerTransactionId !== undefined &&
+              intent.provider === where.provider_providerTransactionId.provider &&
+              intent.providerTransactionId === where.provider_providerTransactionId.providerTransactionId
+            ) {
+              return intent;
+            }
+          }
+          return null;
+        },
+        deleteMany: async ({
+          where,
+        }: {
+          where: {
+            id?: string;
+            organizationId?: string;
+            provider?: string;
+            providerTransactionId?: string;
+            status?: string;
+          };
+        }) => {
+          let count = 0;
+          for (const [id, intent] of [...intents]) {
+            if (
+              (where.id === undefined || intent.id === where.id) &&
+              (where.organizationId === undefined || intent.organizationId === where.organizationId) &&
+              (where.provider === undefined || intent.provider === where.provider) &&
+              (where.providerTransactionId === undefined ||
+                intent.providerTransactionId === where.providerTransactionId) &&
+              (where.status === undefined || intent.status === where.status)
+            ) {
+              intents.delete(id);
+              count += 1;
+            }
+          }
+          return { count };
+        },
+      },
+      artifact: {
+        findFirst: async ({
+          where,
+        }: {
+          where: { organizationId?: string; deletionClaim?: { not?: null } };
+        }) =>
+          purgeClaimed &&
+          where.organizationId === "org_1" &&
+          where.deletionClaim?.not === null
+            ? { id: "artifact_1" }
+            : null,
       },
       member: {
-        findUnique: async () => ({ role: "owner", user: { email: "owner@example.com" } }),
+        findUnique: async () => ({
+          role: "owner",
+          user: { email: "owner@example.com", emailVerified: options.emailVerified ?? true },
+        }),
       },
       $queryRaw: async () => [{ members: seatsUsed, pending: 0 }],
       $executeRaw: async () => 0,
@@ -2167,14 +2361,21 @@ describe("BillingController.createCheckoutSession", () => {
         providerCalls.push("create");
         checkoutRequests.push(input);
         options.duringCreate?.({
-          addIntent: (intent) => intents.set(intent.id, { ...intent, createdAt: new Date() }),
+          addIntent: (intent) => intents.set(intent.id, { ...intent, createdAt: clock.now() }),
           setRow: (next) => {
             storedRow = next;
           },
           fillSeats: (members) => {
             seatsUsed = members;
           },
+          claimArtifacts: () => {
+            purgeClaimed = true;
+          },
+          intents: new Map(intents),
         });
+        if (options.checkoutError !== undefined) {
+          throw options.checkoutError;
+        }
         if (options.failCheckout === true) {
           throw new Error("provider checkout failed");
         }
@@ -2195,8 +2396,9 @@ describe("BillingController.createCheckoutSession", () => {
     } as unknown as BillingProvider;
     return {
       // Checkout routes never reach the billing service.
-      controller: new BillingController(actors, prisma, provider, new FixedClock(), undefined as unknown as BillingService),
+      controller: new BillingController(actors, prisma, provider, clock, undefined as unknown as BillingService),
       checkoutRequests,
+      attemptRequests,
       intentRequests,
       cancelRequests,
       providerCalls,
@@ -2236,6 +2438,21 @@ describe("BillingController.createCheckoutSession", () => {
     body: { plan: "team", interval: "month", extraSeats: 0 },
   };
 
+  it("rejects an owner whose email is not verified before calling the provider", async () => {
+    const { controller, checkoutRequests, intentRequests, intentQueries, providerCalls } = setup(null, {
+      emailVerified: false,
+    });
+    await expect(controller.createCheckoutSession(request)).rejects.toMatchObject({
+      status: 403,
+      code: "EMAIL_VERIFICATION_REQUIRED",
+      message: "Verify your email address before starting checkout.",
+    });
+    expect(providerCalls).toEqual([]);
+    expect(checkoutRequests).toEqual([]);
+    expect(intentRequests).toEqual([]);
+    expect(intentQueries).toEqual([]);
+  });
+
   it("makes no provider call while a database transaction is open", async () => {
     const replaced = setup(null, {
       intents: [completedIntent(), openIntent({ plan: "standard" })],
@@ -2259,6 +2476,158 @@ describe("BillingController.createCheckoutSession", () => {
     await canceled.controller.cancelCheckoutSession({ headers: {} });
     expect(canceled.providerCalls).toEqual(["get:txn_open", "cancel:txn_open", "get:txn_open"]);
     expect(canceled.callsInsideTransaction).toEqual([]);
+  });
+
+  it("stores a creating attempt before calling the provider", async () => {
+    let attemptSeenByProvider = false;
+    const { controller, attemptRequests, checkoutRequests, intents } = setup(null, {
+      duringCreate: ({ intents: snapshot }) => {
+        attemptSeenByProvider = [...snapshot.values()].some((intent) => intent.status === "creating");
+      },
+    });
+
+    await expect(controller.createCheckoutSession(request)).resolves.toEqual({
+      url: "https://example.com/checkout",
+    });
+    expect(attemptSeenByProvider).toBe(true);
+    expect(checkoutRequests).toHaveLength(1);
+    expect(attemptRequests).toEqual([
+      expect.objectContaining({
+        organizationId: "org_1",
+        provider: "paddle",
+        providerTransactionId: expect.stringMatching(/^creating_/),
+        plan: "team",
+        interval: "month",
+        extraSeats: 0,
+        status: "creating",
+      }),
+    ]);
+    const attemptId = (attemptRequests[0] as { id: string }).id;
+    const attempt = intents.get(attemptId);
+    expect(attempt?.status).toBe("open");
+    expect(attempt?.providerTransactionId).toBe("txn_checkout");
+    expect(attempt?.providerCustomerId).toBe("ctm_checkout");
+  });
+
+  it("does not call the provider when persisting the attempt fails", async () => {
+    const { controller, attemptRequests, checkoutRequests, providerCalls } = setup(null, {
+      failAttempt: true,
+    });
+
+    await expect(controller.createCheckoutSession(request)).rejects.toMatchObject({
+      status: 502,
+      code: "PROVIDER_ERROR",
+    });
+    expect(attemptRequests).toHaveLength(1);
+    expect(checkoutRequests).toEqual([]);
+    expect(providerCalls).toEqual([]);
+  });
+
+  it("keeps an ambiguous creating attempt and returns no checkout link", async () => {
+    const { controller, checkoutRequests, intents } = setup(null, { failCheckout: true });
+
+    await expect(controller.createCheckoutSession(request)).rejects.toMatchObject({
+      status: 502,
+      code: "PROVIDER_ERROR",
+    });
+    expect(checkoutRequests).toHaveLength(1);
+    const attempts = [...intents.values()].filter((intent) => intent.status === "creating");
+    expect(attempts).toHaveLength(1);
+    expect(attempts[0].providerTransactionId).toMatch(/^creating_/);
+  });
+
+  it("removes the creating attempt when the provider definitely rejects the create", async () => {
+    const rejected = Object.assign(new Error("rejected"), { status: 400 });
+    const { controller, checkoutRequests, intents } = setup(null, { checkoutError: rejected });
+
+    await expect(controller.createCheckoutSession(request)).rejects.toMatchObject({
+      status: 502,
+      code: "PROVIDER_ERROR",
+    });
+    expect(checkoutRequests).toHaveLength(1);
+    expect([...intents.values()].filter((intent) => intent.status === "creating")).toHaveLength(0);
+  });
+
+  it("does not start a second create while a fresh creating attempt exists", async () => {
+    const { controller, attemptRequests, checkoutRequests, providerCalls } = setup(null, {
+      intents: [
+        openIntent({
+          id: "intent_creating",
+          providerTransactionId: "creating_existing",
+          status: "creating",
+          createdAt: clockNow(),
+        }),
+      ],
+    });
+
+    await expect(controller.createCheckoutSession(request)).rejects.toMatchObject({
+      status: 502,
+      code: "PROVIDER_ERROR",
+    });
+    expect(attemptRequests).toEqual([]);
+    expect(checkoutRequests).toEqual([]);
+    expect(providerCalls).toEqual([]);
+  });
+
+  it("never sends a creating placeholder through checkout reuse or cancellation", async () => {
+    const creating = openIntent({
+      id: "intent_creating",
+      providerTransactionId: "creating_placeholder",
+      status: "creating",
+    });
+    const reuse = setup(null, {
+      intents: [creating],
+      transactions: { creating_placeholder: ready },
+    });
+    await expect(reuse.controller.createCheckoutSession(request)).rejects.toMatchObject({
+      status: 502,
+      code: "PROVIDER_ERROR",
+    });
+    expect(reuse.providerCalls).toEqual([]);
+    expect(reuse.cancelRequests).toEqual([]);
+
+    const cancel = setup(null, { intents: [creating] });
+    await expect(cancel.controller.cancelCheckoutSession({ headers: {} })).resolves.toBeUndefined();
+    expect(cancel.providerCalls).toEqual([]);
+    expect(cancel.cancelRequests).toEqual([]);
+  });
+
+  it("does not call the provider when artifacts are already claimed for purge", async () => {
+    const { controller, checkoutRequests, providerCalls } = setup(null, { purgeClaimed: true });
+    await expect(controller.createCheckoutSession(request)).rejects.toMatchObject({
+      status: 502,
+      code: "PROVIDER_ERROR",
+    });
+    expect(checkoutRequests).toEqual([]);
+    expect(providerCalls).toEqual([]);
+  });
+
+  it("refuses the checkout link and discards the provider transaction when purge claims artifacts", async () => {
+    const { controller, checkoutRequests, cancelRequests } = setup(null, {
+      duringCreate: ({ claimArtifacts }) => claimArtifacts(),
+    });
+    await expect(controller.createCheckoutSession(request)).rejects.toMatchObject({
+      status: 502,
+      code: "PROVIDER_ERROR",
+    });
+    expect(checkoutRequests).toHaveLength(1);
+    expect(cancelRequests).toEqual(["txn_checkout"]);
+  });
+
+  it("discards a reused checkout when artifacts are claimed for purge", async () => {
+    const { controller, cancelRequests, providerCalls } = setup(null, {
+      intents: [openIntent()],
+      transactions: {
+        txn_open: { status: "ready", url: "https://example.com/reused", providerSubscriptionId: null },
+      },
+      purgeClaimed: true,
+    });
+    await expect(controller.createCheckoutSession(request)).rejects.toMatchObject({
+      status: 502,
+      code: "PROVIDER_ERROR",
+    });
+    expect(providerCalls).toEqual(["get:txn_open", "cancel:txn_open"]);
+    expect(cancelRequests).toEqual(["txn_open"]);
   });
 
   const ready = { status: "ready", url: "https://example.com/reused", providerSubscriptionId: null };
@@ -2581,6 +2950,92 @@ describe("BillingController.createCheckoutSession", () => {
     expect(intents.get("intent_1")?.status).toBe("open");
   });
 
+  it("rejects an invalid transaction query before reading checkout state", async () => {
+    const transactionId = "txn_0123456789abcdefghjkmnpqrs";
+    const { controller, intentQueries, providerCalls } = setup(null, {
+      intents: [openIntent({ providerTransactionId: transactionId })],
+      transactions: { [transactionId]: ready },
+    });
+
+    await expect(controller.cancelCheckoutSession({ headers: {} }, "txn_bad")).rejects.toMatchObject({
+      status: 400,
+      code: "INVALID_REQUEST",
+      message: "The checkout transaction id is invalid.",
+    });
+    expect(intentQueries).toEqual([]);
+    expect(providerCalls).toEqual([]);
+  });
+
+  it("cancels only the open intent matching the transaction id", async () => {
+    const transactionId = "txn_0123456789abcdefghjkmnpqrs";
+    const otherTransactionId = "txn_abcdefghijklmnopqrstuvwxyz";
+    const { controller, cancelRequests, providerCalls, intents } = setup(null, {
+      intents: [
+        openIntent({ id: "intent_1", providerTransactionId: transactionId }),
+        openIntent({ id: "intent_2", providerTransactionId: otherTransactionId }),
+      ],
+      transactions: {
+        [transactionId]: ready,
+        [otherTransactionId]: ready,
+      },
+    });
+
+    await expect(controller.cancelCheckoutSession({ headers: {} }, transactionId)).resolves.toBeUndefined();
+    expect(cancelRequests).toEqual([transactionId]);
+    expect(providerCalls).toEqual([
+      `get:${transactionId}`,
+      `cancel:${transactionId}`,
+      `get:${transactionId}`,
+    ]);
+    expect(intents.get("intent_1")?.status).toBe("closed");
+    expect(intents.get("intent_2")?.status).toBe("open");
+  });
+
+  it("refuses a transaction id that is not open in the caller's organization", async () => {
+    const transactionId = "txn_0123456789abcdefghjkmnpqrs";
+    const otherTransactionId = "txn_abcdefghijklmnopqrstuvwxyz";
+    const { controller, cancelRequests, providerCalls, intents } = setup(null, {
+      intents: [
+        openIntent({ id: "intent_1", providerTransactionId: transactionId }),
+        openIntent({
+          id: "intent_foreign",
+          organizationId: "org_other",
+          providerTransactionId: otherTransactionId,
+        }),
+      ],
+      transactions: {
+        [transactionId]: ready,
+        [otherTransactionId]: ready,
+      },
+    });
+
+    await expect(
+      controller.cancelCheckoutSession({ headers: {} }, otherTransactionId),
+    ).rejects.toMatchObject({
+      status: 404,
+      code: "CHECKOUT_NOT_FOUND",
+      message: "No open checkout was found for that transaction.",
+    });
+    expect(cancelRequests).toEqual([]);
+    expect(providerCalls).toEqual([]);
+    expect(intents.get("intent_1")?.status).toBe("open");
+    expect(intents.get("intent_foreign")?.status).toBe("open");
+  });
+
+  it("does not cancel a targeted paid checkout", async () => {
+    const transactionId = "txn_0123456789abcdefghjkmnpqrs";
+    const { controller, cancelRequests } = setup(null, {
+      intents: [openIntent({ providerTransactionId: transactionId })],
+      transactions: { [transactionId]: { ...ready, status: "paid" } },
+    });
+
+    await expect(controller.cancelCheckoutSession({ headers: {} }, transactionId)).rejects.toMatchObject({
+      status: 409,
+      code: "SUBSCRIPTION_EXISTS",
+    });
+    expect(cancelRequests).toEqual([]);
+  });
+
   it("returns a provider error without creating a checkout when transaction lookup fails", async () => {
     const { controller, checkoutRequests, intentRequests, intents } = setup(null, {
       intents: [openIntent()],
@@ -2740,14 +3195,17 @@ describe("BillingController.changeSubscription", () => {
           where,
           data,
         }: {
-          where: { organizationId: string; pendingSeatLimit: number; pendingSeatLimitAt: Date };
+          where: Record<string, unknown>;
           data: Partial<Row>;
         }) => {
-          const row = subscriptions.get(where.organizationId);
+          const organizationId = where.organizationId as string;
+          const row = subscriptions.get(organizationId);
           if (
             row &&
-            row.pendingSeatLimit === where.pendingSeatLimit &&
-            row.pendingSeatLimitAt?.getTime() === where.pendingSeatLimitAt.getTime()
+            matchesSubscriptionWhere(
+              row as unknown as Record<string, unknown>,
+              where,
+            )
           ) {
             Object.assign(row, data);
             return { count: 1 };

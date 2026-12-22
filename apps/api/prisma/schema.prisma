@@ -317,6 +317,7 @@ model BillingNotice {
   kind           String
   periodEndsAt   DateTime     @map("period_ends_at") @db.Timestamptz(3)
   sentAt         DateTime     @default(now()) @map("sent_at") @db.Timestamptz(3)
+  deliveredAt    DateTime?    @map("delivered_at") @db.Timestamptz(3)
 
   @@unique([organizationId, kind, periodEndsAt])
   @@map("billing_notice")

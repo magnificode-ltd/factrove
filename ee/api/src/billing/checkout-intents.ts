@@ -13,6 +13,15 @@ import type {
 } from "./provider/billing-provider.js";
 
 export const CHECKOUT_INTENT_MISMATCH_CONDITION = "subscription.checkout_intent_mismatch";
+export const CHECKOUT_ATTEMPT_PREFIX = "creating_";
+
+export function checkoutAttemptTransactionId(): string {
+  return CHECKOUT_ATTEMPT_PREFIX + (globalThis as { crypto: { randomUUID(): string } }).crypto.randomUUID();
+}
+
+export function isCheckoutAttemptTransactionId(providerTransactionId: string): boolean {
+  return providerTransactionId.startsWith(CHECKOUT_ATTEMPT_PREFIX);
+}
 
 export type AttributionAlert = { condition: string; subjectId: string; details: AlertDetails };
 
@@ -108,6 +117,9 @@ export async function attributeSnapshot(
     },
   });
   if (bound !== null) {
+    if (bound.status === "creating" || isCheckoutAttemptTransactionId(bound.providerTransactionId)) {
+      return { organizationId: null };
+    }
     if (bound.status === "open") {
       return {
         organizationId: bound.organizationId,
@@ -166,6 +178,10 @@ export async function attributeSnapshot(
   }
 
   if (intent !== null) {
+    // A creating attempt never names a real provider transaction; never send its placeholder.
+    if (intent.status === "creating" || isCheckoutAttemptTransactionId(intent.providerTransactionId)) {
+      return { organizationId: null };
+    }
     if (intent.providerSubscriptionId !== null && intent.providerSubscriptionId !== snapshot.providerSubscriptionId) {
       return { organizationId: null };
     }
@@ -242,9 +258,9 @@ export async function bindSnapshotIntent(
 ): Promise<boolean> {
   const intent = await db.billingCheckoutIntent.findUnique({
     where: { id: binding.intentId },
-    select: { providerSubscriptionId: true },
+    select: { providerSubscriptionId: true, status: true },
   });
-  if (intent === null) {
+  if (intent === null || intent.status === "creating") {
     return false;
   }
   if (
@@ -287,7 +303,8 @@ export async function completeSnapshotIntent(
   if (
     intent === null ||
     intent.organizationId !== organizationId ||
-    intent.providerSubscriptionId !== providerSubscriptionId
+    intent.providerSubscriptionId !== providerSubscriptionId ||
+    intent.status === "creating"
   ) {
     return false;
   }

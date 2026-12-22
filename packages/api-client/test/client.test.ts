@@ -564,7 +564,27 @@ describe("Factrove API client", () => {
     expect(captured).toEqual({ url: "http://localhost:3001/api/v1/billing/checkout-sessions", method: "DELETE" });
   });
 
+  it("cancels one checkout transaction through the transaction query parameter", async () => {
+    let captured: { url: string; method?: string } | undefined;
+    const transactionId = "txn_0123456789abcdefghjkmnpqrs";
+    const client = createFactroveClient({
+      baseUrl: "http://localhost:3001",
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        captured = { url: String(input), method: init?.method };
+        return new Response(null, { status: 204 });
+      }) as typeof fetch
+    });
+
+    await expect(client.cancelCheckoutSession(transactionId)).resolves.toBeUndefined();
+
+    expect(captured).toEqual({
+      url: `http://localhost:3001/api/v1/billing/checkout-sessions?transactionId=${transactionId}`,
+      method: "DELETE"
+    });
+  });
+
   it("reads the billing subscription and offered plans", async () => {
+    const transactionId = "txn_0123456789abcdefghjkmnpqrs";
     const calls: Array<{ url: string; init?: RequestInit }> = [];
     const fetchStub = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       calls.push({ url: String(input), init });
@@ -584,11 +604,21 @@ describe("Factrove API client", () => {
           ]
         });
       }
-      return jsonResponse({ subscription: null, canManage: true });
+      return jsonResponse({
+        subscription: null,
+        canManage: true,
+        openCheckout: true,
+        openCheckoutTransactionId: transactionId
+      });
     });
     const client = createFactroveClient({ baseUrl: "http://localhost:3001", cookie: "session=1", fetch: fetchStub as typeof fetch });
 
-    await expect(client.getBillingSubscription()).resolves.toEqual({ subscription: null, canManage: true });
+    await expect(client.getBillingSubscription()).resolves.toEqual({
+      subscription: null,
+      canManage: true,
+      openCheckout: true,
+      openCheckoutTransactionId: transactionId
+    });
     await expect(client.listOfferedPlans()).resolves.toEqual({
       plans: [
         {
