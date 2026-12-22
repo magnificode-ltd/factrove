@@ -655,7 +655,8 @@ describe("lifecycle job", () => {
     paddle.snapshot = revision("paused", at(110));
     expect(await billing.applySnapshot("paddle", paddle.snapshot)).toBe("applied");
     expect((await row()).deletesAt).toEqual(at(190));
-    expect((await runDays(org, 110, 191)).map(([d]) => d)).toEqual([183, 189, 190]);
+    expect((await runDays(org, 110, 191)).map(([d]) => d)).toEqual([183, 189]);
+    expect(purgeFake.purged).not.toContain(org.organizationId);
 
     // A cancellation whose own grace period ends later than the stored date replaces it.
     paddle.paidThrough = at(100);

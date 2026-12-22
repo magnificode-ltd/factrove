@@ -720,7 +720,7 @@ export class BillingReconciliation {
         return { ok: false };
       }
       if (!(
-        await this.intentsHarmless(this.provider, organizationId, intents, null, null, row, deadline)
+        await this.intentsHarmless(this.provider, organizationId, intents, null, row, deadline)
       )) {
         return { ok: false };
       }
@@ -732,7 +732,6 @@ export class BillingReconciliation {
         organizationId,
         intents,
         row.providerSubscriptionId,
-        row.status,
         row,
         deadline,
       ))
@@ -768,9 +767,7 @@ export class BillingReconciliation {
     }
     const now = this.clock.now();
     let snapshotDeferred =
-      LIVE_ACCESS_STATUSES.includes(snapshot.status) ||
-      (snapshot.status === "paused" &&
-        now.getTime() < addDays(snapshot.pausedAt ?? snapshot.occurredAt, DELETE_AFTER_DAYS).getTime());
+      LIVE_ACCESS_STATUSES.includes(snapshot.status) || snapshot.status === "paused";
     if (snapshot.status === "canceled") {
       const verifiedEnd = await verifyPaidThrough(this.provider, snapshot.providerSubscriptionId, deadline);
       if (verifiedEnd === null) {
@@ -876,7 +873,6 @@ export class BillingReconciliation {
     organizationId: string,
     intents: readonly PurgeIntent[],
     confirmedSubscriptionId: string | null,
-    confirmedSubscriptionStatus: string | null,
     storedSubscriptionRow: PurgeSubscriptionRow | null,
     deadline?: number,
   ): Promise<boolean> {
@@ -1051,13 +1047,7 @@ export class BillingReconciliation {
             confirmedSubscriptionId !== null &&
             state.providerSubscriptionId === confirmedSubscriptionId;
           if (trackedSubscription) {
-            if (LIVE_ACCESS_STATUSES.includes(state.status)) {
-              return false;
-            }
-            if (state.status === "paused") {
-              if (confirmedSubscriptionStatus === "paused") {
-                continue;
-              }
+            if (LIVE_ACCESS_STATUSES.includes(state.status) || state.status === "paused") {
               return false;
             }
           }

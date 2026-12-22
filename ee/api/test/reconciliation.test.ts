@@ -2430,7 +2430,26 @@ describe("BillingReconciliation.confirmForPurgeWithFingerprint", () => {
     expect(billing.calls).toEqual([]);
   });
 
-  it("confirms a paused tracked subscription past grace listed as paused on the customer", async () => {
+  it("defers a paused subscription past its deletion date", async () => {
+    const provider = new FakeProvider();
+    const { prisma, reconciliation } = makeReconciliation(provider);
+    prisma.subscriptions.set("org_1", subscriptionRow("org_1", "sub_1"));
+    prisma.subscriptions.get("org_1")!.status = "paused";
+    provider.replies.set(
+      "sub_1",
+      snapshot({
+        providerSubscriptionId: "sub_1",
+        organizationId: "org_1",
+        status: "paused",
+        pausedAt: new Date("2025-12-01T00:00:00Z"),
+      }),
+    );
+
+    expect((await reconciliation.confirmForPurgeWithFingerprint("org_1")).ok).toBe(false);
+    expect(provider.subscriptionReads).toEqual(["sub_1"]);
+  });
+
+  it("blocks purge confirmation when intent listing reports a paused tracked subscription", async () => {
     const provider = new FakeProvider();
     const { prisma, billing, reconciliation } = makeReconciliation(provider);
     prisma.subscriptions.set("org_1", subscriptionRow("org_1", "sub_1"));
@@ -2453,7 +2472,8 @@ describe("BillingReconciliation.confirmForPurgeWithFingerprint", () => {
       customerState({ providerSubscriptionId: "sub_1", status: "paused" }),
     ]);
 
-    expect((await reconciliation.confirmForPurgeWithFingerprint("org_1")).ok).toBe(true);
+    expect((await reconciliation.confirmForPurgeWithFingerprint("org_1")).ok).toBe(false);
+    expect(provider.subscriptionReads).toEqual([]);
     expect(billing.calls).toEqual([]);
   });
 
