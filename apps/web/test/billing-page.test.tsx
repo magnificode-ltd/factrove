@@ -180,6 +180,7 @@ const offeredPlansWithoutDisplay: OfferedPlansResponse = {
 
 const checkoutUrl = "https://checkout.example.com/pay?_ptxn=txn_01abc";
 const portalUrl = "https://portal.example.com/session";
+const openCheckoutTransactionId = "txn_0123456789abcdefghjkmnpqrs";
 
 const activeProviderSubscription: BillingSubscription = {
   plan: "cobalt_starter",
@@ -1121,7 +1122,12 @@ function hasButton(label: string) {
 it("lets an owner cancel an open checkout and then reloads", async () => {
   mockEnabledBilling({ subscription: null });
   vi.mocked(getBillingSubscription)
-    .mockResolvedValueOnce({ subscription: null, canManage: true, openCheckout: true })
+    .mockResolvedValueOnce({
+      subscription: null,
+      canManage: true,
+      openCheckout: true,
+      openCheckoutTransactionId,
+    })
     .mockResolvedValue({ subscription: null, canManage: true });
   cancelCheckoutSession.mockResolvedValue(undefined);
   await renderBillingPage(billingProps("owner"));
@@ -1133,6 +1139,7 @@ it("lets an owner cancel an open checkout and then reloads", async () => {
   await flush();
 
   expect(cancelCheckoutSession).toHaveBeenCalledTimes(1);
+  expect(cancelCheckoutSession).toHaveBeenCalledWith(openCheckoutTransactionId);
   expect(getBillingSubscription).toHaveBeenCalledTimes(2);
   expect(hasButton("Cancel checkout")).toBe(false);
   const status = container.querySelector('[role="status"]');
@@ -1143,7 +1150,12 @@ it("lets an owner cancel an open checkout and then reloads", async () => {
 it("reloads and shows the reason when the checkout was already paid", async () => {
   mockEnabledBilling({ subscription: null });
   vi.mocked(getBillingSubscription)
-    .mockResolvedValueOnce({ subscription: null, canManage: true, openCheckout: true })
+    .mockResolvedValueOnce({
+      subscription: null,
+      canManage: true,
+      openCheckout: true,
+      openCheckoutTransactionId,
+    })
     .mockResolvedValue({ subscription: activeProviderSubscription, canManage: true });
   cancelCheckoutSession.mockRejectedValue(
     new FactroveApiError("The organization already has an active subscription.", {
@@ -1158,9 +1170,37 @@ it("reloads and shows the reason when the checkout was already paid", async () =
   });
   await flush();
 
+  expect(cancelCheckoutSession).toHaveBeenCalledWith(openCheckoutTransactionId);
   expect(container.textContent).toContain("The organization already has an active subscription.");
   expect(hasButton("Cancel checkout")).toBe(false);
   expect(hasButton("Manage billing")).toBe(true);
+});
+
+it("reloads without canceling when the displayed checkout has no transaction id", async () => {
+  mockEnabledBilling({ subscription: null });
+  vi.mocked(getBillingSubscription)
+    .mockResolvedValueOnce({
+      subscription: null,
+      canManage: true,
+      openCheckout: true,
+    })
+    .mockResolvedValue({
+      subscription: null,
+      canManage: true,
+      openCheckout: true,
+      openCheckoutTransactionId,
+    });
+  await renderBillingPage(billingProps("owner"));
+  expect(container.textContent).toContain("A checkout is still open.");
+
+  await act(async () => {
+    await clickButton("Cancel checkout");
+  });
+  await flush();
+
+  expect(cancelCheckoutSession).not.toHaveBeenCalled();
+  expect(getBillingSubscription).toHaveBeenCalledTimes(2);
+  expect(container.textContent).toContain("A checkout is still open.");
 });
 
 it("offers no checkout cancellation without an open checkout, or to members", async () => {
@@ -1180,7 +1220,12 @@ it("offers no checkout cancellation without an open checkout, or to members", as
 it("does not offer to cancel right after a completed checkout", async () => {
   setCheckoutCompleted();
   mockEnabledBilling({ subscription: null });
-  vi.mocked(getBillingSubscription).mockResolvedValue({ subscription: null, canManage: true, openCheckout: true });
+  vi.mocked(getBillingSubscription).mockResolvedValue({
+    subscription: null,
+    canManage: true,
+    openCheckout: true,
+    openCheckoutTransactionId,
+  });
   await renderBillingPage(billingProps("owner"));
 
   expect(container.textContent).toContain("Checkout completed.");

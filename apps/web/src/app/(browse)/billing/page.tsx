@@ -46,6 +46,8 @@ export default function BillingPage() {
   const [offeredPlans, setOfferedPlans] = useState<OfferedPlan[]>([]);
   const [canManage, setCanManage] = useState(false);
   const [openCheckout, setOpenCheckout] = useState(false);
+  const [openCheckoutTransactionId, setOpenCheckoutTransactionId] =
+    useState<string | null>(null);
   const [canceling, setCanceling] = useState(false);
   const [checkoutCanceled, setCheckoutCanceled] = useState(false);
   const canceledRef = useRef<HTMLParagraphElement>(null);
@@ -149,6 +151,8 @@ export default function BillingPage() {
       setSubscription(null);
       setOfferedPlans([]);
       setCanManage(false);
+      setOpenCheckout(false);
+      setOpenCheckoutTransactionId(null);
       setActionError(null);
       setIsLoading(false);
       return;
@@ -162,6 +166,8 @@ export default function BillingPage() {
       setSubscription(null);
       setOfferedPlans([]);
       setCanManage(false);
+      setOpenCheckout(false);
+      setOpenCheckoutTransactionId(null);
       setActionError(null);
       setIsLoading(false);
       return;
@@ -173,6 +179,7 @@ export default function BillingPage() {
           subscription: subscriptionResponse,
           canManage: canManageResponse,
           openCheckout: openCheckoutResponse,
+          openCheckoutTransactionId: openCheckoutTransactionIdResponse,
         },
         { plans: offeredPlansResponse },
       ] = await Promise.all([
@@ -187,6 +194,7 @@ export default function BillingPage() {
       setOfferedPlans(offeredPlansResponse);
       setCanManage(canManageResponse === true);
       setOpenCheckout(openCheckoutResponse === true);
+      setOpenCheckoutTransactionId(openCheckoutTransactionIdResponse ?? null);
       setDisabled(false);
       setLoadFailedAfterEnabled(false);
       setIsLoading(false);
@@ -200,6 +208,8 @@ export default function BillingPage() {
       setSubscription(null);
       setOfferedPlans([]);
       setEntitlements(null);
+      setOpenCheckout(false);
+      setOpenCheckoutTransactionId(null);
       setIsLoading(false);
     }
   }, [handleActionError]);
@@ -263,7 +273,12 @@ export default function BillingPage() {
     setCheckoutCanceled(false);
 
     try {
-      await client.cancelCheckoutSession();
+      if (!openCheckoutTransactionId) {
+        await loadData();
+        return;
+      }
+
+      await client.cancelCheckoutSession(openCheckoutTransactionId);
       await loadData();
       if (mountedRef.current) setCheckoutCanceled(true);
     } catch (caught) {
@@ -278,7 +293,7 @@ export default function BillingPage() {
     } finally {
       if (mountedRef.current) setCanceling(false);
     }
-  }, [handleActionError, loadData]);
+  }, [handleActionError, loadData, openCheckoutTransactionId]);
 
   useEffect(() => {
     const query = new URLSearchParams(window.location.search);
