@@ -80,6 +80,8 @@ class FakePrisma {
   readonly billingCheckoutIntent = {
     findMany: async ({
       where,
+      orderBy,
+      take,
     }: {
       where: {
         organizationId?: string;
@@ -87,6 +89,8 @@ class FakePrisma {
         status?: string | string[] | { in: string[] };
         createdAt?: { lte?: Date; gt?: Date };
       };
+      orderBy?: Record<string, "asc" | "desc"> | Array<Record<string, "asc" | "desc">>;
+      take?: number;
     }): Promise<IntentRow[]> => {
       const statuses =
         where.status === undefined
@@ -96,7 +100,7 @@ class FakePrisma {
             : Array.isArray(where.status)
               ? where.status
               : where.status.in;
-      return [...this.intents.values()].filter(
+      const rows = [...this.intents.values()].filter(
         (intent) =>
           (where.organizationId === undefined || intent.organizationId === where.organizationId) &&
           (where.provider === undefined || intent.provider === where.provider) &&
@@ -108,6 +112,22 @@ class FakePrisma {
             (intent.createdAt instanceof Date &&
               intent.createdAt.getTime() > where.createdAt.gt.getTime())),
       );
+      const orderEntries =
+        orderBy === undefined ? [] : Array.isArray(orderBy) ? orderBy : [orderBy];
+      rows.sort((left, right) => {
+        for (const entry of orderEntries) {
+          const field = Object.keys(entry)[0] as keyof IntentRow;
+          const direction = entry[field as string];
+          const normalize = (value: unknown) =>
+            value instanceof Date ? value.getTime() : typeof value === "number" ? value : String(value ?? "");
+          const leftValue = normalize(left[field]);
+          const rightValue = normalize(right[field]);
+          if (leftValue < rightValue) return direction === "asc" ? -1 : 1;
+          if (leftValue > rightValue) return direction === "asc" ? 1 : -1;
+        }
+        return 0;
+      });
+      return take === undefined ? rows : rows.slice(0, take);
     },
     findUnique: async ({
       where,
@@ -144,6 +164,33 @@ class FakePrisma {
       if (!intent) throw new Error("not found");
       Object.assign(intent, data);
       return intent;
+    },
+    updateMany: async ({
+      where,
+      data,
+    }: {
+      where: { id?: string; status?: string | string[] | { in: string[] } };
+      data: Partial<IntentRow>;
+    }): Promise<{ count: number }> => {
+      const statuses =
+        where.status === undefined
+          ? undefined
+          : typeof where.status === "string"
+            ? [where.status]
+            : Array.isArray(where.status)
+              ? where.status
+              : where.status.in;
+      let count = 0;
+      for (const intent of this.intents.values()) {
+        if (
+          (where.id === undefined || intent.id === where.id) &&
+          (statuses === undefined || statuses.includes(intent.status))
+        ) {
+          Object.assign(intent, data);
+          count += 1;
+        }
+      }
+      return { count };
     },
   };
 
@@ -2644,7 +2691,28 @@ describe("BillingReconciliation abandoned checkouts", () => {
     expect(provider.checkoutTransactionReads).toEqual([]);
   });
 
-  it("queries stale open intents oldest first in a bounded batch", async () => {
+  it("queries stale creating intents least recently examined first in a bounded batch", async () => {
+    const provider = new FakeProvider();
+    const { prisma, reconciliation } = makeReconciliation(provider);
+    const findMany = vi.spyOn(prisma.billingCheckoutIntent, "findMany");
+    const cutoff = new Date(new FixedClock().current.getTime() - CHECKOUT_EXPIRY_MS);
+
+    await reconciliation.expireCheckouts();
+
+    expect(findMany).toHaveBeenCalledWith({
+      where: {
+        provider: "paddle",
+        status: "creating",
+        createdAt: { lte: cutoff },
+      },
+      select: { id: true, organizationId: true, createdAt: true },
+      orderBy: [{ updatedAt: "asc" }, { createdAt: "asc" }],
+      take: 50,
+    });
+    vi.restoreAllMocks();
+  });
+
+  it("queries stale open intents least recently examined first in a bounded batch", async () => {
     const provider = new FakeProvider();
     const { prisma, reconciliation } = makeReconciliation(provider);
     const findMany = vi.spyOn(prisma.billingCheckoutIntent, "findMany");
@@ -2659,9 +2727,98 @@ describe("BillingReconciliation abandoned checkouts", () => {
         createdAt: { lte: cutoff },
       },
       select: { id: true, providerTransactionId: true, createdAt: true },
-      orderBy: { createdAt: "asc" },
+      orderBy: [{ updatedAt: "asc" }, { createdAt: "asc" }],
       take: 50,
     });
     vi.restoreAllMocks();
+  });
+
+  it("advances updatedAt for unresolved open intents", async () => {
+    const provider = new FakeProvider();
+    const { prisma, reconciliation } = makeReconciliation(provider);
+    const old = new Date("2026-01-01T00:00:00Z");
+    seedIntent(prisma, {
+      id: "missing",
+      providerTransactionId: "txn_missing",
+      status: "open",
+      createdAt: hoursAgo(25),
+      updatedAt: old,
+    });
+    provider.transactionReplies.set("txn_missing", null);
+    seedIntent(prisma, {
+      id: "paid",
+      providerTransactionId: "txn_paid",
+      status: "open",
+      createdAt: hoursAgo(25),
+      updatedAt: old,
+    });
+    provider.transactionReplies.set("txn_paid", { status: "paid", url: null, providerSubscriptionId: null });
+    seedIntent(prisma, {
+      id: "provider_error",
+      providerTransactionId: "txn_error",
+      status: "open",
+      createdAt: hoursAgo(25),
+      updatedAt: old,
+    });
+    provider.transactionReplies.set("txn_error", new Error("provider unavailable"));
+    seedIntent(prisma, {
+      id: "not_cancelable",
+      providerTransactionId: "txn_not_cancelable",
+      status: "open",
+      createdAt: hoursAgo(25),
+      updatedAt: old,
+    });
+    provider.transactionReplies.set("txn_not_cancelable", { status: "ready", url: null, providerSubscriptionId: null });
+
+    const result = await reconciliation.expireCheckouts();
+
+    for (const id of ["missing", "paid", "provider_error", "not_cancelable"]) {
+      expect(prisma.intents.get(id)?.status).toBe("open");
+      expect(prisma.intents.get(id)?.updatedAt.getTime()).toBe(now);
+    }
+    expect(result.repaired).toBe(0);
+    expect(result.failed).toBe(1);
+  });
+
+  it("rotates unresolved intents so newer abandoned checkouts expire on a later run", async () => {
+    const provider = new FakeProvider();
+    const { prisma, reconciliation } = makeReconciliation(provider);
+    const old = new Date("2026-01-01T00:00:00Z");
+    for (let index = 0; index < 51; index += 1) {
+      const id = "missing_" + index;
+      const transactionId = "txn_" + id;
+      seedIntent(prisma, {
+        id,
+        providerTransactionId: transactionId,
+        status: "open",
+        createdAt: hoursAgo(30 + index),
+        updatedAt: old,
+      });
+      provider.transactionReplies.set(transactionId, null);
+    }
+    seedIntent(prisma, {
+      id: "newer_abandoned",
+      providerTransactionId: "txn_newer",
+      status: "open",
+      createdAt: hoursAgo(25),
+      updatedAt: old,
+    });
+    provider.transactionReplies.set("txn_newer", { status: "ready", url: null, providerSubscriptionId: null });
+    Object.assign(provider, {
+      async cancelCheckoutTransaction(id: string) {
+        provider.transactionReplies.set(id, { status: "canceled", url: null, providerSubscriptionId: null });
+      },
+    });
+
+    const first = await reconciliation.expireCheckouts();
+    expect(first.repaired).toBe(0);
+    expect(prisma.intents.get("missing_50")?.updatedAt.getTime()).toBe(now);
+    expect(prisma.intents.get("missing_0")?.updatedAt.getTime()).toBe(old.getTime());
+    expect(prisma.intents.get("newer_abandoned")?.updatedAt.getTime()).toBe(old.getTime());
+    expect(prisma.intents.get("newer_abandoned")?.status).toBe("open");
+
+    const second = await reconciliation.expireCheckouts();
+    expect(second.repaired).toBe(1);
+    expect(prisma.intents.get("newer_abandoned")?.status).toBe("closed");
   });
 });

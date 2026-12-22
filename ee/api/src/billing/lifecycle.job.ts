@@ -99,7 +99,24 @@ export class LifecycleJob {
   ) {}
 
   async run(): Promise<LifecycleSummary> {
-    const summary: LifecycleSummary = {
+    return this.runLocked(async (summary, runStartedAt) => {
+      await this.step("expiry", () => this.expireCheckouts(summary, runStartedAt), summary);
+      await this.step("notices", () => this.sendNotices(summary), summary);
+      await this.step("events", () => this.billing.processPendingEvents(this.deadline), summary);
+      await this.step("reconcile", () => this.reconcile(summary, runStartedAt), summary);
+      await this.step("purge", () => this.purgeExpired(summary), summary);
+      await this.step("retention", () => this.deleteOldEvents(summary), summary);
+    });
+  }
+
+  async runExpiry(): Promise<LifecycleSummary> {
+    return this.runLocked(async (summary, runStartedAt) => {
+      await this.step("expiry", () => this.expireCheckouts(summary, runStartedAt), summary);
+    });
+  }
+
+  private emptySummary(): LifecycleSummary {
+    return {
       ran: false,
       budgetExceeded: false,
       noticesSent: 0,
@@ -115,6 +132,12 @@ export class LifecycleJob {
       reconciliationFailed: 0,
       unprocessedEvents: 0,
     };
+  }
+
+  private async runLocked(
+    work: (summary: LifecycleSummary, runStartedAt: number) => Promise<void>,
+  ): Promise<LifecycleSummary> {
+    const summary = this.emptySummary();
     await this.prisma.$transaction(
       async (tx) => {
         const [row] = await tx.$queryRaw<{ locked: boolean }[]>`SELECT pg_try_advisory_xact_lock(${LIFECYCLE_LOCK_KEY}::bigint) AS locked`;
@@ -126,11 +149,7 @@ export class LifecycleJob {
         this.lockPid = session?.pid ?? -1;
         const runStartedAt = Date.now();
         this.deadline = runStartedAt + this.config.runBudgetMs;
-        await this.step("notices", () => this.sendNotices(summary), summary);
-        await this.step("events", () => this.billing.processPendingEvents(this.deadline), summary);
-        await this.step("reconcile", () => this.reconcile(summary, runStartedAt), summary);
-        await this.step("purge", () => this.purgeExpired(summary), summary);
-        await this.step("retention", () => this.deleteOldEvents(summary), summary);
+        await work(summary, runStartedAt);
       },
       { maxWait: 10_000, timeout: 30 * 60 * 1000 },
     );
@@ -434,15 +453,26 @@ export class LifecycleJob {
     }
   }
 
+  private async expireCheckouts(summary: LifecycleSummary, runStartedAt: number): Promise<void> {
+    const expiryDeadline = Math.min(
+      this.deadline,
+      runStartedAt + Math.floor(this.config.runBudgetMs / 2),
+    );
+    const result = await this.reconciliation.expireCheckouts({ deadline: expiryDeadline });
+    summary.reconciliationChecked += result.checked;
+    summary.reconciliationRepaired += result.repaired;
+    summary.reconciliationFailed += result.failed;
+  }
+
   private async reconcile(summary: LifecycleSummary, runStartedAt: number): Promise<void> {
     const reconcileDeadline = Math.min(
       this.deadline,
       runStartedAt + Math.floor(this.config.runBudgetMs / 2),
     );
-    const result = await this.reconciliation.reconcileAll({ deadline: reconcileDeadline });
-    summary.reconciliationChecked = result.checked;
-    summary.reconciliationRepaired = result.repaired;
-    summary.reconciliationFailed = result.failed;
+    const result = await this.reconciliation.reconcileSubscriptions({ deadline: reconcileDeadline });
+    summary.reconciliationChecked += result.checked;
+    summary.reconciliationRepaired += result.repaired;
+    summary.reconciliationFailed += result.failed;
     summary.unprocessedEvents = await this.reconciliation.checkUnprocessed();
   }
 

@@ -191,6 +191,33 @@ export class BillingReconciliation {
   ) {}
 
   async reconcileAll(options: ReconciliationOptions = {}): Promise<ReconciliationResult> {
+    return this.runReconciliation(options, true, true);
+  }
+
+  async expireCheckouts(options: ReconciliationOptions = {}): Promise<ReconciliationResult> {
+    return this.runReconciliation(options, true, false);
+  }
+
+  async reconcileSubscriptions(options: ReconciliationOptions = {}): Promise<ReconciliationResult> {
+    return this.runReconciliation(options, false, true);
+  }
+
+  private async touchCheckoutIntent(result: ReconciliationResult, intentId: string, status: string): Promise<void> {
+    try {
+      await this.prisma.billingCheckoutIntent.updateMany({
+        where: { id: intentId, status },
+        data: { updatedAt: this.clock.now() },
+      });
+    } catch {
+      result.failed += 1;
+    }
+  }
+
+  private async runReconciliation(
+    options: ReconciliationOptions,
+    expireCheckouts: boolean,
+    reconcileSubscriptions: boolean,
+  ): Promise<ReconciliationResult> {
     const result: ReconciliationResult = {
       checked: 0,
       repaired: 0,
@@ -212,130 +239,165 @@ export class BillingReconciliation {
       result.truncated = true;
       return finish();
     };
-    const handledProviderSubscriptionIds = new Set<string>();
-    const expiryCutoff = new Date(this.clock.now().getTime() - CHECKOUT_EXPIRY_MS);
-    // The provider interface has no cheap transaction listing by customer, so an ambiguous
-    // creating attempt cannot be matched to a provider transaction. Resolve it only after expiry
-    // and alert an operator to inspect the provider.
-    let staleCreatingIntents: Array<{ id: string; organizationId: string; createdAt: Date }>;
-    try {
-      staleCreatingIntents = await this.prisma.billingCheckoutIntent.findMany({
-        where: {
-          provider: this.provider.name,
-          status: "creating",
-          createdAt: { lte: expiryCutoff },
-        },
-        select: { id: true, organizationId: true, createdAt: true },
-        orderBy: { createdAt: "asc" },
-        take: OPEN_INTENT_BATCH_LIMIT,
-      });
-    } catch {
-      result.failed += 1;
-      staleCreatingIntents = [];
-    }
-    for (const intent of staleCreatingIntents) {
-      if (deadlinePassed()) {
-        break;
-      }
+    if (expireCheckouts) {
+      const expiryCutoff = new Date(this.clock.now().getTime() - CHECKOUT_EXPIRY_MS);
+      // The provider interface has no cheap transaction listing by customer, so an ambiguous
+      // creating attempt cannot be matched to a provider transaction. Resolve it only after expiry
+      // and alert an operator to inspect the provider.
+      let staleCreatingIntents: Array<{ id: string; organizationId: string; createdAt: Date }>;
       try {
-        await this.prisma.billingCheckoutIntent.update({
-          where: { id: intent.id },
-          data: { status: "closed" },
+        staleCreatingIntents = await this.prisma.billingCheckoutIntent.findMany({
+          where: {
+            provider: this.provider.name,
+            status: "creating",
+            createdAt: { lte: expiryCutoff },
+          },
+          select: { id: true, organizationId: true, createdAt: true },
+          orderBy: [{ updatedAt: "asc" }, { createdAt: "asc" }],
+          take: OPEN_INTENT_BATCH_LIMIT,
         });
-        result.repaired += 1;
       } catch {
         result.failed += 1;
+        staleCreatingIntents = [];
       }
-      await this.alerts.send("checkout.creating_expired", intent.id, {
-        organizationId: intent.organizationId,
-      });
-      if (deadlinePassed()) {
-        break;
-      }
-    }
-    let openIntents: Array<{ id: string; providerTransactionId: string; createdAt: Date }>;
-    try {
-      openIntents = await this.prisma.billingCheckoutIntent.findMany({
-        where: {
-          provider: this.provider.name,
-          status: "open",
-          createdAt: { lte: expiryCutoff },
-        },
-        select: { id: true, providerTransactionId: true, createdAt: true },
-        orderBy: { createdAt: "asc" },
-        take: OPEN_INTENT_BATCH_LIMIT,
-      });
-    } catch {
-      result.failed += 1;
-      openIntents = [];
-    }
-    for (const intent of openIntents) {
-      if (deadlinePassed()) {
-        break;
-      }
-      let transaction: CheckoutTransaction | null;
-      try {
-        transaction = await this.provider.getCheckoutTransaction(
-          intent.providerTransactionId,
-          options.deadline === undefined ? undefined : { deadline: options.deadline },
-        );
-      } catch {
-        result.failed += 1;
-        continue;
-      }
-      if (deadlinePassed()) {
-        break;
-      }
-      // An abandoned checkout expires. It is canceled at the provider and read again,
-      // and the intent closes below only if that read says canceled.
-      if (
-        transaction !== null &&
-        UNPAID_TRANSACTION_STATUSES.includes(transaction.status) &&
-        intent.createdAt instanceof Date &&
-        this.clock.now().getTime() - intent.createdAt.getTime() >= CHECKOUT_EXPIRY_MS &&
-        this.provider.cancelCheckoutTransaction !== undefined
-      ) {
-        const requestOptions = options.deadline === undefined ? undefined : { deadline: options.deadline };
-        try {
-          await this.provider.cancelCheckoutTransaction(intent.providerTransactionId, requestOptions);
-        } catch {
-          // The read below decides: the cancel can have applied, or the buyer can have just paid.
-        }
+      for (const intent of staleCreatingIntents) {
         if (deadlinePassed()) {
-          break;
+          return stop();
         }
         try {
-          transaction = await this.provider.getCheckoutTransaction(intent.providerTransactionId, requestOptions);
+          await this.prisma.billingCheckoutIntent.update({
+            where: { id: intent.id },
+            data: { status: "closed" },
+          });
+          result.repaired += 1;
         } catch {
           result.failed += 1;
+          await this.touchCheckoutIntent(result, intent.id, "creating");
+        }
+        await this.alerts.send("checkout.creating_expired", intent.id, {
+          organizationId: intent.organizationId,
+        });
+        if (deadlinePassed()) {
+          return stop();
+        }
+      }
+      if (deadlinePassed()) {
+        return stop();
+      }
+      let openIntents: Array<{ id: string; providerTransactionId: string; createdAt: Date }>;
+      try {
+        openIntents = await this.prisma.billingCheckoutIntent.findMany({
+          where: {
+            provider: this.provider.name,
+            status: "open",
+            createdAt: { lte: expiryCutoff },
+          },
+          select: { id: true, providerTransactionId: true, createdAt: true },
+          orderBy: [{ updatedAt: "asc" }, { createdAt: "asc" }],
+          take: OPEN_INTENT_BATCH_LIMIT,
+        });
+      } catch {
+        result.failed += 1;
+        openIntents = [];
+      }
+      for (const intent of openIntents) {
+        if (deadlinePassed()) {
+          return stop();
+        }
+        let transaction: CheckoutTransaction | null;
+        try {
+          transaction = await this.provider.getCheckoutTransaction(
+            intent.providerTransactionId,
+            options.deadline === undefined ? undefined : { deadline: options.deadline },
+          );
+        } catch {
+          result.failed += 1;
+          await this.touchCheckoutIntent(result, intent.id, "open");
+          if (deadlinePassed()) {
+            return stop();
+          }
           continue;
         }
         if (deadlinePassed()) {
-          break;
+          await this.touchCheckoutIntent(result, intent.id, "open");
+          return stop();
         }
-        if (transaction !== null && UNPAID_TRANSACTION_STATUSES.includes(transaction.status)) {
+        if (transaction === null) {
+          await this.touchCheckoutIntent(result, intent.id, "open");
+          if (deadlinePassed()) {
+            return stop();
+          }
+          continue;
+        }
+        // An abandoned checkout expires. It is canceled at the provider and read again,
+        // and the intent closes below only if that read says canceled.
+        if (
+          UNPAID_TRANSACTION_STATUSES.includes(transaction.status) &&
+          intent.createdAt instanceof Date &&
+          this.clock.now().getTime() - intent.createdAt.getTime() >= CHECKOUT_EXPIRY_MS &&
+          this.provider.cancelCheckoutTransaction !== undefined
+        ) {
+          const requestOptions = options.deadline === undefined ? undefined : { deadline: options.deadline };
+          try {
+            await this.provider.cancelCheckoutTransaction(intent.providerTransactionId, requestOptions);
+          } catch {
+            // The read below decides: the cancel can have applied, or the buyer can have just paid.
+          }
+          if (deadlinePassed()) {
+            await this.touchCheckoutIntent(result, intent.id, "open");
+            return stop();
+          }
+          try {
+            transaction = await this.provider.getCheckoutTransaction(intent.providerTransactionId, requestOptions);
+          } catch {
+            result.failed += 1;
+            await this.touchCheckoutIntent(result, intent.id, "open");
+            if (deadlinePassed()) {
+              return stop();
+            }
+            continue;
+          }
+          if (deadlinePassed()) {
+            await this.touchCheckoutIntent(result, intent.id, "open");
+            return stop();
+          }
+          if (transaction !== null && UNPAID_TRANSACTION_STATUSES.includes(transaction.status)) {
+            result.failed += 1;
+          }
+        }
+        if (transaction === null || transaction.status !== "canceled") {
+          await this.touchCheckoutIntent(result, intent.id, "open");
+          if (deadlinePassed()) {
+            return stop();
+          }
+          continue;
+        }
+        let closed = false;
+        try {
+          await this.prisma.billingCheckoutIntent.update({
+            where: { id: intent.id },
+            data: { status: "closed" },
+          });
+          result.repaired += 1;
+          closed = true;
+        } catch {
           result.failed += 1;
         }
-      }
-      if (transaction === null || transaction.status !== "canceled") {
-        continue;
-      }
-      try {
-        await this.prisma.billingCheckoutIntent.update({
-          where: { id: intent.id },
-          data: { status: "closed" },
-        });
-        result.repaired += 1;
-      } catch {
-        result.failed += 1;
+        if (!closed) {
+          await this.touchCheckoutIntent(result, intent.id, "open");
+        }
+        if (deadlinePassed()) {
+          return stop();
+        }
       }
       if (deadlinePassed()) {
-        break;
+        return stop();
       }
     }
-    if (deadlinePassed()) {
-      return stop();
+    if (!reconcileSubscriptions) {
+      return finish();
     }
+    const handledProviderSubscriptionIds = new Set<string>();
     const rows = await this.prisma.subscription.findMany({
       where: { provider: { not: "grant" }, providerSubscriptionId: { not: null } },
       select: { organizationId: true, providerSubscriptionId: true },
