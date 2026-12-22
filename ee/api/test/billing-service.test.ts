@@ -2497,7 +2497,9 @@ describe("BillingController.changeSubscription", () => {
   }) {
     const requests: unknown[] = [];
     const lockQueries: string[] = [];
-    const subscriptions = new Map<string, Row>([["org_1", options.row]]);
+    // Every stored row has a provider revision; these are older than the provider snapshots below.
+    const stored = { providerUpdatedAt: new Date("2026-01-01T00:00:00Z"), ...options.row };
+    const subscriptions = new Map<string, Row>([["org_1", stored]]);
     const actor = {
       via: "session",
       sessionId: "session_1",
@@ -2747,7 +2749,7 @@ describe("BillingController.changeSubscription", () => {
     ).rejects.toMatchObject({
       status: 409,
       code: "PLAN_CHANGE_IN_PROGRESS",
-      message: "A previous subscription change is still being applied.",
+      message: "A previous subscription change is still being applied. Try again in about 15 minutes.",
     });
     expect(subscriptions.get("org_1")).toMatchObject({
       pendingSeatLimit: 1,
@@ -2778,7 +2780,7 @@ describe("BillingController.changeSubscription", () => {
     ).rejects.toMatchObject({
       status: 409,
       code: "PLAN_CHANGE_IN_PROGRESS",
-      message: "A previous subscription change is still being applied.",
+      message: "A previous subscription change is still being applied. Try again in about 15 minutes.",
     });
     expect(subscriptions.get("org_1")).toMatchObject({
       pendingSeatLimit: 1,
@@ -2947,7 +2949,7 @@ describe("BillingController.changeSubscription", () => {
     await expect(controller.changeSubscription(request)).rejects.toMatchObject({
       status: 409,
       code: "PLAN_CHANGE_IN_PROGRESS",
-      message: "A previous subscription change is still being applied.",
+      message: "A previous subscription change is still being applied. Try again in about 15 minutes.",
     });
     expect(subscriptions.get("org_1")).toMatchObject({
       pendingSeatLimit: 1,
@@ -2974,7 +2976,7 @@ describe("BillingController.changeSubscription", () => {
     await expect(controller.changeSubscription(request)).rejects.toMatchObject({
       status: 409,
       code: "PLAN_CHANGE_IN_PROGRESS",
-      message: "A previous subscription change is still being applied.",
+      message: "A previous subscription change is still being applied. Try again in about 15 minutes.",
     });
     expect(subscriptions.get("org_1")).toMatchObject({
       pendingSeatLimit: 1,

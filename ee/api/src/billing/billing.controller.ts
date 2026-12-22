@@ -61,7 +61,7 @@ const OWNER_MESSAGE = "Only an owner can manage billing.";
 const NOT_CONFIGURED_MESSAGE = "Billing is not configured.";
 const SUBSCRIPTION_EXISTS_MESSAGE = "The organization already has an active subscription.";
 const SUBSCRIPTION_NOT_FOUND_MESSAGE = "No active subscription was found.";
-const PREVIOUS_PLAN_CHANGE_MESSAGE = "A previous subscription change is still being applied.";
+const PREVIOUS_PLAN_CHANGE_MESSAGE = "A previous subscription change is still being applied. Try again in about 15 minutes.";
 const SEATS_FULL_MESSAGE = "This change does not include enough seats for the organization.";
 const PROVIDER_ERROR_MESSAGE = "Billing provider request failed. Try again.";
 
@@ -527,10 +527,15 @@ export class BillingController {
       throw billingError(404, "SUBSCRIPTION_NOT_FOUND", SUBSCRIPTION_NOT_FOUND_MESSAGE);
     }
     if ((storedSubscription.pendingSeatLimit ?? null) !== null) {
-      await this.applyProviderState(provider, organizationId, storedSubscription.providerSubscriptionId);
+      const actual = await this.refreshSubscription(provider, organizationId, storedSubscription.providerSubscriptionId);
+      if (actual === null) {
+        throw billingError(409, "PLAN_CHANGE_IN_PROGRESS", PREVIOUS_PLAN_CHANGE_MESSAGE);
+      }
     }
 
-    const pending = await this.prisma.$transaction(async (tx) => {
+    // providerSeats is undefined until the provider has been asked about an apparently unchanged
+    // request; after that the request is sent even if the stored row already matches it.
+    const markPendingChange = (providerSeats?: number) => this.prisma.$transaction(async (tx) => {
       await lockOrganization(tx, organizationId);
       await tx.$queryRaw`SELECT id FROM organization WHERE id = ${organizationId} FOR UPDATE`;
       const subscription = await tx.subscription.findUnique({
@@ -541,13 +546,15 @@ export class BillingController {
           plan: true,
           interval: true,
           extraSeats: true,
+          status: true,
           pendingSeatLimit: true,
         },
       });
       if (
         subscription === null ||
         subscription.provider === "grant" ||
-        subscription.providerSubscriptionId === null
+        subscription.providerSubscriptionId === null ||
+        subscription.status === "canceled"
       ) {
         throw billingError(404, "SUBSCRIPTION_NOT_FOUND", SUBSCRIPTION_NOT_FOUND_MESSAGE);
       }
@@ -556,15 +563,17 @@ export class BillingController {
       }
       // Nothing to change: a marker would have no provider update to settle it.
       if (
+        providerSeats === undefined &&
         subscription.plan === change.plan &&
         subscription.interval === change.interval &&
         subscription.extraSeats === change.extraSeats
       ) {
         return null;
       }
-      const currentSeats = isPlanKey(subscription.plan)
+      const storedSeats = isPlanKey(subscription.plan)
         ? seatCount(subscription.plan, subscription.extraSeats)
         : requestedSeats;
+      const currentSeats = Math.min(storedSeats, providerSeats ?? storedSeats);
       await this.assertSeatCapacity(organizationId, change.plan, change.extraSeats, tx);
       const marker = {
         pendingSeatLimit: Math.min(currentSeats, requestedSeats),
@@ -576,9 +585,30 @@ export class BillingController {
       await tx.subscription.update({ where: { organizationId }, data: marker });
       return { providerSubscriptionId: subscription.providerSubscriptionId, marker };
     });
-    // The response schema only has "pending"; unchanged terms are already in effect.
+
+    let pending = await markPendingChange();
     if (pending === null) {
-      return changeSubscriptionResponseSchema.parse({ status: "pending" });
+      // The row may be behind the provider, so confirm there before doing nothing.
+      const actual = await this.refreshSubscription(provider, organizationId, storedSubscription.providerSubscriptionId);
+      if (actual === null) {
+        throw providerError();
+      }
+      if (
+        actual.status !== "canceled" &&
+        actual.plan === change.plan &&
+        actual.interval === change.interval &&
+        actual.extraSeats === change.extraSeats
+      ) {
+        // The response schema only has "pending"; unchanged terms are already in effect.
+        return changeSubscriptionResponseSchema.parse({ status: "pending" });
+      }
+      if (actual.status === "canceled") {
+        throw billingError(404, "SUBSCRIPTION_NOT_FOUND", SUBSCRIPTION_NOT_FOUND_MESSAGE);
+      }
+      pending = await markPendingChange(seatCount(actual.plan, actual.extraSeats));
+      if (pending === null) {
+        throw providerError();
+      }
     }
     try {
       await provider.changePlan({
@@ -610,24 +640,24 @@ export class BillingController {
     }
   }
 
-  // Reads the subscription from the provider and applies it, which settles or drops the pending
-  // change when that read can decide it. An unreadable provider leaves the marker in place.
-  private async applyProviderState(
+  // Reads the subscription from the provider and applies it, which also settles or drops a pending
+  // change when that read can decide it. Null, with nothing changed, when it cannot be read.
+  private async refreshSubscription(
     provider: BillingProvider,
     organizationId: string,
     providerSubscriptionId: string,
-  ): Promise<void> {
+  ): Promise<SubscriptionSnapshot | null> {
     try {
       const readAt = this.clock.now();
       const snapshot = await provider.getSubscription(providerSubscriptionId);
-      if (snapshot !== null) {
-        await this.billing.applySnapshot(provider.name, { ...snapshot, organizationId }, false, readAt);
-        return;
+      if (snapshot === null) {
+        return null;
       }
+      await this.billing.applySnapshot(provider.name, { ...snapshot, organizationId }, false, readAt);
+      return snapshot;
     } catch {
-      // Fall through to the error below.
+      return null;
     }
-    throw billingError(409, "PLAN_CHANGE_IN_PROGRESS", PREVIOUS_PLAN_CHANGE_MESSAGE);
   }
 
   private configuredProvider(): BillingProvider {

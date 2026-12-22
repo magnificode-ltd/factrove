@@ -1338,15 +1338,32 @@ export class BillingService {
       };
     }
     const row = await tx.subscription.findUnique({ where: { organizationId } });
+    // A fresh read can differ from the row at the same revision, if the provider changed the terms
+    // without bumping it. The row cannot be trusted to judge a pending change then. If the read shows
+    // the requested terms (or a cancellation) it is applied below; otherwise the marker stays until
+    // a later revision arrives.
+    const unrevisedDifference =
+      freshReadAt !== null &&
+      row !== null &&
+      row.providerSubscriptionId === s.providerSubscriptionId &&
+      s.occurredAt.getTime() === row.providerUpdatedAt.getTime() &&
+      (s.plan !== row.plan ||
+        s.interval !== row.interval ||
+        s.extraSeats !== row.extraSeats ||
+        s.status !== row.status);
+    const unrevisedChangeLanded =
+      unrevisedDifference && (row.pendingSeatLimit ?? null) !== null && resolvesPendingChange(row, s, null);
     if (
       row &&
       row.provider === provider &&
       (row.providerSubscriptionId === null || row.providerSubscriptionId === s.providerSubscriptionId) &&
-      s.occurredAt <= row.providerUpdatedAt
+      s.occurredAt <= row.providerUpdatedAt &&
+      !unrevisedChangeLanded
     ) {
-      // The row is at least as new as this read, so its terms are the ones to judge by.
+      // Otherwise the row is at least as new as this read, so its terms are the ones to judge by.
       if (
         freshReadAt !== null &&
+        !unrevisedDifference &&
         (row.pendingSeatLimit ?? null) !== null &&
         resolvesPendingChange(row, row, freshReadAt)
       ) {
@@ -1474,8 +1491,12 @@ export class BillingService {
             row.pausedAt !== null
             ? row.pausedAt
             : s.occurredAt;
+    // A marker belongs to one subscription and must not cap its replacement.
     const pending =
-      row !== null && (row.pendingSeatLimit ?? null) !== null && !resolvesPendingChange(row, s, freshReadAt)
+      row !== null &&
+      row.providerSubscriptionId === s.providerSubscriptionId &&
+      (row.pendingSeatLimit ?? null) !== null &&
+      !resolvesPendingChange(row, s, freshReadAt)
         ? {
             pendingSeatLimit: row.pendingSeatLimit,
             pendingSeatLimitAt: row.pendingSeatLimitAt,
