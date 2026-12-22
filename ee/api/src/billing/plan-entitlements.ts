@@ -10,7 +10,6 @@ import { DELETE_AFTER_DAYS, TRIAL_DAYS, TRIAL_PLAN, isPlanKey, plans, seatCount,
 export const DAY_MS = 86_400_000;
 export const BILLING_PATH = "/billing";
 export const GRANT_BANNER_DAYS = 30;
-export const PENDING_SEAT_LIMIT_TTL_MS = 24 * 60 * 60 * 1000;
 export const SHARE_NOTICE = "This link isn't available because its owner's subscription has ended. If someone sent it to you, ask them to renew.";
 export const ACCESS_CHECK_MESSAGE = "Organization access could not be checked. Try again.";
 export const SUSPENDED_MESSAGE = "Access to this organization is suspended.";

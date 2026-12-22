@@ -18,6 +18,7 @@ import { ApiErrorException, type ApiErrorCode } from "@factrove/api/dist/service
 import { BILLING_PROVIDER, type BillingProvider, type CheckoutSessionResult, type CheckoutTransaction, type SubscriptionSnapshot } from "./provider/billing-provider.js";
 import { BillingRateLimiter } from "./billing-rate-limit.js";
 import { CLOCK, type Clock } from "./clock.js";
+import { BillingService } from "./billing.service.js";
 import { countSeatsInUse } from "./plan-entitlements.js";
 import { lockOrganization } from "./purge-port.js";
 import { isPlanKey, planDisplay, plans, seatCount, type PlanKey } from "./plans.js";
@@ -81,8 +82,8 @@ const OWNER_MESSAGE = "Only an owner can manage billing.";
 const NOT_CONFIGURED_MESSAGE = "Billing is not configured.";
 const SUBSCRIPTION_EXISTS_MESSAGE = "The organization already has an active subscription.";
 const SUBSCRIPTION_NOT_FOUND_MESSAGE = "No active subscription was found.";
-const PREVIOUS_PLAN_CHANGE_MESSAGE = "A previous subscription change is still being applied.";
-const PLAN_CHANGE_RECOVERY_WINDOW_MS = 15 * 60 * 1000;
+const PREVIOUS_PLAN_CHANGE_MESSAGE = "A previous subscription change is still being applied. Try again in about 15 minutes.";
+const SUBSCRIPTION_CHANGED_MESSAGE = "The subscription has changed. Review it and try again.";
 const SEATS_FULL_MESSAGE = "This change does not include enough seats for the organization.";
 const PROVIDER_ERROR_MESSAGE = "Billing provider request failed. Try again.";
 
@@ -98,6 +99,9 @@ function providerError(): ApiErrorException {
   return billingError(502, "PROVIDER_ERROR", PROVIDER_ERROR_MESSAGE);
 }
 
+// True when the provider answered that it did not and will not apply the request: any 4xx,
+// including 409 and 429. A 408 can come from a proxy that already passed the request on, and
+// timeouts and 5xx are unknown too; those keep the pending marker.
 function isDefinitiveProviderRejection(error: unknown): boolean {
   if (typeof error !== "object" || error === null) {
     return false;
@@ -214,6 +218,7 @@ export class BillingController {
     @Inject(PrismaService) private readonly prisma: PrismaService,
     @Inject(BILLING_PROVIDER) private readonly provider: BillingProvider | null,
     @Inject(CLOCK) private readonly clock: Clock,
+    @Inject(BillingService) private readonly billing: BillingService,
   ) {}
 
   @Get("billing/availability")
@@ -451,17 +456,7 @@ export class BillingController {
 
     const storedSubscription = await this.prisma.subscription.findUnique({
       where: { organizationId },
-      select: {
-        provider: true,
-        providerSubscriptionId: true,
-        plan: true,
-        extraSeats: true,
-        pendingSeatLimit: true,
-        pendingSeatLimitAt: true,
-        pendingPlan: true,
-        pendingInterval: true,
-        pendingExtraSeats: true,
-      },
+      select: { provider: true, providerSubscriptionId: true, pendingSeatLimit: true },
     });
     if (
       storedSubscription === null ||
@@ -470,75 +465,16 @@ export class BillingController {
     ) {
       throw billingError(404, "SUBSCRIPTION_NOT_FOUND", SUBSCRIPTION_NOT_FOUND_MESSAGE);
     }
-
-    let pendingMarker: {
-      pendingSeatLimit: number;
-      pendingSeatLimitAt: Date;
-      pendingPlan: string | null;
-      pendingInterval: string | null;
-      pendingExtraSeats: number | null;
-    } | null = null;
-    let pendingOutcome: "settled" | "retryable" | null = null;
-    if (
-      storedSubscription.pendingSeatLimit !== null &&
-      storedSubscription.pendingSeatLimit !== undefined
-    ) {
-      if (
-        storedSubscription.pendingSeatLimitAt === null ||
-        storedSubscription.pendingSeatLimitAt === undefined
-      ) {
-        throw billingError(409, "PLAN_CHANGE_IN_PROGRESS", PREVIOUS_PLAN_CHANGE_MESSAGE);
-      }
-      pendingMarker = {
-        pendingSeatLimit: storedSubscription.pendingSeatLimit,
-        pendingSeatLimitAt: storedSubscription.pendingSeatLimitAt,
-        pendingPlan: storedSubscription.pendingPlan ?? null,
-        pendingInterval: storedSubscription.pendingInterval ?? null,
-        pendingExtraSeats: storedSubscription.pendingExtraSeats ?? null,
-      };
-      let snapshot: SubscriptionSnapshot | null;
-      try {
-        snapshot = await provider.getSubscription(storedSubscription.providerSubscriptionId);
-      } catch {
-        throw billingError(409, "PLAN_CHANGE_IN_PROGRESS", PREVIOUS_PLAN_CHANGE_MESSAGE);
-      }
-      if (snapshot === null) {
-        throw billingError(409, "PLAN_CHANGE_IN_PROGRESS", PREVIOUS_PLAN_CHANGE_MESSAGE);
-      }
-      const termsDiffer =
-        snapshot.plan !== storedSubscription.plan ||
-        snapshot.extraSeats !== storedSubscription.extraSeats;
-      const hasPendingTarget =
-        pendingMarker.pendingPlan !== null ||
-        pendingMarker.pendingInterval !== null ||
-        pendingMarker.pendingExtraSeats !== null;
-      const matchesPendingTarget =
-        pendingMarker.pendingPlan !== null &&
-        pendingMarker.pendingInterval !== null &&
-        pendingMarker.pendingExtraSeats !== null &&
-        snapshot.plan === pendingMarker.pendingPlan &&
-        snapshot.interval === pendingMarker.pendingInterval &&
-        snapshot.extraSeats === pendingMarker.pendingExtraSeats;
-      const previousChangeApplied =
-        hasPendingTarget ? matchesPendingTarget : termsDiffer;
-      if (
-        snapshot.status === "canceled" ||
-        (snapshot.occurredAt.getTime() > pendingMarker.pendingSeatLimitAt.getTime() &&
-          previousChangeApplied)
-      ) {
-        pendingOutcome = "settled";
-      } else if (
-        !termsDiffer &&
-        this.clock.now().getTime() - pendingMarker.pendingSeatLimitAt.getTime() >
-          PLAN_CHANGE_RECOVERY_WINDOW_MS
-      ) {
-        pendingOutcome = "retryable";
-      } else {
+    if ((storedSubscription.pendingSeatLimit ?? null) !== null) {
+      const actual = await this.refreshSubscription(provider, organizationId, storedSubscription.providerSubscriptionId);
+      if (actual === null) {
         throw billingError(409, "PLAN_CHANGE_IN_PROGRESS", PREVIOUS_PLAN_CHANGE_MESSAGE);
       }
     }
 
-    const pending = await this.prisma.$transaction(async (tx) => {
+    // providerSeats is undefined until the provider has been asked about an apparently unchanged
+    // request; after that the request is sent even if the stored row already matches it.
+    const markPendingChange = (providerSeats?: number) => this.prisma.$transaction(async (tx) => {
       await lockOrganization(tx, organizationId);
       await tx.$queryRaw`SELECT id FROM organization WHERE id = ${organizationId} FOR UPDATE`;
       const subscription = await tx.subscription.findUnique({
@@ -547,129 +483,74 @@ export class BillingController {
           provider: true,
           providerSubscriptionId: true,
           plan: true,
+          interval: true,
           extraSeats: true,
+          status: true,
           pendingSeatLimit: true,
-          pendingSeatLimitAt: true,
-          pendingPlan: true,
-          pendingInterval: true,
-          pendingExtraSeats: true,
         },
       });
       if (
         subscription === null ||
         subscription.provider === "grant" ||
-        subscription.providerSubscriptionId === null
+        subscription.providerSubscriptionId === null ||
+        subscription.status === "canceled"
       ) {
         throw billingError(404, "SUBSCRIPTION_NOT_FOUND", SUBSCRIPTION_NOT_FOUND_MESSAGE);
       }
-      if (
-        subscription.pendingSeatLimit !== null &&
-        subscription.pendingSeatLimit !== undefined
-      ) {
-        if (pendingMarker === null || pendingOutcome === null) {
-          throw billingError(409, "PLAN_CHANGE_IN_PROGRESS", PREVIOUS_PLAN_CHANGE_MESSAGE);
-        }
-        if (
-          subscription.pendingSeatLimit !== pendingMarker.pendingSeatLimit ||
-          subscription.pendingSeatLimitAt === null ||
-          subscription.pendingSeatLimitAt === undefined ||
-          subscription.pendingSeatLimitAt.getTime() !==
-            pendingMarker.pendingSeatLimitAt.getTime() ||
-          (subscription.pendingPlan ?? null) !== pendingMarker.pendingPlan ||
-          (subscription.pendingInterval ?? null) !== pendingMarker.pendingInterval ||
-          (subscription.pendingExtraSeats ?? null) !== pendingMarker.pendingExtraSeats
-        ) {
-          throw billingError(409, "PLAN_CHANGE_IN_PROGRESS", PREVIOUS_PLAN_CHANGE_MESSAGE);
-        }
-        if (pendingOutcome === "settled") {
-          const cleared = await tx.subscription.updateMany({
-            where: {
-              organizationId,
-              pendingSeatLimit: pendingMarker.pendingSeatLimit,
-              pendingSeatLimitAt: pendingMarker.pendingSeatLimitAt,
-              pendingPlan: pendingMarker.pendingPlan,
-              pendingInterval: pendingMarker.pendingInterval,
-              pendingExtraSeats: pendingMarker.pendingExtraSeats,
-            },
-            data: {
-              pendingSeatLimit: null,
-              pendingSeatLimitAt: null,
-              pendingPlan: null,
-              pendingInterval: null,
-              pendingExtraSeats: null,
-            },
-          });
-          if (cleared.count !== 1) {
-            throw billingError(409, "PLAN_CHANGE_IN_PROGRESS", PREVIOUS_PLAN_CHANGE_MESSAGE);
-          }
-        }
+      if ((subscription.pendingSeatLimit ?? null) !== null) {
+        throw billingError(409, "PLAN_CHANGE_IN_PROGRESS", PREVIOUS_PLAN_CHANGE_MESSAGE);
       }
-      if (pendingOutcome === "retryable") {
-        if (
-          pendingMarker === null ||
-          pendingMarker.pendingPlan !== change.plan ||
-          pendingMarker.pendingInterval !== change.interval ||
-          pendingMarker.pendingExtraSeats !== change.extraSeats
-        ) {
-          throw billingError(409, "PLAN_CHANGE_IN_PROGRESS", PREVIOUS_PLAN_CHANGE_MESSAGE);
-        }
+      // Nothing to change: a marker would have no provider update to settle it.
+      const matchesRow = subscription.plan === change.plan &&
+        subscription.interval === change.interval && subscription.extraSeats === change.extraSeats;
+      if (providerSeats === undefined && matchesRow) {
+        return null;
       }
-      const currentSeats = isPlanKey(subscription.plan)
+      // The row moved while the provider was being asked, for example another owner's change
+      // landed. Sending the request now would undo that.
+      if (providerSeats !== undefined && !matchesRow) {
+        throw billingError(409, "PLAN_CHANGE_IN_PROGRESS", SUBSCRIPTION_CHANGED_MESSAGE);
+      }
+      const storedSeats = isPlanKey(subscription.plan)
         ? seatCount(subscription.plan, subscription.extraSeats)
         : requestedSeats;
+      const currentSeats = Math.min(storedSeats, providerSeats ?? storedSeats);
       await this.assertSeatCapacity(organizationId, change.plan, change.extraSeats, tx);
-      const pendingSeatLimitAt = this.clock.now();
-      let pendingSeatLimit = Math.min(currentSeats, requestedSeats);
-      let pendingPlan: string | null = change.plan;
-      let pendingInterval: string | null = change.interval;
-      let pendingExtraSeats: number | null = change.extraSeats;
-      if (pendingOutcome === "retryable" && pendingMarker !== null) {
-        pendingSeatLimit = pendingMarker.pendingSeatLimit;
-        pendingPlan = pendingMarker.pendingPlan;
-        pendingInterval = pendingMarker.pendingInterval;
-        pendingExtraSeats = pendingMarker.pendingExtraSeats;
-        const replaced = await tx.subscription.updateMany({
-          where: {
-            organizationId,
-            pendingSeatLimit: pendingMarker.pendingSeatLimit,
-            pendingSeatLimitAt: pendingMarker.pendingSeatLimitAt,
-            pendingPlan: pendingMarker.pendingPlan,
-            pendingInterval: pendingMarker.pendingInterval,
-            pendingExtraSeats: pendingMarker.pendingExtraSeats,
-          },
-          data: {
-            pendingSeatLimit,
-            pendingSeatLimitAt,
-            pendingPlan,
-            pendingInterval,
-            pendingExtraSeats,
-          },
-        });
-        if (replaced.count !== 1) {
-          throw billingError(409, "PLAN_CHANGE_IN_PROGRESS", PREVIOUS_PLAN_CHANGE_MESSAGE);
-        }
-      } else {
-        await tx.subscription.update({
-          where: { organizationId },
-          data: {
-            pendingSeatLimit,
-            pendingSeatLimitAt,
-            pendingPlan,
-            pendingInterval,
-            pendingExtraSeats,
-          },
-        });
-      }
-      return {
-        providerSubscriptionId: subscription.providerSubscriptionId,
-        pendingSeatLimit,
-        pendingSeatLimitAt,
-        pendingPlan,
-        pendingInterval,
-        pendingExtraSeats,
-        retry: pendingOutcome === "retryable",
+      const marker = {
+        pendingSeatLimit: Math.min(currentSeats, requestedSeats),
+        pendingSeatLimitAt: this.clock.now(),
+        pendingPlan: change.plan,
+        pendingInterval: change.interval,
+        pendingExtraSeats: change.extraSeats,
       };
+      await tx.subscription.update({ where: { organizationId }, data: marker });
+      return { providerSubscriptionId: subscription.providerSubscriptionId, marker };
     });
+
+    let pending = await markPendingChange();
+    if (pending === null) {
+      // The row may be behind the provider, so confirm there before doing nothing.
+      const actual = await this.refreshSubscription(provider, organizationId, storedSubscription.providerSubscriptionId);
+      if (actual === null) {
+        throw providerError();
+      }
+      if (
+        actual.status !== "canceled" &&
+        actual.plan === change.plan &&
+        actual.interval === change.interval &&
+        actual.extraSeats === change.extraSeats
+      ) {
+        // The response schema only has "pending"; unchanged terms are already in effect.
+        return changeSubscriptionResponseSchema.parse({ status: "pending" });
+      }
+      if (actual.status === "canceled") {
+        throw billingError(404, "SUBSCRIPTION_NOT_FOUND", SUBSCRIPTION_NOT_FOUND_MESSAGE);
+      }
+      pending = await markPendingChange(seatCount(actual.plan, actual.extraSeats));
+      if (pending === null) {
+        throw providerError();
+      }
+    }
     try {
       await provider.changePlan({
         providerSubscriptionId: pending.providerSubscriptionId,
@@ -679,23 +560,12 @@ export class BillingController {
       });
       return changeSubscriptionResponseSchema.parse({ status: "pending" });
     } catch (error) {
-      if (
-        pending.pendingSeatLimitAt !== null &&
-        !pending.retry &&
-        isDefinitiveProviderRejection(error)
-      ) {
+      if (isDefinitiveProviderRejection(error)) {
         await this.prisma
           .$transaction(async (tx) => {
             await lockOrganization(tx, organizationId);
             await tx.subscription.updateMany({
-              where: {
-                organizationId,
-                pendingSeatLimit: pending.pendingSeatLimit,
-                pendingSeatLimitAt: pending.pendingSeatLimitAt,
-                pendingPlan: pending.pendingPlan,
-                pendingInterval: pending.pendingInterval,
-                pendingExtraSeats: pending.pendingExtraSeats,
-              },
+              where: { organizationId, ...pending.marker },
               data: {
                 pendingSeatLimit: null,
                 pendingSeatLimitAt: null,
@@ -937,6 +807,26 @@ export class BillingController {
     return commit.catch(() => {
       throw providerError();
     });
+  }
+
+  // Reads the subscription from the provider and applies it, which also settles or drops a pending
+  // change when that read can decide it. Null, with nothing changed, when it cannot be read.
+  private async refreshSubscription(
+    provider: BillingProvider,
+    organizationId: string,
+    providerSubscriptionId: string,
+  ): Promise<SubscriptionSnapshot | null> {
+    try {
+      const readAt = this.clock.now();
+      const snapshot = await provider.getSubscription(providerSubscriptionId);
+      if (snapshot === null) {
+        return null;
+      }
+      await this.billing.applySnapshot(provider.name, { ...snapshot, organizationId }, false, readAt);
+      return snapshot;
+    } catch {
+      return null;
+    }
   }
 
   private configuredProvider(): BillingProvider {

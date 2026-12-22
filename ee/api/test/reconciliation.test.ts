@@ -264,7 +264,7 @@ class FakeBilling {
     provider: string;
     snapshot: SubscriptionSnapshot;
     currentSnapshot: boolean;
-    resolvePendingSeatLimit: boolean;
+    freshReadAt: Date | null;
     deadline?: number;
   }> = [];
   readonly outcomes = new Map<string, ApplyOutcome>();
@@ -275,10 +275,10 @@ class FakeBilling {
     provider: string,
     snapshot: SubscriptionSnapshot,
     currentSnapshot = true,
-    resolvePendingSeatLimit = false,
+    freshReadAt: Date | null = null,
     deadline?: number,
   ): Promise<ApplyOutcome> {
-    this.calls.push({ provider, snapshot, currentSnapshot, resolvePendingSeatLimit, deadline });
+    this.calls.push({ provider, snapshot, currentSnapshot, freshReadAt, deadline });
     const row = this.prisma.subscriptions.get(snapshot.organizationId);
     if (row !== undefined) {
       Object.assign(row, {
@@ -646,7 +646,7 @@ describe("BillingReconciliation.reconcileAll", () => {
       providerName: string,
       subscriptionSnapshot: SubscriptionSnapshot,
       currentSnapshot?: boolean,
-      resolvePendingSeatLimit?: boolean,
+      freshReadAt?: Date | null,
       deadlineMs?: number,
     ) => {
       applySnapshotDeadlines.push(deadlineMs);
@@ -654,7 +654,7 @@ describe("BillingReconciliation.reconcileAll", () => {
         providerName,
         subscriptionSnapshot,
         currentSnapshot,
-        resolvePendingSeatLimit,
+        freshReadAt,
         deadlineMs,
       );
     };
@@ -688,7 +688,7 @@ describe("BillingReconciliation.reconcileAll", () => {
     expect(result.repaired).toBe(1);
     expect(billing.calls).toHaveLength(1);
     expect(billing.calls[0].deadline).toBe(deadline);
-    expect(billing.calls[0].resolvePendingSeatLimit).toBe(false);
+    expect(billing.calls[0].freshReadAt).toBeNull();
   });
 
   it("repairs a changed row through BillingService", async () => {
@@ -749,7 +749,7 @@ describe("BillingReconciliation.reconcileAll", () => {
       plan: "team",
       extraSeats: 5,
       pendingSeatLimit: 1,
-      pendingSeatLimitAt: new Date("2026-01-16T00:00:00Z"),
+      pendingSeatLimitAt: new Date("2026-01-16T01:55:00Z"),
     });
     provider.replies.set(
       "sub_1",
@@ -766,7 +766,7 @@ describe("BillingReconciliation.reconcileAll", () => {
     expect(result).toEqual({ checked: 1, repaired: 0, failed: 0, truncated: false });
     expect(prisma.subscriptions.get("org_1")).toMatchObject({
       pendingSeatLimit: 1,
-      pendingSeatLimitAt: new Date("2026-01-16T00:00:00Z"),
+      pendingSeatLimitAt: new Date("2026-01-16T01:55:00Z"),
     });
     expect(sent).toEqual([]);
   });
@@ -794,7 +794,7 @@ describe("BillingReconciliation.reconcileAll", () => {
         occurredAt: revision,
       }),
       false,
-      false,
+      null,
     );
 
     expect(outcome).toBe("stale");
@@ -809,7 +809,7 @@ describe("BillingReconciliation.reconcileAll", () => {
     const provider = new FakeProvider();
     const { prisma, sent, reconciliation } = makeReconciliationWithService(provider);
     prisma.organizations.add("org_1");
-    const pendingSeatLimitAt = new Date("2026-01-16T00:00:00Z");
+    const pendingSeatLimitAt = new Date("2026-01-16T01:55:00Z");
     prisma.subscriptions.set("org_1", {
       ...subscriptionRow("org_1"),
       plan: "team",
@@ -838,7 +838,7 @@ describe("BillingReconciliation.reconcileAll", () => {
     const provider = new FakeProvider();
     const { prisma, sent, reconciliation } = makeReconciliationWithService(provider);
     prisma.organizations.add("org_1");
-    const pendingSeatLimitAt = new Date("2026-01-16T00:00:00Z");
+    const pendingSeatLimitAt = new Date("2026-01-16T01:55:00Z");
     prisma.subscriptions.set("org_1", {
       ...subscriptionRow("org_1"),
       plan: "standard",
