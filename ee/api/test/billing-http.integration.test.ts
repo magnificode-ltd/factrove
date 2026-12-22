@@ -12,7 +12,9 @@ import { AppModule } from "@factrove/api/dist/app.module.js";
 import { configureHttpApp } from "@factrove/api/dist/configure-http-app.js";
 import { API_CONFIG, type ApiConfig } from "@factrove/api/dist/services/api-config.js";
 import { BLOB_STORE, type BlobStore } from "@factrove/api/dist/storage/blob-store.js";
+import { BILLING_MAX_IN_FLIGHT, BILLING_RATE_LIMITS } from "../src/billing/billing-rate-limit.js";
 import { billingApiOptions } from "../src/billing/billing.module.js";
+import { BillingReconciliation } from "../src/billing/reconciliation.js";
 import { CLOCK } from "../src/billing/clock.js";
 import { seatCount } from "../src/billing/plans.js";
 import {
@@ -85,6 +87,7 @@ const SUBSCRIPTION_ROUTE = "GET /api/v1/billing/subscription";
 const CHANGE_SUBSCRIPTION_ROUTE = "PUT /api/v1/billing/subscription";
 const CHECKOUT_ROUTE = "POST /api/v1/billing/checkout-sessions";
 const PORTAL_ROUTE = "POST /api/v1/billing/portal-sessions";
+const CANCEL_CHECKOUT_ROUTE = "DELETE /api/v1/billing/checkout-sessions";
 const PREVIEW_ROUTE = "POST /api/v1/billing/plan-change-previews";
 const WEBHOOK_ROUTE = "POST /api/v1/billing/webhooks/paddle";
 const MEMBER_ROUTES = [
@@ -1105,5 +1108,214 @@ describe("billing HTTP", () => {
     expect(intent?.expectedItems).toEqual([
       { priceId: "pri_01hvteam_month_base", quantity: 1 },
     ]);
+  });
+
+  // The sign-up limit counts client addresses, and the tests above already spent this one's.
+  let address = 0;
+  async function createOwnerFromNewAddress(label: string) {
+    address += 1;
+    const email = `${label}-${randomUUID()}@example.com`;
+    const response = await request(
+      baseUrl,
+      "POST /api/auth/sign-up/email",
+      undefined,
+      { "x-forwarded-for": `203.0.113.${address}` },
+      JSON.stringify({ email, password: "billing-http-test-password-1", name: `${label} owner` }),
+    );
+    expect(response.status).toBe(200);
+    const cookie = response.headers.getSetCookie().map((value) => value.split(";")[0]).join("; ");
+    const created = await request(
+      baseUrl,
+      "POST /api/v1/onboarding/organization",
+      cookie,
+      { "x-forwarded-for": `203.0.113.${address}` },
+      JSON.stringify({ name: `${label} organization` }),
+    );
+    expect(created.status).toBe(201);
+    const body = await created.json() as { organization: { id: string } };
+    return { organizationId: body.organization.id, cookie, email };
+  }
+
+  // Stands in for Paddle's transaction store for one test, then restores the shared fake.
+  function fakeTransactions(onCreate: () => Promise<void> = async () => {}) {
+    const statuses = new Map<string, string>();
+    const canceled: string[] = [];
+    const original = {
+      createCheckoutSession: provider.createCheckoutSession,
+      getCheckoutTransaction: provider.getCheckoutTransaction,
+    };
+    const create = provider.createCheckoutSession.bind(provider);
+    const url = (id: string) => `https://example.com/checkout/${id}`;
+    Object.assign(provider, {
+      async createCheckoutSession(input: CheckoutSessionInput) {
+        const session = await create(input);
+        statuses.set(session.providerTransactionId, "ready");
+        await onCreate();
+        return { ...session, url: url(session.providerTransactionId) };
+      },
+      async getCheckoutTransaction(id: string) {
+        const status = statuses.get(id);
+        return status === undefined ? null : { status, url: url(id), providerSubscriptionId: null };
+      },
+      async cancelCheckoutTransaction(id: string) {
+        canceled.push(id);
+        statuses.set(id, "canceled");
+      },
+    });
+    const restore = () => {
+      Object.assign(provider, original);
+      delete (provider as { cancelCheckoutTransaction?: unknown }).cancelCheckoutTransaction;
+    };
+    return { canceled, restore };
+  }
+
+  const teamCheckout = JSON.stringify({ plan: "team", interval: "month", extraSeats: 0 });
+
+  function gate() {
+    let open!: () => void;
+    const opened = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    return { open, opened };
+  }
+
+  async function waitFor(done: () => boolean): Promise<void> {
+    const started = Date.now();
+    while (!done()) {
+      if (Date.now() - started > 8000) throw new Error("condition not reached");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  }
+
+  it("holds no transaction or lock during provider calls, and leaves one payable checkout across instances", async () => {
+    const owner = await createOwnerFromNewAddress("concurrent-checkout");
+    const release = gate();
+    let waiting = 0;
+    const transactions = fakeTransactions(async () => {
+      waiting += 1;
+      await release.opened;
+    });
+    const second = await bootCloudApp(provider);
+    try {
+      const statuses: number[] = [];
+      const calls = [baseUrl, second.baseUrl].flatMap((url) =>
+        Array.from({ length: BILLING_MAX_IN_FLIGHT + 2 }, async () => {
+          const response = await request(url, CHECKOUT_ROUTE, owner.cookie, undefined, teamCheckout);
+          statuses.push(response.status);
+          return { status: response.status, body: await response.json() as { url?: string } };
+        }),
+      );
+      // Each instance runs its limit and refuses the rest at once.
+      await waitFor(() => waiting === 2 * BILLING_MAX_IN_FLIGHT && statuses.length === 4);
+      expect(statuses).toEqual([429, 429, 429, 429]);
+      const [held] = await prisma.$queryRaw<{ transactions: number; locks: number }[]>`SELECT
+        (SELECT count(*)::int FROM pg_stat_activity WHERE datname = current_database() AND state LIKE 'idle in transaction%') AS transactions,
+        (SELECT count(*)::int FROM pg_locks l JOIN pg_database d ON d.oid = l.database WHERE d.datname = current_database() AND l.locktype = 'advisory') AS locks`;
+      expect(held).toEqual({ transactions: 0, locks: 0 });
+      release.open();
+      const results = await Promise.all(calls);
+      const redirects = results.filter((result) => result.status === 201);
+      expect(redirects).toHaveLength(2 * BILLING_MAX_IN_FLIGHT);
+      const open = await prisma.billingCheckoutIntent.findMany({
+        where: { organizationId: owner.organizationId, status: "open" },
+      });
+      expect(open).toHaveLength(1);
+      expect(new Set(redirects.map((result) => result.body.url))).toEqual(
+        new Set([`https://example.com/checkout/${open[0]!.providerTransactionId}`]),
+      );
+      expect(transactions.canceled).toHaveLength(2 * BILLING_MAX_IN_FLIGHT - 1);
+      expect(transactions.canceled).not.toContain(open[0]!.providerTransactionId);
+    } finally {
+      release.open();
+      transactions.restore();
+      await second.app.close();
+    }
+  });
+
+  it("rate limits checkout per organization with Retry-After", async () => {
+    const owner = await createOwnerFromNewAddress("checkout-limit");
+    const other = await createOwnerFromNewAddress("checkout-limit-other");
+    const transactions = fakeTransactions();
+    try {
+      const checkout = (cookie: string) => request(baseUrl, CHECKOUT_ROUTE, cookie, undefined, teamCheckout);
+      for (let count = 0; count < BILLING_RATE_LIMITS.checkout.max; count += 1) {
+        expect((await checkout(owner.cookie)).status).toBe(201);
+      }
+      const limited = await checkout(owner.cookie);
+      expect(limited.headers.get("retry-after")).toMatch(/^[1-9]\d*$/);
+      await expectApiError(limited, 429, "RATE_LIMITED", "Too many billing requests. Try again later.");
+      expect((await checkout(other.cookie)).status).toBe(201);
+    } finally {
+      transactions.restore();
+    }
+  });
+
+  it.each([
+    ["portal", PORTAL_ROUTE, "{}"],
+    ["preview", PREVIEW_ROUTE, teamCheckout],
+    ["cancel", CANCEL_CHECKOUT_ROUTE, "{}"],
+    ["change", CHANGE_SUBSCRIPTION_ROUTE, teamCheckout],
+  ] as const)("rate limits %s requests", async (action, route, body) => {
+    const owner = await createOwnerFromNewAddress(`limit-${action}`);
+    if (action === "portal" || action === "preview") {
+      await seedSubscription(owner.organizationId, { plan: "team", interval: "month" });
+    }
+    let status = 0;
+    for (let count = 0; count < BILLING_RATE_LIMITS[action].max; count += 1) {
+      status = (await request(baseUrl, route, owner.cookie, undefined, body)).status;
+      expect(status).not.toBe(429);
+    }
+    expect((await request(baseUrl, route, owner.cookie, undefined, body)).status).toBe(429);
+  });
+
+  it("expires an abandoned checkout and restores the trial seats", async () => {
+    const owner = await createOwnerFromNewAddress("abandoned");
+    await prisma.organization.update({ where: { id: owner.organizationId }, data: { createdAt: clock.current } });
+    const transactions = fakeTransactions();
+    const seats = async () => {
+      const response = await request(baseUrl, "GET /api/v1/entitlements", owner.cookie);
+      return (await response.json() as { limits: { members: number } }).limits.members;
+    };
+    const openCheckout = async () =>
+      (await getSubscriptionView(baseUrl, owner.cookie) as SubscriptionView & { openCheckout?: boolean }).openCheckout;
+    try {
+      const trialSeats = await seats();
+      expect(await openCheckout()).toBeUndefined();
+      const standard = JSON.stringify({ plan: "standard", interval: "month", extraSeats: 0 });
+      expect((await request(baseUrl, CHECKOUT_ROUTE, owner.cookie, undefined, standard)).status).toBe(201);
+      expect(await seats()).toBe(1);
+      expect(await openCheckout()).toBe(true);
+      const where = { organizationId: owner.organizationId };
+      await prisma.billingCheckoutIntent.updateMany({
+        where,
+        data: { createdAt: new Date(clock.current.getTime() - 25 * 60 * 60 * 1000) },
+      });
+
+      await app.get(BillingReconciliation).reconcileAll();
+
+      expect((await prisma.billingCheckoutIntent.findFirstOrThrow({ where })).status).toBe("closed");
+      expect(await seats()).toBe(trialSeats);
+      expect(await openCheckout()).toBeUndefined();
+    } finally {
+      transactions.restore();
+    }
+  });
+
+  it("shows the open checkout to owners only, and lets an owner cancel it", async () => {
+    const owner = await createOwnerFromNewAddress("cancel-checkout");
+    const transactions = fakeTransactions();
+    try {
+      expect((await request(baseUrl, CHECKOUT_ROUTE, owner.cookie, undefined, teamCheckout)).status).toBe(201);
+      expect(await getSubscriptionView(baseUrl, owner.cookie)).toMatchObject({ openCheckout: true });
+      await prisma.member.updateMany({ where: { organizationId: owner.organizationId }, data: { role: "member" } });
+      expect(await getSubscriptionView(baseUrl, owner.cookie)).not.toHaveProperty("openCheckout");
+      await prisma.member.updateMany({ where: { organizationId: owner.organizationId }, data: { role: "owner" } });
+
+      expect((await request(baseUrl, CANCEL_CHECKOUT_ROUTE, owner.cookie)).status).toBe(204);
+      expect(await getSubscriptionView(baseUrl, owner.cookie)).not.toHaveProperty("openCheckout");
+      expect(transactions.canceled).toHaveLength(1);
+    } finally {
+      transactions.restore();
+    }
   });
 });

@@ -56,6 +56,7 @@ function lazyClient(config: CliConfigService): FactroveClient {
     listOfferedPlans: () => resolve().listOfferedPlans(),
     getCheckoutConfig: () => resolve().getCheckoutConfig(),
     createCheckoutSession: (body) => resolve().createCheckoutSession(body),
+    cancelCheckoutSession: () => resolve().cancelCheckoutSession(),
     createPortalSession: () => resolve().createPortalSession(),
     previewPlanChange: (body) => resolve().previewPlanChange(body),
     changeSubscription: (body) => resolve().changeSubscription(body),

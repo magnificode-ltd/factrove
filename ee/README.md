@@ -43,6 +43,18 @@ The subscription routes are unpublished and absent from the public OpenAPI refer
 - `POST /api/v1/billing/checkout-sessions`, `POST /api/v1/billing/portal-sessions`, `POST /api/v1/billing/plan-change-previews`, `PUT /api/v1/billing/subscription`, and `DELETE /api/v1/billing/checkout-sessions`: signed-in session, owner only.
 - `POST /api/v1/billing/webhooks/paddle`: signature-authenticated, with the raw request body.
 
+`GET /api/v1/billing/subscription` also returns `openCheckout: true` to an owner who has an open checkout and no live provider subscription. The billing page then offers Cancel checkout, as does the pay page after the checkout window closes.
+
+### Checkout and the provider
+
+No route calls the provider inside a database transaction or while holding a connection. Checkout reads the subscription and intents, calls the provider, then commits in a short transaction under `lockOrganization` that rechecks what it read and the seat count. A checkout URL is returned only once its intent row is committed; a new transaction that loses that race is canceled and never shown. Do not record a placeholder intent: attribution and the purge checks expect every intent to name a real provider transaction.
+
+An open intent limits a trial or grant organization to that plan's seats and holds back a purge. The lifecycle job cancels a draft or ready checkout older than 24 hours and closes the intent once the provider reports it canceled. With the job off, an owner cancels it in the web app.
+
+### Limits
+
+Each organization has a limit, in each API process, on the routes that call the provider: 20 checkouts, 20 checkout cancels, and 20 portal sessions per 10 minutes; 60 previews and 10 subscription changes per minute. It can also have only 3 checkout, cancel, portal, or preview operations in progress at once. Past either limit the response is `429 RATE_LIMITED` with `Retry-After`; nothing is queued.
+
 The daily lifecycle job reconciles subscription rows with the provider and alerts when billing events remain unprocessed for over an hour.
 
 ## Settings

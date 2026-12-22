@@ -45,6 +45,8 @@ export default function BillingPage() {
     useState<BillingSubscription | null>(null);
   const [offeredPlans, setOfferedPlans] = useState<OfferedPlan[]>([]);
   const [canManage, setCanManage] = useState(false);
+  const [openCheckout, setOpenCheckout] = useState(false);
+  const [canceling, setCanceling] = useState(false);
   const [disabled, setDisabled] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [checkoutCompleted, setCheckoutCompleted] = useState(false);
@@ -165,7 +167,11 @@ export default function BillingPage() {
 
     try {
       const [
-        { subscription: subscriptionResponse, canManage: canManageResponse },
+        {
+          subscription: subscriptionResponse,
+          canManage: canManageResponse,
+          openCheckout: openCheckoutResponse,
+        },
         { plans: offeredPlansResponse },
       ] = await Promise.all([
         client.getBillingSubscription(),
@@ -178,6 +184,7 @@ export default function BillingPage() {
       setSubscription(subscriptionResponse);
       setOfferedPlans(offeredPlansResponse);
       setCanManage(canManageResponse === true);
+      setOpenCheckout(openCheckoutResponse === true);
       setDisabled(false);
       setLoadFailedAfterEnabled(false);
       setIsLoading(false);
@@ -246,6 +253,28 @@ export default function BillingPage() {
       handleActionError(caught);
     }
   }, [handleActionError, redirectToSafeUrl]);
+
+  const cancelCheckout = useCallback(async () => {
+    const client = createWebClient();
+    setActionError(null);
+    setCanceling(true);
+
+    try {
+      await client.cancelCheckoutSession();
+      await loadData();
+    } catch (caught) {
+      if (caught instanceof FactroveApiError && caught.code === "SUBSCRIPTION_EXISTS") {
+        // The checkout was paid meanwhile. Show what the server has now, with its reason.
+        await loadData();
+        if (mountedRef.current) setActionError(caught.message);
+        return;
+      }
+
+      handleActionError(caught);
+    } finally {
+      if (mountedRef.current) setCanceling(false);
+    }
+  }, [handleActionError, loadData]);
 
   useEffect(() => {
     const query = new URLSearchParams(window.location.search);
@@ -524,6 +553,23 @@ export default function BillingPage() {
                           : "Use Manage billing to manage this subscription in the billing portal."}
                       </p>
                     )}
+
+                  {canManage && openCheckout && (
+                    <div className="flex flex-wrap items-center gap-3">
+                      <p className="text-sm text-muted-foreground">
+                        A checkout is still open. Until you pay or cancel it, seats are limited to its plan.
+                      </p>
+                      <Button
+                        variant="outline"
+                        disabled={canceling}
+                        onClick={() => {
+                          void cancelCheckout();
+                        }}
+                      >
+                        Cancel checkout
+                      </Button>
+                    </div>
+                  )}
 
                   {!canManage && (
                     <p className="text-sm text-muted-foreground">

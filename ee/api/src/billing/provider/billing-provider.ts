@@ -103,7 +103,7 @@ export interface BillingProvider {
   // Null when the checkout transaction does not exist.
   getCheckoutTransaction(providerTransactionId: string, options?: ProviderListOptions): Promise<CheckoutTransaction | null>;
   // Cancels an open checkout transaction. The caller re-reads it to confirm the final status.
-  cancelCheckoutTransaction?(providerTransactionId: string): Promise<void>;
+  cancelCheckoutTransaction?(providerTransactionId: string, options?: ProviderListOptions): Promise<void>;
   // Null when the transaction does not exist.
   getTransactionDetails(providerTransactionId: string, options?: ProviderListOptions): Promise<TransactionDetails | null>;
   // Null when the catalog cannot resolve the checkout items.

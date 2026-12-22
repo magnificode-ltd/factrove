@@ -2,7 +2,7 @@
 // the provider, BillingService, alerts, and the clock.
 
 import "reflect-metadata";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
 import type { BillingAlerts } from "../src/billing/alerts.js";
 import { BillingService, type ApplyOutcome } from "../src/billing/billing.service.js";
@@ -59,6 +59,7 @@ type IntentRow = {
   interval: string;
   extraSeats: number;
   status: string;
+  createdAt?: Date;
 };
 
 class FixedClock implements Clock {
@@ -2420,5 +2421,71 @@ describe("BillingReconciliation.checkUnprocessed", () => {
 
     expect(await reconciliation.checkUnprocessed()).toBe(0);
     expect(sent).toEqual([]);
+  });
+});
+
+describe("BillingReconciliation abandoned checkouts", () => {
+  const now = new FixedClock().current.getTime();
+  const hoursAgo = (hours: number) => new Date(now - hours * 60 * 60 * 1000);
+
+  function abandoned(status: string, createdAt = hoursAgo(25), afterCancel = "canceled") {
+    const provider = new FakeProvider();
+    const canceled: string[] = [];
+    provider.transactionReplies.set("txn_1", { status, url: null, providerSubscriptionId: null });
+    Object.assign(provider, {
+      async cancelCheckoutTransaction(id: string) {
+        canceled.push(id);
+        provider.transactionReplies.set(id, { status: afterCancel, url: null, providerSubscriptionId: null });
+      },
+    });
+    const harness = makeReconciliation(provider);
+    const intent = seedIntent(harness.prisma, { status: "open", createdAt });
+    return { ...harness, provider, canceled, intent };
+  }
+
+  it.each(["draft", "ready"])("cancels and closes a %s checkout older than a day", async (status) => {
+    const { reconciliation, canceled, prisma, provider } = abandoned(status);
+    await reconciliation.reconcileAll();
+    expect(canceled).toEqual(["txn_1"]);
+    expect(provider.checkoutTransactionReads).toEqual(["txn_1", "txn_1"]);
+    expect(prisma.intents.get("intent_1")?.status).toBe("closed");
+  });
+
+  it("leaves a checkout younger than a day", async () => {
+    const { reconciliation, canceled, prisma } = abandoned("ready", hoursAgo(23));
+    await reconciliation.reconcileAll();
+    expect(canceled).toEqual([]);
+    expect(prisma.intents.get("intent_1")?.status).toBe("open");
+  });
+
+  it.each(["paid", "billed", "completed", "past_due"])("never cancels or closes a %s checkout", async (status) => {
+    const { reconciliation, canceled, prisma } = abandoned(status);
+    await reconciliation.reconcileAll();
+    expect(canceled).toEqual([]);
+    expect(prisma.intents.get("intent_1")?.status).toBe("open");
+  });
+
+  it.each(["ready", "paid"])("keeps the intent open when the transaction reads %s after the cancel", async (after) => {
+    const { reconciliation, canceled, prisma } = abandoned("ready", hoursAgo(25), after);
+    const result = await reconciliation.reconcileAll();
+    expect(canceled).toEqual(["txn_1"]);
+    expect(prisma.intents.get("intent_1")?.status).toBe("open");
+    expect(result.failed).toBe(after === "ready" ? 1 : 0);
+  });
+
+  it("stops at the run deadline after the cancel without closing", async () => {
+    const { reconciliation, prisma, provider } = abandoned("ready");
+    const deadline = Date.now() + 60_000;
+    Object.assign(provider, {
+      async cancelCheckoutTransaction(_id: string, options?: { deadline?: number }) {
+        expect(options).toEqual({ deadline });
+        vi.spyOn(Date, "now").mockReturnValue(deadline + 1);
+      },
+    });
+    const result = await reconciliation.reconcileAll({ deadline });
+    expect(result.truncated).toBe(true);
+    expect(provider.checkoutTransactionReads).toEqual(["txn_1"]);
+    expect(prisma.intents.get("intent_1")?.status).toBe("open");
+    vi.restoreAllMocks();
   });
 });

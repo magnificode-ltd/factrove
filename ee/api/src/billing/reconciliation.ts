@@ -22,8 +22,10 @@ import {
 const UNPROCESSED_EVENT_AGE_MS = 60 * 60 * 1000;
 export const RECONCILIATION_TRACKED_ROW_BATCH_SIZE = 100;
 const DAY_MS = 24 * 60 * 60 * 1000;
+export const CHECKOUT_EXPIRY_MS = DAY_MS;
 const LIVE_STATUSES: readonly string[] = ["active", "trialing", "past_due", "paused"];
 const LIVE_ACCESS_STATUSES: readonly string[] = ["active", "trialing", "past_due"];
+const UNPAID_TRANSACTION_STATUSES: readonly string[] = ["draft", "ready"];
 const ACTIVE_TRANSACTION_STATUSES: readonly string[] = [
   "draft",
   "ready",
@@ -452,11 +454,11 @@ export class BillingReconciliation {
     if (deadlinePassed()) {
       return stop();
     }
-    let openIntents: Array<{ id: string; providerTransactionId: string }>;
+    let openIntents: Array<{ id: string; providerTransactionId: string; createdAt: Date }>;
     try {
       openIntents = await this.prisma.billingCheckoutIntent.findMany({
         where: { provider: this.provider.name, status: "open" },
-        select: { id: true, providerTransactionId: true },
+        select: { id: true, providerTransactionId: true, createdAt: true },
       });
     } catch {
       result.failed += 1;
@@ -478,6 +480,37 @@ export class BillingReconciliation {
       }
       if (deadlinePassed()) {
         return stop();
+      }
+      // An abandoned checkout expires. It is canceled at the provider and read again,
+      // and the intent closes below only if that read says canceled.
+      if (
+        transaction !== null &&
+        UNPAID_TRANSACTION_STATUSES.includes(transaction.status) &&
+        intent.createdAt instanceof Date &&
+        this.clock.now().getTime() - intent.createdAt.getTime() >= CHECKOUT_EXPIRY_MS &&
+        this.provider.cancelCheckoutTransaction !== undefined
+      ) {
+        const requestOptions = options.deadline === undefined ? undefined : { deadline: options.deadline };
+        try {
+          await this.provider.cancelCheckoutTransaction(intent.providerTransactionId, requestOptions);
+        } catch {
+          // The read below decides: the cancel can have applied, or the buyer can have just paid.
+        }
+        if (deadlinePassed()) {
+          return stop();
+        }
+        try {
+          transaction = await this.provider.getCheckoutTransaction(intent.providerTransactionId, requestOptions);
+        } catch {
+          result.failed += 1;
+          continue;
+        }
+        if (deadlinePassed()) {
+          return stop();
+        }
+        if (transaction !== null && UNPAID_TRANSACTION_STATUSES.includes(transaction.status)) {
+          result.failed += 1;
+        }
       }
       if (transaction === null || transaction.status !== "canceled") {
         continue;

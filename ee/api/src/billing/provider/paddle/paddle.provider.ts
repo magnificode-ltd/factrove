@@ -539,11 +539,12 @@ export class PaddleProvider implements BillingProvider {
     return result.ok ? result.snapshot : null;
   }
 
-  async cancelCheckoutTransaction(providerTransactionId: string): Promise<void> {
+  async cancelCheckoutTransaction(providerTransactionId: string, options?: ProviderListOptions): Promise<void> {
     await this.request(
       "PATCH",
       `${this.baseUrl}/transactions/${encodeURIComponent(providerTransactionId)}`,
       { status: "canceled" },
+      options,
     );
   }
 

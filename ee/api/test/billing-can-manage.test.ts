@@ -33,6 +33,7 @@ function createController(
   const prisma = {
     subscription: { findUnique: subscriptionFindUnique },
     member: { findUnique: memberFindUnique },
+    billingCheckoutIntent: { findFirst: async () => null },
   } as unknown as PrismaService;
   const controller = new BillingController(
     actors,

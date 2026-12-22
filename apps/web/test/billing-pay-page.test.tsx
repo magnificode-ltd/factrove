@@ -9,11 +9,13 @@ import { FactroveApiError } from "@factrove/api-client";
 
 const getEntitlements = vi.fn();
 const getCheckoutConfig = vi.fn();
+const cancelCheckoutSession = vi.fn();
 
 vi.mock("@/api/client", () => ({
   createWebClient: () => ({
     getEntitlements,
     getCheckoutConfig,
+    cancelCheckoutSession,
   }),
 }));
 
@@ -618,5 +620,68 @@ describe("BillingPayPage", () => {
       container.querySelector('a[href="/billing?checkout=completed"]')
         ?.parentElement?.className,
     ).toContain("gap-3");
+  });
+
+  async function renderClosedCheckout() {
+    getEntitlements.mockResolvedValue({
+      status: "active",
+      limits: {},
+      billing: { enabled: true },
+    });
+    getCheckoutConfig.mockResolvedValue({
+      environment: "production",
+      clientToken: "test_tok_123",
+    });
+    const container = await renderPage("?_ptxn=txn_0123456789abcdefghjkmnpqrs");
+    const paddle = mockPaddle();
+    await firePaddleOnload();
+    const eventCallback = (paddle.initialize.mock.calls[0]?.[0] as {
+      eventCallback: (event: { name: string }) => void;
+    }).eventCallback;
+    act(() => {
+      eventCallback({ name: "checkout.closed" });
+    });
+    return { container, eventCallback };
+  }
+
+  async function clickCancel(container: HTMLElement) {
+    const button = [...container.querySelectorAll("button")].find(
+      (candidate) => candidate.textContent?.trim() === "Cancel checkout",
+    );
+    expect(button).not.toBeUndefined();
+    await act(async () => {
+      button?.click();
+    });
+    await flush();
+  }
+
+  it("cancels a closed checkout", async () => {
+    cancelCheckoutSession.mockResolvedValue(undefined);
+    const { container, eventCallback } = await renderClosedCheckout();
+
+    await clickCancel(container);
+
+    expect(cancelCheckoutSession).toHaveBeenCalledTimes(1);
+    expect(container.textContent).toContain("Checkout canceled");
+    expect(anchorsByText(container, "Return to billing")[0]?.getAttribute("href")).toBe("/billing");
+    act(() => {
+      eventCallback({ name: "checkout.closed" });
+    });
+    expect(container.textContent).toContain("Checkout canceled");
+  });
+
+  it("shows why a paid checkout cannot be canceled", async () => {
+    cancelCheckoutSession.mockRejectedValue(
+      new FactroveApiError("The organization already has an active subscription.", {
+        status: 409,
+        code: "SUBSCRIPTION_EXISTS",
+      }),
+    );
+    const { container } = await renderClosedCheckout();
+
+    await clickCancel(container);
+
+    expect(container.textContent).toContain("The organization already has an active subscription.");
+    expect(container.textContent).not.toContain("Checkout canceled");
   });
 });
