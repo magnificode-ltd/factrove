@@ -662,12 +662,14 @@ describe("BillingPayPage", () => {
     await clickCancel(container);
 
     expect(cancelCheckoutSession).toHaveBeenCalledTimes(1);
-    expect(container.textContent).toContain("Checkout canceled");
+    expect(container.textContent).toContain("No open checkout");
+    expect(container.textContent).not.toContain("Nothing was charged");
+    expect(document.activeElement).toBe(container.querySelector('[role="status"]'));
     expect(anchorsByText(container, "Return to billing")[0]?.getAttribute("href")).toBe("/billing");
     act(() => {
       eventCallback({ name: "checkout.closed" });
     });
-    expect(container.textContent).toContain("Checkout canceled");
+    expect(container.textContent).toContain("No open checkout");
   });
 
   it("shows why a paid checkout cannot be canceled", async () => {
@@ -682,6 +684,6 @@ describe("BillingPayPage", () => {
     await clickCancel(container);
 
     expect(container.textContent).toContain("The organization already has an active subscription.");
-    expect(container.textContent).not.toContain("Checkout canceled");
+    expect(container.textContent).not.toContain("No open checkout");
   });
 });

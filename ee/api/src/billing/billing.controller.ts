@@ -21,6 +21,7 @@ import { CLOCK, type Clock } from "./clock.js";
 import { countSeatsInUse } from "./plan-entitlements.js";
 import { lockOrganization } from "./purge-port.js";
 import { isPlanKey, planDisplay, plans, seatCount, type PlanKey } from "./plans.js";
+import { CHECKOUT_EXPIRY_MS } from "./reconciliation.js";
 
 type JsonRequest = {
   headers: Record<string, string | string[] | undefined>;
@@ -60,6 +61,7 @@ type CheckoutState = {
     interval: string;
     extraSeats: number;
     status: string;
+    createdAt: Date;
   }>;
 };
 
@@ -105,6 +107,8 @@ function isDefinitiveProviderRejection(error: unknown): boolean {
 }
 
 const CHECKOUT_ATTEMPTS = 2;
+// An older checkout is replaced, not reused, so expiry cannot cancel it just after the buyer reopens it.
+const CHECKOUT_REUSE_MS = CHECKOUT_EXPIRY_MS - 60 * 60 * 1000;
 
 function hasLiveSubscription(row: { provider: string; status: string } | null): boolean {
   return (
@@ -162,14 +166,33 @@ async function cancelProviderCheckout(
   if (transaction === null || transaction.status === "canceled") {
     return "canceled";
   }
-  if (
-    transaction.status === "paid" ||
-    transaction.status === "completed" ||
-    transaction.status === "billed"
-  ) {
-    return "subscription_exists";
+  return uncancelable(transaction.status);
+}
+
+function uncancelable(status: string): CancelCheckoutOutcome {
+  return status === "paid" || status === "completed" || status === "billed"
+    ? "subscription_exists"
+    : "provider_error";
+}
+
+// Reads first, so only an unpaid transaction is ever sent a cancel.
+async function cancelUnpaidCheckout(
+  provider: BillingProvider,
+  providerTransactionId: string,
+): Promise<CancelCheckoutOutcome> {
+  let transaction: CheckoutTransaction | null;
+  try {
+    transaction = await provider.getCheckoutTransaction(providerTransactionId);
+  } catch {
+    return "provider_error";
   }
-  return "provider_error";
+  if (transaction === null || transaction.status === "canceled") {
+    return "canceled";
+  }
+  if (transaction.status !== "draft" && transaction.status !== "ready") {
+    return uncancelable(transaction.status);
+  }
+  return cancelProviderCheckout(provider, providerTransactionId);
 }
 
 function checkedChange(plan: string, interval: "month" | "year", extraSeats: number): ChangeRequest {
@@ -329,23 +352,30 @@ export class BillingController {
     const provider = this.configuredProvider();
     const organizationId = owner.actor.organization.id;
     const outcome = await this.limits.run(organizationId, "cancel", async (): Promise<CancelCheckoutOutcome> => {
-      const openIntents = await this.prisma.billingCheckoutIntent.findMany({
-        where: { organizationId, provider: provider.name, status: "open" },
-        select: { id: true, providerTransactionId: true },
-      });
+      const seen = await this.readCheckoutState(this.prisma, organizationId, provider.name);
+      // A paid checkout is no longer open, so an empty list alone does not mean nothing was bought.
+      if (hasLiveSubscription(seen.row)) {
+        return "subscription_exists";
+      }
       const canceled: string[] = [];
       let result: CancelCheckoutOutcome = "canceled";
-      for (const intent of openIntents) {
-        result = await cancelProviderCheckout(provider, intent.providerTransactionId);
+      for (const intent of seen.intents.filter((candidate) => candidate.status === "open")) {
+        result = await cancelUnpaidCheckout(provider, intent.providerTransactionId);
         if (result !== "canceled") {
           break;
         }
         canceled.push(intent.id);
       }
-      if (canceled.length > 0) {
-        await this.commitCheckout(organizationId, provider.name, canceled, async () => undefined);
+      if (result !== "canceled" && canceled.length === 0) {
+        return result;
       }
-      return result;
+      const paidMeanwhile = await this.commitCheckout(
+        organizationId,
+        provider.name,
+        canceled,
+        async (_tx, current) => hasLiveSubscription(current.row),
+      );
+      return result === "canceled" && paidMeanwhile ? "subscription_exists" : result;
     });
     if (outcome === "subscription_exists") {
       throw billingError(409, "SUBSCRIPTION_EXISTS", SUBSCRIPTION_EXISTS_MESSAGE);
@@ -773,7 +803,10 @@ export class BillingController {
         intent.plan === change.plan &&
         intent.interval === change.interval &&
         intent.extraSeats === change.extraSeats;
-      if (!sameTerms) {
+      const expiring =
+        (transaction.status === "draft" || transaction.status === "ready") &&
+        this.clock.now().getTime() - intent.createdAt.getTime() >= CHECKOUT_REUSE_MS;
+      if (!sameTerms || expiring) {
         const cancellation = await cancelProviderCheckout(provider, intent.providerTransactionId);
         if (cancellation !== "canceled") {
           return settle({ result: cancellation });
@@ -872,6 +905,7 @@ export class BillingController {
         interval: true,
         extraSeats: true,
         status: true,
+        createdAt: true,
       },
     });
     // Copies, so the state stays what was read even if the rows change later.
@@ -886,7 +920,7 @@ export class BillingController {
     canceled: readonly string[],
     decide: (tx: Prisma.TransactionClient, current: CheckoutState) => Promise<T>,
   ): Promise<T> {
-    return this.prisma.$transaction(
+    const commit = this.prisma.$transaction(
       async (tx) => {
         await lockOrganization(tx, organizationId);
         await tx.$queryRaw`SELECT id FROM organization WHERE id = ${organizationId} FOR UPDATE`;
@@ -900,6 +934,9 @@ export class BillingController {
       },
       { maxWait: 10_000, timeout: 20_000 },
     );
+    return commit.catch(() => {
+      throw providerError();
+    });
   }
 
   private configuredProvider(): BillingProvider {

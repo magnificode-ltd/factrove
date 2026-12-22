@@ -62,6 +62,7 @@ function getErrorMessage(error: unknown): string {
 export default function BillingPayPage() {
   const [state, setState] = useState<PageState>({ status: "loading" });
   const initializedTokenRef = useRef<string | null>(null);
+  const canceledRef = useRef<HTMLParagraphElement>(null);
   const [canceling, setCanceling] = useState(false);
   const [cancelError, setCancelError] = useState<string | null>(null);
 
@@ -91,6 +92,12 @@ export default function BillingPayPage() {
     const paddle = (window as unknown as { Paddle?: PaddleGlobal }).Paddle;
     paddle?.Checkout?.open({ transactionId });
   }, []);
+
+  useEffect(() => {
+    if (state.status === "canceled") {
+      canceledRef.current?.focus();
+    }
+  }, [state.status]);
 
   useEffect(() => {
     let cancelled = false;
@@ -420,10 +427,15 @@ export default function BillingPayPage() {
         <Card className="mx-auto w-full max-w-xl py-6">
           <CardContent className="space-y-4 px-6">
             <h1 className="text-lg font-semibold text-foreground">
-              Checkout canceled
+              No open checkout
             </h1>
-            <p className="text-sm leading-relaxed text-muted-foreground">
-              Nothing was charged.
+            <p
+              ref={canceledRef}
+              tabIndex={-1}
+              role="status"
+              className="text-sm leading-relaxed text-muted-foreground outline-none"
+            >
+              Your organization has no open checkout now. Check billing for your current plan.
             </p>
             <div className="flex flex-wrap items-center gap-3">
               <Button asChild variant="default">

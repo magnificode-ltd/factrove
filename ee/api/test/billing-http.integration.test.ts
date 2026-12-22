@@ -1140,6 +1140,9 @@ describe("billing HTTP", () => {
   function fakeTransactions(onCreate: () => Promise<void> = async () => {}) {
     const statuses = new Map<string, string>();
     const canceled: string[] = [];
+    // Intents are stamped by the database, so the app clock has to agree for them to count as new.
+    const fixedTime = clock.current;
+    clock.current = new Date();
     const original = {
       createCheckoutSession: provider.createCheckoutSession,
       getCheckoutTransaction: provider.getCheckoutTransaction,
@@ -1163,6 +1166,7 @@ describe("billing HTTP", () => {
       },
     });
     const restore = () => {
+      clock.current = fixedTime;
       Object.assign(provider, original);
       delete (provider as { cancelCheckoutTransaction?: unknown }).cancelCheckoutTransaction;
     };
@@ -1314,6 +1318,19 @@ describe("billing HTTP", () => {
       expect((await request(baseUrl, CANCEL_CHECKOUT_ROUTE, owner.cookie)).status).toBe(204);
       expect(await getSubscriptionView(baseUrl, owner.cookie)).not.toHaveProperty("openCheckout");
       expect(transactions.canceled).toHaveLength(1);
+
+      // Paid and settled by the webhook: nothing is open, and the answer is not success.
+      await prisma.billingCheckoutIntent.updateMany({
+        where: { organizationId: owner.organizationId },
+        data: { status: "completed" },
+      });
+      await seedSubscription(owner.organizationId, { plan: "team", interval: "month" });
+      await expectApiError(
+        await request(baseUrl, CANCEL_CHECKOUT_ROUTE, owner.cookie),
+        409,
+        "SUBSCRIPTION_EXISTS",
+        "The organization already has an active subscription.",
+      );
     } finally {
       transactions.restore();
     }

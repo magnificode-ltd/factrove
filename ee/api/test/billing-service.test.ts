@@ -1991,6 +1991,9 @@ describe("BillingService checkout intent attribution", () => {
 describe("BillingController.createCheckoutSession", () => {
   type CheckoutSetupOptions = {
     failIntent?: boolean;
+    failCommit?: boolean;
+    // Runs while the provider cancels, as a payment webhook would.
+    duringCancel?: (setRow: (next: { provider: string; status: string }) => void) => void;
     failCheckout?: boolean;
     failTransactionLookup?: boolean;
     failSubscriptionLookup?: boolean;
@@ -2102,6 +2105,9 @@ describe("BillingController.createCheckoutSession", () => {
       $queryRaw: async () => [{ members: seatsUsed, pending: 0 }],
       $executeRaw: async () => 0,
       $transaction: async <T>(callback: (tx: unknown) => Promise<T>): Promise<T> => {
+        if (options.failCommit === true) {
+          throw new Error("database unavailable");
+        }
         openTransactions += 1;
         try {
           return await callback(rawPrisma);
@@ -2117,6 +2123,9 @@ describe("BillingController.createCheckoutSession", () => {
         note("cancel");
         cancelRequests.push(providerTransactionId);
         providerCalls.push(`cancel:${providerTransactionId}`);
+        options.duringCancel?.((next) => {
+          storedRow = next;
+        });
         if (options.cancelTransaction !== undefined) {
           await options.cancelTransaction(providerTransactionId);
         } else {
@@ -2241,8 +2250,96 @@ describe("BillingController.createCheckoutSession", () => {
       },
     });
     await canceled.controller.cancelCheckoutSession({ headers: {} });
-    expect(canceled.providerCalls).toEqual(["cancel:txn_open", "get:txn_open"]);
+    expect(canceled.providerCalls).toEqual(["get:txn_open", "cancel:txn_open", "get:txn_open"]);
     expect(canceled.callsInsideTransaction).toEqual([]);
+  });
+
+  const ready = { status: "ready", url: "https://example.com/reused", providerSubscriptionId: null };
+
+  it("refuses to report a cancellation once a subscription exists", async () => {
+    // The leftover open intent shows the refusal comes before any provider call.
+    const settled = setup(
+      { provider: "paddle", status: "active" },
+      { intents: [completedIntent(), openIntent({ id: "intent_2" })], transactions: { txn_open: ready } },
+    );
+    await expect(settled.controller.cancelCheckoutSession({ headers: {} })).rejects.toMatchObject({
+      status: 409,
+      code: "SUBSCRIPTION_EXISTS",
+    });
+    expect(settled.providerCalls).toEqual([]);
+  });
+
+  it("rechecks for a subscription when the cancellation commits", async () => {
+    const { controller, intents } = setup(null, {
+      intents: [openIntent()],
+      transactions: { txn_open: ready },
+      duringCancel: (setRow) => setRow({ provider: "paddle", status: "active" }),
+    });
+    await expect(controller.cancelCheckoutSession({ headers: {} })).rejects.toMatchObject({
+      status: 409,
+      code: "SUBSCRIPTION_EXISTS",
+    });
+    expect(intents.get("intent_1")?.status).toBe("closed");
+  });
+
+  it.each([
+    ["billed", 409, "SUBSCRIPTION_EXISTS"],
+    ["past_due", 502, "PROVIDER_ERROR"],
+  ])("never sends a cancel for a %s transaction", async (status, httpStatus, code) => {
+    const { controller, cancelRequests } = setup(null, {
+      intents: [openIntent()],
+      transactions: { txn_open: { ...ready, status } },
+    });
+    await expect(controller.cancelCheckoutSession({ headers: {} })).rejects.toMatchObject({
+      status: httpStatus,
+      code,
+    });
+    expect(cancelRequests).toEqual([]);
+  });
+
+  it("replaces a checkout that is about to expire instead of reusing it", async () => {
+    const hoursOld = (hours: number) => new Date(new FixedClock().current.getTime() - hours * 60 * 60 * 1000);
+    const old = setup(null, {
+      intents: [openIntent({ createdAt: hoursOld(23) })],
+      transactions: { txn_open: ready },
+    });
+    await expect(old.controller.createCheckoutSession(request)).resolves.toEqual({
+      url: "https://example.com/checkout",
+    });
+    expect(old.cancelRequests).toEqual(["txn_open"]);
+    expect(old.intents.get("intent_1")?.status).toBe("closed");
+
+    const recent = setup(null, {
+      intents: [openIntent({ createdAt: hoursOld(22) })],
+      transactions: { txn_open: ready },
+    });
+    await expect(recent.controller.createCheckoutSession(request)).resolves.toEqual({
+      url: "https://example.com/reused",
+    });
+    expect(recent.cancelRequests).toEqual([]);
+  });
+
+  it.each([
+    ["closing after a failed checkout", { transactions: { txn_open: null }, failCheckout: true }],
+    ["reusing a checkout", { transactions: { txn_open: ready } }],
+  ])("reports a provider error when the database fails while %s", async (_name, options) => {
+    const { controller } = setup(null, { ...options, intents: [openIntent()], failCommit: true });
+    await expect(controller.createCheckoutSession(request)).rejects.toMatchObject({
+      status: 502,
+      code: "PROVIDER_ERROR",
+    });
+  });
+
+  it("reports a provider error when the database fails while canceling", async () => {
+    const { controller } = setup(null, {
+      intents: [openIntent()],
+      transactions: { txn_open: ready },
+      failCommit: true,
+    });
+    await expect(controller.cancelCheckoutSession({ headers: {} })).rejects.toMatchObject({
+      status: 502,
+      code: "PROVIDER_ERROR",
+    });
   });
 
   it("discards its transaction when a subscription appears during the provider call", async () => {
@@ -2455,7 +2552,7 @@ describe("BillingController.createCheckoutSession", () => {
     });
     await expect(controller.cancelCheckoutSession({ headers: {} })).resolves.toBeUndefined();
     expect(cancelRequests).toEqual(["txn_open"]);
-    expect(providerCalls).toEqual(["cancel:txn_open", "get:txn_open"]);
+    expect(providerCalls).toEqual(["get:txn_open", "cancel:txn_open", "get:txn_open"]);
     expect(intents.get("intent_1")?.status).toBe("closed");
   });
 
@@ -2473,7 +2570,7 @@ describe("BillingController.createCheckoutSession", () => {
       message: "Billing provider request failed. Try again.",
     });
     expect(cancelRequests).toEqual(["txn_open"]);
-    expect(providerCalls).toEqual(["cancel:txn_open", "get:txn_open"]);
+    expect(providerCalls).toEqual(["get:txn_open", "cancel:txn_open", "get:txn_open"]);
     expect(intents.get("intent_1")?.status).toBe("open");
   });
 
