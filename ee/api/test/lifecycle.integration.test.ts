@@ -306,6 +306,7 @@ describe("lifecycle job", () => {
   it("walks the trial lifecycle one notice at a time", async () => {
     await addMarker();
     const org = await seedOrganization("trial-walk", CREATED, 1, 0);
+    await addArtifact(org.organizationId, org.ownerUserId);
     clock.current = at(10);
     await job.run();
     expect(noticesTo(org.ownerEmails)).toHaveLength(0);
@@ -324,6 +325,7 @@ describe("lifecycle job", () => {
       expect(noticesTo(org.ownerEmails)).toHaveLength(expected.length);
     }
     const late = await seedOrganization("trial-late", CREATED, 1, 0);
+    await addArtifact(late.organizationId, late.ownerUserId);
     clock.current = at(40);
     await job.run();
     expect(await noticeKinds(late.organizationId)).toEqual(["deletion_7d"]);
@@ -332,6 +334,7 @@ describe("lifecycle job", () => {
   it("sends the grant notices on the grant schedule", async () => {
     await addMarker();
     const org = await seedOrganization("grant-walk", CREATED, 1, 0);
+    await addArtifact(org.organizationId, org.ownerUserId);
     await addSubscription(org.organizationId, "grant", new Date("2027-12-13T00:00:00Z"));
     const steps: [string, string][] = [
       ["2027-11-13T00:00:00Z", "grant_ending_30d"],
@@ -631,6 +634,92 @@ describe("lifecycle job", () => {
     const summary = await job.run();
     expect(summary.purgeCandidates).toBe(1);
     expect(purgeFake.purged).toEqual([]);
+  });
+
+  it("keeps an extended deletion date across later revisions of a paused subscription", async () => {
+    await addMarker();
+    lifecycleConfig.purgeLive = true;
+    const org = await seedOrganization("extended", CREATED, 1, 0);
+    await addArtifact(org.organizationId, org.ownerUserId);
+    const billing = app.get(BillingService);
+    const revision = (status: "paused" | "canceled", when: Date): SubscriptionSnapshot => ({
+      providerSubscriptionId: "sub-extended", providerCustomerId: "ctm-extended", organizationId: org.organizationId, plan: "team", interval: "year", status,
+      currentPeriodEnd: null, cancelAtPeriodEnd: false, extraSeats: 0, occurredAt: when,
+    });
+    const row = () => prisma.subscription.findUniqueOrThrow({ where: { organizationId: org.organizationId } });
+    paddle.snapshot = revision("paused", at(100));
+    await billing.applySnapshot("paddle", paddle.snapshot);
+    await prisma.subscription.update({ where: { organizationId: org.organizationId }, data: { deletesAt: at(190) } });
+    expect((await runDays(org, 100, 100))[0][1]).toContain("has ended");
+    paddle.snapshot = revision("paused", at(110));
+    expect(await billing.applySnapshot("paddle", paddle.snapshot)).toBe("applied");
+    expect((await row()).deletesAt).toEqual(at(190));
+    expect((await runDays(org, 110, 191)).map(([d]) => d)).toEqual([183, 189, 190]);
+
+    // A cancellation whose own grace period ends later than the stored date replaces it.
+    paddle.paidThrough = at(100);
+    paddle.snapshot = revision("canceled", at(200));
+    await billing.applySnapshot("paddle", paddle.snapshot);
+    expect((await row()).deletesAt).toBeNull();
+  });
+
+  it("alerts when no owner could be sent a notice", async () => {
+    const org = await seedOrganization("undelivered", CREATED, 2, 0);
+    for (const email of org.ownerEmails) mailbox.failFor.add(email);
+    clock.current = at(11);
+    await job.run();
+    expect(alertWith("notice.undelivered").length).toBeGreaterThanOrEqual(1);
+    expect(await noticeKinds(org.organizationId)).toEqual([]);
+  });
+
+  it("sends no deletion reminders while there is nothing to delete, and warns if something turns up", async () => {
+    await addMarker();
+    lifecycleConfig.purgeLive = true;
+    const normal = await seedOrganization("empty-normal", CREATED, 1, 0);
+    expect((await runDays(normal, 10, 46)).map(([d]) => d)).toEqual([11, 14]);
+    const late = await seedOrganization("empty-late", CREATED, 1, 0);
+    const unowned = await seedOrganization("empty-unowned", CREATED, 0, 1);
+    expect(await runDays(late, 60, 70)).toEqual([]);
+    expect(await noticeKinds(late.organizationId)).toEqual([]);
+    expect(await noticeKinds(unowned.organizationId)).toEqual([]);
+    expect(alertWith("notice.no_owner").filter((m) => m.text.includes(unowned.organizationId))).toEqual([]);
+    await addArtifact(late.organizationId, late.ownerUserId);
+    expect((await runDays(late, 71, 80)).map(([d]) => d)).toEqual([71, 77, 78]);
+  });
+
+  it("sends the final notice a day ahead when a later run comes a few minutes earlier", async () => {
+    await addMarker();
+    lifecycleConfig.purgeLive = true;
+    const org = await seedOrganization("early-run", CREATED, 1, 0);
+    await addArtifact(org.organizationId, org.ownerUserId);
+    const runAt = async (dayNumber: number, minutes: number): Promise<number> => {
+      clock.current = new Date(at(dayNumber).getTime() + minutes * 60 * 1000);
+      await job.run();
+      return noticesTo(org.ownerEmails).length;
+    };
+    expect(await runAt(60, 60)).toBe(1);
+    expect(await runAt(66, 50)).toBe(2);
+    expect(await runAt(67, 55)).toBe(2);
+    expect(purgeFake.purged).not.toContain(org.organizationId);
+    await runAt(68, 45);
+    expect(purgeFake.purged).toContain(org.organizationId);
+  });
+
+  it("does not purge right after a final notice that went out late", async () => {
+    await addMarker();
+    lifecycleConfig.purgeLive = true;
+    const org = await seedOrganization("late-final", CREATED, 1, 0);
+    await addArtifact(org.organizationId, org.ownerUserId);
+    await addWarning(org.organizationId, at(14));
+    clock.current = new Date(at(44).getTime() - 60 * 1000);
+    await job.run();
+    expect(noticesTo(org.ownerEmails)).toHaveLength(1);
+    clock.current = new Date(at(44).getTime() + 60 * 1000);
+    await job.run();
+    expect(purgeFake.purged).not.toContain(org.organizationId);
+    clock.current = at(45);
+    await job.run();
+    expect(purgeFake.purged).toContain(org.organizationId);
   });
 
   it("stops starting work when the run budget is spent", async () => {

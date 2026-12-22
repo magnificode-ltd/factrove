@@ -70,6 +70,8 @@ export const WARNING_LEAD_DAYS = 7;
 // sentAt of a claimed notice that no owner is known to have received. It never counts as a warning,
 // so a run that dies mid-send cannot make an organization purgeable.
 const UNSENT_AT = new Date("9999-01-01T00:00:00Z");
+// No purge this soon after a deletion notice, so a final notice sent late still comes well ahead of it.
+const NOTICE_HOLD_MS = 20 * 60 * 60 * 1000;
 
 // The deletion date to state and to honour: never sooner than a week after the first warning.
 function honouredDeletionAt(deletesAt: Date, warnedAt: Date): Date {
@@ -262,7 +264,14 @@ export class LifecycleJob {
     }
     const { endsAt, deletesAt } = resolveState(org, org.subscription, now) as Extract<OrganizationState, { kind: "expired" }>;
     const warnedAt = await this.firstWarningAt(db, org.id, endsAt);
-    return warnedAt !== null && honouredDeletionAt(deletesAt, warnedAt).getTime() <= now.getTime() ? "eligible" : "not_due";
+    if (warnedAt === null || honouredDeletionAt(deletesAt, warnedAt).getTime() > now.getTime()) {
+      return "not_due";
+    }
+    const recent = await db.billingNotice.findFirst({
+      where: { organizationId: org.id, periodEndsAt: endsAt, kind: { in: DELETION_KINDS }, sentAt: { gt: new Date(now.getTime() - NOTICE_HOLD_MS), lt: UNSENT_AT } },
+      select: { id: true },
+    });
+    return recent === null ? "eligible" : "not_due";
   }
 
   private async sendNotices(summary: LifecycleSummary): Promise<void> {
@@ -297,6 +306,14 @@ export class LifecycleJob {
       if (
         DELETION_KINDS.includes(due.kind) &&
         (marker === null || (org.subscription === null && org.createdAt.getTime() < marker.ranAt.getTime()) || this.verdict(org, marker.ranAt, now) === "inconsistent")
+      ) {
+        continue;
+      }
+      // With nothing to delete there are no reminders, which includes the late first warning (always a
+      // deletion_7d). Nothing is recorded, so content that turns up later is warned about before any purge.
+      if (
+        (due.kind === "deletion_7d" || due.kind === "deletion_1d") &&
+        (await this.prisma.artifact.findFirst({ where: { organizationId: org.id }, select: { id: true } })) === null
       ) {
         continue;
       }
@@ -366,6 +383,8 @@ export class LifecycleJob {
         summary.noticeFailures += 1;
         if (owners.length === 0) {
           await this.alerts.send("notice.no_owner", org.id, { organizationId: org.id });
+        } else {
+          await this.alerts.send("notice.undelivered", org.id, { organizationId: org.id });
         }
         continue;
       }

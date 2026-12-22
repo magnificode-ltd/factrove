@@ -9,7 +9,8 @@ import { BillingAlerts, type AlertDetails } from "./alerts.js";
 import { attributeSnapshot, bindSnapshotIntent, completeSnapshotIntent, type SnapshotAttribution, type SnapshotIntentBinding } from "./checkout-intents.js";
 import { CLOCK, type Clock } from "./clock.js";
 import { lockOrganization } from "./purge-port.js";
-import { isPlanKey, seatCount } from "./plans.js";
+import { addDays, canceledAccessEnd } from "./plan-entitlements.js";
+import { DELETE_AFTER_DAYS, isPlanKey, seatCount } from "./plans.js";
 import { BILLING_PROVIDER, type BillingProvider, type PaidHistoryScanCursor, type PaidHistoryScanStepResult, type SubscriptionSnapshot, type WebhookResult } from "./provider/billing-provider.js";
 
 export type ApplyOutcome =
@@ -1471,6 +1472,18 @@ export class BillingService {
             row.pausedAt !== null
             ? row.pausedAt
             : s.occurredAt;
+    // An extended deletion date, which owners may have been told, survives a subscription that stays
+    // paused or canceled. One inside the new grace period is dropped, or the row would read as inconsistent.
+    const lapsed = ["paused", "canceled"];
+    const deletesAt =
+      row?.provider === provider &&
+      row.providerSubscriptionId === s.providerSubscriptionId &&
+      lapsed.includes(row.status) &&
+      lapsed.includes(s.status) &&
+      row.deletesAt &&
+      row.deletesAt > addDays(pausedAt ?? canceledAccessEnd(verifiedPaidThrough ?? s.occurredAt, s.occurredAt), DELETE_AFTER_DAYS)
+        ? row.deletesAt
+        : null;
     const pendingSeatLimit = row?.pendingSeatLimit ?? null;
     const pendingSeatLimitAt = row?.pendingSeatLimitAt ?? null;
     const pendingPlan = row?.pendingPlan ?? null;
@@ -1528,7 +1541,7 @@ export class BillingService {
       providerSubscriptionId: s.providerSubscriptionId,
       providerUpdatedAt: s.occurredAt,
       pausedAt,
-      deletesAt: null,
+      deletesAt,
       pendingSeatLimit: clearPending ? null : pendingSeatLimit,
       pendingSeatLimitAt: clearPending ? null : pendingSeatLimitAt,
       pendingPlan: pendingSeatLimit !== null && !clearPending ? pendingPlan : null,
