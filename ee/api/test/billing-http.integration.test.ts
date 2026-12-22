@@ -12,8 +12,9 @@ import { AppModule } from "@factrove/api/dist/app.module.js";
 import { configureHttpApp } from "@factrove/api/dist/configure-http-app.js";
 import { API_CONFIG, type ApiConfig } from "@factrove/api/dist/services/api-config.js";
 import { BLOB_STORE, type BlobStore } from "@factrove/api/dist/storage/blob-store.js";
-import { BILLING_MAX_IN_FLIGHT, BILLING_RATE_LIMITS } from "../src/billing/billing-rate-limit.js";
+import { BILLING_MAX_IN_FLIGHT, BILLING_RATE_LIMITS, BillingRateLimiter } from "../src/billing/billing-rate-limit.js";
 import { BillingAlerts } from "../src/billing/alerts.js";
+import { BillingController } from "../src/billing/billing.controller.js";
 import { billingApiOptions } from "../src/billing/billing.module.js";
 import { BillingService } from "../src/billing/billing.service.js";
 import { BillingReconciliation } from "../src/billing/reconciliation.js";
@@ -1347,6 +1348,8 @@ describe("billing HTTP pending plan changes", () => {
 
   beforeEach(async () => {
     provider.reset();
+    // These tests share one organization, so start each with a full rate budget.
+    Object.assign(app.get(BillingController), { limits: new BillingRateLimiter() });
     const { organizationId } = sharedOwner;
     await prisma.subscription.deleteMany({ where: { organizationId } });
     await prisma.billingCheckoutIntent.deleteMany({ where: { organizationId } });
