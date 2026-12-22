@@ -1616,7 +1616,7 @@ describe("getCheckoutTransaction", () => {
 });
 
 describe("getTransactionDetails", () => {
-  it("maps transaction status, customer, subscription, and items", async () => {
+  it("maps transaction status, customer, subscription, origin, and items", async () => {
     const { fetchImpl, calls } = makeFetch([
       (call) =>
         call.method === "GET" && call.url.endsWith("/transactions/txn_1")
@@ -1628,6 +1628,7 @@ describe("getTransactionDetails", () => {
                   status: "completed",
                   customer_id: "ctm_1",
                   subscription_id: "sub_1",
+                  origin: "subscription_payment_method_change",
                   items: [
                     { price: { id: "pri_01hvteam_year_base" }, quantity: 1 },
                     { price_id: "pri_01hvteam_year_seat", quantity: 3 },
@@ -1645,6 +1646,7 @@ describe("getTransactionDetails", () => {
       status: "completed",
       providerCustomerId: "ctm_1",
       providerSubscriptionId: "sub_1",
+      origin: "subscription_payment_method_change",
       items: [
         { priceId: "pri_01hvteam_year_base", quantity: 1 },
         { priceId: "pri_01hvteam_year_seat", quantity: 3 },

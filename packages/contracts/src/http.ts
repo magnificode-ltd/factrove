@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { ARTIFACT_NAME_MESSAGE, artifactNameValueSchema } from "./artifact-name.js";
 import {
+  billingPayTransactionResponseSchema,
   billingRedirectResponseSchema,
   billingSubscriptionResponseSchema,
   changeSubscriptionRequestSchema,
@@ -1500,6 +1501,47 @@ export const httpOperations: HttpOperation[] = [
         description: "Authenticated, with several memberships and no active organization that matches one of them. Code `ORGANIZATION_SELECTION_REQUIRED`.",
         schemaName: "ApiError"
       }
+    }
+  },
+  {
+    operationId: "getPayTransaction",
+    method: "get",
+    path: "/api/v1/billing/pay-transactions/{transactionId}",
+    tags: ["Billing"],
+    summary: "Classify a pay-page transaction",
+    description:
+      "Session cookie only. An API key is rejected. Only an owner of the current organization can call it. The organization is the caller's membership, never a client-supplied id. The transaction id uses the checkout transaction format. Returns `kind: purchase` when the id is the organization's open checkout intent transaction, or `kind: recovery` when the provider transaction belongs to the organization's stored provider subscription and, when present, customer. Transactions with a payment-method-change origin are accepted as recovery; any other origin is rejected. Unknown or unrelated transactions return `404 CHECKOUT_NOT_FOUND`. Provider errors return `502 PROVIDER_ERROR`. This route is unpublished and is not part of the public OpenAPI reference.",
+    security: "session",
+    published: false,
+    pathParameters: [
+      {
+        name: "transactionId",
+        description: "Checkout transaction id, formatted txn_ followed by 26 lowercase alphanumeric characters.",
+        schema: z.string().regex(/^txn_[a-z0-9]{26}$/)
+      }
+    ],
+    responses: {
+      "200": {
+        description: "Whether the transaction is an organization purchase intent or a subscription recovery transaction.",
+        schema: billingPayTransactionResponseSchema,
+        schemaName: "BillingPayTransactionResponse"
+      },
+      "400": { description: "The checkout transaction id is invalid. Code `INVALID_REQUEST`.", schemaName: "ApiError" },
+      "401": { description: "No session, or the caller sent an API key. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
+      "403": {
+        description: "The caller is not an owner, has no organization, or the cookie origin is not allowed. Codes `FORBIDDEN` and `ORGANIZATION_SETUP_REQUIRED`.",
+        schemaName: "ApiError"
+      },
+      "404": { description: "The transaction is unknown or unrelated, or billing is not configured. Codes `CHECKOUT_NOT_FOUND` and `BILLING_NOT_CONFIGURED`.", schemaName: "ApiError" },
+      "409": {
+        description: "Several memberships and no active organization. Code `ORGANIZATION_SELECTION_REQUIRED`.",
+        schemaName: "ApiError"
+      },
+      "429": {
+        description: "Too many billing requests for this organization. Code `RATE_LIMITED`. Includes Retry-After.",
+        schemaName: "ApiError"
+      },
+      "502": { description: "The billing provider transaction lookup failed. Code `PROVIDER_ERROR`.", schemaName: "ApiError" }
     }
   },
   {

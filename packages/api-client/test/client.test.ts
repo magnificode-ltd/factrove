@@ -714,6 +714,20 @@ describe("Factrove API client", () => {
     expect(captured?.init?.method).toBe("GET");
   });
 
+  it("classifies a pay transaction through its transaction route", async () => {
+    let captured: { url: string; init?: RequestInit } | undefined;
+    const transactionId = "txn_0123456789abcdefghjkmnpqrs";
+    const fetchStub = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      captured = { url: String(input), init };
+      return jsonResponse({ kind: "recovery" });
+    });
+    const client = createFactroveClient({ baseUrl: "http://localhost:3001", cookie: "session=1", fetch: fetchStub as typeof fetch });
+
+    await expect(client.getPayTransaction(transactionId)).resolves.toEqual({ kind: "recovery" });
+    expect(captured?.url).toBe(`http://localhost:3001/api/v1/billing/pay-transactions/${transactionId}`);
+    expect(captured?.init?.method).toBe("GET");
+  });
+
   it("sends the plan change body for checkout, preview, and change", async () => {
     const calls: Array<{ url: string; init?: RequestInit }> = [];
     const fetchStub = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {

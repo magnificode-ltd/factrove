@@ -42,8 +42,8 @@ type PageState =
   | { status: "not-found" }
   | { status: "invalid-transaction"; message: string }
   | { status: "error"; message: string }
-  | { status: "ready"; transactionId: string }
-  | { status: "closed"; transactionId: string }
+  | { status: "ready"; transactionId: string; recovery: boolean }
+  | { status: "closed"; transactionId: string; recovery: boolean }
   | { status: "completed" }
   | { status: "canceled" };
 
@@ -170,16 +170,56 @@ export default function BillingPayPage() {
           return;
         }
 
+        let recovery = false;
         if (
           subscription.canManage !== true ||
           subscription.openCheckout !== true ||
           subscription.openCheckoutTransactionId !== transactionId
         ) {
-          setState({
-            status: "invalid-transaction",
-            message: "This checkout is not available for your organization.",
-          });
-          return;
+          try {
+            recovery =
+              (await createWebClient().getPayTransaction(transactionId)).kind ===
+              "recovery";
+          } catch (error) {
+            if (cancelled) {
+              return;
+            }
+
+            if (error instanceof FactroveApiError) {
+              if (error.status === 401) {
+                window.location.assign(
+                  authPageHref("login", `/billing/pay?_ptxn=${transactionId}`),
+                );
+                return;
+              }
+
+              if (
+                error.status === 403 &&
+                error.code === "ORGANIZATION_SETUP_REQUIRED"
+              ) {
+                window.location.assign("/onboarding");
+                return;
+              }
+
+              if (
+                error.status === 404 ||
+                (error.status === 403 && error.code === "FORBIDDEN")
+              ) {
+                setState({
+                  status: "invalid-transaction",
+                  message:
+                    "This checkout is not available for your organization.",
+                });
+                return;
+              }
+            }
+
+            setState({
+              status: "error",
+              message: getErrorMessage(error),
+            });
+            return;
+          }
         }
 
         const checkoutConfig = await createWebClient()
@@ -233,7 +273,7 @@ export default function BillingPayPage() {
                 setState((current) =>
                   current.status === "completed" || current.status === "canceled"
                     ? current
-                    : { status: "closed", transactionId },
+                    : { status: "closed", transactionId, recovery },
                 );
                 break;
               case "checkout.error":
@@ -274,7 +314,7 @@ export default function BillingPayPage() {
               ) {
                 return current;
               }
-              return { status: "ready", transactionId };
+              return { status: "ready", transactionId, recovery };
             });
           } catch {
             setState({
@@ -410,8 +450,12 @@ export default function BillingPayPage() {
             </h1>
             <p className="text-sm leading-relaxed text-muted-foreground">
               {state.status === "ready"
-                ? "Complete your purchase in the checkout window."
-                : "Reopen the checkout to finish your purchase."}
+                ? state.recovery
+                  ? "Update your payment method in the checkout window."
+                  : "Complete your purchase in the checkout window."
+                : state.recovery
+                  ? "Reopen the checkout to finish updating your payment method."
+                  : "Reopen the checkout to finish your purchase."}
             </p>
             {state.status === "closed" && cancelError !== null && (
               <Alert variant="destructive">
@@ -426,7 +470,7 @@ export default function BillingPayPage() {
               >
                 Reopen checkout
               </Button>
-              {state.status === "closed" && (
+              {state.status === "closed" && !state.recovery && (
                 <Button
                   type="button"
                   variant="outline"

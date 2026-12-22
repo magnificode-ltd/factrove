@@ -18,6 +18,7 @@ test("unpublished billing routes are absent from the OpenAPI reference", () => {
 test("unpublished billing schemas are absent from the OpenAPI reference", () => {
   const unpublishedSchemaNames = [
     "BillingSubscriptionResponse",
+    "BillingPayTransactionResponse",
     "OfferedPlansResponse",
     "CheckoutConfigResponse",
     "CreateCheckoutSessionRequest",

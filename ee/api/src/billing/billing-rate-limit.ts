@@ -14,6 +14,7 @@ export const BILLING_RATE_LIMITS = {
   portal: { max: 20, windowMs: 10 * MINUTE_MS },
   preview: { max: 60, windowMs: MINUTE_MS },
   change: { max: 10, windowMs: MINUTE_MS },
+  payTransaction: { max: 60, windowMs: MINUTE_MS },
 } as const;
 
 // Provider operations one organization may have running at once. More are refused, not queued.

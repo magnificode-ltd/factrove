@@ -65,6 +65,7 @@ export interface TransactionDetails {
   providerCustomerId: string | null;
   providerSubscriptionId: string | null;
   items: TransactionItem[];
+  origin?: string | null;
 }
 
 export interface CheckoutSessionResult {

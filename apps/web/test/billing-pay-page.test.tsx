@@ -10,6 +10,7 @@ import { FactroveApiError } from "@factrove/api-client";
 const getEntitlements = vi.fn();
 const getBillingSubscription = vi.fn();
 const getCheckoutConfig = vi.fn();
+const getPayTransaction = vi.fn();
 const cancelCheckoutSession = vi.fn();
 
 vi.mock("@/api/client", () => ({
@@ -17,6 +18,7 @@ vi.mock("@/api/client", () => ({
     getEntitlements,
     getBillingSubscription,
     getCheckoutConfig,
+    getPayTransaction,
     cancelCheckoutSession,
   }),
 }));
@@ -107,6 +109,12 @@ beforeEach(() => {
     openCheckout: true,
     openCheckoutTransactionId: VALID_TRANSACTION_ID,
   });
+  getPayTransaction.mockRejectedValue(
+    new FactroveApiError("No open checkout was found for that transaction.", {
+      status: 404,
+      code: "CHECKOUT_NOT_FOUND",
+    }),
+  );
 });
 
 afterEach(() => {
@@ -432,6 +440,123 @@ describe("BillingPayPage", () => {
     expect(document.querySelector('script[src*="paddle"]')).toBeNull();
     expect(paddle.initialize).not.toHaveBeenCalled();
     expect(paddle.checkoutOpen).not.toHaveBeenCalled();
+    expect(container.textContent).toContain("Checkout unavailable");
+    expect(container.textContent).toContain(
+      "This checkout is not available for your organization.",
+    );
+  });
+
+  it("renders a recovery checkout without a cancel button", async () => {
+    getEntitlements.mockResolvedValue({
+      status: "active",
+      limits: {},
+      billing: { enabled: true },
+    });
+    getBillingSubscription.mockResolvedValue({
+      subscription: {
+        plan: "team",
+        interval: "month",
+        status: "active",
+        extraSeats: 0,
+        currentPeriodEnd: null,
+        cancelAtPeriodEnd: false,
+        source: "provider",
+      },
+      canManage: true,
+    });
+    getPayTransaction.mockResolvedValue({ kind: "recovery" });
+    getCheckoutConfig.mockResolvedValue({
+      environment: "production",
+      clientToken: "test_tok_123",
+    });
+    const paddle = mockPaddle();
+    const container = await renderPage(`?_ptxn=${VALID_TRANSACTION_ID}`);
+
+    expect(getPayTransaction).toHaveBeenCalledWith(VALID_TRANSACTION_ID);
+    expect(getCheckoutConfig).toHaveBeenCalledTimes(1);
+    expect(paddle.initialize).toHaveBeenCalledWith(
+      expect.objectContaining({ token: "test_tok_123" }),
+    );
+    expect(container.textContent).toContain("Checkout is open");
+
+    const initializeOptions = paddle.initialize.mock.calls[0]?.[0] as {
+      eventCallback?: (event: { name?: string }) => void;
+    } | undefined;
+    act(() => {
+      initializeOptions?.eventCallback?.({ name: "checkout.closed" });
+    });
+
+    expect(container.textContent).toContain("Checkout closed");
+    const buttonLabels = [...container.querySelectorAll("button")].map(
+      (button) => button.textContent?.trim(),
+    );
+    expect(buttonLabels).toContain("Reopen checkout");
+    expect(buttonLabels).not.toContain("Cancel checkout");
+    expect(cancelCheckoutSession).not.toHaveBeenCalled();
+  });
+
+  it("accepts a purchase confirmed by the pay-transaction route", async () => {
+    getEntitlements.mockResolvedValue({
+      status: "active",
+      limits: {},
+      billing: { enabled: true },
+    });
+    getBillingSubscription.mockResolvedValue({
+      subscription: null,
+      canManage: true,
+    });
+    getPayTransaction.mockResolvedValue({ kind: "purchase" });
+    getCheckoutConfig.mockResolvedValue({
+      environment: "production",
+      clientToken: "test_tok_123",
+    });
+    const paddle = mockPaddle();
+    const container = await renderPage(`?_ptxn=${VALID_TRANSACTION_ID}`);
+
+    expect(getPayTransaction).toHaveBeenCalledWith(VALID_TRANSACTION_ID);
+    expect(getCheckoutConfig).toHaveBeenCalledTimes(1);
+    expect(paddle.initialize).toHaveBeenCalledWith(
+      expect.objectContaining({ token: "test_tok_123" }),
+    );
+
+    const initializeOptions = paddle.initialize.mock.calls[0]?.[0] as {
+      eventCallback?: (event: { name?: string }) => void;
+    } | undefined;
+    act(() => {
+      initializeOptions?.eventCallback?.({ name: "checkout.closed" });
+    });
+
+    const buttonLabels = [...container.querySelectorAll("button")].map(
+      (button) => button.textContent?.trim(),
+    );
+    expect(buttonLabels).toContain("Cancel checkout");
+    expect(container.textContent).toContain("Checkout closed");
+  });
+
+  it("rejects a transaction the server does not recognize", async () => {
+    getEntitlements.mockResolvedValue({
+      status: "active",
+      limits: {},
+      billing: { enabled: true },
+    });
+    getBillingSubscription.mockResolvedValue({
+      subscription: null,
+      canManage: true,
+    });
+    getPayTransaction.mockRejectedValue(
+      new FactroveApiError("No open checkout was found for that transaction.", {
+        status: 404,
+        code: "CHECKOUT_NOT_FOUND",
+      }),
+    );
+    const paddle = mockPaddle();
+
+    const container = await renderPage(`?_ptxn=${VALID_TRANSACTION_ID}`);
+
+    expect(getPayTransaction).toHaveBeenCalledWith(VALID_TRANSACTION_ID);
+    expect(getCheckoutConfig).not.toHaveBeenCalled();
+    expect(document.querySelector('script[src*="paddle"]')).toBeNull();
+    expect(paddle.initialize).not.toHaveBeenCalled();
     expect(container.textContent).toContain("Checkout unavailable");
     expect(container.textContent).toContain(
       "This checkout is not available for your organization.",

@@ -653,11 +653,13 @@ export class PaddleProvider implements BillingProvider {
       }
       return { priceId, quantity };
     });
+    const origin = stringField(transaction, "origin");
     return {
       status,
       providerCustomerId: stringField(transaction, "customer_id"),
       providerSubscriptionId: stringField(transaction, "subscription_id"),
       items,
+      ...(origin === null ? {} : { origin }),
     };
   }
 

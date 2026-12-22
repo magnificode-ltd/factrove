@@ -1,6 +1,7 @@
 import type { Prisma } from "@prisma/client";
-import { Controller, Delete, Get, HttpCode, Inject, Post, Put, Query, Req } from "@nestjs/common";
+import { Controller, Delete, Get, HttpCode, Inject, Param, Post, Put, Query, Req } from "@nestjs/common";
 import {
+  billingPayTransactionResponseSchema,
   billingRedirectResponseSchema,
   billingSubscriptionResponseSchema,
   changeSubscriptionRequestSchema,
@@ -15,7 +16,7 @@ import { jsonBody } from "@factrove/api/dist/controllers/json-body.js";
 import { ActorService, type ActorWithOrganization } from "@factrove/api/dist/auth/actor.service.js";
 import { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
 import { ApiErrorException, type ApiErrorCode } from "@factrove/api/dist/services/api-error.js";
-import { BILLING_PROVIDER, type BillingProvider, type CheckoutSessionResult, type CheckoutTransaction, type SubscriptionSnapshot } from "./provider/billing-provider.js";
+import { BILLING_PROVIDER, type BillingProvider, type CheckoutSessionResult, type CheckoutTransaction, type SubscriptionSnapshot, type TransactionDetails } from "./provider/billing-provider.js";
 import { BillingRateLimiter } from "./billing-rate-limit.js";
 import { CLOCK, type Clock } from "./clock.js";
 import { BillingService } from "./billing.service.js";
@@ -266,12 +267,9 @@ export class BillingController {
           select: { role: true },
         });
     const canManage = membership?.role === "owner";
-    const openIntent =
+    const openCheckoutTransactionId =
       canManage && !hasLiveSubscription(row)
-        ? await this.prisma.billingCheckoutIntent.findFirst({
-            where: { organizationId: actor.organization.id, provider: provider.name, status: "open" },
-            select: { providerTransactionId: true },
-          })
+        ? await this.openCheckoutTransactionId(actor.organization.id, provider.name)
         : null;
     return billingSubscriptionResponseSchema.parse({
       subscription: row === null
@@ -286,9 +284,63 @@ export class BillingController {
             source: row.provider === "grant" ? "grant" : "provider",
           },
       canManage,
-      ...(openIntent === null
+      ...(openCheckoutTransactionId === null
         ? {}
-        : { openCheckout: true, openCheckoutTransactionId: openIntent.providerTransactionId }),
+        : { openCheckout: true, openCheckoutTransactionId }),
+    });
+  }
+
+  @Get("billing/pay-transactions/:transactionId")
+  async getPayTransaction(
+    @Req() request: JsonRequest,
+    @Param("transactionId") transactionId: unknown,
+  ): Promise<unknown> {
+    const owner = await this.requireOwnerSession(request);
+    if (
+      typeof transactionId !== "string" ||
+      !CHECKOUT_TRANSACTION_ID_PATTERN.test(transactionId)
+    ) {
+      throw new ApiErrorException(400, "INVALID_REQUEST", INVALID_CHECKOUT_TRANSACTION_MESSAGE);
+    }
+    const provider = this.configuredProvider();
+    const organizationId = owner.actor.organization.id;
+    return this.limits.run(organizationId, "payTransaction", async () => {
+      const row = await this.prisma.subscription.findUnique({
+        where: { organizationId },
+        select: {
+          provider: true,
+          status: true,
+          providerSubscriptionId: true,
+          providerCustomerId: true,
+        },
+      });
+      if (
+        !hasLiveSubscription(row) &&
+        (await this.openCheckoutTransactionId(organizationId, provider.name)) === transactionId
+      ) {
+        return billingPayTransactionResponseSchema.parse({ kind: "purchase" });
+      }
+      let transaction: TransactionDetails | null;
+      try {
+        transaction = await provider.getTransactionDetails(transactionId);
+      } catch {
+        throw providerError();
+      }
+      if (
+        transaction === null ||
+        row === null ||
+        row.provider === "grant" ||
+        row.providerSubscriptionId === null ||
+        transaction.providerSubscriptionId !== row.providerSubscriptionId ||
+        (transaction.providerCustomerId !== null &&
+          transaction.providerCustomerId !== row.providerCustomerId) ||
+        (transaction.origin !== undefined &&
+          transaction.origin !== null &&
+          transaction.origin !== "subscription_payment_method_change")
+      ) {
+        throw billingError(404, "CHECKOUT_NOT_FOUND", CHECKOUT_NOT_FOUND_MESSAGE);
+      }
+      return billingPayTransactionResponseSchema.parse({ kind: "recovery" });
     });
   }
 
@@ -1026,6 +1078,17 @@ export class BillingController {
       throw billingError(404, "BILLING_NOT_CONFIGURED", NOT_CONFIGURED_MESSAGE);
     }
     return this.provider;
+  }
+
+  private async openCheckoutTransactionId(
+    organizationId: string,
+    providerName: string,
+  ): Promise<string | null> {
+    const openIntent = await this.prisma.billingCheckoutIntent.findFirst({
+      where: { organizationId, provider: providerName, status: "open" },
+      select: { providerTransactionId: true },
+    });
+    return openIntent?.providerTransactionId ?? null;
   }
 
   private async requireMemberSession(request: JsonRequest): Promise<ActorWithOrganization> {
