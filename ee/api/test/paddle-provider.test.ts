@@ -563,6 +563,33 @@ describe("previewPlanChange", () => {
     expect(preview.amountDueNow).toBe(0);
   });
 
+  it("rejects an omitted immediate_transaction when currency is present", async () => {
+    const { fetchImpl } = makeFetch([
+      pricesRoute(),
+      (call) =>
+        call.method === "PATCH" && call.url.endsWith("/preview")
+          ? {
+              status: 200,
+              body: {
+                data: {
+                  currency_code: "USD",
+                },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(
+      provider.previewPlanChange({
+        providerSubscriptionId: "sub_1",
+        plan: "team",
+        interval: "month",
+        extraSeats: 0,
+      }),
+    ).rejects.toThrow(new PaddleApiError(200, "invalid_preview_total"));
+  });
+
   it("rejects a present immediate_transaction with missing or non-numeric grand_total", async () => {
     const preview = async (totals: Record<string, unknown>) => {
       const { fetchImpl } = makeFetch([

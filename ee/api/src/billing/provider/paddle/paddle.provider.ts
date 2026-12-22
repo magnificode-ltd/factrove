@@ -467,8 +467,11 @@ export class PaddleProvider implements BillingProvider {
     const next = asRecord(data.next_transaction);
     const immediateTotals = asRecord(asRecord(immediate?.details)?.totals);
     const grandTotal = stringField(immediateTotals, "grand_total");
+    if (data.immediate_transaction === undefined) {
+      throw new PaddleApiError(200, "invalid_preview_total");
+    }
     let amountDueNow = 0;
-    if (data.immediate_transaction !== null && data.immediate_transaction !== undefined) {
+    if (data.immediate_transaction !== null) {
       if (immediate === null || grandTotal === null || !/^\d+$/.test(grandTotal)) {
         throw new PaddleApiError(200, "invalid_preview_total");
       }
