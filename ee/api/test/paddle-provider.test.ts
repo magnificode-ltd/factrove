@@ -1062,6 +1062,65 @@ describe("previewPlanChange", () => {
 });
 
 describe("changePlan", () => {
+  it("marks dispatch after resolving the catalog and before sending the PATCH", async () => {
+    const { fetchImpl, calls } = makeFetch([
+      pricesRoute(),
+      (call) =>
+        call.method === "PATCH" && !call.url.endsWith("/preview")
+          ? { status: 200, body: { data: { id: "sub_1" } } }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+    const events: string[] = [];
+
+    await provider.changePlan(
+      {
+        providerSubscriptionId: "sub_1",
+        plan: "team",
+        interval: "year",
+        extraSeats: 5,
+      },
+      {
+        onDispatch: async () => {
+          events.push("dispatch");
+          expect(findCall(calls, "PATCH", "/subscriptions/sub_1")).toBeUndefined();
+        },
+      },
+    );
+
+    expect(events).toEqual(["dispatch"]);
+    expect(findCall(calls, "PATCH", "/subscriptions/sub_1")).toBeDefined();
+  });
+
+  it("does not send the PATCH when the dispatch mark fails", async () => {
+    const { fetchImpl, calls } = makeFetch([
+      pricesRoute(),
+      (call) =>
+        call.method === "PATCH" && !call.url.endsWith("/preview")
+          ? { status: 200, body: { data: { id: "sub_1" } } }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(
+      provider.changePlan(
+        {
+          providerSubscriptionId: "sub_1",
+          plan: "team",
+          interval: "year",
+          extraSeats: 5,
+        },
+        {
+          onDispatch: async () => {
+            throw new Error("dispatch mark failed");
+          },
+        },
+      ),
+    ).rejects.toThrow("dispatch mark failed");
+
+    expect(findCall(calls, "PATCH", "/subscriptions/sub_1")).toBeUndefined();
+  });
+
   it("sends the complete item list with prorated_immediately", async () => {
     const { fetchImpl, calls } = makeFetch([
       pricesRoute(),

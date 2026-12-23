@@ -9,6 +9,7 @@ export const BILLING_PROVIDER = Symbol("BILLING_PROVIDER");
 export type Interval = "month" | "year";
 export type SubStatus = "trialing" | "active" | "past_due" | "paused" | "canceled";
 export type ProviderListOptions = { deadline?: number };
+export type ChangePlanOptions = { onDispatch?: () => Promise<void> };
 
 export interface SubscriptionSnapshot {
   providerSubscriptionId: string;
@@ -128,7 +129,10 @@ export interface BillingProvider {
     attributableCustomerIds: readonly string[];
   }): Promise<CustomerBindingResult>;
   previewPlanChange(i: { providerSubscriptionId: string; plan: PlanKey; interval: Interval; extraSeats: number }): Promise<PlanChangePreview>;
-  changePlan(i: { providerSubscriptionId: string; plan: PlanKey; interval: Interval; extraSeats: number }): Promise<void>;
+  changePlan(
+    i: { providerSubscriptionId: string; plan: PlanKey; interval: Interval; extraSeats: number },
+    options?: ChangePlanOptions,
+  ): Promise<void>;
   createPortalSession(i: { providerCustomerId: string; providerSubscriptionId: string }): Promise<{ url: string }>;
   verifyWebhookEnvelope(
     rawBody: Uint8Array,

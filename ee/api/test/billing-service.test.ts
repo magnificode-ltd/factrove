@@ -31,6 +31,7 @@ type SubscriptionRow = {
   status: SubscriptionSnapshot["status"];
   extraSeats: number;
   pendingOperationId?: string | null;
+  pendingDispatchDeadlineAt?: Date | null;
   pendingSettledAt?: Date | null;
   pendingSeatLimit?: number | null;
   pendingSeatLimitAt?: Date | null;
@@ -972,6 +973,238 @@ describe("BillingService.recordAndApply", () => {
     expect(row?.pendingPlan).toBeNull();
     expect(row?.pendingInterval).toBeNull();
     expect(row?.pendingExtraSeats).toBeNull();
+  });
+
+  it("keeps an unsettled pending marker inside its dispatch deadline after a fresh read", async () => {
+    const { prisma, service } = makeService();
+    prisma.organizations.add("org_1");
+    const markerAt = new Date("2026-01-16T00:00:00Z");
+    const dispatchDeadlineAt = new Date("2026-01-16T00:20:00Z");
+    const freshReadAt = new Date("2026-01-16T00:16:00Z");
+    prisma.subscriptions.set("org_1", {
+      ...snapshot({ plan: "standard", interval: "month", extraSeats: 0 }),
+      provider: "paddle",
+      providerUpdatedAt: new Date("2026-01-15T00:00:00Z"),
+      pendingOperationId: "op_dispatch",
+      pendingDispatchDeadlineAt: dispatchDeadlineAt,
+      pendingSettledAt: null,
+      pendingSeatLimit: 1,
+      pendingSeatLimitAt: markerAt,
+      pendingPlan: "team",
+      pendingInterval: "month",
+      pendingExtraSeats: 5,
+    });
+    const outcome = await service.applySnapshot(
+      "paddle",
+      snapshot({
+        plan: "team",
+        interval: "month",
+        extraSeats: 5,
+        occurredAt: new Date("2026-01-16T00:17:00Z"),
+      }),
+      false,
+      freshReadAt,
+    );
+    expect(outcome).toBe("applied");
+    const row = prisma.subscriptions.get("org_1");
+    expect(row?.pendingOperationId).toBe("op_dispatch");
+    expect(row?.pendingDispatchDeadlineAt).toEqual(dispatchDeadlineAt);
+    expect(row?.pendingSettledAt).toBeNull();
+    expect(row?.pendingSeatLimit).toBe(1);
+    expect(row?.pendingSeatLimitAt).toEqual(markerAt);
+    expect(row?.pendingPlan).toBe("team");
+    expect(row?.pendingInterval).toBe("month");
+    expect(row?.pendingExtraSeats).toBe(5);
+  });
+
+  it("does not let a delayed matching webhook clear an unsettled pending marker", async () => {
+    const { prisma, service } = makeService();
+    prisma.organizations.add("org_1");
+    const markerAt = new Date("2026-01-16T00:00:00Z");
+    const dispatchDeadlineAt = new Date("2026-01-16T00:20:00Z");
+    prisma.subscriptions.set("org_1", {
+      ...snapshot({ plan: "standard", interval: "month", extraSeats: 0 }),
+      provider: "paddle",
+      providerUpdatedAt: new Date("2026-01-15T00:00:00Z"),
+      pendingOperationId: "op_webhook_dispatch",
+      pendingDispatchDeadlineAt: dispatchDeadlineAt,
+      pendingSettledAt: null,
+      pendingSeatLimit: 1,
+      pendingSeatLimitAt: markerAt,
+      pendingPlan: "team",
+      pendingInterval: "month",
+      pendingExtraSeats: 5,
+    });
+    const outcome = await service.recordAndApply(
+      "paddle",
+      { eventId: "evt_delayed_match", type: "subscription.updated", payload: {} },
+      subscriptionResult(
+        snapshot({
+          plan: "team",
+          interval: "month",
+          extraSeats: 5,
+          occurredAt: new Date("2026-01-17T00:00:00Z"),
+        }),
+      ),
+    );
+    expect(outcome).toBe("applied");
+    const row = prisma.subscriptions.get("org_1");
+    expect(row?.pendingOperationId).toBe("op_webhook_dispatch");
+    expect(row?.pendingDispatchDeadlineAt).toEqual(dispatchDeadlineAt);
+    expect(row?.pendingSettledAt).toBeNull();
+    expect(row?.pendingSeatLimit).toBe(1);
+    expect(row?.pendingSeatLimitAt).toEqual(markerAt);
+  });
+
+  it("clears an unsettled pending marker from a fresh read started after its dispatch deadline", async () => {
+    const { prisma, service } = makeService();
+    prisma.organizations.add("org_1");
+    const markerAt = new Date("2026-01-16T00:00:00Z");
+    const dispatchDeadlineAt = new Date("2026-01-16T00:20:00Z");
+    prisma.subscriptions.set("org_1", {
+      ...snapshot({ plan: "standard", interval: "month", extraSeats: 0 }),
+      provider: "paddle",
+      providerUpdatedAt: new Date("2026-01-15T00:00:00Z"),
+      pendingOperationId: "op_dispatch",
+      pendingDispatchDeadlineAt: dispatchDeadlineAt,
+      pendingSettledAt: null,
+      pendingSeatLimit: 1,
+      pendingSeatLimitAt: markerAt,
+      pendingPlan: "team",
+      pendingInterval: "month",
+      pendingExtraSeats: 5,
+    });
+    const outcome = await service.applySnapshot(
+      "paddle",
+      snapshot({
+        plan: "team",
+        interval: "month",
+        extraSeats: 5,
+        occurredAt: new Date("2026-01-16T00:21:00Z"),
+      }),
+      false,
+      new Date(dispatchDeadlineAt.getTime() + 60_000),
+    );
+    expect(outcome).toBe("applied");
+    const row = prisma.subscriptions.get("org_1");
+    expect(row?.pendingOperationId).toBeNull();
+    expect(row?.pendingDispatchDeadlineAt).toBeNull();
+    expect(row?.pendingSettledAt).toBeNull();
+    expect(row?.pendingSeatLimit).toBeNull();
+    expect(row?.pendingSeatLimitAt).toBeNull();
+    expect(row?.pendingPlan).toBeNull();
+    expect(row?.pendingInterval).toBeNull();
+    expect(row?.pendingExtraSeats).toBeNull();
+  });
+
+  it("clears an unsettled pending marker when a confirming read after dispatch shows other terms", async () => {
+    const { prisma, service } = makeService();
+    prisma.organizations.add("org_1");
+    const markerAt = new Date("2026-01-16T00:00:00Z");
+    const dispatchDeadlineAt = new Date("2026-01-16T00:20:00Z");
+    prisma.subscriptions.set("org_1", {
+      ...snapshot({ plan: "standard", interval: "month", extraSeats: 0 }),
+      provider: "paddle",
+      providerUpdatedAt: new Date("2026-01-15T00:00:00Z"),
+      pendingOperationId: "op_dispatch",
+      pendingDispatchDeadlineAt: dispatchDeadlineAt,
+      pendingSettledAt: null,
+      pendingSeatLimit: 1,
+      pendingSeatLimitAt: markerAt,
+      pendingPlan: "team",
+      pendingInterval: "month",
+      pendingExtraSeats: 5,
+    });
+    const outcome = await service.applySnapshot(
+      "paddle",
+      snapshot({
+        plan: "standard",
+        interval: "month",
+        extraSeats: 0,
+        occurredAt: new Date("2026-01-16T00:21:00Z"),
+      }),
+      false,
+      new Date("2026-01-16T01:00:00Z"),
+    );
+    expect(outcome).toBe("applied");
+    const row = prisma.subscriptions.get("org_1");
+    expect(row?.pendingOperationId).toBeNull();
+    expect(row?.pendingDispatchDeadlineAt).toBeNull();
+    expect(row?.pendingSeatLimit).toBeNull();
+  });
+
+  it("does not let a stale operation clear a newer unsettled marker after its deadline", async () => {
+    const { prisma, service } = makeService();
+    prisma.organizations.add("org_1");
+    const markerAt = new Date("2026-01-16T00:00:00Z");
+    const dispatchDeadlineAt = new Date("2026-01-16T00:20:00Z");
+    prisma.subscriptions.set("org_1", {
+      ...snapshot({ plan: "team", interval: "month", extraSeats: 5 }),
+      provider: "paddle",
+      providerUpdatedAt: new Date("2026-01-15T00:00:00Z"),
+      pendingOperationId: "op_new",
+      pendingDispatchDeadlineAt: dispatchDeadlineAt,
+      pendingSettledAt: null,
+      pendingSeatLimit: 1,
+      pendingSeatLimitAt: markerAt,
+      pendingPlan: "team",
+      pendingInterval: "month",
+      pendingExtraSeats: 5,
+    });
+    const outcome = await service.applySnapshot(
+      "paddle",
+      snapshot({
+        plan: "team",
+        interval: "month",
+        extraSeats: 5,
+        occurredAt: new Date("2026-01-16T00:21:00Z"),
+      }),
+      false,
+      new Date("2026-01-17T00:00:00Z"),
+      undefined,
+      { pendingOperationId: "op_old", pendingSeatLimitAt: markerAt },
+    );
+    expect(outcome).toBe("stale");
+    const row = prisma.subscriptions.get("org_1");
+    expect(row?.pendingOperationId).toBe("op_new");
+    expect(row?.pendingDispatchDeadlineAt).toEqual(dispatchDeadlineAt);
+    expect(row?.pendingSettledAt).toBeNull();
+    expect(row?.pendingSeatLimit).toBe(1);
+    expect(row?.pendingSeatLimitAt).toEqual(markerAt);
+  });
+
+  it("keeps settling a settled marker by its existing rules despite a dispatch deadline", async () => {
+    const { prisma, service } = makeService();
+    prisma.organizations.add("org_1");
+    const markerAt = new Date("2026-01-16T00:00:00Z");
+    prisma.subscriptions.set("org_1", {
+      ...snapshot({ plan: "standard", interval: "month", extraSeats: 0 }),
+      provider: "paddle",
+      providerUpdatedAt: new Date("2026-01-15T00:00:00Z"),
+      pendingOperationId: "op_settled",
+      pendingDispatchDeadlineAt: new Date("2026-01-16T00:20:00Z"),
+      pendingSettledAt: markerAt,
+      pendingSeatLimit: 1,
+      pendingSeatLimitAt: markerAt,
+      pendingPlan: "team",
+      pendingInterval: "month",
+      pendingExtraSeats: 5,
+    });
+    const outcome = await service.applySnapshot(
+      "paddle",
+      snapshot({
+        plan: "team",
+        interval: "month",
+        extraSeats: 5,
+        occurredAt: new Date("2026-01-17T00:00:00Z"),
+      }),
+    );
+    expect(outcome).toBe("applied");
+    const row = prisma.subscriptions.get("org_1");
+    expect(row?.pendingOperationId).toBeNull();
+    expect(row?.pendingDispatchDeadlineAt).toBeNull();
+    expect(row?.pendingSettledAt).toBeNull();
+    expect(row?.pendingSeatLimit).toBeNull();
   });
 
   it("clears the pending marker when a newer webhook matches the pending target", async () => {
@@ -3936,6 +4169,7 @@ describe("BillingController.changeSubscription", () => {
     plan: string;
     extraSeats: number;
     pendingOperationId?: string | null;
+    pendingDispatchDeadlineAt?: Date | null;
     pendingSettledAt?: Date | null;
     pendingSeatLimit: number | null;
     pendingSeatLimitAt: Date | null;
@@ -3948,6 +4182,7 @@ describe("BillingController.changeSubscription", () => {
     controller: BillingController;
     billingService: BillingService;
     subscriptions: Map<string, Row>;
+    clock: FixedClock;
   };
 
   function setup(options: {
@@ -3959,6 +4194,7 @@ describe("BillingController.changeSubscription", () => {
     subscriptionError?: unknown;
     now?: Date;
     duringChangePlan?: (context: SetupContext) => Promise<void> | void;
+    duringDispatch?: (context: SetupContext) => Promise<void> | void;
     duringGetSubscription?: (context: SetupContext) => Promise<void> | void;
   }) {
     const requests: unknown[] = [];
@@ -3989,6 +4225,15 @@ describe("BillingController.changeSubscription", () => {
       },
       billingCheckoutIntent: {
         findUnique: async () => null,
+      },
+      billingEvent: {
+        findUnique: async () => null,
+        create: async ({ data }: { data: Record<string, unknown> }) => ({
+          id: "event_1",
+          ...data,
+        }),
+        update: async () => ({ id: "event_1" }),
+        updateMany: async () => ({ count: 1 }),
       },
       member: {
         findUnique: async () => ({ role: "owner", user: { email: "owner@example.com" } }),
@@ -4067,8 +4312,13 @@ describe("BillingController.changeSubscription", () => {
       clock,
       billingService,
     );
-    const context: SetupContext = { controller, billingService, subscriptions };
-    provider.changePlan = async (input: unknown): Promise<void> => {
+    const context: SetupContext = { controller, billingService, subscriptions, clock };
+    provider.changePlan = async (
+      input: unknown,
+      changeOptions?: { onDispatch?: () => Promise<void> },
+    ): Promise<void> => {
+      await options.duringDispatch?.(context);
+      await changeOptions?.onDispatch?.();
       requests.push(input);
       await options.duringChangePlan?.(context);
       if (options.changeError !== undefined) throw options.changeError;
@@ -4078,7 +4328,7 @@ describe("BillingController.changeSubscription", () => {
       await options.duringGetSubscription?.(context);
       return options.subscriptionSnapshot ?? null;
     };
-    return { controller, billingService, requests, subscriptions, lockQueries };
+    return { controller, billingService, requests, subscriptions, lockQueries, clock };
   }
 
   const request = {
@@ -4646,6 +4896,151 @@ describe("BillingController.changeSubscription", () => {
       pendingPlan: "standard",
       pendingInterval: "month",
       pendingExtraSeats: 0,
+    });
+  });
+
+  it("records the dispatch deadline and holds an unsettled marker until a confirming read after it", async () => {
+    const markerAt = new Date("2026-01-16T00:00:00Z");
+    const dispatchedAt = new Date(markerAt.getTime() + 5 * 60_000);
+    const dispatchDeadlineAt = new Date(dispatchedAt.getTime() + 15 * 60_000);
+    const { controller, billingService, subscriptions, clock } = setup({
+      changeError: new Error("provider timed out"),
+      subscriptionSnapshot: snapshot({
+        plan: "team",
+        interval: "month",
+        extraSeats: 5,
+        occurredAt: new Date("2026-01-15T00:00:00Z"),
+      }),
+      duringDispatch: ({ clock }) => {
+        clock.current = dispatchedAt;
+      },
+      row: {
+        organizationId: "org_1",
+        provider: "paddle",
+        providerSubscriptionId: "sub_1",
+        providerCustomerId: "ct_1",
+        plan: "team",
+        extraSeats: 5,
+        pendingSeatLimit: null,
+        pendingSeatLimitAt: null,
+      },
+    });
+
+    await expect(controller.changeSubscription(request)).rejects.toMatchObject({
+      status: 502,
+      code: "PROVIDER_ERROR",
+    });
+    expect(subscriptions.get("org_1")).toMatchObject({
+      pendingOperationId: expect.any(String),
+      pendingDispatchDeadlineAt: dispatchDeadlineAt,
+      pendingSettledAt: null,
+      pendingSeatLimit: 1,
+      pendingSeatLimitAt: markerAt,
+      pendingPlan: "standard",
+      pendingInterval: "month",
+      pendingExtraSeats: 0,
+    });
+
+    clock.current = new Date(markerAt.getTime() + 16 * 60_000);
+    await billingService.applySnapshot(
+      "paddle",
+      snapshot({
+        plan: "standard",
+        interval: "month",
+        extraSeats: 0,
+        occurredAt: clock.current,
+      }),
+      false,
+      clock.current,
+    );
+    expect(subscriptions.get("org_1")).toMatchObject({
+      pendingOperationId: expect.any(String),
+      pendingDispatchDeadlineAt: dispatchDeadlineAt,
+      pendingSeatLimit: 1,
+      pendingSeatLimitAt: markerAt,
+    });
+
+    await billingService.recordAndApply(
+      "paddle",
+      { eventId: "evt_delayed", type: "subscription.updated", payload: {} },
+      subscriptionResult(
+        snapshot({
+          plan: "standard",
+          interval: "month",
+          extraSeats: 0,
+          occurredAt: new Date(clock.current.getTime() + 60_000),
+        }),
+      ),
+    );
+    expect(subscriptions.get("org_1")).toMatchObject({
+      pendingOperationId: expect.any(String),
+      pendingDispatchDeadlineAt: dispatchDeadlineAt,
+      pendingSeatLimit: 1,
+      pendingSeatLimitAt: markerAt,
+    });
+
+    clock.current = new Date(dispatchDeadlineAt.getTime() + 60_000);
+    await billingService.applySnapshot(
+      "paddle",
+      snapshot({
+        plan: "standard",
+        interval: "month",
+        extraSeats: 0,
+        occurredAt: clock.current,
+      }),
+      false,
+      clock.current,
+    );
+    expect(subscriptions.get("org_1")).toMatchObject({
+      pendingOperationId: null,
+      pendingDispatchDeadlineAt: null,
+      pendingSettledAt: null,
+      pendingSeatLimit: null,
+      pendingSeatLimitAt: null,
+    });
+  });
+
+  it("does not dispatch an older plan change after its marker was replaced", async () => {
+    const markerAt = new Date("2026-01-16T00:00:00Z");
+    const { controller, requests, subscriptions } = setup({
+      duringDispatch: ({ subscriptions }) => {
+        const row = subscriptions.get("org_1");
+        if (row === undefined) throw new Error("subscription not found");
+        subscriptions.set("org_1", {
+          ...row,
+          pendingOperationId: "op_new",
+          pendingDispatchDeadlineAt: null,
+          pendingSettledAt: null,
+          pendingSeatLimit: 1,
+          pendingSeatLimitAt: markerAt,
+          pendingPlan: "standard",
+          pendingInterval: "month",
+          pendingExtraSeats: 0,
+        });
+      },
+      row: {
+        organizationId: "org_1",
+        provider: "paddle",
+        providerSubscriptionId: "sub_1",
+        providerCustomerId: "ct_1",
+        plan: "team",
+        extraSeats: 5,
+        pendingSeatLimit: null,
+        pendingSeatLimitAt: null,
+      },
+    });
+
+    await expect(controller.changeSubscription(request)).rejects.toMatchObject({
+      status: 409,
+      code: "PLAN_CHANGE_IN_PROGRESS",
+    });
+    expect(requests).toEqual([]);
+    expect(subscriptions.get("org_1")).toMatchObject({
+      pendingOperationId: "op_new",
+      pendingDispatchDeadlineAt: null,
+      pendingSettledAt: null,
+      pendingSeatLimit: 1,
+      pendingSeatLimitAt: markerAt,
     });
   });
 

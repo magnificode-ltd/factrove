@@ -157,6 +157,7 @@ describe("PostgreSQL artifact persistence", () => {
       "20261222190000_billing_notice_delivered_at",
       "20261223120000_subscription_pending_operation",
       "20261223130000_checkout_transaction_dispatch",
+      "20261223140000_subscription_pending_dispatch_deadline",
     ]);
   });
 
@@ -834,18 +835,21 @@ describe("billing tables on an existing database", () => {
       const noticeMigration = "20261222190000_billing_notice_delivered_at";
       const pendingOperationMigration = "20261223120000_subscription_pending_operation";
       const dispatchMigration = "20261223130000_checkout_transaction_dispatch";
+      const pendingDispatchDeadlineMigration = "20261223140000_subscription_pending_dispatch_deadline";
       expect(names).toContain(billingMigration);
       expect(names).toContain(checkoutMigration);
       expect(names).toContain(noticeMigration);
       expect(names).toContain(pendingOperationMigration);
       expect(names).toContain(dispatchMigration);
+      expect(names).toContain(pendingDispatchDeadlineMigration);
       for (const name of names) {
         if (
           name === billingMigration ||
           name === checkoutMigration ||
           name === noticeMigration ||
           name === pendingOperationMigration ||
-          name === dispatchMigration
+          name === dispatchMigration ||
+          name === pendingDispatchDeadlineMigration
         ) {
           continue;
         }
@@ -898,6 +902,11 @@ describe("billing tables on an existing database", () => {
         "utf8",
       );
       await client.query(dispatchSql);
+      const pendingDispatchDeadlineSql = await readFile(
+        fileURLToPath(new URL(`../prisma/migrations/${pendingDispatchDeadlineMigration}/migration.sql`, import.meta.url)),
+        "utf8",
+      );
+      await client.query(pendingDispatchDeadlineSql);
 
       const artifact = await client.query<{ object_key: string; mime_type: string; type: string }>(
         `SELECT "object_key", "mime_type", "type"::text AS type FROM "artifact" WHERE "id" = '00000000-0000-4000-8000-000000000099'`,
@@ -934,10 +943,11 @@ describe("billing tables on an existing database", () => {
       const pendingColumns = await client.query<{ column_name: string; data_type: string }>(
         `SELECT column_name, data_type FROM information_schema.columns
          WHERE table_schema = 'public' AND table_name = 'subscription'
-           AND column_name IN ('pending_operation_id', 'pending_settled_at')
+           AND column_name IN ('pending_operation_id', 'pending_settled_at', 'pending_dispatch_deadline_at')
          ORDER BY column_name`,
       );
       expect(pendingColumns.rows).toEqual([
+        { column_name: "pending_dispatch_deadline_at", data_type: "timestamp with time zone" },
         { column_name: "pending_operation_id", data_type: "text" },
         { column_name: "pending_settled_at", data_type: "timestamp with time zone" },
       ]);

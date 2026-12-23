@@ -6,6 +6,7 @@ import type { PlanKey } from "../../plans.js";
 import { OFFERED, plans } from "../../plans.js";
 import type {
   BillingProvider,
+  ChangePlanOptions,
   CheckoutSessionResult,
   CustomerBindingResult,
   CustomerSubscriptionState,
@@ -684,13 +685,21 @@ export class PaddleProvider implements BillingProvider {
     };
   }
 
-  async changePlan(i: {
-    providerSubscriptionId: string;
-    plan: PlanKey;
-    interval: Interval;
-    extraSeats: number;
-  }): Promise<void> {
+  async changePlan(
+    i: {
+      providerSubscriptionId: string;
+      plan: PlanKey;
+      interval: Interval;
+      extraSeats: number;
+    },
+    options?: ChangePlanOptions,
+  ): Promise<void> {
     const items = await this.buildItems(i.plan, i.interval, i.extraSeats);
+    // Resolve the catalog before committing dispatch, and do not send the PATCH when the dispatch
+    // mark fails: the reservation must still belong to this operation when the request is sent.
+    if (typeof options?.onDispatch === "function") {
+      await options.onDispatch();
+    }
     await this.request(
       "PATCH",
       `${this.baseUrl}/subscriptions/${encodeURIComponent(i.providerSubscriptionId)}`,

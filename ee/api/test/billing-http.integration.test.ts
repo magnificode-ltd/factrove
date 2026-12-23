@@ -225,7 +225,11 @@ class FakeProvider implements BillingProvider {
     return { amountDueNow: 0, currency: "USD", nextBilledAt: null };
   }
 
-  async changePlan(input: ChangePlanInput): Promise<void> {
+  async changePlan(
+    input: ChangePlanInput,
+    options?: { onDispatch?: () => Promise<void> },
+  ): Promise<void> {
+    await options?.onDispatch?.();
     this.changePlanRequests.push(input);
   }
 
@@ -2011,6 +2015,47 @@ describe("billing HTTP pending plan changes", () => {
     advance(60);
     expect(await org.webhook({ ...org.live, occurredAt: clock.current })).toBe("applied");
     expect((await org.row()).pendingSeatLimit).toBe(seats(0));
+  });
+
+  it("keeps an unsettled marker until dispatch deadline plus a confirming read", async () => {
+    const org = await setup(5);
+    provider.changePlan = async (
+      input: ChangePlanInput,
+      options?: { onDispatch?: () => Promise<void> },
+    ) => {
+      provider.changePlanRequests.push(input);
+      advance(5);
+      await options?.onDispatch?.();
+      throw new Error("provider timed out");
+    };
+    expect(await org.change(0)).toBe(502);
+    const dispatchDeadlineAt = new Date(start.getTime() + 20 * 60_000);
+    expect(await org.row()).toMatchObject({
+      pendingSeatLimit: seats(0),
+      pendingDispatchDeadlineAt: dispatchDeadlineAt,
+      pendingSettledAt: null,
+    });
+
+    advance(11);
+    provider.changePlan = originalChangePlan;
+    expect(await org.change(3)).toBe(409);
+    expect((await org.row()).pendingSeatLimit).toBe(seats(0));
+    expect(await org.webhook({
+      ...org.live,
+      plan: "standard",
+      interval: "month",
+      extraSeats: 0,
+      occurredAt: clock.current,
+    })).toBe("applied");
+    expect((await org.row()).pendingSeatLimit).toBe(seats(0));
+
+    advance(5);
+    Object.assign(org.live, { extraSeats: 0, occurredAt: clock.current });
+    await org.reconcile();
+    expect(await org.row()).toMatchObject({
+      pendingSeatLimit: null,
+      pendingDispatchDeadlineAt: null,
+    });
   });
 
   it("holds the lower seat count until a timed-out change lands late", async () => {

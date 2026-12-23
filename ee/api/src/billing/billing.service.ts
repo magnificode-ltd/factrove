@@ -87,6 +87,7 @@ export const PENDING_CHANGE_SETTLE_MS = 15 * 60 * 1000;
 
 const NO_PENDING_CHANGE = {
   pendingOperationId: null,
+  pendingDispatchDeadlineAt: null,
   pendingSettledAt: null,
   pendingSeatLimit: null,
   pendingSeatLimitAt: null,
@@ -97,6 +98,7 @@ const NO_PENDING_CHANGE = {
 
 type PendingChange = {
   pendingOperationId?: string | null;
+  pendingDispatchDeadlineAt?: Date | null;
   pendingSettledAt?: Date | null;
   pendingSeatLimitAt?: Date | null;
   pendingPlan?: string | null;
@@ -111,6 +113,19 @@ export type PendingChangeBinding = {
 
 type Terms = { plan: string; interval: string; status: string; extraSeats: number };
 
+// An unsettled marker needs an explicit dispatch deadline. Markers written before dispatch tracking
+// existed fall back to the marker write time, while a dispatched change uses the deadline recorded
+// when the provider request was sent.
+function pendingDispatchDeadline(pending: PendingChange): Date | null {
+  if (pending.pendingDispatchDeadlineAt != null) {
+    return pending.pendingDispatchDeadlineAt;
+  }
+  if (pending.pendingSeatLimitAt == null) {
+    return null;
+  }
+  return new Date(pending.pendingSeatLimitAt.getTime() + PENDING_CHANGE_SETTLE_MS);
+}
+
 // Whether the provider's terms decide a pending change. freshReadAt is when we asked the provider
 // for them, or null for a webhook, which can be late and so can only confirm the change. Both times
 // compared here come from our own clock, so skew against the provider's clock does not matter.
@@ -118,7 +133,6 @@ function resolvesPendingChange(
   pending: PendingChange,
   terms: Terms,
   freshReadAt: Date | null,
-  now: Date,
 ): boolean {
   const matches =
     terms.status === "canceled" ||
@@ -128,15 +142,21 @@ function resolvesPendingChange(
   if (pending.pendingSeatLimitAt == null) {
     return false;
   }
-  // A marker is settled once the provider acknowledged the change. An unsettled marker is
-  // ambiguous (the request can be aborted while the provider still applies it), so a snapshot
-  // cannot release it during the settle window.
-  if (
-    pending.pendingSettledAt == null &&
-    (freshReadAt ?? now).getTime() - pending.pendingSeatLimitAt.getTime() < PENDING_CHANGE_SETTLE_MS
-  ) {
-    return false;
+  // A marker is settled only once the provider acknowledged the change. While it is unsettled the
+  // dispatch request or the provider write may still be outstanding, so neither a webhook nor an
+  // old-read window can release it. A fresh read started after the explicit dispatch deadline
+  // confirms whether the change landed (the requested terms) or did not happen (other terms).
+  if (pending.pendingSettledAt == null) {
+    if (freshReadAt === null) {
+      return false;
+    }
+    const deadline = pendingDispatchDeadline(pending);
+    if (deadline === null || freshReadAt.getTime() <= deadline.getTime()) {
+      return false;
+    }
+    return freshReadAt.getTime() >= pending.pendingSeatLimitAt.getTime();
   }
+  // Once the provider has acknowledged the change, keep the existing settlement rules.
   if (freshReadAt === null) {
     return matches;
   }
@@ -1403,7 +1423,6 @@ export class BillingService {
       pendingRead !== undefined && pendingRead !== null && row !== null
         ? { ...row, pendingSeatLimitAt: pendingRead.pendingSeatLimitAt }
         : row;
-    const now = this.clock.now();
     // A fresh read can differ from the row at the same revision, if the provider changed the terms
     // without bumping it. The row cannot be trusted to judge a pending change then, so once the read
     // can decide it (requested terms, a cancellation, or the window has passed) the read is applied
@@ -1423,7 +1442,7 @@ export class BillingService {
       pendingMarkerExists &&
       pendingMarkerMatchesRead &&
       pendingForDecision !== null &&
-      resolvesPendingChange(pendingForDecision, s, freshReadAt, now);
+      resolvesPendingChange(pendingForDecision, s, freshReadAt);
     if (
       row &&
       row.provider === provider &&
@@ -1438,7 +1457,7 @@ export class BillingService {
         pendingMarkerExists &&
         pendingMarkerMatchesRead &&
         pendingForDecision !== null &&
-        resolvesPendingChange(pendingForDecision, row, freshReadAt, now)
+        resolvesPendingChange(pendingForDecision, row, freshReadAt)
       ) {
         await tx.subscription.updateMany({
           where: {
@@ -1585,11 +1604,12 @@ export class BillingService {
       markerBelongsToSnapshot &&
       pendingMarkerMatchesRead &&
       pendingForDecision !== null &&
-      resolvesPendingChange(pendingForDecision, s, freshReadAt, now);
+      resolvesPendingChange(pendingForDecision, s, freshReadAt);
     const pending =
       markerBelongsToSnapshot && !resolvedPending
         ? {
             pendingOperationId: row.pendingOperationId ?? null,
+            pendingDispatchDeadlineAt: row.pendingDispatchDeadlineAt ?? null,
             pendingSettledAt: row.pendingSettledAt ?? null,
             pendingSeatLimit: row.pendingSeatLimit,
             pendingSeatLimitAt: row.pendingSeatLimitAt,

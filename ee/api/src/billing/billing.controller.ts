@@ -20,7 +20,7 @@ import { BILLING_PROVIDER, type BillingProvider, type CheckoutSessionResult, typ
 import { BillingAlerts } from "./alerts.js";
 import { BillingRateLimiter } from "./billing-rate-limit.js";
 import { CLOCK, type Clock } from "./clock.js";
-import { BillingService } from "./billing.service.js";
+import { BillingService, PENDING_CHANGE_SETTLE_MS } from "./billing.service.js";
 import { countSeatsInUse } from "./plan-entitlements.js";
 import { lockOrganization } from "./purge-port.js";
 import { isPlanKey, planDisplay, plans, seatCount, type PlanKey } from "./plans.js";
@@ -684,6 +684,7 @@ export class BillingController {
       await this.assertSeatCapacity(organizationId, change.plan, change.extraSeats, tx);
       const marker = {
         pendingOperationId: (globalThis as { crypto: { randomUUID(): string } }).crypto.randomUUID(),
+        pendingDispatchDeadlineAt: null,
         pendingSettledAt: null,
         pendingSeatLimit: Math.min(currentSeats, requestedSeats),
         pendingSeatLimitAt: this.clock.now(),
@@ -720,12 +721,43 @@ export class BillingController {
       }
     }
     try {
-      await provider.changePlan({
-        providerSubscriptionId: pending.providerSubscriptionId,
-        plan: change.plan,
-        interval: change.interval,
-        extraSeats: change.extraSeats,
-      });
+      await provider.changePlan(
+        {
+          providerSubscriptionId: pending.providerSubscriptionId,
+          plan: change.plan,
+          interval: change.interval,
+          extraSeats: change.extraSeats,
+        },
+        {
+          // Record the dispatch deadline only when the provider is about to send the PATCH. The
+          // compare-and-set keeps an older request from dispatching after its marker was replaced,
+          // and the reservation stays in place until the deadline plus a confirming provider read.
+          onDispatch: async () => {
+            const dispatchDeadlineAt = new Date(
+              this.clock.now().getTime() + PENDING_CHANGE_SETTLE_MS,
+            );
+            await this.prisma.$transaction(async (tx) => {
+              await lockOrganization(tx, organizationId);
+              const updated = await tx.subscription.updateMany({
+                where: {
+                  organizationId,
+                  pendingOperationId: pending.marker.pendingOperationId,
+                  pendingSeatLimitAt: pending.marker.pendingSeatLimitAt,
+                  pendingSettledAt: null,
+                },
+                data: { pendingDispatchDeadlineAt: dispatchDeadlineAt },
+              });
+              if (updated.count !== 1) {
+                throw billingError(
+                  409,
+                  "PLAN_CHANGE_IN_PROGRESS",
+                  PREVIOUS_PLAN_CHANGE_MESSAGE,
+                );
+              }
+            });
+          },
+        },
+      );
       await this.prisma.$transaction(async (tx) => {
         await lockOrganization(tx, organizationId);
         await tx.subscription.updateMany({
@@ -735,14 +767,22 @@ export class BillingController {
       });
       return changeSubscriptionResponseSchema.parse({ status: "pending" });
     } catch (error) {
+      if (error instanceof ApiErrorException) {
+        throw error;
+      }
       if (isDefinitiveProviderRejection(error)) {
         await this.prisma
           .$transaction(async (tx) => {
             await lockOrganization(tx, organizationId);
             await tx.subscription.updateMany({
-              where: { organizationId, ...pending.marker },
+              where: {
+                organizationId,
+                pendingOperationId: pending.marker.pendingOperationId,
+                pendingSeatLimitAt: pending.marker.pendingSeatLimitAt,
+              },
               data: {
                 pendingOperationId: null,
+                pendingDispatchDeadlineAt: null,
                 pendingSettledAt: null,
                 pendingSeatLimit: null,
                 pendingSeatLimitAt: null,
