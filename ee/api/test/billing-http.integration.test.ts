@@ -3580,4 +3580,81 @@ describe("billing HTTP pending plan changes", () => {
     expect(await org.row()).toMatchObject({ pendingSeatLimit: seats(0) });
     expect(send).not.toHaveBeenCalledWith("plan_change.unresolved", org.organizationId, expect.anything());
   });
+
+  it("sends a change when the provider answers with an older revision than the stored row", async () => {
+    const org = await setup(5);
+    // A webhook stored two extra seats; the read still shows the five before it.
+    await prisma.subscription.update({
+      where: { organizationId: org.organizationId },
+      data: { extraSeats: 2, providerUpdatedAt: clock.current },
+    });
+    expect(await org.change(5)).toBe(202);
+    expect(provider.changePlanRequests.map((sent) => sent.extraSeats)).toEqual([5]);
+    expect(await org.row()).toMatchObject({ extraSeats: 2, pendingExtraSeats: 5, pendingSeatLimit: seats(2) });
+    expect(await org.seatLimit()).toBe(seats(2));
+  });
+
+  it("sends nothing when an older read and the newer stored row both show the requested terms", async () => {
+    const org = await setup(5);
+    await prisma.subscription.update({
+      where: { organizationId: org.organizationId },
+      data: { providerUpdatedAt: clock.current },
+    });
+    expect(await org.change(5)).toBe(202);
+    expect(provider.changePlanRequests).toEqual([]);
+    expect(await org.row()).toMatchObject(noMarker);
+  });
+
+  // Changes the row after a PUT has read the provider and before its same-revision repair.
+  function beforeRepair(change: () => Promise<unknown>) {
+    const billing = app.get(BillingService);
+    const apply = billing.applySnapshot.bind(billing);
+    let repairs = 0;
+    vi.spyOn(billing, "applySnapshot").mockImplementation(async (...args) => {
+      if (args[6] !== undefined) {
+        repairs += 1;
+        await change();
+      }
+      return apply(...args);
+    });
+    return () => repairs;
+  }
+
+  it("does not repair a row once a change is pending on it", async () => {
+    const org = await setup(5);
+    org.live.extraSeats = 0;
+    // The intent is added after the first apply of the read, which would otherwise complete it.
+    const repairs = beforeRepair(async () => {
+      await seedMarker(org.organizationId, { pendingOperationId: randomUUID(), pendingDispatchMayHaveSent: false });
+      await seedIntent({
+        organizationId: org.organizationId,
+        providerSubscriptionId: org.live.providerSubscriptionId,
+        plan: "team",
+        interval: "month",
+        status: "open",
+      });
+    });
+    expect(await org.change(0)).toBe(202);
+    expect(repairs()).toBe(1);
+    expect(await org.row()).toMatchObject({ extraSeats: 5, pendingExtraSeats: 0, pendingSeatLimit: seats(0) });
+    // The refused repair is handled as any other read at the stored revision.
+    expect(await prisma.billingCheckoutIntent.findFirstOrThrow({
+      where: { organizationId: org.organizationId },
+    })).toMatchObject({ status: "completed" });
+  });
+
+  it.each([
+    ["plan", { plan: "standard" }],
+    ["interval", { interval: "year" }],
+    ["extra seats", { extraSeats: 2 }],
+  ])("does not repair a row whose %s changed after the read", async (_label, moved) => {
+    const org = await setup(5);
+    org.live.extraSeats = 0;
+    const repairs = beforeRepair(() =>
+      prisma.subscription.update({ where: { organizationId: org.organizationId }, data: moved }),
+    );
+    expect(await org.change(0)).toBe(202);
+    expect(repairs()).toBe(1);
+    expect(await org.row()).toMatchObject({ extraSeats: 5, ...moved });
+  });
 });

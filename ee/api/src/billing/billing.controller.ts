@@ -744,7 +744,13 @@ export class BillingController {
     if (actual === null || actual.status === "canceled" || seen.status === "canceled") {
       throw billingError(404, "SUBSCRIPTION_NOT_FOUND", SUBSCRIPTION_NOT_FOUND_MESSAGE);
     }
-    if (sameTerms(actual, change)) {
+    // A provider read can be older than the row, for example after a webhook. It does not show that
+    // the requested terms are in effect unless the row shows them too.
+    const current = (await this.readStoredState(organizationId)) ?? seen;
+    if (
+      sameTerms(actual, change) &&
+      (actual.occurredAt >= current.providerUpdatedAt || sameTerms(current, change))
+    ) {
       // Applying the read leaves a row it disagrees with at the same revision time. Correct it here,
       // or the organization would stay limited to the old terms with nothing left to send.
       if (!sameTerms(seen, actual) || seen.status !== actual.status) {
