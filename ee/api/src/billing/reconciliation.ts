@@ -12,7 +12,7 @@ import {
   isCheckoutAttemptTransactionId,
   type SnapshotAttribution,
 } from "./checkout-intents.js";
-import { BillingService } from "./billing.service.js";
+import { BillingService, type PendingChangeBinding } from "./billing.service.js";
 import { CLOCK, type Clock } from "./clock.js";
 import { lockOrganization } from "./purge-port.js";
 import { addDays, canceledAccessEnd } from "./plan-entitlements.js";
@@ -67,6 +67,18 @@ type ReconciliationResult = {
 };
 
 type ReconciliationOptions = { deadline?: number };
+
+function pendingChangeBinding(
+  row: { pendingOperationId?: string | null; pendingSeatLimitAt?: Date | null } | null,
+): PendingChangeBinding | null {
+  if (row === null || row.pendingSeatLimitAt == null) {
+    return null;
+  }
+  return {
+    pendingOperationId: row.pendingOperationId ?? null,
+    pendingSeatLimitAt: row.pendingSeatLimitAt,
+  };
+}
 
 export type PurgeConfirmation = { ok: boolean; fingerprint?: string };
 
@@ -400,9 +412,18 @@ export class BillingReconciliation {
     const handledProviderSubscriptionIds = new Set<string>();
     const rows = await this.prisma.subscription.findMany({
       where: { provider: { not: "grant" }, providerSubscriptionId: { not: null } },
-      select: { organizationId: true, providerSubscriptionId: true },
+      select: {
+        organizationId: true,
+        providerSubscriptionId: true,
+        pendingOperationId: true,
+        pendingSeatLimitAt: true,
+      },
       orderBy: { organizationId: "asc" },
     });
+    const pendingReads = new Map<string, PendingChangeBinding | null>();
+    for (const row of rows) {
+      pendingReads.set(row.organizationId, pendingChangeBinding(row));
+    }
     rows.sort((left, right) =>
       left.organizationId < right.organizationId ? -1 : left.organizationId > right.organizationId ? 1 : 0,
     );
@@ -484,6 +505,7 @@ export class BillingReconciliation {
           false,
           readAt,
           options.deadline,
+          pendingReads.get(row.organizationId) ?? null,
         );
         if (outcome === "applied") {
           result.repaired += 1;
@@ -581,6 +603,7 @@ export class BillingReconciliation {
             where: { organizationId },
             select: { provider: true, status: true, providerSubscriptionId: true },
           });
+          let pendingRead = pendingReads.get(organizationId) ?? null;
           if (row === null) {
             const organization = await this.prisma.organization.findUnique({
               where: { id: organizationId },
@@ -613,6 +636,11 @@ export class BillingReconciliation {
             if (deadlinePassed()) {
               return stop();
             }
+            const pendingSubscription = await this.prisma.subscription.findUnique({
+              where: { organizationId },
+              select: { pendingOperationId: true, pendingSeatLimitAt: true },
+            });
+            pendingRead = pendingChangeBinding(pendingSubscription);
             const confirmed = await this.confirmLiveCandidate(
               chosen.providerSubscriptionId,
               organizationId,
@@ -635,6 +663,7 @@ export class BillingReconciliation {
             confirmCandidate,
             null,
             options.deadline,
+            pendingRead,
           );
           if (outcome === "applied") {
             result.repaired += 1;

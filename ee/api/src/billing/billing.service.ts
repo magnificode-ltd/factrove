@@ -86,6 +86,8 @@ const LIVE_STATUSES: readonly string[] = [...ACTIVE_STATUSES, "paused"];
 export const PENDING_CHANGE_SETTLE_MS = 15 * 60 * 1000;
 
 const NO_PENDING_CHANGE = {
+  pendingOperationId: null,
+  pendingSettledAt: null,
   pendingSeatLimit: null,
   pendingSeatLimitAt: null,
   pendingPlan: null,
@@ -94,10 +96,17 @@ const NO_PENDING_CHANGE = {
 };
 
 type PendingChange = {
+  pendingOperationId?: string | null;
+  pendingSettledAt?: Date | null;
   pendingSeatLimitAt?: Date | null;
   pendingPlan?: string | null;
   pendingInterval?: string | null;
   pendingExtraSeats?: number | null;
+};
+
+export type PendingChangeBinding = {
+  pendingOperationId: string | null;
+  pendingSeatLimitAt: Date;
 };
 
 type Terms = { plan: string; interval: string; status: string; extraSeats: number };
@@ -105,22 +114,58 @@ type Terms = { plan: string; interval: string; status: string; extraSeats: numbe
 // Whether the provider's terms decide a pending change. freshReadAt is when we asked the provider
 // for them, or null for a webhook, which can be late and so can only confirm the change. Both times
 // compared here come from our own clock, so skew against the provider's clock does not matter.
-function resolvesPendingChange(pending: PendingChange, terms: Terms, freshReadAt: Date | null): boolean {
+function resolvesPendingChange(
+  pending: PendingChange,
+  terms: Terms,
+  freshReadAt: Date | null,
+  now: Date,
+): boolean {
   const matches =
     terms.status === "canceled" ||
     (terms.plan === pending.pendingPlan &&
       terms.interval === pending.pendingInterval &&
       terms.extraSeats === pending.pendingExtraSeats);
+  if (pending.pendingSeatLimitAt == null) {
+    return false;
+  }
+  // A marker is settled once the provider acknowledged the change. An unsettled marker is
+  // ambiguous (the request can be aborted while the provider still applies it), so a snapshot
+  // cannot release it during the settle window.
+  if (
+    pending.pendingSettledAt == null &&
+    (freshReadAt ?? now).getTime() - pending.pendingSeatLimitAt.getTime() < PENDING_CHANGE_SETTLE_MS
+  ) {
+    return false;
+  }
   if (freshReadAt === null) {
     return matches;
   }
-  if (pending.pendingSeatLimitAt == null || freshReadAt.getTime() < pending.pendingSeatLimitAt.getTime()) {
+  if (freshReadAt.getTime() < pending.pendingSeatLimitAt.getTime()) {
     return false;
   }
   return (
     matches ||
     freshReadAt.getTime() - pending.pendingSeatLimitAt.getTime() >= PENDING_CHANGE_SETTLE_MS
   );
+}
+
+function pendingMarkerWhere(
+  row: PendingChange | null,
+  pendingRead: PendingChangeBinding | null | undefined,
+): { pendingOperationId: string | null; pendingSeatLimitAt: Date | null } {
+  if (pendingRead === undefined) {
+    return {
+      pendingOperationId: row?.pendingOperationId ?? null,
+      pendingSeatLimitAt: row?.pendingSeatLimitAt ?? null,
+    };
+  }
+  if (pendingRead === null) {
+    return { pendingOperationId: null, pendingSeatLimitAt: null };
+  }
+  return {
+    pendingOperationId: pendingRead.pendingOperationId,
+    pendingSeatLimitAt: pendingRead.pendingSeatLimitAt,
+  };
 }
 
 function isUniqueViolation(error: unknown): boolean {
@@ -1105,6 +1150,7 @@ export class BillingService {
     currentSnapshot = true,
     freshReadAt: Date | null = null,
     deadlineMs?: number,
+    pendingRead?: PendingChangeBinding | null,
   ): Promise<ApplyOutcome> {
     const verifiedPaidEnd = await this.verifyCanceledPaidThrough(snapshot, deadlineMs);
     let preAttribution: SnapshotAttribution | undefined;
@@ -1138,6 +1184,7 @@ export class BillingService {
         deadlineMs,
         preAttribution,
         preReplacementConfirmation,
+        pendingRead,
       ),
     );
     if (settled.alert) {
@@ -1298,6 +1345,7 @@ export class BillingService {
     deadlineMs?: number,
     preAttribution?: SnapshotAttribution,
     preReplacementConfirmation?: PreReplacementConfirmation,
+    pendingRead?: PendingChangeBinding | null,
   ): Promise<TransactionResult> {
     let organizationId: string;
     let binding: SnapshotIntentBinding | undefined;
@@ -1341,6 +1389,21 @@ export class BillingService {
       };
     }
     const row = await tx.subscription.findUnique({ where: { organizationId } });
+    const pendingMarkerExists = row !== null && (row.pendingSeatLimit ?? null) !== null;
+    const pendingMarkerMatchesRead =
+      pendingRead === undefined ||
+      (pendingRead !== null &&
+        pendingMarkerExists &&
+        row !== null &&
+        (row.pendingOperationId ?? null) === pendingRead.pendingOperationId &&
+        row.pendingSeatLimitAt != null &&
+        row.pendingSeatLimitAt.getTime() === pendingRead.pendingSeatLimitAt.getTime());
+    const pendingMarkerIdentity = pendingMarkerWhere(row, pendingRead);
+    const pendingForDecision =
+      pendingRead !== undefined && pendingRead !== null && row !== null
+        ? { ...row, pendingSeatLimitAt: pendingRead.pendingSeatLimitAt }
+        : row;
+    const now = this.clock.now();
     // A fresh read can differ from the row at the same revision, if the provider changed the terms
     // without bumping it. The row cannot be trusted to judge a pending change then, so once the read
     // can decide it (requested terms, a cancellation, or the window has passed) the read is applied
@@ -1356,7 +1419,11 @@ export class BillingService {
         s.extraSeats !== row.extraSeats ||
         s.status !== row.status);
     const unrevisedChangeLanded =
-      unrevisedDifference && (row.pendingSeatLimit ?? null) !== null && resolvesPendingChange(row, s, freshReadAt);
+      unrevisedDifference &&
+      pendingMarkerExists &&
+      pendingMarkerMatchesRead &&
+      pendingForDecision !== null &&
+      resolvesPendingChange(pendingForDecision, s, freshReadAt, now);
     if (
       row &&
       row.provider === provider &&
@@ -1368,8 +1435,10 @@ export class BillingService {
       if (
         freshReadAt !== null &&
         !unrevisedDifference &&
-        (row.pendingSeatLimit ?? null) !== null &&
-        resolvesPendingChange(row, row, freshReadAt)
+        pendingMarkerExists &&
+        pendingMarkerMatchesRead &&
+        pendingForDecision !== null &&
+        resolvesPendingChange(pendingForDecision, row, freshReadAt, now)
       ) {
         await tx.subscription.updateMany({
           where: {
@@ -1378,7 +1447,8 @@ export class BillingService {
             providerSubscriptionId: row.providerSubscriptionId,
             status: row.status,
             providerUpdatedAt: row.providerUpdatedAt,
-            pendingSeatLimitAt: row.pendingSeatLimitAt,
+            pendingOperationId: pendingMarkerIdentity.pendingOperationId,
+            pendingSeatLimitAt: pendingMarkerIdentity.pendingSeatLimitAt,
           },
           data: NO_PENDING_CHANGE,
         });
@@ -1509,12 +1579,18 @@ export class BillingService {
         ? row.deletesAt
         : null;
     // A marker belongs to one subscription and must not cap its replacement.
+    const markerBelongsToSnapshot =
+      pendingMarkerExists && row.providerSubscriptionId === s.providerSubscriptionId;
+    const resolvedPending =
+      markerBelongsToSnapshot &&
+      pendingMarkerMatchesRead &&
+      pendingForDecision !== null &&
+      resolvesPendingChange(pendingForDecision, s, freshReadAt, now);
     const pending =
-      row !== null &&
-      row.providerSubscriptionId === s.providerSubscriptionId &&
-      (row.pendingSeatLimit ?? null) !== null &&
-      !resolvesPendingChange(row, s, freshReadAt)
+      markerBelongsToSnapshot && !resolvedPending
         ? {
+            pendingOperationId: row.pendingOperationId ?? null,
+            pendingSettledAt: row.pendingSettledAt ?? null,
             pendingSeatLimit: row.pendingSeatLimit,
             pendingSeatLimitAt: row.pendingSeatLimitAt,
             pendingPlan: row.pendingPlan,
@@ -1552,7 +1628,8 @@ export class BillingService {
           providerSubscriptionId: row.providerSubscriptionId,
           status: row.status,
           providerUpdatedAt: row.providerUpdatedAt,
-          pendingSeatLimitAt: row.pendingSeatLimitAt,
+          pendingOperationId: pendingMarkerIdentity.pendingOperationId,
+          pendingSeatLimitAt: pendingMarkerIdentity.pendingSeatLimitAt,
         },
         data,
       });

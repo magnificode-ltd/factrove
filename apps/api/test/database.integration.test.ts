@@ -155,6 +155,7 @@ describe("PostgreSQL artifact persistence", () => {
       "20261213190000_artifact_deletion_audit_link",
       "20261220050000_add_checkout_intents_and_paused_at",
       "20261222190000_billing_notice_delivered_at",
+      "20261223120000_subscription_pending_operation",
     ]);
   });
 
@@ -830,14 +831,17 @@ describe("billing tables on an existing database", () => {
       const billingMigration = "20261213150000_add_billing_tables";
       const checkoutMigration = "20261220050000_add_checkout_intents_and_paused_at";
       const noticeMigration = "20261222190000_billing_notice_delivered_at";
+      const pendingOperationMigration = "20261223120000_subscription_pending_operation";
       expect(names).toContain(billingMigration);
       expect(names).toContain(checkoutMigration);
       expect(names).toContain(noticeMigration);
+      expect(names).toContain(pendingOperationMigration);
       for (const name of names) {
         if (
           name === billingMigration ||
           name === checkoutMigration ||
-          name === noticeMigration
+          name === noticeMigration ||
+          name === pendingOperationMigration
         ) {
           continue;
         }
@@ -880,6 +884,11 @@ describe("billing tables on an existing database", () => {
         "utf8",
       );
       await client.query(noticeSql);
+      const pendingOperationSql = await readFile(
+        fileURLToPath(new URL(`../prisma/migrations/${pendingOperationMigration}/migration.sql`, import.meta.url)),
+        "utf8",
+      );
+      await client.query(pendingOperationSql);
 
       const artifact = await client.query<{ object_key: string; mime_type: string; type: string }>(
         `SELECT "object_key", "mime_type", "type"::text AS type FROM "artifact" WHERE "id" = '00000000-0000-4000-8000-000000000099'`,
@@ -913,6 +922,16 @@ describe("billing tables on an existing database", () => {
          WHERE table_schema = 'public' AND table_name = 'subscription' AND column_name = 'paused_at'`,
       );
       expect(pausedAt.rows).toEqual([{ data_type: "timestamp with time zone" }]);
+      const pendingColumns = await client.query<{ column_name: string; data_type: string }>(
+        `SELECT column_name, data_type FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = 'subscription'
+           AND column_name IN ('pending_operation_id', 'pending_settled_at')
+         ORDER BY column_name`,
+      );
+      expect(pendingColumns.rows).toEqual([
+        { column_name: "pending_operation_id", data_type: "text" },
+        { column_name: "pending_settled_at", data_type: "timestamp with time zone" },
+      ]);
     } finally {
       await client.end();
       const cleanup = new Client({ connectionString: withDatabase(baseUrl, "postgres") });

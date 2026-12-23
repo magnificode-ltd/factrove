@@ -248,8 +248,10 @@ model Subscription {
   interval               BillingInterval
   status                 SubscriptionStatus
   extraSeats             Int                @default(0) @map("extra_seats")
+  pendingOperationId     String?            @map("pending_operation_id")
   pendingSeatLimit       Int?               @map("pending_seat_limit")
   pendingSeatLimitAt     DateTime?          @map("pending_seat_limit_at") @db.Timestamptz(3)
+  pendingSettledAt       DateTime?          @map("pending_settled_at") @db.Timestamptz(3)
   pendingPlan            String?            @map("pending_plan")
   pendingInterval        String?            @map("pending_interval")
   pendingExtraSeats      Int?               @map("pending_extra_seats")

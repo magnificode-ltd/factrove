@@ -34,6 +34,8 @@ type SubscriptionRow = {
   currentPeriodEnd?: Date | null;
   verifiedPaidThrough?: Date | null;
   deletesAt?: Date | null;
+  pendingOperationId?: string | null;
+  pendingSettledAt?: Date | null;
   pendingSeatLimit?: number | null;
   pendingSeatLimitAt?: Date | null;
   pendingPlan?: string | null;
@@ -281,6 +283,8 @@ class FakePrisma {
         providerSubscriptionId: string;
         status: string;
         providerUpdatedAt: Date;
+        pendingOperationId?: string | null;
+        pendingSeatLimitAt?: Date | null;
       };
       data: Partial<SubscriptionRow>;
     }): Promise<{ count: number }> => {
@@ -293,6 +297,22 @@ class FakePrisma {
         existing.providerUpdatedAt.getTime() !== where.providerUpdatedAt.getTime()
       ) {
         return { count: 0 };
+      }
+      if (
+        where.pendingOperationId !== undefined &&
+        (existing.pendingOperationId ?? null) !== where.pendingOperationId
+      ) {
+        return { count: 0 };
+      }
+      if (where.pendingSeatLimitAt !== undefined) {
+        if (where.pendingSeatLimitAt === null) {
+          if (existing.pendingSeatLimitAt != null) return { count: 0 };
+        } else if (
+          !(existing.pendingSeatLimitAt instanceof Date) ||
+          existing.pendingSeatLimitAt.getTime() !== where.pendingSeatLimitAt.getTime()
+        ) {
+          return { count: 0 };
+        }
       }
       Object.assign(existing, data);
       return { count: 1 };
@@ -1007,6 +1027,59 @@ describe("BillingReconciliation.reconcileAll", () => {
       pendingSeatLimitAt: null,
     });
     expect(sent).toEqual([]);
+  });
+
+  it("does not clear a pending operation written after reconciliation started its provider read", async () => {
+    const provider = new FakeProvider();
+    const { prisma, reconciliation } = makeReconciliationWithService(provider);
+    prisma.organizations.add("org_1");
+    const markerAt = new Date("2026-01-16T00:00:00Z");
+    prisma.subscriptions.set("org_1", subscriptionRow("org_1"));
+    provider.replies.set(
+      "sub_1",
+      snapshot({
+        organizationId: "org_1",
+        providerSubscriptionId: "sub_1",
+        plan: "standard",
+        interval: "month",
+        extraSeats: 0,
+        occurredAt: new Date("2026-01-17T00:00:00Z"),
+      }),
+    );
+    const readSubscription = provider.getSubscription.bind(provider);
+    provider.getSubscription = async (providerSubscriptionId: string) => {
+      const reply = await readSubscription(providerSubscriptionId);
+      const row = prisma.subscriptions.get("org_1");
+      if (row !== undefined) {
+        prisma.subscriptions.set("org_1", {
+          ...row,
+          pendingOperationId: "op_new",
+          pendingSettledAt: markerAt,
+          pendingSeatLimit: 1,
+          pendingSeatLimitAt: markerAt,
+          pendingPlan: "standard",
+          pendingInterval: "month",
+          pendingExtraSeats: 0,
+        });
+      }
+      return reply;
+    };
+
+    const result = await reconciliation.reconcileAll();
+
+    expect(result).toEqual({ checked: 1, repaired: 0, failed: 0, truncated: false });
+    expect(provider.subscriptionReads).toEqual(["sub_1"]);
+    expect(prisma.subscriptions.get("org_1")).toMatchObject({
+      plan: "team",
+      status: "past_due",
+      pendingOperationId: "op_new",
+      pendingSettledAt: markerAt,
+      pendingSeatLimit: 1,
+      pendingSeatLimitAt: markerAt,
+      pendingPlan: "standard",
+      pendingInterval: "month",
+      pendingExtraSeats: 0,
+    });
   });
 
   it("skips and alerts when the provider organization differs", async () => {

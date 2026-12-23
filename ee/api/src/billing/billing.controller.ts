@@ -632,6 +632,8 @@ export class BillingController {
       const currentSeats = Math.min(storedSeats, providerSeats ?? storedSeats);
       await this.assertSeatCapacity(organizationId, change.plan, change.extraSeats, tx);
       const marker = {
+        pendingOperationId: (globalThis as { crypto: { randomUUID(): string } }).crypto.randomUUID(),
+        pendingSettledAt: null,
         pendingSeatLimit: Math.min(currentSeats, requestedSeats),
         pendingSeatLimitAt: this.clock.now(),
         pendingPlan: change.plan,
@@ -673,6 +675,13 @@ export class BillingController {
         interval: change.interval,
         extraSeats: change.extraSeats,
       });
+      await this.prisma.$transaction(async (tx) => {
+        await lockOrganization(tx, organizationId);
+        await tx.subscription.updateMany({
+          where: { organizationId, pendingOperationId: pending.marker.pendingOperationId },
+          data: { pendingSettledAt: this.clock.now() },
+        });
+      });
       return changeSubscriptionResponseSchema.parse({ status: "pending" });
     } catch (error) {
       if (isDefinitiveProviderRejection(error)) {
@@ -682,6 +691,8 @@ export class BillingController {
             await tx.subscription.updateMany({
               where: { organizationId, ...pending.marker },
               data: {
+                pendingOperationId: null,
+                pendingSettledAt: null,
                 pendingSeatLimit: null,
                 pendingSeatLimitAt: null,
                 pendingPlan: null,
@@ -1191,12 +1202,30 @@ export class BillingController {
     providerSubscriptionId: string,
   ): Promise<SubscriptionSnapshot | null> {
     try {
+      const pendingSubscription = await this.prisma.subscription.findUnique({
+        where: { organizationId },
+        select: { pendingOperationId: true, pendingSeatLimitAt: true },
+      });
+      const pendingRead =
+        pendingSubscription !== null && pendingSubscription.pendingSeatLimitAt != null
+          ? {
+              pendingOperationId: pendingSubscription.pendingOperationId ?? null,
+              pendingSeatLimitAt: pendingSubscription.pendingSeatLimitAt,
+            }
+          : null;
       const readAt = this.clock.now();
       const snapshot = await provider.getSubscription(providerSubscriptionId);
       if (snapshot === null) {
         return null;
       }
-      await this.billing.applySnapshot(provider.name, { ...snapshot, organizationId }, false, readAt);
+      await this.billing.applySnapshot(
+        provider.name,
+        { ...snapshot, organizationId },
+        false,
+        readAt,
+        undefined,
+        pendingRead,
+      );
       return snapshot;
     } catch {
       return null;
