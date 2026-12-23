@@ -230,6 +230,19 @@ export class BillingReconciliation {
     }
   }
 
+  private async closeExpiredIntent(result: ReconciliationResult, intentId: string): Promise<void> {
+    try {
+      await this.prisma.billingCheckoutIntent.update({
+        where: { id: intentId },
+        data: { status: "closed" },
+      });
+      result.repaired += 1;
+    } catch {
+      result.failed += 1;
+      await this.touchCheckoutIntent(result, intentId, "open");
+    }
+  }
+
   private async runReconciliation(
     options: ReconciliationOptions,
     expireCheckouts: boolean,
@@ -246,6 +259,8 @@ export class BillingReconciliation {
     }
     const deadlinePassed = () =>
       options.deadline !== undefined && Date.now() > options.deadline;
+    const queueDeadlinePassed = (deadline: number | undefined) =>
+      deadline !== undefined && Date.now() > deadline;
     const finish = async (): Promise<ReconciliationResult> => {
       if (result.failed > 0) {
         await this.alerts.send("reconcile.failed", "job", { count: result.failed });
@@ -258,6 +273,14 @@ export class BillingReconciliation {
     };
     if (expireCheckouts) {
       const expiryCutoff = new Date(this.clock.now().getTime() - CHECKOUT_EXPIRY_MS);
+      const expiryStartedAt = Date.now();
+      const creatingDeadline =
+        options.deadline === undefined
+          ? undefined
+          : Math.min(
+              options.deadline,
+              expiryStartedAt + Math.floor((options.deadline - expiryStartedAt) / 2),
+            );
       // A creating attempt can lose its transaction response. Reconcile it against the provider
       // before closing: adopt a matching transaction, close only confirmed absence, and leave an
       // unresolved attempt in place with a fresh updatedAt so later runs back off and retry.
@@ -292,8 +315,9 @@ export class BillingReconciliation {
         staleCreatingIntents = [];
       }
       for (const intent of staleCreatingIntents) {
-        if (deadlinePassed()) {
-          return stop();
+        if (queueDeadlinePassed(creatingDeadline)) {
+          result.truncated = true;
+          break;
         }
         const attempt = {
           id: intent.id,
@@ -305,7 +329,7 @@ export class BillingReconciliation {
         const resolution = await resolveCreatingAttempt(
           this.provider,
           attempt,
-          options.deadline === undefined ? undefined : { deadline: options.deadline },
+          creatingDeadline === undefined ? undefined : { deadline: creatingDeadline },
         );
         if (resolution.kind === "unresolved") {
           result.failed += 1;
@@ -318,14 +342,16 @@ export class BillingReconciliation {
           await this.alerts.send("checkout.creating_expired", intent.id, {
             organizationId: intent.organizationId,
           });
-          if (deadlinePassed()) {
-            return stop();
+          if (queueDeadlinePassed(creatingDeadline)) {
+            result.truncated = true;
+            break;
           }
           continue;
         }
-        if (deadlinePassed()) {
+        if (queueDeadlinePassed(creatingDeadline)) {
           await updateCreatingAttempt(this.prisma, attempt, { updatedAt: this.clock.now() });
-          return stop();
+          result.truncated = true;
+          break;
         }
         const committed = await commitCreatingAttemptResolution(this.prisma, attempt, resolution);
         if (committed === "updated") {
@@ -337,8 +363,9 @@ export class BillingReconciliation {
         await this.alerts.send("checkout.creating_expired", intent.id, {
           organizationId: intent.organizationId,
         });
-        if (deadlinePassed()) {
-          return stop();
+        if (queueDeadlinePassed(creatingDeadline)) {
+          result.truncated = true;
+          break;
         }
       }
       if (deadlinePassed()) {
@@ -383,7 +410,7 @@ export class BillingReconciliation {
           return stop();
         }
         if (transaction === null) {
-          await this.touchCheckoutIntent(result, intent.id, "open");
+          await this.closeExpiredIntent(result, intent.id);
           if (deadlinePassed()) {
             return stop();
           }
@@ -425,27 +452,21 @@ export class BillingReconciliation {
             result.failed += 1;
           }
         }
-        if (transaction === null || transaction.status !== "canceled") {
+        if (transaction === null) {
+          await this.closeExpiredIntent(result, intent.id);
+          if (deadlinePassed()) {
+            return stop();
+          }
+          continue;
+        }
+        if (transaction.status !== "canceled") {
           await this.touchCheckoutIntent(result, intent.id, "open");
           if (deadlinePassed()) {
             return stop();
           }
           continue;
         }
-        let closed = false;
-        try {
-          await this.prisma.billingCheckoutIntent.update({
-            where: { id: intent.id },
-            data: { status: "closed" },
-          });
-          result.repaired += 1;
-          closed = true;
-        } catch {
-          result.failed += 1;
-        }
-        if (!closed) {
-          await this.touchCheckoutIntent(result, intent.id, "open");
-        }
+        await this.closeExpiredIntent(result, intent.id);
         if (deadlinePassed()) {
           return stop();
         }
@@ -1029,7 +1050,7 @@ export class BillingReconciliation {
           return false;
         }
         if (transaction === null) {
-          return false;
+          continue;
         }
 
         if (transaction.providerSubscriptionId !== null) {
