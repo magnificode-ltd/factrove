@@ -61,13 +61,13 @@ The daily lifecycle job reconciles subscription rows with the provider and alert
 
 `PUT /api/v1/billing/subscription` stores a pending marker before it calls the provider. While it is set, seats are capped at the lower of the old and new counts and other changes get `409 PLAN_CHANGE_IN_PROGRESS`. A request for the current plan, interval and extra seats is first confirmed with one provider read. If the provider agrees, it returns without a marker. If the read updates the stored row so that it no longer matches, the request gets `409` and the owner is asked to review and try again. If the provider differs but the row cannot be updated, the change is sent. A canceled subscription answers `404 SUBSCRIPTION_NOT_FOUND`.
 
-The marker is removed when:
+The marker records a dispatch deadline immediately before the provider sends the subscription PATCH. The provider adapter refuses to send the PATCH once that deadline has passed, so a paused worker cannot send a stale change after the reservation was replaced. The marker is removed when:
 
 - the provider rejects the request with a 4xx other than 408;
-- a webhook or a read shows the requested terms, or a canceled subscription;
-- 15 minutes have passed and a fresh read from the provider shows other terms, so the change did not happen. The reads are daily reconciliation (when the lifecycle job is on) and the next `PUT` for that organization.
+- a fresh read shows the requested terms or a canceled subscription, or a webhook shows those terms for a change the provider already acknowledged;
+- the provider acknowledged the change, 15 minutes have passed since the marker was written, and a fresh read shows other terms, so the change did not happen. The reads are daily reconciliation (when the lifecycle job is on) and the next `PUT` for that organization.
 
-Age alone never removes it: if the provider cannot be read, the cap stays. If a read differs from the stored row but carries the same revision time, the read is applied if it shows the requested terms or a cancellation, or once the 15 minutes have passed. It never revives a canceled row. A marker never carries over to a replacement subscription. A webhook that does not show the requested terms never removes it, because it can be late. If an applied change leaves fewer seats than are in use, the operator gets a `subscription.seats_exceeded` alert.
+An ambiguous write (a timeout, network error, or 5xx) keeps the reservation until its outcome is conclusive. Age alone never removes it: an unchanged read after the dispatch deadline does not prove the write will not land, and if the provider cannot be read, the cap stays. Once the recorded dispatch deadline has passed, an owner may retry the identical plan, interval and extra seats while an unsettled reservation is held; that records a fresh operation and dispatch deadline and settles or definitively rejects the retry. A different change stays blocked. If a read differs from the stored row but carries the same revision time, the read is applied if it shows the requested terms or a cancellation, or once an acknowledged marker's 15 minutes have passed. It never revives a canceled row. A marker never carries over to a replacement subscription. A webhook that does not show the requested terms never removes it, because it can be late. If an applied change leaves fewer seats than are in use, the operator gets a `subscription.seats_exceeded` alert.
 
 ## Before turning on purges
 

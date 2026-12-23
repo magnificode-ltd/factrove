@@ -869,7 +869,7 @@ describe("BillingReconciliation.reconcileAll", () => {
     expect(sent).toEqual([]);
   });
 
-  it("clears a pending seat limit when reconciliation reads provider seats within the limit", async () => {
+  it("clears a pending seat limit when reconciliation reads the requested provider terms within the limit", async () => {
     const provider = new FakeProvider();
     const { prisma, sent, reconciliation } = makeReconciliationWithService(provider);
     prisma.organizations.add("org_1");
@@ -879,6 +879,9 @@ describe("BillingReconciliation.reconcileAll", () => {
       extraSeats: 5,
       pendingSeatLimit: 1,
       pendingSeatLimitAt: new Date("2026-01-16T00:00:00Z"),
+      pendingPlan: "standard",
+      pendingInterval: "month",
+      pendingExtraSeats: 0,
     });
     provider.replies.set(
       "sub_1",

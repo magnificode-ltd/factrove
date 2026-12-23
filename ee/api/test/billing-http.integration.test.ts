@@ -2022,22 +2022,29 @@ describe("billing HTTP pending plan changes", () => {
 
   const seats = (extra: number) => seatCount("team", extra);
 
-  it("allows a different change once a fresh read shows a timed-out one never happened", async () => {
+  it("keeps an ambiguous reservation after the deadline and retries only the identical change", async () => {
     const org = await setup(5);
     failChangeWith();
     expect(await org.change(0)).toBe(502);
     expect(await org.seatLimit()).toBe(seats(0));
 
     provider.changePlan = originalChangePlan;
-    advance(14);
+    advance(16);
     expect(await org.change(3)).toBe(409);
-    expect(await org.change(0)).toBe(409);
+    expect(provider.changePlanRequests.map((sent) => sent.extraSeats)).toEqual([0]);
+    expect(await org.change(0)).toBe(202);
+    // failChangeWith recorded the timed-out dispatch; the retry dispatches the identical change once.
+    expect(provider.changePlanRequests.map((sent) => sent.extraSeats)).toEqual([0, 0]);
+    expect(await org.row()).toMatchObject({
+      pendingExtraSeats: 0,
+      pendingSeatLimit: seats(0),
+      pendingSettledAt: clock.current,
+    });
     advance(2);
-    expect(await org.change(3)).toBe(202);
-    expect(await org.row()).toMatchObject({ pendingExtraSeats: 3, pendingSeatLimit: seats(3) });
+    expect(await org.change(3)).toBe(409);
   });
 
-  it("releases the seat limit when reconciliation shows a timed-out downgrade never happened", async () => {
+  it("keeps the reservation when reconciliation sees unchanged terms", async () => {
     const org = await setup(5);
     failChangeWith();
     expect(await org.change(0)).toBe(502);
@@ -2046,8 +2053,11 @@ describe("billing HTTP pending plan changes", () => {
     expect(await org.seatLimit()).toBe(seats(0));
     advance(16);
     await org.reconcile();
-    expect(await org.seatLimit()).toBe(seats(5));
-    expect(await org.row()).toMatchObject({ pendingSeatLimit: null, pendingPlan: null });
+    expect(await org.seatLimit()).toBe(seats(0));
+    expect(await org.row()).toMatchObject({
+      pendingSeatLimit: seats(0),
+      pendingPlan: "team",
+    });
   });
 
   it("keeps the marker while the provider cannot be read, however old it is", async () => {
@@ -2064,7 +2074,8 @@ describe("billing HTTP pending plan changes", () => {
     expect((await org.row()).pendingExtraSeats).toBe(0);
 
     org.reads.fail = false;
-    expect(await org.change(3)).toBe(202);
+    expect(await org.change(3)).toBe(409);
+    expect(await org.change(0)).toBe(202);
   });
 
   it("clears the marker when the provider's revision time is behind our clock", async () => {
@@ -2127,7 +2138,7 @@ describe("billing HTTP pending plan changes", () => {
     expect((await org.row()).pendingSeatLimit).toBe(seats(0));
   });
 
-  it("keeps an unsettled marker until dispatch deadline plus a confirming read", async () => {
+  it("keeps an ambiguous marker until a fresh read observes the requested terms", async () => {
     const org = await setup(5);
     provider.changePlan = async (
       input: ChangePlanInput,
@@ -2168,7 +2179,7 @@ describe("billing HTTP pending plan changes", () => {
     });
   });
 
-  it("holds the lower seat count until a timed-out change lands late", async () => {
+  it("holds the lower seat count until a fresh read observes the timed-out downgrade", async () => {
     const org = await setup(5);
     failChangeWith();
     expect(await org.change(0)).toBe(502);
@@ -2180,9 +2191,12 @@ describe("billing HTTP pending plan changes", () => {
     Object.assign(org.live, { extraSeats: 0, occurredAt: clock.current });
     await org.reconcile();
     expect(await org.seatLimit()).toBe(seats(0));
-    expect((await org.row()).pendingSeatLimit).toBe(seats(0));
+    expect(await org.row()).toMatchObject({
+      extraSeats: 0,
+      pendingSeatLimit: null,
+      pendingPlan: null,
+    });
 
-    // This failed request never reached dispatch, so the fallback deadline is marker time + 15 min.
     advance(6);
     await org.reconcile();
     expect(await org.row()).toMatchObject({ extraSeats: 0, pendingSeatLimit: null });
@@ -2226,39 +2240,57 @@ describe("billing HTTP pending plan changes", () => {
     expect(await org.seatLimit()).toBe(seats(0));
   });
 
-  it("applies unexpected terms at the same revision once the window has passed", async () => {
+  it("keeps an ambiguous reservation when the provider shows unexpected terms at the same revision", async () => {
     const org = await setup(5);
     failChangeWith();
     expect(await org.change(0)).toBe(502);
     org.live.extraSeats = 2;
     advance(14);
     await org.reconcile();
-    expect(await org.row()).toMatchObject({ extraSeats: 5, pendingSeatLimit: seats(0) });
+    expect(await org.row()).toMatchObject({
+      extraSeats: 5,
+      pendingSeatLimit: seats(0),
+      pendingPlan: "team",
+    });
 
     advance(2);
     await org.reconcile();
-    expect(await org.row()).toMatchObject({ extraSeats: 2, pendingSeatLimit: null });
+    expect(await org.row()).toMatchObject({
+      extraSeats: 5,
+      pendingSeatLimit: seats(0),
+      pendingPlan: "team",
+    });
   });
 
-  it("applies a status-only difference at the same revision once the window has passed", async () => {
+  it("keeps an ambiguous reservation when the provider shows a status-only difference at the same revision", async () => {
     const org = await setup(5);
     failChangeWith();
     expect(await org.change(0)).toBe(502);
     org.live.status = "past_due";
     advance(16);
     await org.reconcile();
-    expect(await org.row()).toMatchObject({ status: "past_due", extraSeats: 5, pendingSeatLimit: null });
+    expect(await org.row()).toMatchObject({
+      status: "active",
+      extraSeats: 5,
+      pendingSeatLimit: seats(0),
+      pendingPlan: "team",
+    });
   });
 
-  it("recovers when a change sent despite a matching row times out", async () => {
+  it("retries the identical change when a change sent despite a matching row times out", async () => {
     const org = await setup(5);
     org.live.extraSeats = 0;
     failChangeWith();
     expect(await org.change(5)).toBe(502);
     provider.changePlan = originalChangePlan;
     advance(16);
-    expect(await org.change(3)).toBe(202);
-    expect(await org.row()).toMatchObject({ extraSeats: 0, pendingExtraSeats: 3 });
+    expect(await org.change(3)).toBe(409);
+    expect(await org.change(5)).toBe(202);
+    expect(await org.row()).toMatchObject({
+      pendingExtraSeats: 5,
+      pendingSeatLimit: seats(0),
+      pendingSettledAt: clock.current,
+    });
   });
 
   it("clears a marker on a canceled row without reviving it from a live read", async () => {
@@ -2325,11 +2357,17 @@ describe("billing HTTP pending plan changes", () => {
     const reconciling = org.reconcile();
     await vi.waitFor(() => expect(release).toBeDefined());
     provider.changePlan = originalChangePlan;
-    expect(await org.change(3)).toBe(202);
+    expect(await org.change(3)).toBe(409);
+    expect(await org.change(0)).toBe(202);
     advance(60);
     release?.();
     await reconciling;
-    expect(await org.row()).toMatchObject({ pendingExtraSeats: 3, pendingSeatLimit: seats(3) });
+    expect(await org.row()).toMatchObject({
+      pendingOperationId: expect.any(String),
+      pendingExtraSeats: 0,
+      pendingSeatLimit: seats(0),
+      pendingSettledAt: new Date(start.getTime() + 16 * 60_000),
+    });
   });
 
   it("refuses to change a canceled subscription, whether or not the terms differ", async () => {
@@ -2341,7 +2379,7 @@ describe("billing HTTP pending plan changes", () => {
     expect((await org.row()).pendingSeatLimit).toBeNull();
   });
 
-  it("keeps an unsettled marker when the fresh read finds the subscription canceled, then clears it after the dispatch deadline", async () => {
+  it("clears an unsettled marker when the fresh read finds the subscription canceled", async () => {
     const org = await setup(5);
     failChangeWith();
     expect(await org.change(0)).toBe(502);
@@ -2356,22 +2394,6 @@ describe("billing HTTP pending plan changes", () => {
     Object.assign(org.live, { status: "canceled", occurredAt: clock.current });
     expect(await org.change(3)).toBe(404);
     expect(provider.changePlanRequests).toEqual([]);
-    expect(await org.row()).toMatchObject({
-      status: "canceled",
-      pendingOperationId: pendingBeforeCancel.pendingOperationId,
-      pendingDispatchDeadlineAt: null,
-      pendingSettledAt: null,
-      pendingSeatLimit: seats(0),
-      pendingSeatLimitAt: pendingBeforeCancel.pendingSeatLimitAt,
-      pendingPlan: "team",
-      pendingInterval: "month",
-      pendingExtraSeats: 0,
-    });
-
-    // The timed-out request never reached dispatch, so its fallback deadline is marker time + 15 min.
-    // The reservation remains held until a fresh read starts after that deadline confirms cancellation.
-    advance(16);
-    await org.reconcile();
     expect(await org.row()).toMatchObject({
       status: "canceled",
       pendingOperationId: null,
@@ -2438,7 +2460,7 @@ describe("billing HTTP pending plan changes", () => {
     expect((await org.row()).pendingSeatLimit).toBeNull();
   });
 
-  it("does not let a late rejection clear a newer change's marker", async () => {
+  it("keeps an ambiguous reservation until a definitive rejection releases it", async () => {
     const org = await setup(5);
     let rejectFirst!: (error: unknown) => void;
     provider.changePlan = () => new Promise<void>((_resolve, reject) => {
@@ -2448,10 +2470,13 @@ describe("billing HTTP pending plan changes", () => {
     await vi.waitFor(() => expect(rejectFirst).toBeDefined());
     provider.changePlan = originalChangePlan;
     advance(16);
-    expect(await org.change(3)).toBe(202);
+    expect(await org.change(3)).toBe(409);
+    expect(provider.changePlanRequests).toEqual([]);
 
     rejectFirst(Object.assign(new Error("rejected"), { status: 400 }));
     expect(await first).toBe(502);
+    expect(await org.row()).toMatchObject({ pendingSeatLimit: null, pendingPlan: null });
+    expect(await org.change(3)).toBe(202);
     expect(await org.row()).toMatchObject({ pendingExtraSeats: 3, pendingSeatLimit: seats(3) });
   });
 });

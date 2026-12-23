@@ -79,10 +79,9 @@ const INITIAL_PAID_HISTORY_SCAN_CURSOR: PaidHistoryScanCursor = {
 const ACTIVE_STATUSES: readonly string[] = ["active", "trialing", "past_due"];
 const LIVE_STATUSES: readonly string[] = [...ACTIVE_STATUSES, "paused"];
 
-// How long a plan change may still land after its pending marker is written. The provider request
-// is aborted after 10 seconds (the catalog reads before it have the same limit each), so this leaves
-// many minutes for a request the provider accepted late. Once it has passed, a fresh provider read
-// that does not show the requested terms means the change did not happen.
+// How long after a pending marker is written a change may still be dispatched. The provider adapter
+// refuses to send the PATCH once this deadline passes. Settled markers also wait this long before a
+// fresh read that does not show the requested terms can release them.
 export const PENDING_CHANGE_SETTLE_MS = 15 * 60 * 1000;
 
 const NO_PENDING_CHANGE = {
@@ -113,19 +112,6 @@ export type PendingChangeBinding = {
 
 type Terms = { plan: string; interval: string; status: string; extraSeats: number };
 
-// An unsettled marker needs an explicit dispatch deadline. Markers written before dispatch tracking
-// existed fall back to the marker write time, while a dispatched change uses the deadline recorded
-// when the provider request was sent.
-function pendingDispatchDeadline(pending: PendingChange): Date | null {
-  if (pending.pendingDispatchDeadlineAt != null) {
-    return pending.pendingDispatchDeadlineAt;
-  }
-  if (pending.pendingSeatLimitAt == null) {
-    return null;
-  }
-  return new Date(pending.pendingSeatLimitAt.getTime() + PENDING_CHANGE_SETTLE_MS);
-}
-
 // Whether the provider's terms decide a pending change. freshReadAt is when we asked the provider
 // for them, or null for a webhook, which can be late and so can only confirm the change. Both times
 // compared here come from our own clock, so skew against the provider's clock does not matter.
@@ -143,18 +129,19 @@ function resolvesPendingChange(
     return false;
   }
   // A marker is settled only once the provider acknowledged the change. While it is unsettled the
-  // dispatch request or the provider write may still be outstanding, so neither a webhook nor an
-  // old-read window can release it. A fresh read started after the explicit dispatch deadline
-  // confirms whether the change landed (the requested terms) or did not happen (other terms).
+  // dispatch request or the provider write may still be outstanding: a timeout, network error, or
+  // 5xx followed by an unchanged read does not prove the write will never land. Neither a webhook
+  // nor a deadline window can release it. Only a fresh read that observes conclusive provider
+  // terms (the requested terms or a cancellation) releases it; definitive rejections clear it in
+  // the controller, and owners may retry the identical change to settle it.
   if (pending.pendingSettledAt == null) {
     if (freshReadAt === null) {
       return false;
     }
-    const deadline = pendingDispatchDeadline(pending);
-    if (deadline === null || freshReadAt.getTime() <= deadline.getTime()) {
+    if (freshReadAt.getTime() < pending.pendingSeatLimitAt.getTime()) {
       return false;
     }
-    return freshReadAt.getTime() >= pending.pendingSeatLimitAt.getTime();
+    return matches;
   }
   // Once the provider has acknowledged the change, keep the existing settlement rules.
   if (freshReadAt === null) {
@@ -1451,12 +1438,15 @@ export class BillingService {
       !unrevisedChangeLanded
     ) {
       // Otherwise the row is at least as new as this read, so its terms are the ones to judge by.
+      // An unsettled marker cannot be released from stored terms: those may come from a delayed
+      // webhook or snapshot, not from an observed provider write outcome.
       if (
         freshReadAt !== null &&
         !unrevisedDifference &&
         pendingMarkerExists &&
         pendingMarkerMatchesRead &&
         pendingForDecision !== null &&
+        (pendingForDecision.pendingSettledAt != null || row.status === "canceled") &&
         resolvesPendingChange(pendingForDecision, row, freshReadAt)
       ) {
         await tx.subscription.updateMany({

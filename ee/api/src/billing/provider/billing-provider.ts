@@ -9,7 +9,14 @@ export const BILLING_PROVIDER = Symbol("BILLING_PROVIDER");
 export type Interval = "month" | "year";
 export type SubStatus = "trialing" | "active" | "past_due" | "paused" | "canceled";
 export type ProviderListOptions = { deadline?: number };
-export type ChangePlanOptions = { onDispatch?: () => Promise<void> };
+export type ChangePlanOptions = {
+  onDispatch?: () => Promise<void>;
+  // Milliseconds since epoch. The caller fills this from onDispatch (or sets it for a direct
+  // call); the adapter refuses to send the PATCH once this deadline passes, so a worker paused
+  // after committing the dispatch mark cannot apply a stale change late.
+  deadline?: number;
+  operationId?: string;
+};
 
 export interface SubscriptionSnapshot {
   providerSubscriptionId: string;

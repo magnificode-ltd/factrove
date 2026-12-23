@@ -700,10 +700,17 @@ export class PaddleProvider implements BillingProvider {
     if (typeof options?.onDispatch === "function") {
       await options.onDispatch();
     }
+    const deadline = options?.deadline;
+    // Enforce the recorded dispatch deadline immediately before sending. A worker paused after
+    // committing the dispatch mark may resume after another instance replaced the reservation.
+    if (deadline !== undefined && this.clock() >= deadline) {
+      throw new Error("Paddle request deadline exceeded");
+    }
     await this.request(
       "PATCH",
       `${this.baseUrl}/subscriptions/${encodeURIComponent(i.providerSubscriptionId)}`,
       { items, proration_billing_mode: "prorated_immediately" },
+      deadline === undefined ? undefined : { deadline },
     );
   }
 

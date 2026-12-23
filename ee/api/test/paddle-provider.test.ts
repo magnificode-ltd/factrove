@@ -1092,6 +1092,40 @@ describe("changePlan", () => {
     expect(findCall(calls, "PATCH", "/subscriptions/sub_1")).toBeDefined();
   });
 
+  it("refuses to send the PATCH when the dispatch deadline has passed at send time", async () => {
+    const { fetchImpl, calls } = makeFetch([
+      pricesRoute(),
+      (call) =>
+        call.method === "PATCH" && !call.url.endsWith("/preview")
+          ? { status: 200, body: { data: { id: "sub_1" } } }
+          : undefined,
+    ]);
+    let now = Date.parse("2027-01-15T09:00:00Z");
+    const deadline = now + 15 * 60_000;
+    const provider = new PaddleProvider(CONFIG, fetchImpl, () => now);
+
+    await expect(
+      provider.changePlan(
+        {
+          providerSubscriptionId: "sub_1",
+          plan: "team",
+          interval: "year",
+          extraSeats: 5,
+        },
+        {
+          deadline,
+          onDispatch: async () => {
+            // Simulate a worker that pauses after committing the dispatch mark and resumes
+            // after the recorded deadline.
+            now = deadline + 1_000;
+          },
+        },
+      ),
+    ).rejects.toThrow("Paddle request deadline exceeded");
+
+    expect(findCall(calls, "PATCH", "/subscriptions/sub_1")).toBeUndefined();
+  });
+
   it("does not send the PATCH when the dispatch mark fails", async () => {
     const { fetchImpl, calls } = makeFetch([
       pricesRoute(),

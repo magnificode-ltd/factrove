@@ -16,7 +16,7 @@ import { jsonBody } from "@factrove/api/dist/controllers/json-body.js";
 import { ActorService, type ActorWithOrganization } from "@factrove/api/dist/auth/actor.service.js";
 import { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
 import { ApiErrorException, type ApiErrorCode } from "@factrove/api/dist/services/api-error.js";
-import { BILLING_PROVIDER, type BillingProvider, type CheckoutSessionResult, type CheckoutTransaction, type SubscriptionSnapshot, type TransactionDetails, type TransactionItem } from "./provider/billing-provider.js";
+import { BILLING_PROVIDER, type BillingProvider, type ChangePlanOptions, type CheckoutSessionResult, type CheckoutTransaction, type SubscriptionSnapshot, type TransactionDetails, type TransactionItem } from "./provider/billing-provider.js";
 import { BillingAlerts } from "./alerts.js";
 import { BillingRateLimiter } from "./billing-rate-limit.js";
 import { CLOCK, type Clock } from "./clock.js";
@@ -44,6 +44,22 @@ type ChangeRequest = {
   plan: PlanKey;
   interval: "month" | "year";
   extraSeats: number;
+};
+
+type PendingMarker = {
+  pendingOperationId: string;
+  pendingDispatchDeadlineAt: Date | null;
+  pendingSettledAt: Date | null;
+  pendingSeatLimit: number;
+  pendingSeatLimitAt: Date;
+  pendingPlan: string | null;
+  pendingInterval: string | null;
+  pendingExtraSeats: number | null;
+};
+
+type HeldPendingChange = {
+  providerSubscriptionId: string;
+  marker: PendingMarker;
 };
 
 type ProviderSubscription = {
@@ -637,6 +653,33 @@ export class BillingController {
       if (actual === null) {
         throw billingError(409, "PLAN_CHANGE_IN_PROGRESS", PREVIOUS_PLAN_CHANGE_MESSAGE);
       }
+      const held = await this.readHeldPendingChange(organizationId);
+      if (held !== null) {
+        // An ambiguous write keeps its reservation until it is conclusive, so a different change
+        // stays blocked. Retrying the identical change after its recorded deadline is safe: any
+        // paused older dispatch has already lost its deadline, and the retry either settles the
+        // reservation or releases it on a definitive rejection.
+        const dispatchDeadlineAt =
+          held.marker.pendingDispatchDeadlineAt ??
+          new Date(held.marker.pendingSeatLimitAt.getTime() + PENDING_CHANGE_SETTLE_MS);
+        const retryIdentical =
+          held.marker.pendingSettledAt === null &&
+          held.marker.pendingPlan === change.plan &&
+          held.marker.pendingInterval === change.interval &&
+          held.marker.pendingExtraSeats === change.extraSeats &&
+          held.providerSubscriptionId === storedSubscription.providerSubscriptionId &&
+          actual.status !== "canceled" &&
+          this.clock.now().getTime() >= dispatchDeadlineAt.getTime();
+        if (!retryIdentical) {
+          throw billingError(409, "PLAN_CHANGE_IN_PROGRESS", PREVIOUS_PLAN_CHANGE_MESSAGE);
+        }
+        const retry = await this.restartPendingChange(organizationId, change, held.marker);
+        if (retry === null) {
+          throw billingError(409, "PLAN_CHANGE_IN_PROGRESS", PREVIOUS_PLAN_CHANGE_MESSAGE);
+        }
+        await this.dispatchPlanChange(provider, organizationId, retry, change);
+        return changeSubscriptionResponseSchema.parse({ status: "pending" });
+      }
     }
 
     // providerSeats is undefined until the provider has been asked about an apparently unchanged
@@ -721,82 +764,8 @@ export class BillingController {
         throw providerError();
       }
     }
-    try {
-      await provider.changePlan(
-        {
-          providerSubscriptionId: pending.providerSubscriptionId,
-          plan: change.plan,
-          interval: change.interval,
-          extraSeats: change.extraSeats,
-        },
-        {
-          // Record the dispatch deadline only when the provider is about to send the PATCH. The
-          // compare-and-set keeps an older request from dispatching after its marker was replaced,
-          // and the reservation stays in place until the deadline plus a confirming provider read.
-          onDispatch: async () => {
-            const dispatchDeadlineAt = new Date(
-              this.clock.now().getTime() + PENDING_CHANGE_SETTLE_MS,
-            );
-            await this.prisma.$transaction(async (tx) => {
-              await lockOrganization(tx, organizationId);
-              const updated = await tx.subscription.updateMany({
-                where: {
-                  organizationId,
-                  pendingOperationId: pending.marker.pendingOperationId,
-                  pendingSeatLimitAt: pending.marker.pendingSeatLimitAt,
-                  pendingSettledAt: null,
-                },
-                data: { pendingDispatchDeadlineAt: dispatchDeadlineAt },
-              });
-              if (updated.count !== 1) {
-                throw billingError(
-                  409,
-                  "PLAN_CHANGE_IN_PROGRESS",
-                  PREVIOUS_PLAN_CHANGE_MESSAGE,
-                );
-              }
-            });
-          },
-        },
-      );
-      await this.prisma.$transaction(async (tx) => {
-        await lockOrganization(tx, organizationId);
-        await tx.subscription.updateMany({
-          where: { organizationId, pendingOperationId: pending.marker.pendingOperationId },
-          data: { pendingSettledAt: this.clock.now() },
-        });
-      });
-      return changeSubscriptionResponseSchema.parse({ status: "pending" });
-    } catch (error) {
-      if (error instanceof ApiErrorException) {
-        throw error;
-      }
-      if (isDefinitiveProviderRejection(error)) {
-        await this.prisma
-          .$transaction(async (tx) => {
-            await lockOrganization(tx, organizationId);
-            await tx.subscription.updateMany({
-              where: {
-                organizationId,
-                pendingOperationId: pending.marker.pendingOperationId,
-                pendingSeatLimitAt: pending.marker.pendingSeatLimitAt,
-              },
-              data: {
-                pendingOperationId: null,
-                pendingDispatchDeadlineAt: null,
-                pendingSettledAt: null,
-                pendingSeatLimit: null,
-                pendingSeatLimitAt: null,
-                pendingPlan: null,
-                pendingInterval: null,
-                pendingExtraSeats: null,
-              },
-            });
-          })
-          .catch(() => undefined);
-      }
-      throw providerError();
-    }
+    await this.dispatchPlanChange(provider, organizationId, pending, change);
+    return changeSubscriptionResponseSchema.parse({ status: "pending" });
   }
 
   // No database transaction is open, and no connection is held, across any provider call here:
@@ -1535,6 +1504,215 @@ export class BillingController {
       );
     } catch {
       // Leave the attempt unresolved; purge stays blocked until reconciliation resolves it.
+    }
+  }
+
+  private async readHeldPendingChange(organizationId: string): Promise<HeldPendingChange | null> {
+    const row = await this.prisma.subscription.findUnique({
+      where: { organizationId },
+      select: {
+        providerSubscriptionId: true,
+        pendingOperationId: true,
+        pendingDispatchDeadlineAt: true,
+        pendingSettledAt: true,
+        pendingSeatLimit: true,
+        pendingSeatLimitAt: true,
+        pendingPlan: true,
+        pendingInterval: true,
+        pendingExtraSeats: true,
+      },
+    });
+    if (
+      row === null ||
+      row.providerSubscriptionId === null ||
+      row.pendingOperationId === null ||
+      row.pendingSeatLimit === null ||
+      row.pendingSeatLimitAt === null
+    ) {
+      return null;
+    }
+    return {
+      providerSubscriptionId: row.providerSubscriptionId,
+      marker: {
+        pendingOperationId: row.pendingOperationId,
+        pendingDispatchDeadlineAt: row.pendingDispatchDeadlineAt ?? null,
+        pendingSettledAt: row.pendingSettledAt ?? null,
+        pendingSeatLimit: row.pendingSeatLimit,
+        pendingSeatLimitAt: row.pendingSeatLimitAt,
+        pendingPlan: row.pendingPlan ?? null,
+        pendingInterval: row.pendingInterval ?? null,
+        pendingExtraSeats: row.pendingExtraSeats ?? null,
+      },
+    };
+  }
+
+  // Claim the reservation for a repeated identical change. A new operation id keeps an older
+  // request's late settlement or rejection from touching this attempt; the compare-and-set keeps
+  // two concurrent retries from both dispatching.
+  private async restartPendingChange(
+    organizationId: string,
+    change: ChangeRequest,
+    expected: PendingMarker,
+  ): Promise<HeldPendingChange | null> {
+    return this.prisma.$transaction(async (tx) => {
+      await lockOrganization(tx, organizationId);
+      await tx.$queryRaw`SELECT id FROM organization WHERE id = ${organizationId} FOR UPDATE`;
+      const subscription = await tx.subscription.findUnique({
+        where: { organizationId },
+        select: {
+          provider: true,
+          providerSubscriptionId: true,
+          status: true,
+          pendingOperationId: true,
+          pendingDispatchDeadlineAt: true,
+          pendingSettledAt: true,
+          pendingSeatLimit: true,
+          pendingSeatLimitAt: true,
+          pendingPlan: true,
+          pendingInterval: true,
+          pendingExtraSeats: true,
+        },
+      });
+      if (
+        subscription === null ||
+        subscription.provider === "grant" ||
+        subscription.providerSubscriptionId === null ||
+        subscription.status === "canceled"
+      ) {
+        throw billingError(404, "SUBSCRIPTION_NOT_FOUND", SUBSCRIPTION_NOT_FOUND_MESSAGE);
+      }
+      if (
+        subscription.pendingOperationId === null ||
+        subscription.pendingSeatLimit === null ||
+        subscription.pendingSeatLimitAt === null ||
+        subscription.pendingOperationId !== expected.pendingOperationId ||
+        subscription.pendingSeatLimitAt.getTime() !== expected.pendingSeatLimitAt.getTime() ||
+        subscription.pendingDispatchDeadlineAt?.getTime() !==
+          expected.pendingDispatchDeadlineAt?.getTime() ||
+        subscription.pendingSettledAt !== null ||
+        subscription.pendingPlan !== change.plan ||
+        subscription.pendingInterval !== change.interval ||
+        subscription.pendingExtraSeats !== change.extraSeats
+      ) {
+        throw billingError(409, "PLAN_CHANGE_IN_PROGRESS", PREVIOUS_PLAN_CHANGE_MESSAGE);
+      }
+      const marker = {
+        pendingOperationId: (globalThis as { crypto: { randomUUID(): string } }).crypto.randomUUID(),
+        pendingDispatchDeadlineAt: null,
+        pendingSettledAt: null,
+        pendingSeatLimit: subscription.pendingSeatLimit,
+        pendingSeatLimitAt: this.clock.now(),
+        pendingPlan: change.plan,
+        pendingInterval: change.interval,
+        pendingExtraSeats: change.extraSeats,
+      };
+      const updated = await tx.subscription.updateMany({
+        where: {
+          organizationId,
+          pendingOperationId: expected.pendingOperationId,
+          pendingSeatLimitAt: expected.pendingSeatLimitAt,
+          pendingDispatchDeadlineAt: expected.pendingDispatchDeadlineAt ?? null,
+          pendingSettledAt: null,
+        },
+        data: marker,
+      });
+      if (updated.count !== 1) {
+        throw billingError(409, "PLAN_CHANGE_IN_PROGRESS", PREVIOUS_PLAN_CHANGE_MESSAGE);
+      }
+      return { providerSubscriptionId: subscription.providerSubscriptionId, marker };
+    });
+  }
+
+  // Sends one provider PATCH under a held reservation. The dispatch deadline is committed before
+  // the request and also enforced by the adapter immediately before send. Definitive rejections
+  // release the reservation; ambiguous outcomes leave it held until a conclusive provider read, or
+  // an identical retry settles or rejects it.
+  private async dispatchPlanChange(
+    provider: BillingProvider,
+    organizationId: string,
+    pending: HeldPendingChange,
+    change: ChangeRequest,
+  ): Promise<void> {
+    const changeOptions: ChangePlanOptions = {
+      operationId: pending.marker.pendingOperationId,
+      onDispatch: async () => {
+        const dispatchDeadlineAt = new Date(
+          this.clock.now().getTime() + PENDING_CHANGE_SETTLE_MS,
+        );
+        await this.prisma.$transaction(async (tx) => {
+          await lockOrganization(tx, organizationId);
+          const updated = await tx.subscription.updateMany({
+            where: {
+              organizationId,
+              pendingOperationId: pending.marker.pendingOperationId,
+              pendingSeatLimitAt: pending.marker.pendingSeatLimitAt,
+              pendingDispatchDeadlineAt: pending.marker.pendingDispatchDeadlineAt ?? null,
+              pendingSettledAt: null,
+            },
+            data: { pendingDispatchDeadlineAt: dispatchDeadlineAt },
+          });
+          if (updated.count !== 1) {
+            throw billingError(
+              409,
+              "PLAN_CHANGE_IN_PROGRESS",
+              PREVIOUS_PLAN_CHANGE_MESSAGE,
+            );
+          }
+        });
+        // The adapter reads this after onDispatch and refuses to send once it has passed.
+        changeOptions.deadline = dispatchDeadlineAt.getTime();
+      },
+    };
+    try {
+      await provider.changePlan(
+        {
+          providerSubscriptionId: pending.providerSubscriptionId,
+          plan: change.plan,
+          interval: change.interval,
+          extraSeats: change.extraSeats,
+        },
+        changeOptions,
+      );
+      await this.prisma.$transaction(async (tx) => {
+        await lockOrganization(tx, organizationId);
+        await tx.subscription.updateMany({
+          where: {
+            organizationId,
+            pendingOperationId: pending.marker.pendingOperationId,
+            pendingSeatLimitAt: pending.marker.pendingSeatLimitAt,
+          },
+          data: { pendingSettledAt: this.clock.now() },
+        });
+      });
+    } catch (error) {
+      if (error instanceof ApiErrorException) {
+        throw error;
+      }
+      if (isDefinitiveProviderRejection(error)) {
+        await this.prisma
+          .$transaction(async (tx) => {
+            await lockOrganization(tx, organizationId);
+            await tx.subscription.updateMany({
+              where: {
+                organizationId,
+                pendingOperationId: pending.marker.pendingOperationId,
+                pendingSeatLimitAt: pending.marker.pendingSeatLimitAt,
+              },
+              data: {
+                pendingOperationId: null,
+                pendingDispatchDeadlineAt: null,
+                pendingSettledAt: null,
+                pendingSeatLimit: null,
+                pendingSeatLimitAt: null,
+                pendingPlan: null,
+                pendingInterval: null,
+                pendingExtraSeats: null,
+              },
+            });
+          })
+          .catch(() => undefined);
+      }
+      throw providerError();
     }
   }
 
