@@ -22,8 +22,20 @@ import type {
 
 export const CHECKOUT_INTENT_MISMATCH_CONDITION = "subscription.checkout_intent_mismatch";
 export const CHECKOUT_INTENT_OPERATOR_STATE = "needs_operator";
+// Set by an operator who rejects a quarantined payment; see ee/README.md.
+export const CHECKOUT_INTENT_REFUSED_STATE = "refused";
 export const CHECKOUT_ATTEMPT_PREFIX = "creating_";
 export const CHECKOUT_SEND_DEADLINE_MS = 15 * 60 * 1000;
+
+// Quarantined and refused payments grant nothing, and hold checkout and purge until their
+// subscription is confirmed canceled.
+export function isHeldCheckoutIntent(status: string): boolean {
+  return status === CHECKOUT_INTENT_OPERATOR_STATE || status === CHECKOUT_INTENT_REFUSED_STATE;
+}
+
+function isUniqueViolation(error: unknown): boolean {
+  return typeof error === "object" && error !== null && (error as { code?: unknown }).code === "P2002";
+}
 
 function paidTransactionStatus(status: string): boolean {
   return status === "paid" || status === "completed" || status === "billed";
@@ -209,7 +221,7 @@ export async function checkoutSubscriptionLifecycle(
           return {
             providerSubscriptionId,
             status: state.status,
-            occurredAt: null,
+            occurredAt: state.occurredAt ?? null,
           };
         }
       }
@@ -243,19 +255,6 @@ export async function attributeSnapshot(
       },
     },
   });
-  if (bound !== null) {
-    if (bound.status === "creating" || isCheckoutAttemptTransactionId(bound.providerTransactionId)) {
-      return { organizationId: null };
-    }
-    if (bound.status === "open") {
-      return {
-        organizationId: bound.organizationId,
-        binding: { intentId: bound.id, providerSubscriptionId: snapshot.providerSubscriptionId },
-      };
-    }
-    return { organizationId: bound.organizationId };
-  }
-
   const storedSubscriptionMapping = () =>
     db.subscription.findUnique({
       where: {
@@ -267,6 +266,90 @@ export async function attributeSnapshot(
       select: { organizationId: true },
     });
 
+  // A held payment grants nothing until an operator releases it. A subscription already stored
+  // for an organization was applied before and keeps updating. A quarantine asks for a retry so
+  // the event is kept (dead-lettered at worst, still requeueable) until the operator decides.
+  const held = async (intent: IntentRow): Promise<SnapshotAttribution> => {
+    const stored = await storedSubscriptionMapping();
+    if (stored !== null) {
+      return { organizationId: stored.organizationId };
+    }
+    return {
+      organizationId: null,
+      retry: true,
+      alert: {
+        condition: CHECKOUT_INTENT_MISMATCH_CONDITION,
+        subjectId: intent.id,
+        details: { organizationId: intent.organizationId },
+      },
+    };
+  };
+  const refused = async (): Promise<SnapshotAttribution> => {
+    const stored = await storedSubscriptionMapping();
+    return { organizationId: stored?.organizationId ?? null };
+  };
+
+  const originTransactionId = snapshot.originTransactionId ?? null;
+  const hasOriginTransactionId = originTransactionId !== null && originTransactionId.length > 0;
+  const listTransactionIds = async (): Promise<string[]> =>
+    provider === null
+      ? []
+      : provider.listSubscriptionTransactionIds(
+          snapshot.providerSubscriptionId,
+          deadlineMs === undefined ? undefined : { deadline: deadlineMs },
+        );
+  const transactionIntents = async (transactionIds: readonly string[]): Promise<IntentRow[]> => {
+    const found: IntentRow[] = [];
+    for (const transactionId of transactionIds) {
+      const match = await db.billingCheckoutIntent.findUnique({
+        where: {
+          provider_providerTransactionId: {
+            provider: providerName,
+            providerTransactionId: transactionId,
+          },
+        },
+      });
+      if (match !== null) {
+        found.push(match);
+      }
+    }
+    return found;
+  };
+
+  if (bound !== null) {
+    if (bound.status === CHECKOUT_INTENT_OPERATOR_STATE) {
+      return held(bound);
+    }
+    if (bound.status === CHECKOUT_INTENT_REFUSED_STATE) {
+      return refused();
+    }
+    if (bound.status === "creating" || isCheckoutAttemptTransactionId(bound.providerTransactionId)) {
+      return { organizationId: null };
+    }
+    // Before a first grant, another intent's held payment for this subscription wins over the link.
+    if ((await storedSubscriptionMapping()) === null) {
+      const transactionIds = new Set(await listTransactionIds());
+      if (hasOriginTransactionId) {
+        transactionIds.add(originTransactionId);
+      }
+      const others = await transactionIntents([...transactionIds]);
+      const other =
+        others.find((intent) => intent.status === CHECKOUT_INTENT_OPERATOR_STATE) ??
+        others.find((intent) => intent.status === CHECKOUT_INTENT_REFUSED_STATE);
+      if (other !== undefined) {
+        // A refusal is final, so its event is processed; a quarantine keeps it.
+        return other.status === CHECKOUT_INTENT_REFUSED_STATE ? refused() : held(other);
+      }
+    }
+    if (bound.status === "open") {
+      return {
+        organizationId: bound.organizationId,
+        binding: { intentId: bound.id, providerSubscriptionId: snapshot.providerSubscriptionId },
+      };
+    }
+    return { organizationId: bound.organizationId };
+  }
+
   if (
     options?.allowStoredMappingShortcut === true &&
     snapshot.status === "canceled"
@@ -277,37 +360,29 @@ export async function attributeSnapshot(
     }
   }
 
-  let transactionIds: string[] = [];
-  const originTransactionId = snapshot.originTransactionId ?? null;
-  const hasOriginTransactionId = originTransactionId !== null && originTransactionId.length > 0;
-  if (hasOriginTransactionId) {
-    transactionIds = [originTransactionId];
-  } else if (provider !== null) {
-    transactionIds = await provider.listSubscriptionTransactionIds(
-      snapshot.providerSubscriptionId,
-      deadlineMs === undefined ? undefined : { deadline: deadlineMs },
-    );
-  }
-
-  let intent: IntentRow | null = null;
-  for (const transactionId of transactionIds) {
-    intent = await db.billingCheckoutIntent.findUnique({
-      where: {
-        provider_providerTransactionId: {
-          provider: providerName,
-          providerTransactionId: transactionId,
-        },
-      },
-    });
-    if (intent !== null) {
-      break;
-    }
-  }
+  const matches = await transactionIntents(
+    hasOriginTransactionId ? [originTransactionId] : await listTransactionIds(),
+  );
+  const intent =
+    matches.find((match) => match.status === CHECKOUT_INTENT_OPERATOR_STATE) ??
+    matches.find((match) => match.status === CHECKOUT_INTENT_REFUSED_STATE) ??
+    matches[0] ??
+    null;
 
   if (intent !== null) {
+    if (intent.status === CHECKOUT_INTENT_OPERATOR_STATE) {
+      return held(intent);
+    }
+    if (intent.status === CHECKOUT_INTENT_REFUSED_STATE) {
+      return refused();
+    }
     // A creating attempt never names a real provider transaction; never send its placeholder.
-    if (intent.status === "creating" || isCheckoutAttemptTransactionId(intent.providerTransactionId)) {
+    if (isCheckoutAttemptTransactionId(intent.providerTransactionId)) {
       return { organizationId: null };
+    }
+    // An attempt that recovery has not finished yet; keep the event until it settles.
+    if (intent.status === "creating") {
+      return { organizationId: null, retry: true };
     }
     if (intent.providerSubscriptionId !== null && intent.providerSubscriptionId !== snapshot.providerSubscriptionId) {
       return { organizationId: null };
@@ -387,7 +462,7 @@ export async function bindSnapshotIntent(
     where: { id: binding.intentId },
     select: { providerSubscriptionId: true, status: true },
   });
-  if (intent === null || intent.status === "creating") {
+  if (intent === null || intent.status === "creating" || isHeldCheckoutIntent(intent.status)) {
     return false;
   }
   if (
@@ -431,7 +506,8 @@ export async function completeSnapshotIntent(
     intent === null ||
     intent.organizationId !== organizationId ||
     intent.providerSubscriptionId !== providerSubscriptionId ||
-    intent.status === "creating"
+    intent.status === "creating" ||
+    isHeldCheckoutIntent(intent.status)
   ) {
     return false;
   }
@@ -891,9 +967,9 @@ async function bindRecoveredCustomer(
   provider: BillingProvider,
   organizationId: string,
   providerCustomerId: string,
-): Promise<boolean> {
+): Promise<"bound" | "rejected" | "unavailable"> {
   if (typeof provider.ensureCustomerBound !== "function") {
-    return false;
+    return "unavailable";
   }
   let attributableCustomerIds: string[];
   try {
@@ -904,7 +980,7 @@ async function bindRecoveredCustomer(
       [providerCustomerId],
     );
   } catch {
-    return false;
+    return "unavailable";
   }
   let binding;
   try {
@@ -914,11 +990,15 @@ async function bindRecoveredCustomer(
       attributableCustomerIds,
     });
   } catch {
-    return false;
+    return "unavailable";
   }
-  return binding.status === "bound" && binding.providerCustomerId === providerCustomerId;
+  return binding.status === "bound" && binding.providerCustomerId === providerCustomerId
+    ? "bound"
+    : "rejected";
 }
 
+// The subscription link is dropped only when another intent already holds it. Any other error
+// fails the write, so the attempt is retried with the link.
 async function updateExactCreatingAttempt(
   prisma: PrismaService,
   attempt: CreatingAttempt,
@@ -926,6 +1006,7 @@ async function updateExactCreatingAttempt(
   data: {
     providerTransactionId: string;
     providerCustomerId: string | null;
+    providerSubscriptionId?: string;
     status?: string;
   },
 ): Promise<CreatingAttemptUpdateResult> {
@@ -972,7 +1053,13 @@ async function updateExactCreatingAttempt(
       },
       { maxWait: 10_000, timeout: 20_000 },
     );
-  } catch {
+  } catch (error) {
+    if (data.providerSubscriptionId !== undefined && isUniqueViolation(error)) {
+      return updateExactCreatingAttempt(prisma, attempt, expectedTransactionId, {
+        ...data,
+        providerSubscriptionId: undefined,
+      });
+    }
     return "failed";
   }
 }
@@ -1083,14 +1170,14 @@ async function checkRecoveredPaidTransactionDetails(
   }
   const subscriptionId =
     rawSubscriptionId !== null && rawSubscriptionId !== "" ? rawSubscriptionId : null;
-  const statusValid =
-    details.status === "completed" ||
-    (details.status === "paid" && subscriptionId !== null);
-  if (
-    rawCustomerId !== providerCustomerId ||
-    !statusValid ||
-    !sameItems(items, expectedItems)
-  ) {
+  if (rawCustomerId !== providerCustomerId || !sameItems(items, expectedItems)) {
+    return { kind: "mismatch" };
+  }
+  // Paid without a subscription id yet is transitional, not a mismatch.
+  if (details.status === "paid" && subscriptionId === null) {
+    return { kind: "lookup_failed" };
+  }
+  if (details.status !== "completed" && details.status !== "paid") {
     return { kind: "mismatch" };
   }
   return {
@@ -1111,16 +1198,31 @@ async function parkRecoveredPaidMismatch(
   transaction: CustomerTransaction,
 ): Promise<CreatingAttemptCommitResult> {
   const providerCustomerId = attempt.providerCustomerId ?? transaction.providerCustomerId;
-  const parked = await updateExactCreatingAttempt(
-    prisma,
-    attempt,
-    attempt.providerTransactionId,
-    {
-      providerTransactionId: transaction.providerTransactionId,
-      providerCustomerId,
-      status: CHECKOUT_INTENT_OPERATOR_STATE,
-    },
-  );
+  return quarantineAttempt(prisma, attempt, attempt.providerTransactionId, {
+    providerTransactionId: transaction.providerTransactionId,
+    providerCustomerId,
+    providerSubscriptionId: transaction.providerSubscriptionId,
+  });
+}
+
+// Parks an attempt for operator review, keeping the subscription the provider linked to the
+// payment so its lifecycle stays readable when the transaction lookup is inconclusive.
+async function quarantineAttempt(
+  prisma: PrismaService,
+  attempt: CreatingAttempt,
+  expectedTransactionId: string,
+  data: {
+    providerTransactionId: string;
+    providerCustomerId: string | null;
+    providerSubscriptionId: string | null | undefined;
+  },
+): Promise<CreatingAttemptCommitResult> {
+  const { providerSubscriptionId, ...rest } = data;
+  const parked = await updateExactCreatingAttempt(prisma, attempt, expectedTransactionId, {
+    ...rest,
+    status: CHECKOUT_INTENT_OPERATOR_STATE,
+    ...(providerSubscriptionId ? { providerSubscriptionId } : {}),
+  });
   return parked === "updated" ? "operator_review" : parked;
 }
 
@@ -1179,17 +1281,18 @@ async function rejectRecoveredOpenDraft(
       checked.kind === "matched" &&
       checked.details.providerSubscriptionId !== fresh.providerSubscriptionId;
     if (checked.kind === "mismatch" || freshCustomerMismatch || freshSubscriptionMismatch) {
-      const parked = await updateExactCreatingAttempt(prisma, attempt, transactionId, {
+      return quarantineAttempt(prisma, attempt, transactionId, {
         providerTransactionId: transactionId,
         providerCustomerId,
-        status: CHECKOUT_INTENT_OPERATOR_STATE,
+        providerSubscriptionId: fresh.providerSubscriptionId,
       });
-      return parked === "updated" ? "operator_review" : parked;
     }
+    const linked = checked.details.providerSubscriptionId;
     return updateExactCreatingAttempt(prisma, attempt, transactionId, {
       providerTransactionId: transactionId,
       providerCustomerId,
       status: "completed",
+      ...(linked === null ? {} : { providerSubscriptionId: linked }),
     });
   }
   return "failed";
@@ -1228,15 +1331,19 @@ export async function commitCreatingAttemptResolution(
     });
   }
   // Ownership is verified before any recovered draft can be rejected or published.
-  if (provider !== undefined && !(await bindRecoveredCustomer(
-    prisma,
-    provider,
-    attempt.organizationId,
-    providerCustomerId,
-  ))) {
-    return paid
-      ? parkRecoveredPaidMismatch(prisma, attempt, transaction)
-      : "failed";
+  if (provider !== undefined) {
+    const binding = await bindRecoveredCustomer(
+      prisma,
+      provider,
+      attempt.organizationId,
+      providerCustomerId,
+    );
+    // A provider or database error says nothing about ownership; leave the attempt retryable.
+    if (binding !== "bound") {
+      return binding === "rejected" && paid
+        ? parkRecoveredPaidMismatch(prisma, attempt, transaction)
+        : "failed";
+    }
   }
   const rejectOpen =
     resolution.status === "open" && provider !== undefined
@@ -1293,17 +1400,20 @@ export async function commitCreatingAttemptResolution(
   if (transaction.items === undefined || !sameItems(transaction.items, expectedItems)) {
     return rejectMismatched(expectedItems);
   }
+  // A paid transaction gains its subscription id shortly after payment. Retry until it does.
+  if (transaction.status === "paid" && transaction.providerSubscriptionId === null) {
+    return "failed";
+  }
   const statusValid =
     resolution.status === "open" ||
     transaction.status === "completed" ||
-    (transaction.status === "paid" && transaction.providerSubscriptionId !== null);
+    transaction.status === "paid";
   if (!statusValid) {
     return rejectMismatched(expectedItems);
   }
-  let outcome: CreatingAttemptUpdateResult | "rejected";
-  try {
-    outcome = await prisma.$transaction(
-      async (tx) => {
+  const commit = (providerSubscriptionId: string | null) =>
+    prisma.$transaction(
+      async (tx): Promise<CreatingAttemptUpdateResult | "rejected"> => {
         await lockOrganization(tx, attempt.organizationId);
         await tx.$queryRaw`SELECT id FROM organization WHERE id = ${attempt.organizationId} FOR UPDATE`;
         const intent = await tx.billingCheckoutIntent.findUnique({
@@ -1355,12 +1465,22 @@ export async function commitCreatingAttemptResolution(
             providerTransactionId: transaction.providerTransactionId,
             providerCustomerId,
             status: resolution.status,
+            ...(providerSubscriptionId === null ? {} : { providerSubscriptionId }),
           },
         });
         return updated.count === 1 ? "updated" : "stale";
       },
       { maxWait: 10_000, timeout: 20_000 },
     );
+  const link = resolution.status === "completed" ? transaction.providerSubscriptionId || null : null;
+  let outcome: CreatingAttemptUpdateResult | "rejected";
+  try {
+    outcome = await commit(link).catch((error: unknown) => {
+      if (link === null || !isUniqueViolation(error)) {
+        throw error;
+      }
+      return commit(null);
+    });
   } catch {
     return "failed";
   }

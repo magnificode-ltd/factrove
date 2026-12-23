@@ -49,9 +49,66 @@ The subscription routes are unpublished and absent from the public OpenAPI refer
 
 No route calls the provider inside a database transaction or while holding a connection. Checkout reads the subscription and intents. Before calling the provider for a new checkout it records a `creating` attempt in the same short transaction under `lockOrganization`; the attempt has a unique `creating_<uuid>` placeholder transaction id, and a fresh attempt prevents a second provider create. After the provider returns, the same row becomes `open` with the real transaction id, customer, and expected items; if the commit race is lost, the provider checkout is discarded and no URL is returned. Attribution and purge never send the placeholder to the provider.
 
-An open intent limits a trial or grant organization to that plan's seats and holds back a purge. A `creating` attempt also holds back a purge, blocks a replacement checkout, and is refused if purge has already claimed an artifact. Immediately before `POST /transactions` the attempt records `transactionDispatched=true` and a checkout send deadline. The provider adapter refuses the transaction POST once that deadline has passed, and records a definitive refusal to send (`transactionSendRefused=true`) when it rejects before the request starts; a worker that fails before committing dispatch also records `transactionSendRefused=true`. An attempt known not to have been sent (`transactionDispatched=false` or `transactionSendRefused=true`) expires after 24 hours. A dispatched attempt without a recorded refusal may have reached Paddle, so an empty transaction lookup, whether before or after the deadline, never resolves it: it stays `creating` and blocks replacement checkout and purge until a provider outcome is confirmed (for example, the transaction is found or canceled) or an operator resolves it. Reconciliation closes a `creating` attempt only after 24 hours when it was never dispatched, the adapter recorded a refusal to send, a provider lookup conclusively resolves the outcome, or an operator has resolved it, and alerts an operator to inspect the provider. A recovered draft that fails finalization is canceled; if the cancellation races with payment, recovery re-reads the transaction details and completes the intent only when its customer, items and binding match. Any recovered paid or completed transaction whose customer, items or binding do not match the intent, including a mismatch first seen as paid and one exposed after a timed-out post-cancellation re-read, is parked as `needs_operator` and an operator is alerted. Replacement checkout and purge read the transaction's provider subscription lifecycle (status and revision) independently of catalog mapping, so unmappable items cannot hide a cancellation. Both remain blocked while that subscription is live or unknown and release once the provider reports it canceled; purge still honours the cancellation grace and verified paid-through date. The lifecycle job cancels a draft or ready checkout older than 24 hours and closes the intent once the provider reports it canceled; it runs this expiry hourly while the job is enabled. With the job off, an owner cancels it in the web app.
+An open intent limits a trial or grant organization to that plan's seats and holds back a purge. A `creating` attempt also holds back a purge, blocks a replacement checkout, and is refused if purge has already claimed an artifact. Immediately before `POST /transactions` the attempt records `transactionDispatched=true` and a checkout send deadline. The provider adapter refuses the transaction POST once that deadline has passed, and records a definitive refusal to send (`transactionSendRefused=true`) when it rejects before the request starts; a worker that fails before committing dispatch also records `transactionSendRefused=true`. An attempt known not to have been sent (`transactionDispatched=false` or `transactionSendRefused=true`) expires after 24 hours. A dispatched attempt without a recorded refusal may have reached Paddle, so an empty transaction lookup, whether before or after the deadline, never resolves it: it stays `creating` and blocks replacement checkout and purge until a provider outcome is confirmed (for example, the transaction is found or canceled) or an operator resolves it. Reconciliation closes a `creating` attempt only after 24 hours when it was never dispatched, the adapter recorded a refusal to send, a provider lookup conclusively resolves the outcome, or an operator has resolved it, and alerts an operator to inspect the provider. A recovered draft that fails finalization is canceled; if the cancellation races with payment, recovery re-reads the transaction details and completes the intent only when its customer, items and binding match. Any recovered paid or completed transaction whose customer, items or binding do not match the intent, including a mismatch first seen as paid and one exposed after a timed-out post-cancellation re-read, is parked as `needs_operator` and an operator is alerted. Parking records the provider subscription id when the transaction names one. Only a definitive mismatch parks: if the customer binding cannot be checked because of a provider or database error, or a matching paid transaction has no subscription id yet, the attempt stays `creating` and is retried. Replacement checkout and purge read the transaction's provider subscription lifecycle (status and revision) independently of catalog mapping, so unmappable items cannot hide a cancellation. Both remain blocked while that subscription is live or unknown and release once the provider reports it canceled; purge still honours the cancellation grace and verified paid-through date. A missing transaction (404) does not release a `needs_operator`, `refused` or `completed` intent, because it can also mean the wrong provider environment: only a confirmed cancellation of the intent's recorded subscription does. The lifecycle job cancels a draft or ready checkout older than 24 hours and closes the intent once the provider reports it canceled; it runs this expiry hourly while the job is enabled. With the job off, an owner cancels it in the web app.
 
-A possibly-sent checkout attempt whose transaction cannot be found stays `creating` and blocks replacement checkout and purge. Neither an empty transaction list nor age alone resolves it. Only an operator can resolve that case: the operator must confirm with Paddle that no transaction created from the attempt exists and no transaction POST can still land, then set that `billing_checkout_intent` row's `status` to `closed` (or delete the row). If Paddle does have a transaction from the attempt, settle or cancel it according to its status and ensure no live subscription remains before closing the intent. For a parked `needs_operator` mismatch, an operator checks the transaction and its linked provider subscription status in Paddle; once the subscription is canceled, replacement checkout releases and purge releases after the cancellation grace. If the transaction has no subscription link or the subscription cannot be confirmed canceled, the operator must settle or cancel the transaction, confirm no live subscription remains, then set that `billing_checkout_intent` row's `status` to `closed` (or delete the row). There is no HTTP endpoint for this.
+A possibly-sent checkout attempt whose transaction cannot be found stays `creating` and blocks replacement checkout and purge. Neither an empty transaction list nor age alone resolves it. Only an operator can resolve that case: the operator must confirm with Paddle that no transaction created from the attempt exists and no transaction POST can still land, then set that `billing_checkout_intent` row's `status` to `closed` (or delete the row). If Paddle does have a transaction from the attempt, settle or cancel it according to its status and ensure no live subscription remains before closing the intent. For a parked `needs_operator` mismatch, see [Releasing a quarantined payment](#releasing-a-quarantined-payment). There is no HTTP endpoint for this.
+
+### Releasing a quarantined payment
+
+A `needs_operator` intent grants nothing: subscription events for it are neither applied nor discarded. Each stays unprocessed in `billing_event`, is retried with backoff, and after 12 attempts gets `failed_at` set. The operator is alerted with `subscription.checkout_intent_mismatch` while retries run, and with `billing.unprocessed_events` by the daily job while any event stays unprocessed. A subscription already stored for an organization keeps updating. There is no HTTP endpoint for any of this.
+
+First check the transaction, its customer and its subscription in Paddle. The alert's subject is the intent id, and the intent row holds the transaction id. Then run one of the two procedures against the database, replacing each `<...>` value. Run it one statement at a time: before `COMMIT`, check that the second `UPDATE` reported exactly one row, and `ROLLBACK` otherwise. The SQL refuses to move a subscription away from another organization, but it cannot catch a subscription that was never linked or stored being given to the wrong organization, so checking in Paddle which organization paid remains essential. Both procedures first take the subscription id off any other intent that holds it, because only one intent can hold it. Find that intent beforehand with `SELECT id, organization_id, status FROM billing_checkout_intent WHERE provider_subscription_id = '<subscription id>'`, and stop to investigate if it belongs to another organization.
+
+#### Accept the payment
+
+Only do this after confirming that the customer and subscription belong to the intent's organization: release does not repeat the customer binding or item checks. The organization must have no other active subscription.
+
+```sql
+BEGIN;
+UPDATE billing_checkout_intent SET provider_subscription_id = NULL, updated_at = now()
+  WHERE provider = 'paddle' AND provider_subscription_id = '<subscription id>' AND id <> '<intent id>'
+    AND organization_id = (SELECT organization_id FROM billing_checkout_intent WHERE id = '<intent id>' AND status = 'needs_operator');
+UPDATE billing_checkout_intent
+  SET status = 'open', provider_subscription_id = '<subscription id>', provider_customer_id = '<customer id>', updated_at = now()
+  WHERE id = '<intent id>' AND status = 'needs_operator'
+    AND NOT EXISTS (SELECT 1 FROM subscription s WHERE s.provider = 'paddle' AND s.provider_subscription_id = '<subscription id>' AND s.organization_id <> billing_checkout_intent.organization_id);
+UPDATE billing_event SET failed_at = NULL, next_attempt_at = NULL, locked_until = NULL, attempts = 0
+  WHERE provider = 'paddle' AND processed_at IS NULL AND payload->'data'->>'id' = '<subscription id>'
+    AND EXISTS (SELECT 1 FROM billing_checkout_intent WHERE id = '<intent id>' AND status = 'open' AND provider_subscription_id = '<subscription id>');
+COMMIT;
+```
+
+The API's periodic event drain processes the waiting events. If none was waiting, the daily job's subscription reconciliation applies the subscription.
+
+#### Refuse the payment
+
+First cancel the subscription and refund in Paddle, and confirm that no live subscription remains.
+
+```sql
+BEGIN;
+UPDATE billing_checkout_intent SET provider_subscription_id = NULL, updated_at = now()
+  WHERE provider = 'paddle' AND provider_subscription_id = '<subscription id>' AND id <> '<intent id>'
+    AND organization_id = (SELECT organization_id FROM billing_checkout_intent WHERE id = '<intent id>' AND status = 'needs_operator');
+UPDATE billing_checkout_intent SET status = 'refused', provider_subscription_id = '<subscription id>', updated_at = now()
+  WHERE id = '<intent id>' AND status = 'needs_operator'
+    AND NOT EXISTS (SELECT 1 FROM subscription s WHERE s.provider = 'paddle' AND s.provider_subscription_id = '<subscription id>' AND s.organization_id <> billing_checkout_intent.organization_id);
+UPDATE billing_event SET processed_at = now(), failed_at = NULL, next_attempt_at = NULL, locked_until = NULL
+  WHERE provider = 'paddle' AND processed_at IS NULL AND payload->'data'->>'id' = '<subscription id>'
+    AND EXISTS (SELECT 1 FROM billing_checkout_intent WHERE id = '<intent id>' AND status = 'refused' AND provider_subscription_id = '<subscription id>');
+COMMIT;
+```
+
+A `refused` intent attributes nothing, so late events for the payment grant no access. Use `refused`, not `closed`: a `closed` intent can still be paid and attributed. Replacement checkout releases once Paddle reports the subscription canceled, and purge releases after the cancellation grace and the usual warnings. If Paddle has no subscription for the transaction, cancel the transaction there, run only the second statement, and leave `provider_subscription_id` out of it.
+
+While the intent is `needs_operator`, checkout and purge follow the same release rules. With no subscription id to check and no readable transaction, both stay blocked.
+
+#### Release a refused payment with no subscription
+
+A refused intent without a subscription id keeps blocking checkout and purge while its transaction reads as completed with no subscription, or answers 404. Changing it to `closed` does not release the completed case. Only once Paddle, in the correct environment, confirms the refund and that no subscription exists or can still appear, delete the intent. It must report exactly one row.
+
+```sql
+DELETE FROM billing_checkout_intent WHERE id = '<intent id>' AND status = 'refused';
+```
 
 ### Limits
 

@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { ActorService, ActorWithOrganization } from "@factrove/api/dist/auth/actor.service.js";
 import type { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
 import { BillingController } from "../src/billing/billing.controller.js";
-import { CHECKOUT_INTENT_OPERATOR_STATE } from "../src/billing/checkout-intents.js";
+import { CHECKOUT_INTENT_OPERATOR_STATE, CHECKOUT_INTENT_REFUSED_STATE } from "../src/billing/checkout-intents.js";
 import type { Clock } from "../src/billing/clock.js";
 import type {
   BillingProvider,
@@ -1108,7 +1108,7 @@ describe("BillingController.cancelCheckoutSession", () => {
       where: {
         organizationId: "org_active",
         provider: "paddle",
-        status: { in: ["open", "completed", CHECKOUT_INTENT_OPERATOR_STATE] },
+        status: { in: ["open", "completed", CHECKOUT_INTENT_OPERATOR_STATE, CHECKOUT_INTENT_REFUSED_STATE] },
       },
       orderBy: { createdAt: "desc" },
       select: {

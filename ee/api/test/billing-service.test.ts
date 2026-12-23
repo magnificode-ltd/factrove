@@ -11,7 +11,9 @@ import { BillingController } from "../src/billing/billing.controller.js";
 import {
   CHECKOUT_INTENT_MISMATCH_CONDITION,
   CHECKOUT_INTENT_OPERATOR_STATE,
+  CHECKOUT_INTENT_REFUSED_STATE,
   CHECKOUT_SEND_DEADLINE_MS,
+  completeSnapshotIntent,
 } from "../src/billing/checkout-intents.js";
 import { BillingWebhookController } from "../src/billing/webhook.js";
 import type { BillingAlerts } from "../src/billing/alerts.js";
@@ -710,6 +712,75 @@ function seedIntent(prisma: FakePrisma, over: Partial<IntentRow> = {}): IntentRo
   prisma.intents.set(intent.id, intent);
   return intent;
 }
+
+describe("BillingService quarantined checkout intents", () => {
+  function queued(service: BillingService, provider: FakeProvider, over: Partial<SubscriptionSnapshot>) {
+    provider.storedEventResults.set("evt_q", subscriptionResult(snapshot(over)));
+    return service.enqueueEvent("paddle", { eventId: "evt_q", type: "subscription.updated", payload: storedWebhookPayload("evt_q") });
+  }
+
+  it("keeps the event and grants nothing when an intent is quarantined after attribution", async () => {
+    const { prisma, service, provider } = makeService();
+    prisma.organizations.add("org_1");
+    const intent = seedIntent(prisma);
+    provider.transactionIdsBySubscription.set("sub_1", ["txn_1"]);
+    provider.transactionDetails.set("txn_1", transactionDetails());
+    await queued(service, provider, { organizationId: null });
+    prisma.transactionHook = () => {
+      intent.status = CHECKOUT_INTENT_OPERATOR_STATE;
+    };
+
+    await expect(service.processStoredEvent("paddle", "evt_q")).rejects.toThrow();
+
+    expect(prisma.subscriptions.get("org_1")).toBeUndefined();
+    expect(intent).toMatchObject({ status: CHECKOUT_INTENT_OPERATOR_STATE, providerSubscriptionId: null });
+    expect([...prisma.events.values()][0].processedAt).toBeNull();
+  });
+
+  it("keeps the event while recovery has not finished the attempt holding its transaction", async () => {
+    const { prisma, service, provider } = makeService();
+    prisma.organizations.add("org_1");
+    seedIntent(prisma, { status: "creating" });
+    provider.transactionIdsBySubscription.set("sub_1", ["txn_1"]);
+    await queued(service, provider, { organizationId: null });
+
+    await expect(service.processStoredEvent("paddle", "evt_q")).rejects.toThrow();
+
+    expect([...prisma.events.values()][0].processedAt).toBeNull();
+    expect(prisma.subscriptions.get("org_1")).toBeUndefined();
+  });
+
+  it("never completes a quarantined intent", async () => {
+    const { prisma } = makeService();
+    const intent = seedIntent(prisma, { status: CHECKOUT_INTENT_OPERATOR_STATE, providerSubscriptionId: "sub_1" });
+
+    await expect(
+      completeSnapshotIntent(prisma.asService(), "paddle", "org_1", "sub_1"),
+    ).resolves.toBe(false);
+    expect(intent.status).toBe(CHECKOUT_INTENT_OPERATOR_STATE);
+  });
+
+  it.each([null, "org_1"])(
+    "keeps updating a stored subscription named by a quarantined intent (organization id %s)",
+    async (organizationId) => {
+      const { prisma, service, provider } = makeService();
+      prisma.organizations.add("org_1");
+      prisma.subscriptions.set("org_1", {
+        ...snapshot(),
+        provider: "paddle",
+        providerUpdatedAt: new Date("2026-01-01T00:00:00Z"),
+        pausedAt: null,
+        deletesAt: null,
+      } as unknown as SubscriptionRow);
+      seedIntent(prisma, { status: CHECKOUT_INTENT_OPERATOR_STATE, providerSubscriptionId: "sub_1" });
+      await queued(service, provider, { organizationId, status: "past_due" });
+
+      await expect(service.processStoredEvent("paddle", "evt_q")).resolves.toBe("applied");
+
+      expect(prisma.subscriptions.get("org_1")?.status).toBe("past_due");
+    },
+  );
+});
 
 describe("BillingService.recordAndApply", () => {
   it("clears the pending seat limit when an applied snapshot reaches it", async () => {
@@ -1952,6 +2023,7 @@ describe("BillingService.recordAndApply", () => {
   it("does not revive a superseded subscription when the provider reports it canceled", async () => {
     const { prisma, sent, service, provider } = makeService();
     prisma.organizations.add("org_1");
+    provider.transactionIdsBySubscription.set("sub_old", []);
     seedIntent(prisma, { providerSubscriptionId: "sub_old", status: "completed" });
     prisma.subscriptions.set("org_1", {
       ...snapshot({ providerSubscriptionId: "sub_new", status: "canceled" }),
@@ -1990,6 +2062,7 @@ describe("BillingService.recordAndApply", () => {
   it("accepts a replacement when the provider reports the new subscription live", async () => {
     const { prisma, sent, service, provider } = makeService();
     prisma.organizations.add("org_1");
+    provider.transactionIdsBySubscription.set("sub_new", []);
     seedIntent(prisma, { providerSubscriptionId: "sub_new", status: "open" });
     prisma.subscriptions.set("org_1", {
       ...snapshot({ providerSubscriptionId: "sub_old", status: "canceled" }),
@@ -2220,8 +2293,9 @@ describe("BillingService checkout intent attribution", () => {
     snapshot({ organizationId: null, originTransactionId: null, ...over });
 
   it("attributes and completes an intent bound by subscription id", async () => {
-    const { prisma, sent, service } = makeService();
+    const { prisma, sent, service, provider } = makeService();
     prisma.organizations.add("org_1");
+    provider.transactionIdsBySubscription.set("sub_1", []);
     seedIntent(prisma, { providerSubscriptionId: "sub_1", status: "open" });
     const outcome = await service.applySnapshot("paddle", unattributed());
 
@@ -3582,7 +3656,7 @@ describe("BillingController.createCheckoutSession", () => {
     expect(intent?.status).not.toBe("completed");
     expect(intent?.providerTransactionId).toBe("txn_mismatch");
     expect(intent?.providerCustomerId).toBe("ctm_mismatch");
-    expect(intent?.providerSubscriptionId).toBeNull();
+    expect(intent?.providerSubscriptionId).toBe("sub_mismatch");
     expect(cancelRequests).toEqual(["txn_mismatch"]);
     expect(checkoutRequests).toHaveLength(1);
     expect(providerCalls).toEqual([
@@ -3607,6 +3681,71 @@ describe("BillingController.createCheckoutSession", () => {
         details: { organizationId: "org_1" },
       },
     ]);
+  });
+
+  it.each([
+    ["no stored subscription link", null, undefined, { status: 502 }],
+    ["an unknown subscription", "sub_q", null, { status: 502 }],
+    ["a live subscription", "sub_q", "active", { code: "SUBSCRIPTION_EXISTS" }],
+  ] as const)(
+    "holds replacement checkout for a quarantined payment whose transaction is missing with %s",
+    async (_label, providerSubscriptionId, status, rejection) => {
+      const { controller, checkoutRequests } = setup(null, {
+        intents: [openIntent({ status: CHECKOUT_INTENT_OPERATOR_STATE, providerSubscriptionId })],
+        transactions: { txn_open: null },
+        subscriptionLifecycles:
+          status === undefined || status === null
+            ? {}
+            : { sub_q: { providerSubscriptionId: "sub_q", status, occurredAt: clockNow() } },
+      });
+
+      await expect(controller.createCheckoutSession(request)).rejects.toMatchObject(rejection);
+      expect(checkoutRequests).toEqual([]);
+    },
+  );
+
+  it.each([
+    ["a confirmed canceled linked subscription", { status: CHECKOUT_INTENT_OPERATOR_STATE, providerSubscriptionId: "sub_q" }],
+    ["an ordinary unpaid intent", {}],
+  ])("allows checkout past a missing transaction for %s", async (_label, over) => {
+    const { controller, checkoutRequests } = setup(null, {
+      intents: [openIntent(over)],
+      transactions: { txn_open: null },
+      subscriptionLifecycles: { sub_q: { providerSubscriptionId: "sub_q", status: "canceled", occurredAt: clockNow() } },
+    });
+
+    await controller.createCheckoutSession(request);
+
+    expect(checkoutRequests).toHaveLength(1);
+  });
+
+  it.each([
+    ["active", false],
+    ["canceled", true],
+  ] as const)("holds or releases checkout for a refused payment whose subscription is %s", async (status, released) => {
+    const { controller, checkoutRequests } = setup(null, {
+      intents: [openIntent({ status: CHECKOUT_INTENT_REFUSED_STATE, providerSubscriptionId: "sub_q" })],
+      transactions: { txn_open: { status: "completed", url: null, providerSubscriptionId: "sub_q" } },
+      subscriptionLifecycles: { sub_q: { providerSubscriptionId: "sub_q", status, occurredAt: clockNow() } },
+    });
+
+    const session = controller.createCheckoutSession(request);
+    if (released) {
+      await session;
+    } else {
+      await expect(session).rejects.toMatchObject({ code: "SUBSCRIPTION_EXISTS" });
+    }
+    expect(checkoutRequests).toHaveLength(released ? 1 : 0);
+  });
+
+  it("holds replacement checkout for a completed payment whose transaction is missing", async () => {
+    const { controller, checkoutRequests } = setup(null, {
+      intents: [completedIntent({ providerSubscriptionId: null })],
+      transactions: { txn_completed: null },
+    });
+
+    await expect(controller.createCheckoutSession(request)).rejects.toMatchObject({ status: 502 });
+    expect(checkoutRequests).toEqual([]);
   });
 
   it("uses the raw subscription lifecycle for an unmappable parked mismatch and allows replacement once canceled", async () => {
@@ -3677,7 +3816,7 @@ describe("BillingController.createCheckoutSession", () => {
     const intent = intents.get("intent_stale");
     expect(intent?.status).toBe(CHECKOUT_INTENT_OPERATOR_STATE);
     expect(intent?.providerTransactionId).toBe("txn_unmappable");
-    expect(intent?.providerSubscriptionId).toBeNull();
+    expect(intent?.providerSubscriptionId).toBe("sub_unmappable");
     expect(cancelRequests).toEqual(["txn_unmappable"]);
     expect(checkoutRequests).toEqual([]);
     expect(providerCalls.filter((call) => call === "lifecycle:sub_unmappable")).toHaveLength(1);
@@ -4178,7 +4317,7 @@ describe("BillingController.createCheckoutSession", () => {
     const query = {
       organizationId: "org_1",
       provider: "paddle",
-      status: ["open", "completed", CHECKOUT_INTENT_OPERATOR_STATE],
+      status: ["open", "completed", CHECKOUT_INTENT_OPERATOR_STATE, CHECKOUT_INTENT_REFUSED_STATE],
     };
     expect(intentQueries).toEqual([
       query,
