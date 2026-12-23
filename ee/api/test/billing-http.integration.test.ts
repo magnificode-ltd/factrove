@@ -24,6 +24,7 @@ import {
   BILLING_PROVIDER,
   WebhookRejected,
   type BillingProvider,
+  type CheckoutSessionResult,
   type CustomerBindingResult,
   type OfferedPrice,
   type PlanChangePreview,
@@ -1215,7 +1216,7 @@ describe("billing HTTP", () => {
       Object.assign(provider, original);
       delete (provider as { cancelCheckoutTransaction?: unknown }).cancelCheckoutTransaction;
     };
-    return { canceled, restore };
+    return { canceled, restore, statuses };
   }
 
   const teamCheckout = JSON.stringify({ plan: "team", interval: "month", extraSeats: 0 });
@@ -1367,6 +1368,86 @@ describe("billing HTTP", () => {
       expect(await seats()).toBe(trialSeats);
       expect(await openCheckout()).toBeUndefined();
     } finally {
+      transactions.restore();
+    }
+  });
+
+  it("cancels a seat-blocked recovered Standard draft and lets a Team retry proceed", async () => {
+    const owner = await createOwnerFromNewAddress("rejected-standard-draft");
+    await prisma.organization.update({ where: { id: owner.organizationId }, data: { createdAt: clock.current } });
+    const transactions = fakeTransactions();
+    const fakeCreate = provider.createCheckoutSession.bind(provider);
+    const originalFindAttemptTransaction = provider.findCustomerTransactionByAttemptId;
+    let lostAttemptId: string | undefined;
+    let lostSession: CheckoutSessionResult | undefined;
+    provider.createCheckoutSession = async (input: CheckoutSessionInput) => {
+      const session = await fakeCreate(input);
+      lostAttemptId = input.attemptId;
+      lostSession = session;
+      throw Object.assign(new Error("checkout response lost"), { name: "AbortError" });
+    };
+    provider.findCustomerTransactionByAttemptId = async (
+      providerCustomerId: string,
+      attemptId: string,
+    ) => {
+      if (
+        attemptId !== lostAttemptId ||
+        lostSession === undefined ||
+        providerCustomerId !== lostSession.providerCustomerId
+      ) {
+        return null;
+      }
+      const status = transactions.statuses.get(lostSession.providerTransactionId);
+      if (status === undefined) {
+        return null;
+      }
+      return {
+        providerTransactionId: lostSession.providerTransactionId,
+        status,
+        providerCustomerId: lostSession.providerCustomerId,
+        providerSubscriptionId: null,
+        origin: "api",
+        items: lostSession.items,
+      };
+    };
+    try {
+      const standard = JSON.stringify({ plan: "standard", interval: "month", extraSeats: 0 });
+      const lost = await request(baseUrl, CHECKOUT_ROUTE, owner.cookie, undefined, standard);
+      await expectApiError(lost, 502, "PROVIDER_ERROR", "Billing provider request failed. Try again.");
+      expect(lostSession).toBeDefined();
+      const intent = await prisma.billingCheckoutIntent.findFirstOrThrow({
+        where: { organizationId: owner.organizationId },
+      });
+      expect(intent.status).toBe("creating");
+      expect(intent.providerTransactionId).toMatch(/^creating_/);
+      expect(intent.providerCustomerId).toBe(lostSession!.providerCustomerId);
+      expect(intent.transactionDispatched).toBe(true);
+
+      // The trial fills a second seat while the Standard draft is awaiting recovery.
+      await addMember(owner.organizationId);
+      await prisma.billingCheckoutIntent.update({
+        where: { id: intent.id },
+        data: { createdAt: new Date(clock.current.getTime() - 25 * 60 * 60 * 1000) },
+      });
+
+      provider.createCheckoutSession = fakeCreate;
+      const retry = await request(baseUrl, CHECKOUT_ROUTE, owner.cookie, undefined, teamCheckout);
+      expect(retry.status).toBe(201);
+      const retryBody = await retry.json() as { url: string };
+
+      expect(transactions.canceled).toEqual([lostSession!.providerTransactionId]);
+      const attempts = await prisma.billingCheckoutIntent.findMany({
+        where: { organizationId: owner.organizationId },
+        orderBy: { createdAt: "asc" },
+      });
+      const rejected = attempts.find((attempt) => attempt.id === intent.id);
+      expect(rejected?.status).toBe("closed");
+      expect(rejected?.providerTransactionId).toBe(lostSession!.providerTransactionId);
+      const open = attempts.find((attempt) => attempt.id !== intent.id && attempt.status === "open");
+      expect(open?.plan).toBe("team");
+      expect(retryBody.url).toContain(open!.providerTransactionId);
+    } finally {
+      provider.findCustomerTransactionByAttemptId = originalFindAttemptTransaction;
       transactions.restore();
     }
   });

@@ -12,7 +12,7 @@ import {
   commitCreatingAttemptResolution,
   isCheckoutAttemptTransactionId,
   resolveCreatingAttempt,
-  updateCreatingAttempt,
+  touchCreatingAttempt,
   type SnapshotAttribution,
 } from "./checkout-intents.js";
 import { BillingService, type PendingChangeBinding } from "./billing.service.js";
@@ -345,9 +345,7 @@ export class BillingReconciliation {
         );
         if (resolution.kind === "unresolved") {
           result.failed += 1;
-          const touched = await updateCreatingAttempt(this.prisma, attempt, {
-            updatedAt: this.clock.now(),
-          });
+          const touched = await touchCreatingAttempt(this.prisma, attempt, this.clock.now());
           if (touched === "failed") {
             result.failed += 1;
           }
@@ -361,7 +359,7 @@ export class BillingReconciliation {
           continue;
         }
         if (queueDeadlinePassed(creatingDeadline)) {
-          await updateCreatingAttempt(this.prisma, attempt, { updatedAt: this.clock.now() });
+          await touchCreatingAttempt(this.prisma, attempt, this.clock.now());
           result.truncated = true;
           break;
         }
@@ -370,7 +368,7 @@ export class BillingReconciliation {
           result.repaired += 1;
         } else if (committed === "failed") {
           result.failed += 1;
-          await updateCreatingAttempt(this.prisma, attempt, { updatedAt: this.clock.now() });
+          await touchCreatingAttempt(this.prisma, attempt, this.clock.now());
         }
         await this.alerts.send("checkout.creating_expired", intent.id, {
           organizationId: intent.organizationId,

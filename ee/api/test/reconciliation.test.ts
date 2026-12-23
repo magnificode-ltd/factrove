@@ -82,6 +82,7 @@ class FakePrisma {
   readonly intents = new Map<string, IntentRow>();
   readonly organizations = new Set<string>();
   transactionHook?: () => void;
+  seatUsage?: { members: number; pending: number };
 
   readonly billingCheckoutIntent = {
     findMany: async ({
@@ -349,6 +350,9 @@ class FakePrisma {
   }
 
   async $queryRaw<T>(): Promise<T> {
+    if (this.seatUsage !== undefined) {
+      return [{ members: this.seatUsage.members, pending: this.seatUsage.pending }] as unknown as T;
+    }
     return [{ id: "x" }] as unknown as T;
   }
 
@@ -2906,6 +2910,216 @@ describe("BillingReconciliation abandoned checkouts", () => {
     expect(provider.checkoutTransactionReads).toEqual([]);
     expect(result.repaired).toBe(1);
     expect(result.failed).toBe(0);
+  });
+
+  it("cancels and closes a recovered owned draft that fails the seat check", async () => {
+    const provider = new FakeProvider();
+    const { prisma, sent, reconciliation } = makeReconciliation(provider);
+    prisma.seatUsage = { members: 2, pending: 0 };
+    seedIntent(prisma, {
+      status: "creating",
+      providerTransactionId: "creating_standard",
+      providerSubscriptionId: null,
+      providerCustomerId: "ctm_standard",
+      transactionDispatched: true,
+      plan: "standard",
+      interval: "month",
+      extraSeats: 0,
+      expectedItems: [{ priceId: "pri_01hvstandard_month_base", quantity: 1 }],
+      createdAt: hoursAgo(25),
+    });
+    provider.attemptTransactionReplies.set("ctm_standard|creating_standard", {
+      providerTransactionId: "txn_standard",
+      status: "ready",
+      providerCustomerId: "ctm_standard",
+      providerSubscriptionId: null,
+      origin: "api",
+      items: [{ priceId: "pri_01hvstandard_month_base", quantity: 1 }],
+    });
+    provider.transactionReplies.set("txn_standard", {
+      status: "ready",
+      url: null,
+      providerSubscriptionId: null,
+    });
+    const canceled: string[] = [];
+    Object.assign(provider, {
+      async cancelCheckoutTransaction(id: string) {
+        canceled.push(id);
+        provider.transactionReplies.set(id, { status: "canceled", url: null, providerSubscriptionId: null });
+      },
+    });
+
+    const result = await reconciliation.expireCheckouts();
+
+    const intent = prisma.intents.get("intent_1");
+    expect(canceled).toEqual(["txn_standard"]);
+    expect(provider.checkoutTransactionReads).toEqual(["txn_standard", "txn_standard"]);
+    expect(intent?.status).toBe("closed");
+    expect(intent?.providerTransactionId).toBe("txn_standard");
+    expect(intent?.providerCustomerId).toBe("ctm_standard");
+    expect(sent).toEqual([
+      {
+        condition: "checkout.creating_expired",
+        subjectId: "intent_1",
+        details: { organizationId: "org_1" },
+      },
+    ]);
+    expect(await reconciliation.confirmForPurge("org_1")).toBe(true);
+    expect(result).toEqual({ checked: 0, repaired: 1, failed: 0, truncated: false });
+  });
+
+  it("keeps a rejected draft recoverable when cancellation is unconfirmed, then closes it later", async () => {
+    const provider = new FakeProvider();
+    const { prisma, reconciliation } = makeReconciliation(provider);
+    prisma.seatUsage = { members: 2, pending: 0 };
+    seedIntent(prisma, {
+      status: "creating",
+      providerTransactionId: "creating_standard",
+      providerSubscriptionId: null,
+      providerCustomerId: "ctm_standard",
+      transactionDispatched: true,
+      plan: "standard",
+      interval: "month",
+      extraSeats: 0,
+      expectedItems: [{ priceId: "pri_01hvstandard_month_base", quantity: 1 }],
+      createdAt: hoursAgo(25),
+    });
+    provider.attemptTransactionReplies.set("ctm_standard|creating_standard", {
+      providerTransactionId: "txn_standard",
+      status: "ready",
+      providerCustomerId: "ctm_standard",
+      providerSubscriptionId: null,
+      origin: "api",
+      items: [{ priceId: "pri_01hvstandard_month_base", quantity: 1 }],
+    });
+    provider.transactionDetailsReplies.set("txn_standard", {
+      status: "ready",
+      providerCustomerId: "ctm_standard",
+      providerSubscriptionId: null,
+      origin: "api",
+      items: [{ priceId: "pri_01hvstandard_month_base", quantity: 1 }],
+    });
+    provider.transactionReplies.set("txn_standard", {
+      status: "ready",
+      url: null,
+      providerSubscriptionId: null,
+    });
+    const canceled: string[] = [];
+    let failCancel = true;
+    Object.assign(provider, {
+      async cancelCheckoutTransaction(id: string) {
+        canceled.push(id);
+        if (failCancel) {
+          throw new Error("cancel unavailable");
+        }
+        provider.transactionReplies.set(id, { status: "canceled", url: null, providerSubscriptionId: null });
+      },
+    });
+
+    const first = await reconciliation.expireCheckouts();
+    const intent = prisma.intents.get("intent_1");
+    expect(canceled).toEqual(["txn_standard"]);
+    expect(intent?.status).toBe("creating");
+    expect(intent?.providerTransactionId).toBe("txn_standard");
+    expect(intent?.updatedAt.getTime()).toBe(now);
+    expect(await reconciliation.confirmForPurge("org_1")).toBe(false);
+    expect(first).toEqual({ checked: 0, repaired: 0, failed: 1, truncated: false });
+
+    failCancel = false;
+    const second = await reconciliation.expireCheckouts();
+    expect(canceled).toEqual(["txn_standard", "txn_standard"]);
+    expect(intent?.status).toBe("closed");
+    expect(intent?.providerTransactionId).toBe("txn_standard");
+    expect(await reconciliation.confirmForPurge("org_1")).toBe(true);
+    expect(second).toEqual({ checked: 0, repaired: 1, failed: 0, truncated: false });
+  });
+
+  it("never cancels a recovered paid draft and adopts it as completed", async () => {
+    const provider = new FakeProvider();
+    const { prisma, reconciliation } = makeReconciliation(provider);
+    seedIntent(prisma, {
+      status: "creating",
+      providerTransactionId: "creating_paid",
+      providerSubscriptionId: null,
+      providerCustomerId: "ctm_paid",
+      transactionDispatched: true,
+      plan: "team",
+      interval: "month",
+      extraSeats: 0,
+      createdAt: hoursAgo(25),
+    });
+    provider.attemptTransactionReplies.set("ctm_paid|creating_paid", {
+      providerTransactionId: "txn_paid",
+      status: "paid",
+      providerCustomerId: "ctm_paid",
+      providerSubscriptionId: "sub_paid",
+      origin: "api",
+      items: [{ priceId: "pri_01hvteam_month_base", quantity: 1 }],
+    });
+    const canceled: string[] = [];
+    Object.assign(provider, {
+      async cancelCheckoutTransaction(id: string) {
+        canceled.push(id);
+        provider.transactionReplies.set(id, { status: "canceled", url: null, providerSubscriptionId: null });
+      },
+    });
+
+    const result = await reconciliation.reconcileAll();
+
+    const intent = prisma.intents.get("intent_1");
+    expect(canceled).toEqual([]);
+    expect(provider.checkoutTransactionReads).toEqual([]);
+    expect(intent?.status).toBe("completed");
+    expect(intent?.providerTransactionId).toBe("txn_paid");
+    expect(result.repaired).toBe(1);
+  });
+
+  it("does not cancel a rejected draft that became paid before cancellation", async () => {
+    const provider = new FakeProvider();
+    const { prisma, reconciliation } = makeReconciliation(provider);
+    prisma.seatUsage = { members: 2, pending: 0 };
+    seedIntent(prisma, {
+      status: "creating",
+      providerTransactionId: "creating_race",
+      providerSubscriptionId: null,
+      providerCustomerId: "ctm_race",
+      transactionDispatched: true,
+      plan: "standard",
+      interval: "month",
+      extraSeats: 0,
+      expectedItems: [{ priceId: "pri_01hvstandard_month_base", quantity: 1 }],
+      createdAt: hoursAgo(25),
+    });
+    provider.attemptTransactionReplies.set("ctm_race|creating_race", {
+      providerTransactionId: "txn_race",
+      status: "ready",
+      providerCustomerId: "ctm_race",
+      providerSubscriptionId: null,
+      origin: "api",
+      items: [{ priceId: "pri_01hvstandard_month_base", quantity: 1 }],
+    });
+    provider.transactionReplies.set("txn_race", {
+      status: "paid",
+      url: null,
+      providerSubscriptionId: "sub_race",
+      providerCustomerId: "ctm_race",
+    });
+    const canceled: string[] = [];
+    Object.assign(provider, {
+      async cancelCheckoutTransaction(id: string) {
+        canceled.push(id);
+        provider.transactionReplies.set(id, { status: "canceled", url: null, providerSubscriptionId: null });
+      },
+    });
+
+    const result = await reconciliation.expireCheckouts();
+
+    const intent = prisma.intents.get("intent_1");
+    expect(canceled).toEqual([]);
+    expect(provider.checkoutTransactionReads).toEqual(["txn_race"]);
+    expect(intent?.status).toBe("completed");
+    expect(intent?.providerTransactionId).toBe("txn_race");
+    expect(result).toEqual({ checked: 0, repaired: 1, failed: 0, truncated: false });
   });
 
   it("leaves an attempt unresolved after a lookup failure, backs it off, and blocks purge", async () => {

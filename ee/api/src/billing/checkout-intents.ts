@@ -11,6 +11,7 @@ import { lockOrganization } from "./purge-port.js";
 import type { Interval } from "./provider/billing-provider.js";
 import type {
   BillingProvider,
+  CheckoutTransaction,
   CustomerTransaction,
   ProviderListOptions,
   SubscriptionSnapshot,
@@ -605,6 +606,34 @@ export async function updateCreatingAttempt(
   }
 }
 
+// Advances only the attempt's backoff timestamp, without requiring its original transaction id.
+// A rejected draft retains its real provider transaction id while a cancel remains unconfirmed.
+export async function touchCreatingAttempt(
+  prisma: PrismaService,
+  attempt: { id: string; organizationId: string },
+  updatedAt: Date,
+): Promise<CreatingAttemptUpdateResult> {
+  try {
+    return await prisma.$transaction(
+      async (tx) => {
+        await lockOrganization(tx, attempt.organizationId);
+        const updated = await tx.billingCheckoutIntent.updateMany({
+          where: {
+            id: attempt.id,
+            organizationId: attempt.organizationId,
+            status: "creating",
+          },
+          data: { updatedAt },
+        });
+        return updated.count === 1 ? "updated" : "stale";
+      },
+      { maxWait: 10_000, timeout: 20_000 },
+    );
+  } catch {
+    return "failed";
+  }
+}
+
 function liveSubscription(row: { provider: string; status: string } | null): boolean {
   return (
     row !== null &&
@@ -707,6 +736,170 @@ async function bindRecoveredCustomer(
   return binding.status === "bound" && binding.providerCustomerId === providerCustomerId;
 }
 
+async function updateExactCreatingAttempt(
+  prisma: PrismaService,
+  attempt: CreatingAttempt,
+  expectedTransactionId: string,
+  data: {
+    providerTransactionId: string;
+    providerCustomerId: string;
+    status?: string;
+  },
+): Promise<CreatingAttemptUpdateResult> {
+  try {
+    return await prisma.$transaction(
+      async (tx) => {
+        await lockOrganization(tx, attempt.organizationId);
+        await tx.$queryRaw`SELECT id FROM organization WHERE id = ${attempt.organizationId} FOR UPDATE`;
+        const intent = await tx.billingCheckoutIntent.findUnique({
+          where: { id: attempt.id },
+          select: {
+            organizationId: true,
+            providerTransactionId: true,
+            status: true,
+            plan: true,
+            interval: true,
+            extraSeats: true,
+          },
+        });
+        if (
+          intent === null ||
+          intent.organizationId !== attempt.organizationId ||
+          intent.status !== "creating" ||
+          intent.providerTransactionId !== expectedTransactionId ||
+          intent.plan !== attempt.plan ||
+          intent.interval !== attempt.interval ||
+          intent.extraSeats !== attempt.extraSeats
+        ) {
+          return "stale";
+        }
+        const updated = await tx.billingCheckoutIntent.updateMany({
+          where: {
+            id: attempt.id,
+            organizationId: attempt.organizationId,
+            status: "creating",
+            providerTransactionId: expectedTransactionId,
+          },
+          data,
+        });
+        return updated.count === 1 ? "updated" : "stale";
+      },
+      { maxWait: 10_000, timeout: 20_000 },
+    );
+  } catch {
+    return "failed";
+  }
+}
+
+type RecoveredDraftCancellation =
+  | { kind: "canceled" }
+  | { kind: "completed"; transaction: CheckoutTransaction }
+  | { kind: "failed" };
+
+// Cancels an unpaid draft and re-reads it to confirm the outcome. Paid/completed transactions are
+// never canceled; they are returned so the normal completion rules can decide whether to adopt them.
+async function cancelRecoveredOpenDraft(
+  provider: BillingProvider,
+  providerTransactionId: string,
+): Promise<RecoveredDraftCancellation> {
+  const cancel = provider.cancelCheckoutTransaction;
+  if (typeof cancel !== "function") {
+    return { kind: "failed" };
+  }
+  let current: CheckoutTransaction | null;
+  try {
+    current = await provider.getCheckoutTransaction(providerTransactionId);
+  } catch {
+    return { kind: "failed" };
+  }
+  if (current === null || current.status === "canceled") {
+    return { kind: "canceled" };
+  }
+  if (current.status === "paid" || current.status === "completed" || current.status === "billed") {
+    return { kind: "completed", transaction: current };
+  }
+  if (current.status !== "draft" && current.status !== "ready") {
+    return { kind: "failed" };
+  }
+  try {
+    await cancel.call(provider, providerTransactionId);
+  } catch {
+    // The read below decides: the cancel can have applied, or the buyer can have just paid.
+  }
+  let after: CheckoutTransaction | null;
+  try {
+    after = await provider.getCheckoutTransaction(providerTransactionId);
+  } catch {
+    return { kind: "failed" };
+  }
+  if (after === null || after.status === "canceled") {
+    return { kind: "canceled" };
+  }
+  if (after.status === "paid" || after.status === "completed" || after.status === "billed") {
+    return { kind: "completed", transaction: after };
+  }
+  return { kind: "failed" };
+}
+
+function completedTransactionValid(transaction: CheckoutTransaction): boolean {
+  return (
+    transaction.status === "completed" ||
+    (transaction.status === "paid" && transaction.providerSubscriptionId !== null)
+  );
+}
+
+// A recovered draft that fails finalization is owned and unpaid. Keep its real transaction id
+// first, cancel outside the database transaction, and close the exact attempt only after the
+// provider confirms the cancellation (or that the transaction is absent).
+async function rejectRecoveredOpenDraft(
+  prisma: PrismaService,
+  attempt: CreatingAttempt,
+  transaction: CustomerTransaction,
+  providerCustomerId: string,
+  provider: BillingProvider,
+): Promise<CreatingAttemptUpdateResult> {
+  const transactionId = transaction.providerTransactionId;
+  const retained = await updateExactCreatingAttempt(
+    prisma,
+    attempt,
+    attempt.providerTransactionId,
+    {
+      providerTransactionId: transactionId,
+      providerCustomerId,
+    },
+  );
+  if (retained !== "updated") {
+    return retained;
+  }
+  const cancellation = await cancelRecoveredOpenDraft(provider, transactionId);
+  if (cancellation.kind === "canceled") {
+    return updateExactCreatingAttempt(prisma, attempt, transactionId, {
+      providerTransactionId: transactionId,
+      providerCustomerId,
+      status: "closed",
+    });
+  }
+  if (cancellation.kind === "completed") {
+    const fresh = cancellation.transaction;
+    if (
+      fresh.providerCustomerId !== undefined &&
+      fresh.providerCustomerId !== null &&
+      fresh.providerCustomerId !== providerCustomerId
+    ) {
+      return "failed";
+    }
+    if (!completedTransactionValid(fresh)) {
+      return "failed";
+    }
+    return updateExactCreatingAttempt(prisma, attempt, transactionId, {
+      providerTransactionId: transactionId,
+      providerCustomerId,
+      status: "completed",
+    });
+  }
+  return "failed";
+}
+
 // Recovered attempts must pass the same purchase checks as a normal checkout before they
 // become payable or complete. Provider calls stay outside the locked finalization transaction.
 export async function commitCreatingAttemptResolution(
@@ -733,19 +926,33 @@ export async function commitCreatingAttemptResolution(
       status: "closed",
     });
   }
+  // Ownership is verified before any recovered draft can be rejected or published.
+  if (provider !== undefined && !(await bindRecoveredCustomer(
+    prisma,
+    provider,
+    attempt.organizationId,
+    providerCustomerId,
+  ))) {
+    return "failed";
+  }
+  const rejectOpen =
+    resolution.status === "open" && provider !== undefined
+      ? async (): Promise<CreatingAttemptUpdateResult> =>
+          rejectRecoveredOpenDraft(prisma, attempt, transaction, providerCustomerId, provider)
+      : async (): Promise<CreatingAttemptUpdateResult> => "failed";
   if (
     !isPlanKey(attempt.plan) ||
     (attempt.interval !== "month" && attempt.interval !== "year") ||
     !Number.isInteger(attempt.extraSeats) ||
     attempt.extraSeats < 0
   ) {
-    return "failed";
+    return rejectOpen();
   }
   const plan = attempt.plan;
   const interval: Interval = attempt.interval;
   const storedItems = storedExpectedItems(attempt.expectedItems);
   if (storedItems === null) {
-    return "failed";
+    return rejectOpen();
   }
   let expectedItems: TransactionItem[] | null;
   if (storedItems === undefined) {
@@ -768,7 +975,7 @@ export async function commitCreatingAttemptResolution(
     return "failed";
   }
   if (transaction.items === undefined || !sameItems(transaction.items, expectedItems)) {
-    return "failed";
+    return rejectOpen();
   }
   const statusValid =
     resolution.status === "open" ||
@@ -777,16 +984,9 @@ export async function commitCreatingAttemptResolution(
   if (!statusValid) {
     return "failed";
   }
-  if (provider !== undefined && !(await bindRecoveredCustomer(
-    prisma,
-    provider,
-    attempt.organizationId,
-    providerCustomerId,
-  ))) {
-    return "failed";
-  }
+  let outcome: CreatingAttemptUpdateResult | "rejected";
   try {
-    return await prisma.$transaction(
+    outcome = await prisma.$transaction(
       async (tx) => {
         await lockOrganization(tx, attempt.organizationId);
         await tx.$queryRaw`SELECT id FROM organization WHERE id = ${attempt.organizationId} FOR UPDATE`;
@@ -818,11 +1018,11 @@ export async function commitCreatingAttemptResolution(
             select: { provider: true, status: true },
           });
           if (liveSubscription(row)) {
-            return "failed";
+            return "rejected";
           }
           const used = await countSeatsInUse(tx, attempt.organizationId);
           if (seatCount(plan, attempt.extraSeats) < used.members + used.pending) {
-            return "failed";
+            return "rejected";
           }
         }
         const updated = await tx.billingCheckoutIntent.updateMany({
@@ -845,4 +1045,11 @@ export async function commitCreatingAttemptResolution(
   } catch {
     return "failed";
   }
+  if (outcome === "rejected") {
+    if (provider === undefined) {
+      return "failed";
+    }
+    return rejectRecoveredOpenDraft(prisma, attempt, transaction, providerCustomerId, provider);
+  }
+  return outcome;
 }
