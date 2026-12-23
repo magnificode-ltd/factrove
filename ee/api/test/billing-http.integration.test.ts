@@ -736,12 +736,20 @@ describe("billing HTTP", () => {
     expect(rowAAfter?.pendingPlan).toBe("team");
     expect(rowAAfter?.pendingInterval).toBe("year");
     expect(rowAAfter?.pendingExtraSeats).toBe(0);
+    expect(rowAAfter?.pendingOperationId).toEqual(expect.any(String));
+    expect(rowAAfter?.pendingDispatchDeadlineAt).toEqual(
+      new Date(clock.current.getTime() + 15 * 60_000),
+    );
+    expect(rowAAfter?.pendingSettledAt).toEqual(clock.current);
     const rowABeforeRecord = rowABefore as unknown as Record<string, unknown>;
     const rowAAfterRecord = rowAAfter as unknown as Record<string, unknown>;
     const changedFields = Object.keys(rowAAfterRecord).filter(
       (field) => JSON.stringify(rowAAfterRecord[field]) !== JSON.stringify(rowABeforeRecord[field]),
     );
     const allowedChangedFields = new Set([
+      "pendingOperationId",
+      "pendingDispatchDeadlineAt",
+      "pendingSettledAt",
       "pendingSeatLimit",
       "pendingSeatLimitAt",
       "pendingPlan",
@@ -1238,17 +1246,30 @@ describe("billing HTTP", () => {
     });
     const second = await bootCloudApp(provider);
     try {
+      const requestsPerInstance = BILLING_MAX_IN_FLIGHT + 2;
+      const refusedPerInstance = requestsPerInstance - BILLING_MAX_IN_FLIGHT;
+      const duplicateAttempts = 2 * BILLING_MAX_IN_FLIGHT - 1;
+      const totalRequests = requestsPerInstance * 2;
       const statuses: number[] = [];
       const calls = [baseUrl, second.baseUrl].flatMap((url) =>
-        Array.from({ length: BILLING_MAX_IN_FLIGHT + 2 }, async () => {
+        Array.from({ length: requestsPerInstance }, async () => {
           const response = await request(url, CHECKOUT_ROUTE, owner.cookie, undefined, teamCheckout);
           statuses.push(response.status);
-          return { status: response.status, body: await response.json() as { url?: string } };
+          return {
+            status: response.status,
+            body: await response.json() as { url?: string; error?: { code?: string } },
+          };
         }),
       );
-      // Each instance runs its limit and refuses the rest at once.
-      await waitFor(() => waiting === 2 * BILLING_MAX_IN_FLIGHT && statuses.length === 4);
-      expect(statuses).toEqual([429, 429, 429, 429]);
+      // Each instance admits its in-flight limit and refuses the rest. Across both instances, only
+      // one unresolved creating attempt is admitted, so one provider call is running while every
+      // other admitted checkout observes the unresolved attempt and fails as a stale provider error.
+      await waitFor(() => waiting === 1 && statuses.length === totalRequests - 1);
+      expect(statuses.filter((status) => status === 429)).toHaveLength(refusedPerInstance * 2);
+      expect(statuses.filter((status) => status === 502)).toHaveLength(duplicateAttempts);
+      expect(await prisma.billingCheckoutIntent.count({
+        where: { organizationId: owner.organizationId, status: "creating" },
+      })).toBe(1);
       const [held] = await prisma.$queryRaw<{ transactions: number; locks: number }[]>`SELECT
         (SELECT count(*)::int FROM pg_stat_activity WHERE datname = current_database() AND state LIKE 'idle in transaction%') AS transactions,
         (SELECT count(*)::int FROM pg_locks l JOIN pg_database d ON d.oid = l.database WHERE d.datname = current_database() AND l.locktype = 'advisory') AS locks`;
@@ -1256,16 +1277,24 @@ describe("billing HTTP", () => {
       release.open();
       const results = await Promise.all(calls);
       const redirects = results.filter((result) => result.status === 201);
-      expect(redirects).toHaveLength(2 * BILLING_MAX_IN_FLIGHT);
+      expect(redirects).toHaveLength(1);
+      expect(results.filter((result) => result.status === 429)).toHaveLength(refusedPerInstance * 2);
+      expect(results.filter((result) => result.status === 502)).toHaveLength(duplicateAttempts);
+      for (const result of results.filter((result) => result.status === 429)) {
+        expect(result.body.error?.code).toBe("RATE_LIMITED");
+      }
+      for (const result of results.filter((result) => result.status === 502)) {
+        expect(result.body.error?.code).toBe("PROVIDER_ERROR");
+      }
       const open = await prisma.billingCheckoutIntent.findMany({
         where: { organizationId: owner.organizationId, status: "open" },
       });
       expect(open).toHaveLength(1);
-      expect(new Set(redirects.map((result) => result.body.url))).toEqual(
-        new Set([`https://example.com/checkout/${open[0]!.providerTransactionId}`]),
+      expect(redirects[0]!.body.url).toBe(
+        `https://example.com/checkout/${open[0]!.providerTransactionId}`,
       );
-      expect(transactions.canceled).toHaveLength(2 * BILLING_MAX_IN_FLIGHT - 1);
-      expect(transactions.canceled).not.toContain(open[0]!.providerTransactionId);
+      expect(provider.checkoutRequests).toHaveLength(1);
+      expect(transactions.canceled).toEqual([]);
     } finally {
       release.open();
       transactions.restore();
@@ -2065,8 +2094,15 @@ describe("billing HTTP pending plan changes", () => {
     advance(10);
     await org.reconcile();
     expect(await org.seatLimit()).toBe(seats(0));
+    expect((await org.row()).pendingSeatLimit).toBe(seats(0));
 
     Object.assign(org.live, { extraSeats: 0, occurredAt: clock.current });
+    await org.reconcile();
+    expect(await org.seatLimit()).toBe(seats(0));
+    expect((await org.row()).pendingSeatLimit).toBe(seats(0));
+
+    // This failed request never reached dispatch, so the fallback deadline is marker time + 15 min.
+    advance(6);
     await org.reconcile();
     expect(await org.row()).toMatchObject({ extraSeats: 0, pendingSeatLimit: null });
     expect(await org.seatLimit()).toBe(seats(0));
@@ -2224,15 +2260,50 @@ describe("billing HTTP pending plan changes", () => {
     expect((await org.row()).pendingSeatLimit).toBeNull();
   });
 
-  it("writes no marker when the fresh read finds the subscription canceled", async () => {
+  it("keeps an unsettled marker when the fresh read finds the subscription canceled, then clears it after the dispatch deadline", async () => {
     const org = await setup(5);
     failChangeWith();
     expect(await org.change(0)).toBe(502);
+    const pendingBeforeCancel = await org.row();
+    expect(pendingBeforeCancel).toMatchObject({
+      pendingSeatLimit: seats(0),
+      pendingDispatchDeadlineAt: null,
+      pendingSettledAt: null,
+    });
+
     provider.changePlanRequests.length = 0;
     Object.assign(org.live, { status: "canceled", occurredAt: clock.current });
     expect(await org.change(3)).toBe(404);
     expect(provider.changePlanRequests).toEqual([]);
-    expect((await org.row()).pendingSeatLimit).toBeNull();
+    expect(await org.row()).toMatchObject({
+      status: "canceled",
+      pendingOperationId: pendingBeforeCancel.pendingOperationId,
+      pendingDispatchDeadlineAt: null,
+      pendingSettledAt: null,
+      pendingSeatLimit: seats(0),
+      pendingSeatLimitAt: pendingBeforeCancel.pendingSeatLimitAt,
+      pendingPlan: "team",
+      pendingInterval: "month",
+      pendingExtraSeats: 0,
+    });
+
+    // The timed-out request never reached dispatch, so its fallback deadline is marker time + 15 min.
+    // The reservation remains held until a fresh read starts after that deadline confirms cancellation.
+    advance(16);
+    await org.reconcile();
+    expect(await org.row()).toMatchObject({
+      status: "canceled",
+      pendingOperationId: null,
+      pendingDispatchDeadlineAt: null,
+      pendingSettledAt: null,
+      pendingSeatLimit: null,
+      pendingSeatLimitAt: null,
+      pendingPlan: null,
+      pendingInterval: null,
+      pendingExtraSeats: null,
+    });
+    expect(await org.change(3)).toBe(404);
+    expect(provider.changePlanRequests).toEqual([]);
   });
 
   it("does not carry a leftover marker over to a replacement subscription", async () => {
