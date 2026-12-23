@@ -57,20 +57,25 @@ A possibly-sent checkout attempt whose transaction cannot be found stays `creati
 
 A `needs_operator` intent grants nothing: subscription events for it are neither applied nor discarded. Each stays unprocessed in `billing_event`, is retried with backoff, and after 12 attempts gets `failed_at` set. The operator is alerted with `subscription.checkout_intent_mismatch` while retries run, and with `billing.unprocessed_events` by the daily job while any event stays unprocessed. A subscription already stored for an organization keeps updating. There is no HTTP endpoint for any of this.
 
-First check the transaction, its customer and its subscription in Paddle. The alert's subject is the intent id, and the intent row holds the transaction id. Then run one of the two procedures against the database, in one transaction, replacing each `<...>` value. Both first take the subscription id off any other intent that holds it, because only one intent can hold it. Find that intent beforehand with `SELECT id, organization_id, status FROM billing_checkout_intent WHERE provider_subscription_id = '<subscription id>'`, and stop to investigate if it belongs to another organization.
+First check the transaction, its customer and its subscription in Paddle. The alert's subject is the intent id, and the intent row holds the transaction id. Then run one of the two procedures against the database, replacing each `<...>` value. Run it one statement at a time: before `COMMIT`, check that the second `UPDATE` reported exactly one row, and `ROLLBACK` otherwise. The SQL refuses to move a subscription away from another organization, but it cannot catch a subscription that was never linked or stored being given to the wrong organization, so checking in Paddle which organization paid remains essential. Both procedures first take the subscription id off any other intent that holds it, because only one intent can hold it. Find that intent beforehand with `SELECT id, organization_id, status FROM billing_checkout_intent WHERE provider_subscription_id = '<subscription id>'`, and stop to investigate if it belongs to another organization.
 
 #### Accept the payment
 
 Only do this after confirming that the customer and subscription belong to the intent's organization: release does not repeat the customer binding or item checks. The organization must have no other active subscription.
 
 ```sql
+BEGIN;
 UPDATE billing_checkout_intent SET provider_subscription_id = NULL, updated_at = now()
-  WHERE provider = 'paddle' AND provider_subscription_id = '<subscription id>' AND id <> '<intent id>';
+  WHERE provider = 'paddle' AND provider_subscription_id = '<subscription id>' AND id <> '<intent id>'
+    AND organization_id = (SELECT organization_id FROM billing_checkout_intent WHERE id = '<intent id>');
 UPDATE billing_checkout_intent
   SET status = 'open', provider_subscription_id = '<subscription id>', provider_customer_id = '<customer id>', updated_at = now()
-  WHERE id = '<intent id>' AND status IN ('needs_operator', 'refused');
+  WHERE id = '<intent id>' AND status = 'needs_operator'
+    AND NOT EXISTS (SELECT 1 FROM subscription s WHERE s.provider = 'paddle' AND s.provider_subscription_id = '<subscription id>' AND s.organization_id <> billing_checkout_intent.organization_id);
 UPDATE billing_event SET failed_at = NULL, next_attempt_at = NULL, locked_until = NULL, attempts = 0
-  WHERE provider = 'paddle' AND processed_at IS NULL AND payload->'data'->>'id' = '<subscription id>';
+  WHERE provider = 'paddle' AND processed_at IS NULL AND payload->'data'->>'id' = '<subscription id>'
+    AND EXISTS (SELECT 1 FROM billing_checkout_intent WHERE id = '<intent id>' AND status = 'open' AND provider_subscription_id = '<subscription id>');
+COMMIT;
 ```
 
 The API's periodic event drain processes the waiting events. If none was waiting, the daily job's subscription reconciliation applies the subscription.
@@ -80,17 +85,29 @@ The API's periodic event drain processes the waiting events. If none was waiting
 First cancel the subscription and refund in Paddle, and confirm that no live subscription remains.
 
 ```sql
+BEGIN;
 UPDATE billing_checkout_intent SET provider_subscription_id = NULL, updated_at = now()
-  WHERE provider = 'paddle' AND provider_subscription_id = '<subscription id>' AND id <> '<intent id>';
+  WHERE provider = 'paddle' AND provider_subscription_id = '<subscription id>' AND id <> '<intent id>'
+    AND organization_id = (SELECT organization_id FROM billing_checkout_intent WHERE id = '<intent id>');
 UPDATE billing_checkout_intent SET status = 'refused', provider_subscription_id = '<subscription id>', updated_at = now()
   WHERE id = '<intent id>' AND status = 'needs_operator';
 UPDATE billing_event SET processed_at = now(), failed_at = NULL, next_attempt_at = NULL, locked_until = NULL
-  WHERE provider = 'paddle' AND processed_at IS NULL AND payload->'data'->>'id' = '<subscription id>';
+  WHERE provider = 'paddle' AND processed_at IS NULL AND payload->'data'->>'id' = '<subscription id>'
+    AND EXISTS (SELECT 1 FROM billing_checkout_intent WHERE id = '<intent id>' AND status = 'refused' AND provider_subscription_id = '<subscription id>');
+COMMIT;
 ```
 
-A `refused` intent attributes nothing, so late events for the payment grant no access. Use `refused`, not `closed`: a `closed` intent can still be paid and attributed. Replacement checkout releases once Paddle reports the subscription canceled, and purge releases after the cancellation grace and the usual warnings. If Paddle has no subscription for the transaction, cancel the transaction there, skip the first statement, and leave `provider_subscription_id` out of the second.
+A `refused` intent attributes nothing, so late events for the payment grant no access. Use `refused`, not `closed`: a `closed` intent can still be paid and attributed. Replacement checkout releases once Paddle reports the subscription canceled, and purge releases after the cancellation grace and the usual warnings. If Paddle has no subscription for the transaction, cancel the transaction there, run only the second statement, and leave `provider_subscription_id` out of it.
 
-While the intent is `needs_operator`, checkout and purge follow the same release rules. With no subscription id to check and no readable transaction, both stay blocked until the operator decides.
+While the intent is `needs_operator`, checkout and purge follow the same release rules. With no subscription id to check and no readable transaction, both stay blocked.
+
+#### Release a refused payment with no subscription
+
+A refused intent without a subscription id keeps blocking checkout and purge while its transaction reads as completed with no subscription, or answers 404. Changing it to `closed` does not release the completed case. Only once Paddle, in the correct environment, confirms the refund and that no subscription exists or can still appear, delete the intent. It must report exactly one row.
+
+```sql
+DELETE FROM billing_checkout_intent WHERE id = '<intent id>' AND status = 'refused';
+```
 
 ### Limits
 

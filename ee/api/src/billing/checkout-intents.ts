@@ -332,11 +332,13 @@ export async function attributeSnapshot(
       if (hasOriginTransactionId) {
         transactionIds.add(originTransactionId);
       }
-      const other = (await transactionIntents([...transactionIds])).find((intent) =>
-        isHeldCheckoutIntent(intent.status),
-      );
+      const others = await transactionIntents([...transactionIds]);
+      const other =
+        others.find((intent) => intent.status === CHECKOUT_INTENT_OPERATOR_STATE) ??
+        others.find((intent) => intent.status === CHECKOUT_INTENT_REFUSED_STATE);
       if (other !== undefined) {
-        return held(other);
+        // A refusal is final, so its event is processed; a quarantine keeps it.
+        return other.status === CHECKOUT_INTENT_REFUSED_STATE ? refused() : held(other);
       }
     }
     if (bound.status === "open") {

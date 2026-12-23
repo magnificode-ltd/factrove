@@ -8,6 +8,7 @@ import { type INestApplication } from "@nestjs/common";
 import { Test } from "@nestjs/testing";
 import { PrismaClient, type Prisma } from "@prisma/client";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import type { ActorService } from "@factrove/api/dist/auth/actor.service.js";
 import type { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
 import { AppModule } from "@factrove/api/dist/app.module.js";
 import { API_CONFIG, type ApiConfig } from "@factrove/api/dist/services/api-config.js";
@@ -16,6 +17,7 @@ import { ENTITLEMENTS, type EntitlementCheck } from "@factrove/api/dist/entitlem
 import { ApiErrorException } from "@factrove/api/dist/services/api-error.js";
 import { type EntitlementAction } from "@factrove/contracts";
 import { billingApiOptions } from "../src/billing/billing.module.js";
+import { BillingController } from "../src/billing/billing.controller.js";
 import { BillingService } from "../src/billing/billing.service.js";
 import { commitCreatingAttemptResolution } from "../src/billing/checkout-intents.js";
 import type { BillingProvider, SubscriptionSnapshot } from "../src/billing/provider/billing-provider.js";
@@ -329,7 +331,12 @@ describe("quarantined recovered payments", () => {
         transactionDispatched: true,
       },
     });
-    const state = { status: "active" as SubscriptionSnapshot["status"], failReads: 0 };
+    const state = {
+      status: "active" as SubscriptionSnapshot["status"],
+      failReads: 0,
+      transactionIds: [transactionId],
+      checkoutTransaction: { subscriptionId: subscriptionId as string | null, missing: false },
+    };
     const snapshot = (status = state.status): SubscriptionSnapshot => ({
       providerSubscriptionId: subscriptionId,
       providerCustomerId: paidCustomerId,
@@ -379,7 +386,14 @@ describe("quarantined recovered payments", () => {
         };
       },
       async getCheckoutTransaction() {
-        return { status: "completed", url: null, providerSubscriptionId: subscriptionId, providerCustomerId: paidCustomerId };
+        const { subscriptionId: linked, missing } = state.checkoutTransaction;
+        return missing
+          ? null
+          : { status: "completed", url: null, providerSubscriptionId: linked, providerCustomerId: paidCustomerId };
+      },
+      async createCheckoutSession(input: { onBeforeTransactionCreate?: () => Promise<void> }) {
+        await input.onBeforeTransactionCreate?.();
+        return { url: "https://example.com/pay", providerTransactionId: "txn_new_" + key, providerCustomerId: customerId, items };
       },
       async getSubscriptionLifecycle() {
         const current = snapshot();
@@ -389,7 +403,7 @@ describe("quarantined recovered payments", () => {
         return new Date("2027-02-01T00:00:00Z");
       },
       async listSubscriptionTransactionIds(id: string) {
-        return id === subscriptionId ? [transactionId] : [];
+        return id === subscriptionId ? state.transactionIds : [];
       },
       async expectedCheckoutItems() {
         return items;
@@ -466,18 +480,25 @@ describe("quarantined recovered payments", () => {
     expect((await w.readEvent(eventId)).failedAt).not.toBeNull();
   }
 
-  // Runs the SQL exactly as the operator instructions in ee/README.md give it.
-  async function follow(heading: string, w: World) {
+  // Runs the SQL exactly as the operator instructions in ee/README.md give it, committing even
+  // when the row count says to roll back, and returns the rows each statement changed.
+  async function follow(
+    heading: string,
+    w: World,
+    typed: { intentId?: string; subscriptionId?: string } = {},
+  ): Promise<number[]> {
     const readme = await readFile(new URL("../../README.md", import.meta.url), "utf8");
     const section = readme.slice(readme.indexOf("#### " + heading));
     const sql = /```sql\n([\s\S]*?)```/.exec(section)![1]!
-      .replaceAll("<subscription id>", w.subscriptionId)
-      .replaceAll("<intent id>", w.intent.id)
+      .replaceAll("<subscription id>", typed.subscriptionId ?? w.subscriptionId)
+      .replaceAll("<intent id>", typed.intentId ?? w.intent.id)
       .replaceAll("<customer id>", w.paidCustomerId);
-    await prisma.$transaction(
+    // The interactive transaction stands in for the documented BEGIN and COMMIT.
+    return prisma.$transaction(
       sql
         .split(";")
-        .filter((statement) => statement.trim() !== "")
+        .map((statement) => statement.trim())
+        .filter((statement) => !["", "BEGIN", "COMMIT"].includes(statement))
         .map((statement) => prisma.$executeRawUnsafe(statement)),
     );
   }
@@ -513,7 +534,7 @@ describe("quarantined recovered payments", () => {
         expect(await w.readRow()).toBeNull();
       }
 
-      await follow("Accept the payment", w);
+      expect((await follow("Accept the payment", w))[1]).toBe(1);
       await expect(w.billing.processStoredEvent("paddle", eventId)).resolves.toBe("applied");
       expect(await w.readRow()).toMatchObject({ providerSubscriptionId: w.subscriptionId, status: "active" });
       expect(await w.readIntent()).toMatchObject({ status: "completed" });
@@ -530,7 +551,7 @@ describe("quarantined recovered payments", () => {
       expect(await w.reconciliation.confirmForPurge(w.organizationId)).toBe(false);
 
       w.state.status = "canceled";
-      await follow("Refuse the payment", w);
+      expect((await follow("Refuse the payment", w))[1]).toBe(1);
       expect(await w.readIntent()).toMatchObject({ status: "refused", providerSubscriptionId: w.subscriptionId });
       expect((await w.readEvent(eventId)).processedAt).not.toBeNull();
 
@@ -553,6 +574,172 @@ describe("quarantined recovered payments", () => {
     expect(await w.readIntent()).toMatchObject({ status: "refused", providerSubscriptionId: null });
   });
 
+  const procedures = ["Accept the payment", "Refuse the payment"];
+
+  async function quarantinedWithEvent() {
+    const w = await world("creating", "items");
+    await recover(w, "items", false);
+    const eventId = await w.enqueue();
+    await deadLetter(w, eventId);
+    return { w, eventId };
+  }
+
+  // Everything an operator mistake could damage.
+  async function damageable(w: World, eventId: string) {
+    const event = await w.readEvent(eventId);
+    return {
+      intents: await prisma.billingCheckoutIntent.findMany({
+        where: { OR: [{ organizationId: w.organizationId }, { providerSubscriptionId: w.subscriptionId }] },
+        orderBy: { id: "asc" },
+      }),
+      processedAt: event.processedAt,
+      failedAt: event.failedAt,
+      attempts: event.attempts,
+      row: await w.readRow(),
+    };
+  }
+
+  async function otherOrganization() {
+    return (await seedOrganization("other", new Date("2027-01-01T00:00:00Z"), 1)).organizationId;
+  }
+
+  it.each(procedures)("changes nothing on a mistyped intent id: %s", async (heading) => {
+    const { w, eventId } = await quarantinedWithEvent();
+    await prisma.billingCheckoutIntent.create({
+      data: {
+        organizationId: w.organizationId,
+        provider: "paddle",
+        providerTransactionId: w.transactionId + "_first",
+        providerSubscriptionId: w.subscriptionId,
+        plan: "team",
+        interval: "month",
+        status: "closed",
+      },
+    });
+    const before = await damageable(w, eventId);
+
+    expect(await follow(heading, w, { intentId: "mistyped" })).toEqual([0, 0, 0]);
+    expect(await damageable(w, eventId)).toEqual(before);
+  });
+
+  it("does not accept a subscription stored for another organization", async () => {
+    const { w, eventId } = await quarantinedWithEvent();
+    const organizationId = await otherOrganization();
+    await prisma.subscription.create({
+      data: {
+        organizationId,
+        provider: "paddle",
+        providerSubscriptionId: w.subscriptionId,
+        plan: "team",
+        interval: "month",
+        status: "active",
+        providerUpdatedAt: new Date("2027-01-01T00:00:00Z"),
+      },
+    });
+    const before = await damageable(w, eventId);
+
+    expect(await follow("Accept the payment", w)).toEqual([0, 0, 0]);
+    expect(await damageable(w, eventId)).toEqual(before);
+  });
+
+  it.each(procedures)("fails when another organization's intent holds the subscription: %s", async (heading) => {
+    const { w, eventId } = await quarantinedWithEvent();
+    await prisma.billingCheckoutIntent.create({
+      data: {
+        organizationId: await otherOrganization(),
+        provider: "paddle",
+        providerTransactionId: w.transactionId + "_theirs",
+        providerSubscriptionId: w.subscriptionId,
+        plan: "team",
+        interval: "month",
+        status: "completed",
+      },
+    });
+    const before = await damageable(w, eventId);
+
+    await expect(follow(heading, w)).rejects.toThrow();
+    expect(await damageable(w, eventId)).toEqual(before);
+  });
+
+  it.each(procedures)("changes nothing on an intent that is not quarantined: %s", async (heading) => {
+    const { w, eventId } = await quarantinedWithEvent();
+    await prisma.billingCheckoutIntent.update({
+      where: { id: w.intent.id },
+      data: { status: heading === "Accept the payment" ? "refused" : "closed" },
+    });
+    const before = await damageable(w, eventId);
+
+    expect(await follow(heading, w)).toEqual([0, 0, 0]);
+    expect(await damageable(w, eventId)).toEqual(before);
+  });
+
+  it.each([
+    ["completed with no subscription", false],
+    ["missing", true],
+  ])("releases checkout and purge by deleting a refused intent whose transaction is %s", async (_label, missing) => {
+    const w = await world("closed");
+    await prisma.billingCheckoutIntent.update({ where: { id: w.intent.id }, data: { status: "refused" } });
+    w.state.checkoutTransaction = { subscriptionId: null, missing };
+    const member = await prisma.member.findFirstOrThrow({ where: { organizationId: w.organizationId } });
+    await prisma.user.update({ where: { id: member.userId }, data: { emailVerified: true } });
+    const controller = new BillingController(
+      {
+        hasCredentialHeader: () => false,
+        requireOrganizationActor: async () => ({
+          via: "session",
+          membershipId: member.id,
+          organization: { id: w.organizationId },
+        }),
+      } as unknown as ActorService,
+      database(),
+      w.provider,
+      clock,
+      w.billing,
+      alerts,
+    );
+    const request = {
+      headers: { "content-type": "application/json", "content-length": "47" },
+      body: { plan: "team", interval: "month", extraSeats: 0 },
+    };
+
+    await expect(controller.createCheckoutSession(request)).rejects.toMatchObject({
+      code: missing ? "PROVIDER_ERROR" : "SUBSCRIPTION_EXISTS",
+    });
+    expect(await w.reconciliation.confirmForPurge(w.organizationId)).toBe(false);
+
+    expect(await follow("Release a refused payment with no subscription", w)).toEqual([1]);
+
+    expect(await w.reconciliation.confirmForPurge(w.organizationId)).toBe(true);
+    await expect(controller.createCheckoutSession(request)).resolves.toEqual({ url: "https://example.com/pay" });
+  });
+
+  it.each([
+    ["refused first", ["_refused", ""]],
+    ["refused last", ["", "_refused"]],
+  ])("holds through a closed link when a quarantined transaction is listed with a %s", async (_label, order) => {
+    const w = await world("closed");
+    await prisma.billingCheckoutIntent.update({ where: { id: w.intent.id }, data: { status: "needs_operator" } });
+    for (const [suffix, status, linked] of [["_refused", "refused", false], ["_first", "closed", true]] as const) {
+      await prisma.billingCheckoutIntent.create({
+        data: {
+          organizationId: w.organizationId,
+          provider: "paddle",
+          providerTransactionId: w.transactionId + suffix,
+          ...(linked ? { providerSubscriptionId: w.subscriptionId } : {}),
+          plan: "team",
+          interval: "month",
+          status,
+        },
+      });
+    }
+    w.state.transactionIds = order.map((suffix) => w.transactionId + suffix);
+    const eventId = await w.enqueue();
+
+    await expect(w.billing.processStoredEvent("paddle", eventId)).rejects.toThrow();
+    expect(await w.readRow()).toBeNull();
+    expect((await w.readEvent(eventId)).processedAt).toBeNull();
+  });
+
   it.each(["needs_operator", "refused"])(
     "does not grant through a closed link while the subscription's transaction is %s",
     async (status) => {
@@ -571,9 +758,14 @@ describe("quarantined recovered payments", () => {
       });
       const eventId = await w.enqueue();
 
-      await expect(w.billing.processStoredEvent("paddle", eventId)).rejects.toThrow();
+      if (status === "refused") {
+        await expect(w.billing.processStoredEvent("paddle", eventId)).resolves.toBe("ignored_no_organization");
+        expect((await w.readEvent(eventId)).processedAt).not.toBeNull();
+      } else {
+        await expect(w.billing.processStoredEvent("paddle", eventId)).rejects.toThrow();
+        expect((await w.readEvent(eventId)).processedAt).toBeNull();
+      }
       expect(await w.readRow()).toBeNull();
-      expect((await w.readEvent(eventId)).processedAt).toBeNull();
     },
   );
 
