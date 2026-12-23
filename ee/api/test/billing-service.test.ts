@@ -985,7 +985,7 @@ describe("BillingService.recordAndApply", () => {
     expect(row?.pendingExtraSeats).toBe(5);
   });
 
-  it("clears an unsettled pending marker when a fresh read observes the requested terms before dispatch deadline", async () => {
+  it("keeps an unsettled marker on a matching read until its dispatch deadline has passed", async () => {
     const { prisma, service } = makeService();
     prisma.organizations.add("org_1");
     const markerAt = new Date("2026-01-16T00:00:00Z");
@@ -1016,6 +1016,19 @@ describe("BillingService.recordAndApply", () => {
       freshReadAt,
     );
     expect(outcome).toBe("applied");
+    expect(prisma.subscriptions.get("org_1")?.pendingOperationId).toBe("op_dispatch");
+
+    await service.applySnapshot(
+      "paddle",
+      snapshot({
+        plan: "team",
+        interval: "month",
+        extraSeats: 5,
+        occurredAt: new Date("2026-01-16T00:17:00Z"),
+      }),
+      false,
+      dispatchDeadlineAt,
+    );
     const row = prisma.subscriptions.get("org_1");
     expect(row?.pendingOperationId).toBeNull();
     expect(row?.pendingDispatchDeadlineAt).toBeNull();
@@ -4900,7 +4913,14 @@ describe("BillingController.changeSubscription", () => {
     provider.getSubscription = async (): Promise<SubscriptionSnapshot | null> => {
       if (options.subscriptionError !== undefined) throw options.subscriptionError;
       await options.duringGetSubscription?.(context);
-      return options.subscriptionSnapshot ?? null;
+      if (options.subscriptionSnapshot !== undefined) return options.subscriptionSnapshot;
+      // By default the provider shows the stored terms, older than the row so nothing is rewritten.
+      const row = subscriptions.get("org_1")!;
+      return snapshot({
+        plan: row.plan,
+        extraSeats: row.extraSeats,
+        occurredAt: new Date("2025-12-01T00:00:00Z"),
+      });
     };
     return { controller, billingService, requests, subscriptions, lockQueries, clock, changeOptionsRequests };
   }
@@ -4924,7 +4944,8 @@ describe("BillingController.changeSubscription", () => {
       },
     });
     await expect(controller.changeSubscription(request)).resolves.toEqual({ status: "pending" });
-    expect(lockQueries).toHaveLength(1);
+    // One lock applies the provider read, one writes the marker.
+    expect(lockQueries).toHaveLength(2);
     expect(lockQueries[0]).toContain("FOR UPDATE");
     expect(subscriptions.get("org_1")).toMatchObject({
       pendingSeatLimit: 1,
@@ -5002,19 +5023,15 @@ describe("BillingController.changeSubscription", () => {
         pendingSeatLimitAt: null,
       },
     });
-    await expect(controller.changeSubscription(request)).resolves.toEqual({ status: "pending" });
-    expect(lockQueries).toHaveLength(1);
-    expect(requests).toEqual([
-      {
-        providerSubscriptionId: "sub_2",
-        plan: "standard",
-        interval: "month",
-        extraSeats: 0,
-      },
-    ]);
+    await expect(controller.changeSubscription(request)).rejects.toMatchObject({
+      status: 409,
+      code: "PLAN_CHANGE_IN_PROGRESS",
+    });
+    expect(lockQueries).toHaveLength(2);
+    expect(requests).toEqual([]);
     expect(subscriptions.get("org_1")).toMatchObject({
-      pendingSeatLimit: 1,
-      pendingSeatLimitAt: new Date("2026-01-16T00:00:00Z"),
+      providerSubscriptionId: "sub_2",
+      pendingSeatLimit: null,
     });
   });
 

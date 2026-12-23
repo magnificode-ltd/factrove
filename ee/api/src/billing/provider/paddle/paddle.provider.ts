@@ -753,7 +753,7 @@ export class PaddleProvider implements BillingProvider {
       interval: Interval;
       extraSeats: number;
     },
-    options?: ChangePlanOptions,
+    options: ChangePlanOptions,
   ): Promise<void> {
     let items: { price_id: string; quantity: number }[];
     try {
@@ -764,10 +764,8 @@ export class PaddleProvider implements BillingProvider {
     }
     // Resolve the catalog before committing dispatch, and do not send the PATCH when the dispatch
     // mark fails: the reservation must still belong to this operation when the request is sent.
-    if (typeof options?.onDispatch === "function") {
-      await options.onDispatch();
-    }
-    const deadline = options?.deadline;
+    await options.onDispatch();
+    const deadline = options.deadline;
     // Enforce the recorded dispatch deadline immediately before sending. A worker paused after
     // committing the dispatch mark may resume after another instance replaced the reservation.
     if (deadline !== undefined && this.clock() >= deadline) {

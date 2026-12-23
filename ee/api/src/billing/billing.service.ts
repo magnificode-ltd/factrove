@@ -114,6 +114,21 @@ export type PendingChangeBinding = {
   pendingDispatchMayHaveSent?: boolean;
 };
 
+// True when nothing was sent for this marker. A dispatch is recorded together with its deadline
+// before the PATCH leaves, so no deadline means no PATCH. Rows without an operation id can come from
+// a release that recorded nothing before sending, and are not known to be unsent.
+export function isKnownUnsentMarker(marker: {
+  pendingOperationId: string | null;
+  pendingDispatchDeadlineAt: Date | null;
+  pendingSettledAt: Date | null;
+}): boolean {
+  return (
+    marker.pendingOperationId !== null &&
+    marker.pendingDispatchDeadlineAt === null &&
+    marker.pendingSettledAt === null
+  );
+}
+
 type Terms = { plan: string; interval: string; status: string; extraSeats: number };
 
 // Whether the provider's terms decide a pending change. freshReadAt is when we asked the provider
@@ -136,17 +151,22 @@ function resolvesPendingChange(
   // dispatch request or the provider write may still be outstanding: a timeout, network error, or
   // 5xx followed by an unchanged read does not prove the write will never land. Neither a webhook
   // nor a deadline window can release it. Only a fresh read that observes conclusive provider
-  // terms (the requested terms or a cancellation) releases it. A definitive rejection clears a
-  // first attempt's marker in the controller; rejecting an identical retry retires an earlier
-  // reservation known never to have dispatched (fencing its original worker), while an earlier
-  // reservation whose dispatch may have reached the provider stays held. Owners may retry an
-  // identical change only when the earlier dispatch is known to be unsent, never while it may have
-  // reached the provider.
+  // terms (the requested terms or a cancellation) releases it. A definitive rejection clears the
+  // marker in the controller, and an old marker that recorded no dispatch is retired.
   if (pending.pendingSettledAt == null) {
     if (freshReadAt === null) {
       return false;
     }
     if (freshReadAt.getTime() < pending.pendingSeatLimitAt.getTime()) {
+      return false;
+    }
+    // Until the dispatch deadline the PATCH may not even have left, so requested terms seen now can
+    // be someone else's and ours could still follow. A cancellation is final either way.
+    if (
+      terms.status !== "canceled" &&
+      pending.pendingDispatchDeadlineAt != null &&
+      freshReadAt.getTime() < pending.pendingDispatchDeadlineAt.getTime()
+    ) {
       return false;
     }
     return matches;
@@ -1178,6 +1198,28 @@ export class BillingService {
       await this.alerts.send(settled.alert.condition, settled.alert.subjectId, settled.alert.details);
     }
     return settled.outcome;
+  }
+
+  // Drops a marker that sent nothing. It applies only while the same operation still has no recorded
+  // dispatch, so its worker, if it resumes, fails to record one and sends nothing.
+  async retireUnsentPendingChange(
+    organizationId: string,
+    marker: { pendingOperationId: string | null; pendingSeatLimitAt: Date },
+  ): Promise<boolean> {
+    return this.prisma.$transaction(async (tx) => {
+      await lockOrganization(tx, organizationId);
+      const updated = await tx.subscription.updateMany({
+        where: {
+          organizationId,
+          pendingOperationId: marker.pendingOperationId,
+          pendingSeatLimitAt: marker.pendingSeatLimitAt,
+          pendingDispatchDeadlineAt: null,
+          pendingSettledAt: null,
+        },
+        data: NO_PENDING_CHANGE,
+      });
+      return updated.count === 1;
+    });
   }
 
   // Same rules as recordAndApply without the billing_event insert; used by reconciliation and plan

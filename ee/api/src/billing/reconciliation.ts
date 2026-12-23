@@ -17,7 +17,12 @@ import {
   touchCreatingAttempt,
   type SnapshotAttribution,
 } from "./checkout-intents.js";
-import { BillingService, type PendingChangeBinding } from "./billing.service.js";
+import {
+  BillingService,
+  type PendingChangeBinding,
+  isKnownUnsentMarker,
+  PENDING_CHANGE_SETTLE_MS,
+} from "./billing.service.js";
 import { CLOCK, type Clock } from "./clock.js";
 import { lockOrganization } from "./purge-port.js";
 import { addDays, canceledAccessEnd } from "./plan-entitlements.js";
@@ -626,6 +631,10 @@ export class BillingReconciliation {
         if (deadlinePassed()) {
           return stop();
         }
+        await this.reviewPendingChange(row.organizationId, resolved, readAt);
+        if (deadlinePassed()) {
+          return stop();
+        }
       } catch {
         result.failed += 1;
         if (deadlinePassed()) {
@@ -801,6 +810,55 @@ export class BillingReconciliation {
       return stop();
     }
     return finish();
+  }
+
+  // What a fresh read left pending. An old change that recorded no dispatch is retired. One that
+  // may have been sent stays held, and the operator is told once its dispatch deadline has passed.
+  private async reviewPendingChange(
+    organizationId: string,
+    snapshot: SubscriptionSnapshot,
+    readAt: Date,
+  ): Promise<void> {
+    const row = await this.prisma.subscription.findUnique({
+      where: { organizationId },
+      select: {
+        pendingOperationId: true,
+        pendingSeatLimit: true,
+        pendingSeatLimitAt: true,
+        pendingDispatchDeadlineAt: true,
+        pendingSettledAt: true,
+        pendingPlan: true,
+        pendingInterval: true,
+        pendingExtraSeats: true,
+      },
+    });
+    if (
+      row === null ||
+      row.pendingSeatLimit === null ||
+      row.pendingSeatLimitAt === null ||
+      row.pendingSettledAt !== null
+    ) {
+      return;
+    }
+    const settleBy = row.pendingSeatLimitAt.getTime() + PENDING_CHANGE_SETTLE_MS;
+    if (isKnownUnsentMarker(row)) {
+      if (this.clock.now().getTime() >= settleBy) {
+        await this.billing.retireUnsentPendingChange(organizationId, {
+          pendingOperationId: row.pendingOperationId,
+          pendingSeatLimitAt: row.pendingSeatLimitAt,
+        });
+      }
+      return;
+    }
+    if (
+      readAt.getTime() >= (row.pendingDispatchDeadlineAt?.getTime() ?? settleBy) &&
+      snapshot.status !== "canceled" &&
+      (snapshot.plan !== row.pendingPlan ||
+        snapshot.interval !== row.pendingInterval ||
+        snapshot.extraSeats !== row.pendingExtraSeats)
+    ) {
+      await this.alerts.send("plan_change.unresolved", organizationId, { organizationId });
+    }
   }
 
   async confirmForPurge(organizationId: string, deadline?: number): Promise<boolean> {
