@@ -271,6 +271,47 @@ describe("createCheckoutSession", () => {
     expect(findCall(calls, "POST", "/transactions")).toBeUndefined();
   });
 
+  it("refuses to post the transaction when the dispatch deadline has passed at send time", async () => {
+    const { fetchImpl, calls } = makeFetch([
+      pricesRoute(),
+      (call) =>
+        call.method === "GET" && call.url.includes("/customers?email=")
+          ? { status: 200, body: { data: [] } }
+          : undefined,
+      (call) =>
+        call.method === "POST" && call.url.endsWith("/customers")
+          ? { status: 201, body: { data: { id: "ctm_new" } } }
+          : undefined,
+      (call) =>
+        call.method === "POST" && call.url.endsWith("/transactions")
+          ? { status: 201, body: { data: { id: "txn_1", checkout: { url: "https://pay.example.com/c" } } } }
+          : undefined,
+    ]);
+    const nowStart = Date.parse("2027-01-15T09:00:00Z");
+    const deadline = nowStart + 15 * 60_000;
+    let now = nowStart;
+    const provider = new PaddleProvider(CONFIG, fetchImpl, () => now);
+
+    await expect(
+      provider.createCheckoutSession({
+        organizationId: "org_123",
+        email: "user@example.com",
+        plan: "team",
+        interval: "month",
+        extraSeats: 0,
+        attemptId: "creating_test",
+        deadline,
+        onCustomerResolved: async () => undefined,
+        onBeforeTransactionCreate: async () => {
+          now = deadline + 1_000;
+        },
+      }),
+    ).rejects.toThrow("Paddle request deadline exceeded");
+
+    expect(findCall(calls, "POST", "/customers")).toBeDefined();
+    expect(findCall(calls, "POST", "/transactions")).toBeUndefined();
+  });
+
   it("omits the seat item for a plan that does not allow extra seats", async () => {
     const { fetchImpl, calls } = makeFetch([
       pricesRoute(),

@@ -172,6 +172,7 @@ export async function purgeStateFingerprint(
       status: true,
       providerSubscriptionId: true,
       transactionDispatched: true,
+      sendDeadlineAt: true,
       updatedAt: true,
     },
   });
@@ -191,6 +192,7 @@ export async function purgeStateFingerprint(
       status: intent.status,
       providerSubscriptionId: intent.providerSubscriptionId,
       transactionDispatched: intent.transactionDispatched,
+      sendDeadlineAt: intent.sendDeadlineAt?.toISOString() ?? null,
       updatedAt: intent.updatedAt.toISOString(),
     }))
     .sort((left, right) => left.id.localeCompare(right.id));
@@ -290,6 +292,7 @@ export class BillingReconciliation {
         providerTransactionId: string;
         providerCustomerId: string | null;
         transactionDispatched: boolean;
+        sendDeadlineAt: Date | null;
         plan: string;
         interval: string;
         extraSeats: number;
@@ -309,6 +312,7 @@ export class BillingReconciliation {
             providerTransactionId: true,
             providerCustomerId: true,
             transactionDispatched: true,
+            sendDeadlineAt: true,
             plan: true,
             interval: true,
             extraSeats: true,
@@ -333,6 +337,7 @@ export class BillingReconciliation {
           providerTransactionId: intent.providerTransactionId,
           providerCustomerId: intent.providerCustomerId ?? null,
           transactionDispatched: intent.transactionDispatched ?? false,
+          sendDeadlineAt: intent.sendDeadlineAt ?? null,
           plan: intent.plan,
           interval: intent.interval,
           extraSeats: intent.extraSeats,
@@ -342,6 +347,7 @@ export class BillingReconciliation {
           this.provider,
           attempt,
           creatingDeadline === undefined ? undefined : { deadline: creatingDeadline },
+          this.clock.now().getTime(),
         );
         if (resolution.kind === "unresolved") {
           result.failed += 1;

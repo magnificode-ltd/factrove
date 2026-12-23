@@ -20,6 +20,7 @@ import type {
 
 export const CHECKOUT_INTENT_MISMATCH_CONDITION = "subscription.checkout_intent_mismatch";
 export const CHECKOUT_ATTEMPT_PREFIX = "creating_";
+export const CHECKOUT_SEND_DEADLINE_MS = 15 * 60 * 1000;
 
 export function checkoutAttemptTransactionId(): string {
   return CHECKOUT_ATTEMPT_PREFIX + (globalThis as { crypto: { randomUUID(): string } }).crypto.randomUUID();
@@ -330,6 +331,7 @@ export type CreatingAttempt = {
   providerTransactionId: string;
   providerCustomerId: string | null;
   transactionDispatched: boolean;
+  sendDeadlineAt?: Date | null;
   plan: string;
   interval: string;
   extraSeats: number;
@@ -345,7 +347,7 @@ export type CreatingAttemptResolution =
   | { kind: "absent" }
   | {
       kind: "unresolved";
-      reason: "customer_unknown" | "lookup_failed" | "transaction_mismatch" | "unknown_status";
+      reason: "customer_unknown" | "lookup_failed" | "transaction_mismatch" | "unknown_status" | "dispatch_pending";
     };
 
 export type CreatingAttemptUpdateData = {
@@ -355,6 +357,7 @@ export type CreatingAttemptUpdateData = {
   expectedItems?: Prisma.InputJsonValue;
   status?: string;
   transactionDispatched?: boolean;
+  sendDeadlineAt?: Date | null;
   updatedAt?: Date;
 };
 
@@ -448,6 +451,7 @@ export async function resolveCreatingAttempt(
   provider: BillingProvider,
   attempt: CreatingAttempt,
   options?: ProviderListOptions,
+  nowMs: number = Date.now(),
 ): Promise<CreatingAttemptResolution> {
   const placeholder = isCheckoutAttemptTransactionId(attempt.providerTransactionId);
   // The dispatch mark commits before POST /transactions, so an undispatched attempt without a
@@ -479,6 +483,14 @@ export async function resolveCreatingAttempt(
       return { kind: "unresolved", reason: "lookup_failed" };
     }
     if (matched === null) {
+      if (
+        attempt.transactionDispatched &&
+        attempt.sendDeadlineAt !== null &&
+        attempt.sendDeadlineAt !== undefined &&
+        attempt.sendDeadlineAt.getTime() > nowMs
+      ) {
+        return { kind: "unresolved", reason: "dispatch_pending" };
+      }
       return { kind: "absent" };
     }
     const normalized = normalizeCustomerTransaction(matched);
@@ -623,11 +635,12 @@ export async function markCreatingAttemptDispatched(
     organizationId: string;
     providerTransactionId: string;
   },
+  sendDeadlineAt: Date,
 ): Promise<CreatingAttemptUpdateResult> {
   return updateCreatingAttempt(
     prisma,
     { ...attempt, transactionDispatched: false },
-    { transactionDispatched: true },
+    { transactionDispatched: true, sendDeadlineAt },
   );
 }
 

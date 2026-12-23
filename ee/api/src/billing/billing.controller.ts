@@ -26,6 +26,7 @@ import { lockOrganization } from "./purge-port.js";
 import { isPlanKey, planDisplay, plans, seatCount, type PlanKey } from "./plans.js";
 import { CHECKOUT_EXPIRY_MS } from "./reconciliation.js";
 import {
+  CHECKOUT_SEND_DEADLINE_MS,
   checkoutAttemptTransactionId,
   commitCreatingAttemptResolution,
   isCheckoutAttemptTransactionId,
@@ -776,7 +777,12 @@ export class BillingController {
       return { result: "provider_error" };
     }
     for (const attempt of staleAttempts) {
-      const resolution = await resolveCreatingAttempt(provider, attempt);
+      const resolution = await resolveCreatingAttempt(
+        provider,
+        attempt,
+        undefined,
+        this.clock.now().getTime(),
+      );
       if (resolution.kind === "unresolved") {
         await this.alertCreatingAttemptExpired(attempt.id, organizationId);
         return { result: "provider_error" };
@@ -1008,47 +1014,52 @@ export class BillingController {
       return attempt;
     }
 
-    let session: CheckoutSessionResult;
     let dispatchMarked = false;
+    const checkoutOptions: Parameters<BillingProvider["createCheckoutSession"]>[0] = {
+      organizationId,
+      email: owner.email,
+      plan: change.plan,
+      interval: change.interval,
+      extraSeats: change.extraSeats,
+      attemptId: attempt.providerTransactionId,
+      attributableCustomerIds,
+      deadline: undefined,
+      onCustomerResolved: async (providerCustomerId) => {
+        const updated = await updateCreatingAttempt(
+          this.prisma,
+          {
+            id: attempt.intentId,
+            organizationId,
+            providerTransactionId: attempt.providerTransactionId,
+            transactionDispatched: false,
+          },
+          { providerCustomerId },
+        );
+        if (updated !== "updated") {
+          throw providerError();
+        }
+      },
+      onBeforeTransactionCreate: async () => {
+        const sendDeadlineAt = new Date(this.clock.now().getTime() + CHECKOUT_SEND_DEADLINE_MS);
+        const marked = await markCreatingAttemptDispatched(
+          this.prisma,
+          {
+            id: attempt.intentId,
+            organizationId,
+            providerTransactionId: attempt.providerTransactionId,
+          },
+          sendDeadlineAt,
+        );
+        if (marked !== "updated") {
+          throw providerError();
+        }
+        dispatchMarked = true;
+        checkoutOptions.deadline = sendDeadlineAt.getTime();
+      },
+    };
+    let session: CheckoutSessionResult;
     try {
-      session = await provider.createCheckoutSession({
-        organizationId,
-        email: owner.email,
-        plan: change.plan,
-        interval: change.interval,
-        extraSeats: change.extraSeats,
-        attemptId: attempt.providerTransactionId,
-        attributableCustomerIds,
-        onCustomerResolved: async (providerCustomerId) => {
-          const updated = await updateCreatingAttempt(
-            this.prisma,
-            {
-              id: attempt.intentId,
-              organizationId,
-              providerTransactionId: attempt.providerTransactionId,
-              transactionDispatched: false,
-            },
-            { providerCustomerId },
-          );
-          if (updated !== "updated") {
-            throw providerError();
-          }
-        },
-        onBeforeTransactionCreate: async () => {
-          const marked = await markCreatingAttemptDispatched(
-            this.prisma,
-            {
-              id: attempt.intentId,
-              organizationId,
-              providerTransactionId: attempt.providerTransactionId,
-            },
-          );
-          if (marked !== "updated") {
-            throw providerError();
-          }
-          dispatchMarked = true;
-        },
-      });
+      session = await provider.createCheckoutSession(checkoutOptions);
     } catch (error) {
       if (isCustomerBindingConflict(error)) {
         await this.sendCustomerBindingAlert(organizationId);
@@ -1402,6 +1413,7 @@ export class BillingController {
         extraSeats: true,
         expectedItems: true,
         transactionDispatched: true,
+        sendDeadlineAt: true,
       },
       orderBy: [{ updatedAt: "asc" }, { createdAt: "asc" }],
     });
@@ -1411,6 +1423,7 @@ export class BillingController {
       providerTransactionId: attempt.providerTransactionId,
       providerCustomerId: attempt.providerCustomerId ?? null,
       transactionDispatched: attempt.transactionDispatched ?? false,
+      sendDeadlineAt: attempt.sendDeadlineAt ?? null,
       plan: attempt.plan,
       interval: attempt.interval,
       extraSeats: attempt.extraSeats,

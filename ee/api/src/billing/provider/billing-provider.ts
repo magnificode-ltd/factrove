@@ -127,6 +127,10 @@ export interface BillingProvider {
     onCustomerResolved?: (providerCustomerId: string) => Promise<void>;
     // Must commit before POST /transactions; if it rejects, the transaction POST must not be sent.
     onBeforeTransactionCreate?: () => Promise<void>;
+    // Milliseconds since epoch. The caller fills this from onBeforeTransactionCreate; the adapter
+    // refuses to send the transaction POST once this deadline passes, so a paused worker cannot
+    // send a stale checkout transaction late.
+    deadline?: number;
   }): Promise<CheckoutSessionResult>;
   // Checks whether the customer belongs to this organization without writing provider state.
   // An untagged customer is accepted only when attributableCustomerIds establishes unique ownership.

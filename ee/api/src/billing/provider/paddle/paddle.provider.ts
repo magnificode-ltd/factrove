@@ -433,6 +433,7 @@ export class PaddleProvider implements BillingProvider {
     attributableCustomerIds?: readonly string[];
     onCustomerResolved?: (providerCustomerId: string) => Promise<void>;
     onBeforeTransactionCreate?: () => Promise<void>;
+    deadline?: number;
   }): Promise<CheckoutSessionResult> {
     const items = await this.buildItems(i.plan, i.interval, i.extraSeats);
     const customerId = await this.findOrCreateCustomer(
@@ -449,12 +450,21 @@ export class PaddleProvider implements BillingProvider {
     if (typeof i.onBeforeTransactionCreate === "function") {
       await i.onBeforeTransactionCreate();
     }
-    const raw = await this.request("POST", this.baseUrl + "/transactions", {
-      items,
-      customer_id: customerId,
-      // Custom data is only a correlation hint for reconciliation, never organization attribution.
-      custom_data: { organizationId: i.organizationId, attemptId: i.attemptId },
-    });
+    const deadline = i.deadline;
+    if (deadline !== undefined && this.clock() >= deadline) {
+      throw new Error("Paddle request deadline exceeded");
+    }
+    const raw = await this.request(
+      "POST",
+      this.baseUrl + "/transactions",
+      {
+        items,
+        customer_id: customerId,
+        // Custom data is only a correlation hint for reconciliation, never organization attribution.
+        custom_data: { organizationId: i.organizationId, attemptId: i.attemptId },
+      },
+      deadline === undefined ? undefined : { deadline },
+    );
     const data = asRecord(raw.data);
     const providerTransactionId = stringField(data, "id");
     if (providerTransactionId === null) {

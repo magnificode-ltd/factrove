@@ -8,6 +8,7 @@ import { describe, expect, it, vi } from "vitest";
 import { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
 import type { ActorService, ActorWithOrganization } from "@factrove/api/dist/auth/actor.service.js";
 import { BillingController } from "../src/billing/billing.controller.js";
+import { CHECKOUT_SEND_DEADLINE_MS } from "../src/billing/checkout-intents.js";
 import { BillingWebhookController } from "../src/billing/webhook.js";
 import type { BillingAlerts } from "../src/billing/alerts.js";
 import type { Clock } from "../src/billing/clock.js";
@@ -3219,18 +3220,66 @@ describe("BillingController.createCheckoutSession", () => {
     expect(attempt?.providerCustomerId).toBe("ctm_checkout");
   });
 
-  it("persists the dispatch mark before sending the transaction POST", async () => {
-    const { controller, transactionPostState } = setup(null);
+  it("persists the dispatch mark and send deadline before sending the transaction POST", async () => {
+    const { controller, checkoutRequests, transactionPostState } = setup(null);
 
     await expect(controller.createCheckoutSession(request)).resolves.toEqual({
       url: "https://example.com/checkout",
     });
+    const sendDeadlineAt = new Date(clockNow().getTime() + CHECKOUT_SEND_DEADLINE_MS);
     expect(transactionPostState.count).toBe(1);
     expect(transactionPostState.intent).toEqual(expect.objectContaining({
       status: "creating",
       providerCustomerId: "ctm_checkout",
       transactionDispatched: true,
+      sendDeadlineAt,
     }));
+    expect((checkoutRequests[0] as { deadline?: number }).deadline).toBe(sendDeadlineAt.getTime());
+  });
+
+  it("keeps an aged dispatched attempt reserved until its send deadline passes, then resolves it conclusively", async () => {
+    const staleAttempt = openIntent({
+      id: "intent_stale",
+      providerTransactionId: "creating_aged_worker",
+      providerCustomerId: "ctm_aged",
+      status: "creating",
+      transactionDispatched: true,
+      sendDeadlineAt: new Date(clockNow().getTime() + CHECKOUT_SEND_DEADLINE_MS),
+      createdAt: new Date(clockNow().getTime() - 25 * 60 * 60 * 1000),
+    });
+    const { controller, checkoutRequests, attemptRequests, intents, providerCalls, sent } = setup(null, {
+      intents: [staleAttempt],
+    });
+
+    await expect(controller.createCheckoutSession(request)).rejects.toMatchObject({
+      status: 502,
+      code: "PROVIDER_ERROR",
+    });
+    expect(intents.get("intent_stale")?.status).toBe("creating");
+    expect(intents.get("intent_stale")?.transactionDispatched).toBe(true);
+    expect(checkoutRequests).toEqual([]);
+    expect(attemptRequests).toEqual([]);
+    expect(providerCalls).toEqual(["findAttempt:creating_aged_worker"]);
+    expect(sent).toEqual([
+      {
+        condition: "checkout.creating_expired",
+        subjectId: "intent_stale",
+        details: { organizationId: "org_1" },
+      },
+    ]);
+
+    intents.get("intent_stale")!.sendDeadlineAt = new Date(clockNow().getTime() - 1_000);
+    await expect(controller.createCheckoutSession(request)).resolves.toEqual({
+      url: "https://example.com/checkout",
+    });
+    expect(intents.get("intent_stale")?.status).toBe("closed");
+    expect(checkoutRequests).toHaveLength(1);
+    expect(attemptRequests).toHaveLength(1);
+    expect(providerCalls).toEqual([
+      "findAttempt:creating_aged_worker",
+      "findAttempt:creating_aged_worker",
+      "create",
+    ]);
   });
 
   it("does not send the transaction POST when persisting the dispatch mark fails", async () => {

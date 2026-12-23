@@ -158,6 +158,7 @@ describe("PostgreSQL artifact persistence", () => {
       "20261223120000_subscription_pending_operation",
       "20261223130000_checkout_transaction_dispatch",
       "20261223140000_subscription_pending_dispatch_deadline",
+      "20261223150000_checkout_intent_send_deadline",
     ]);
   });
 
@@ -836,12 +837,14 @@ describe("billing tables on an existing database", () => {
       const pendingOperationMigration = "20261223120000_subscription_pending_operation";
       const dispatchMigration = "20261223130000_checkout_transaction_dispatch";
       const pendingDispatchDeadlineMigration = "20261223140000_subscription_pending_dispatch_deadline";
+      const checkoutSendDeadlineMigration = "20261223150000_checkout_intent_send_deadline";
       expect(names).toContain(billingMigration);
       expect(names).toContain(checkoutMigration);
       expect(names).toContain(noticeMigration);
       expect(names).toContain(pendingOperationMigration);
       expect(names).toContain(dispatchMigration);
       expect(names).toContain(pendingDispatchDeadlineMigration);
+      expect(names).toContain(checkoutSendDeadlineMigration);
       for (const name of names) {
         if (
           name === billingMigration ||
@@ -849,7 +852,8 @@ describe("billing tables on an existing database", () => {
           name === noticeMigration ||
           name === pendingOperationMigration ||
           name === dispatchMigration ||
-          name === pendingDispatchDeadlineMigration
+          name === pendingDispatchDeadlineMigration ||
+          name === checkoutSendDeadlineMigration
         ) {
           continue;
         }
@@ -907,6 +911,11 @@ describe("billing tables on an existing database", () => {
         "utf8",
       );
       await client.query(pendingDispatchDeadlineSql);
+      const checkoutSendDeadlineSql = await readFile(
+        fileURLToPath(new URL(`../prisma/migrations/${checkoutSendDeadlineMigration}/migration.sql`, import.meta.url)),
+        "utf8",
+      );
+      await client.query(checkoutSendDeadlineSql);
 
       const artifact = await client.query<{ object_key: string; mime_type: string; type: string }>(
         `SELECT "object_key", "mime_type", "type"::text AS type FROM "artifact" WHERE "id" = '00000000-0000-4000-8000-000000000099'`,
@@ -950,6 +959,16 @@ describe("billing tables on an existing database", () => {
         { column_name: "pending_dispatch_deadline_at", data_type: "timestamp with time zone" },
         { column_name: "pending_operation_id", data_type: "text" },
         { column_name: "pending_settled_at", data_type: "timestamp with time zone" },
+      ]);
+      const checkoutDispatchColumns = await client.query<{ column_name: string; data_type: string }>(
+        `SELECT column_name, data_type FROM information_schema.columns
+         WHERE table_schema = 'public' AND table_name = 'billing_checkout_intent'
+           AND column_name IN ('transaction_dispatched', 'send_deadline_at')
+         ORDER BY column_name`,
+      );
+      expect(checkoutDispatchColumns.rows).toEqual([
+        { column_name: "send_deadline_at", data_type: "timestamp with time zone" },
+        { column_name: "transaction_dispatched", data_type: "boolean" },
       ]);
     } finally {
       await client.end();

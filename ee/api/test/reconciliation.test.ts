@@ -6,7 +6,10 @@ import { describe, expect, it, vi } from "vitest";
 import { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
 import type { BillingAlerts } from "../src/billing/alerts.js";
 import { BillingService, type ApplyOutcome } from "../src/billing/billing.service.js";
-import { completeSnapshotIntent } from "../src/billing/checkout-intents.js";
+import {
+  CHECKOUT_SEND_DEADLINE_MS,
+  completeSnapshotIntent,
+} from "../src/billing/checkout-intents.js";
 import type { Clock } from "../src/billing/clock.js";
 import {
   BillingReconciliation,
@@ -66,6 +69,7 @@ type IntentRow = {
   expectedItems?: unknown | null;
   status: string;
   transactionDispatched: boolean;
+  sendDeadlineAt?: Date | null;
   createdAt?: Date;
 };
 
@@ -592,14 +596,15 @@ function makeReconciliation(provider: FakeProvider | null) {
   const prisma = new FakePrisma();
   const billing = new FakeBilling(prisma);
   const sent: SentAlert[] = [];
+  const clock = new FixedClock();
   const reconciliation = new BillingReconciliation(
     prisma.asService(),
     provider as unknown as BillingProvider | null,
     billing.asService(),
     fakeAlerts(sent),
-    new FixedClock(),
+    clock,
   );
-  return { prisma, billing, sent, reconciliation };
+  return { prisma, billing, sent, reconciliation, clock };
 }
 
 function makeReconciliationWithService(provider: FakeProvider) {
@@ -669,6 +674,7 @@ function seedIntent(prisma: FakePrisma, over: Partial<IntentRow> = {}): IntentRo
     expectedItems: null,
     status: "completed",
     transactionDispatched: false,
+    sendDeadlineAt: null,
     ...over,
   };
   prisma.intents.set(intent.id, intent);
@@ -3368,6 +3374,57 @@ describe("BillingReconciliation abandoned checkouts", () => {
     expect(result.repaired).toBe(0);
   });
 
+  it("keeps an aged dispatched attempt reserved until its send deadline passes, then closes after a conclusive lookup", async () => {
+    const provider = new FakeProvider();
+    const { prisma, reconciliation, clock, sent } = makeReconciliation(provider);
+    const sendDeadlineAt = new Date(clock.current.getTime() + CHECKOUT_SEND_DEADLINE_MS);
+    seedIntent(prisma, {
+      status: "creating",
+      providerTransactionId: "creating_aged_worker",
+      providerSubscriptionId: null,
+      providerCustomerId: "ctm_aged",
+      transactionDispatched: true,
+      sendDeadlineAt,
+      createdAt: hoursAgo(25),
+    });
+    provider.attemptTransactionReplies.set("ctm_aged|creating_aged_worker", null);
+
+    const beforeDeadline = await reconciliation.expireCheckouts();
+
+    expect(prisma.intents.get("intent_1")?.status).toBe("creating");
+    expect(prisma.intents.get("intent_1")?.transactionDispatched).toBe(true);
+    expect(prisma.intents.get("intent_1")?.sendDeadlineAt).toEqual(sendDeadlineAt);
+    expect(provider.attemptTransactionLookups).toEqual([
+      { providerCustomerId: "ctm_aged", attemptId: "creating_aged_worker", options: undefined },
+    ]);
+    expect(await reconciliation.confirmForPurge("org_1")).toBe(false);
+    expect(beforeDeadline.failed).toBe(1);
+    expect(sent).toEqual([
+      {
+        condition: "checkout.creating_expired",
+        subjectId: "intent_1",
+        details: { organizationId: "org_1" },
+      },
+      {
+        condition: "reconcile.failed",
+        subjectId: "job",
+        details: { count: 1 },
+      },
+    ]);
+
+    clock.current = new Date(sendDeadlineAt.getTime() + 60_000);
+    const afterDeadline = await reconciliation.expireCheckouts();
+
+    expect(provider.attemptTransactionLookups).toEqual([
+      { providerCustomerId: "ctm_aged", attemptId: "creating_aged_worker", options: undefined },
+      { providerCustomerId: "ctm_aged", attemptId: "creating_aged_worker", options: undefined },
+    ]);
+    expect(prisma.intents.get("intent_1")?.status).toBe("closed");
+    expect(await reconciliation.confirmForPurge("org_1")).toBe(true);
+    expect(afterDeadline.repaired).toBe(1);
+    expect(afterDeadline.failed).toBe(0);
+  });
+
   it("keeps a recent creating attempt unresolved", async () => {
     const provider = new FakeProvider();
     const { prisma, sent, reconciliation } = makeReconciliation(provider);
@@ -3410,6 +3467,7 @@ describe("BillingReconciliation abandoned checkouts", () => {
         extraSeats: true,
         expectedItems: true,
         transactionDispatched: true,
+        sendDeadlineAt: true,
         createdAt: true,
       },
       orderBy: [{ updatedAt: "asc" }, { createdAt: "asc" }],
