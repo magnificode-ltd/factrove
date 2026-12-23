@@ -67,7 +67,7 @@ Only do this after confirming that the customer and subscription belong to the i
 BEGIN;
 UPDATE billing_checkout_intent SET provider_subscription_id = NULL, updated_at = now()
   WHERE provider = 'paddle' AND provider_subscription_id = '<subscription id>' AND id <> '<intent id>'
-    AND organization_id = (SELECT organization_id FROM billing_checkout_intent WHERE id = '<intent id>');
+    AND organization_id = (SELECT organization_id FROM billing_checkout_intent WHERE id = '<intent id>' AND status = 'needs_operator');
 UPDATE billing_checkout_intent
   SET status = 'open', provider_subscription_id = '<subscription id>', provider_customer_id = '<customer id>', updated_at = now()
   WHERE id = '<intent id>' AND status = 'needs_operator'
@@ -88,9 +88,10 @@ First cancel the subscription and refund in Paddle, and confirm that no live sub
 BEGIN;
 UPDATE billing_checkout_intent SET provider_subscription_id = NULL, updated_at = now()
   WHERE provider = 'paddle' AND provider_subscription_id = '<subscription id>' AND id <> '<intent id>'
-    AND organization_id = (SELECT organization_id FROM billing_checkout_intent WHERE id = '<intent id>');
+    AND organization_id = (SELECT organization_id FROM billing_checkout_intent WHERE id = '<intent id>' AND status = 'needs_operator');
 UPDATE billing_checkout_intent SET status = 'refused', provider_subscription_id = '<subscription id>', updated_at = now()
-  WHERE id = '<intent id>' AND status = 'needs_operator';
+  WHERE id = '<intent id>' AND status = 'needs_operator'
+    AND NOT EXISTS (SELECT 1 FROM subscription s WHERE s.provider = 'paddle' AND s.provider_subscription_id = '<subscription id>' AND s.organization_id <> billing_checkout_intent.organization_id);
 UPDATE billing_event SET processed_at = now(), failed_at = NULL, next_attempt_at = NULL, locked_until = NULL
   WHERE provider = 'paddle' AND processed_at IS NULL AND payload->'data'->>'id' = '<subscription id>'
     AND EXISTS (SELECT 1 FROM billing_checkout_intent WHERE id = '<intent id>' AND status = 'refused' AND provider_subscription_id = '<subscription id>');

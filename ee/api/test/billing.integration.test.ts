@@ -622,7 +622,7 @@ describe("quarantined recovered payments", () => {
     expect(await damageable(w, eventId)).toEqual(before);
   });
 
-  it("does not accept a subscription stored for another organization", async () => {
+  it.each(procedures)("changes nothing for a subscription stored for another organization: %s", async (heading) => {
     const { w, eventId } = await quarantinedWithEvent();
     const organizationId = await otherOrganization();
     await prisma.subscription.create({
@@ -638,7 +638,7 @@ describe("quarantined recovered payments", () => {
     });
     const before = await damageable(w, eventId);
 
-    expect(await follow("Accept the payment", w)).toEqual([0, 0, 0]);
+    expect(await follow(heading, w)).toEqual([0, 0, 0]);
     expect(await damageable(w, eventId)).toEqual(before);
   });
 
@@ -666,6 +666,18 @@ describe("quarantined recovered payments", () => {
     await prisma.billingCheckoutIntent.update({
       where: { id: w.intent.id },
       data: { status: heading === "Accept the payment" ? "refused" : "closed" },
+    });
+    // Another intent of the same organization holds the link, which must stay where it is.
+    await prisma.billingCheckoutIntent.create({
+      data: {
+        organizationId: w.organizationId,
+        provider: "paddle",
+        providerTransactionId: w.transactionId + "_first",
+        providerSubscriptionId: w.subscriptionId,
+        plan: "team",
+        interval: "month",
+        status: "closed",
+      },
     });
     const before = await damageable(w, eventId);
 
