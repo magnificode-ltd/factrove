@@ -1178,6 +1178,136 @@ describe("BillingService.recordAndApply", () => {
     expect(row?.pendingSeatLimitAt).toEqual(markerAt);
   });
 
+  it("clears an unsettled marker when a fresh same-revision snapshot confirms the requested terms", async () => {
+    const { prisma, service } = makeService();
+    prisma.organizations.add("org_1");
+    const markerAt = new Date("2026-01-16T00:00:00Z");
+    prisma.subscriptions.set("org_1", {
+      ...snapshot({ plan: "team", interval: "month", extraSeats: 5 }),
+      provider: "paddle",
+      providerUpdatedAt: new Date("2026-01-17T00:00:00Z"),
+      pendingOperationId: "op_applied_upgrade",
+      pendingDispatchDeadlineAt: new Date("2026-01-16T00:20:00Z"),
+      pendingSettledAt: null,
+      pendingSeatLimit: 1,
+      pendingSeatLimitAt: markerAt,
+      pendingPlan: "team",
+      pendingInterval: "month",
+      pendingExtraSeats: 5,
+    });
+    const outcome = await service.applySnapshot(
+      "paddle",
+      snapshot({
+        plan: "team",
+        interval: "month",
+        extraSeats: 5,
+        occurredAt: new Date("2026-01-17T00:00:00Z"),
+      }),
+      false,
+      new Date("2026-01-17T00:05:00Z"),
+      undefined,
+      { pendingOperationId: "op_applied_upgrade", pendingSeatLimitAt: markerAt },
+    );
+    expect(outcome).toBe("stale");
+    expect(prisma.subscriptions.get("org_1")).toMatchObject({
+      plan: "team",
+      extraSeats: 5,
+      pendingOperationId: null,
+      pendingDispatchDeadlineAt: null,
+      pendingSettledAt: null,
+      pendingSeatLimit: null,
+      pendingSeatLimitAt: null,
+      pendingPlan: null,
+      pendingInterval: null,
+      pendingExtraSeats: null,
+    });
+  });
+
+  it("does not clear a different unsettled marker when a same-revision snapshot confirms the terms", async () => {
+    const { prisma, service } = makeService();
+    prisma.organizations.add("org_1");
+    const markerAt = new Date("2026-01-16T00:00:00Z");
+    prisma.subscriptions.set("org_1", {
+      ...snapshot({ plan: "team", interval: "month", extraSeats: 5 }),
+      provider: "paddle",
+      providerUpdatedAt: new Date("2026-01-17T00:00:00Z"),
+      pendingOperationId: "op_new",
+      pendingDispatchDeadlineAt: new Date("2026-01-16T00:20:00Z"),
+      pendingSettledAt: null,
+      pendingSeatLimit: 1,
+      pendingSeatLimitAt: markerAt,
+      pendingPlan: "team",
+      pendingInterval: "month",
+      pendingExtraSeats: 5,
+    });
+    const outcome = await service.applySnapshot(
+      "paddle",
+      snapshot({
+        plan: "team",
+        interval: "month",
+        extraSeats: 5,
+        occurredAt: new Date("2026-01-17T00:00:00Z"),
+      }),
+      false,
+      new Date("2026-01-17T00:05:00Z"),
+      undefined,
+      { pendingOperationId: "op_old", pendingSeatLimitAt: markerAt },
+    );
+    expect(outcome).toBe("stale");
+    expect(prisma.subscriptions.get("org_1")).toMatchObject({
+      pendingOperationId: "op_new",
+      pendingDispatchDeadlineAt: new Date("2026-01-16T00:20:00Z"),
+      pendingSettledAt: null,
+      pendingSeatLimit: 1,
+      pendingSeatLimitAt: markerAt,
+      pendingPlan: "team",
+      pendingInterval: "month",
+      pendingExtraSeats: 5,
+    });
+  });
+
+  it("keeps an unsettled marker when a same-revision snapshot does not confirm the requested terms", async () => {
+    const { prisma, service } = makeService();
+    prisma.organizations.add("org_1");
+    const markerAt = new Date("2026-01-16T00:00:00Z");
+    prisma.subscriptions.set("org_1", {
+      ...snapshot({ plan: "team", interval: "month", extraSeats: 5 }),
+      provider: "paddle",
+      providerUpdatedAt: new Date("2026-01-17T00:00:00Z"),
+      pendingOperationId: "op_downgrade",
+      pendingDispatchDeadlineAt: new Date("2026-01-16T00:20:00Z"),
+      pendingSettledAt: null,
+      pendingSeatLimit: 5,
+      pendingSeatLimitAt: markerAt,
+      pendingPlan: "team",
+      pendingInterval: "month",
+      pendingExtraSeats: 0,
+    });
+    const outcome = await service.applySnapshot(
+      "paddle",
+      snapshot({
+        plan: "team",
+        interval: "month",
+        extraSeats: 5,
+        occurredAt: new Date("2026-01-17T00:00:00Z"),
+      }),
+      false,
+      new Date("2026-02-01T00:00:00Z"),
+      undefined,
+      { pendingOperationId: "op_downgrade", pendingSeatLimitAt: markerAt },
+    );
+    expect(outcome).toBe("stale");
+    expect(prisma.subscriptions.get("org_1")).toMatchObject({
+      pendingOperationId: "op_downgrade",
+      pendingSettledAt: null,
+      pendingSeatLimit: 5,
+      pendingSeatLimitAt: markerAt,
+      pendingPlan: "team",
+      pendingInterval: "month",
+      pendingExtraSeats: 0,
+    });
+  });
+
   it("keeps settling a settled marker by its existing rules despite a dispatch deadline", async () => {
     const { prisma, service } = makeService();
     prisma.organizations.add("org_1");

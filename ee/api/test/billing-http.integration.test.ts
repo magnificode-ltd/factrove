@@ -2272,12 +2272,12 @@ describe("billing HTTP pending plan changes", () => {
     };
   }
 
-  // An organization on Team monthly, plus what the provider currently says about it.
-  async function setup(extraSeats: number) {
+  // An organization on the requested monthly plan, plus what the provider currently says about it.
+  async function setup(extraSeats: number, plan: "team" | "standard" = "team") {
     const owner = sharedOwner;
     const providerSubscriptionId = `sub_${randomUUID()}`;
     await seedSubscription(owner.organizationId, {
-      plan: "team",
+      plan,
       interval: "month",
       extraSeats,
       providerSubscriptionId,
@@ -2287,7 +2287,7 @@ describe("billing HTTP pending plan changes", () => {
       providerSubscriptionId,
       providerCustomerId: "customer_pending",
       organizationId: owner.organizationId,
-      plan: "team",
+      plan,
       interval: "month",
       status: "active",
       currentPeriodEnd: null,
@@ -2300,13 +2300,17 @@ describe("billing HTTP pending plan changes", () => {
       if (reads.fail) throw new Error("provider unreadable");
       return id === providerSubscriptionId ? { ...live } : null;
     };
-    const change = async (extra: number, interval: "month" | "year" = "month") => {
+    const change = async (
+      extra: number,
+      interval: "month" | "year" = "month",
+      requestedPlan: "team" | "standard" = "team",
+    ) => {
       const response = await request(
         baseUrl,
         CHANGE_SUBSCRIPTION_ROUTE,
         owner.cookie,
         undefined,
-        JSON.stringify({ plan: "team", interval, extraSeats: extra }),
+        JSON.stringify({ plan: requestedPlan, interval, extraSeats: extra }),
       );
       return response.status;
     };
@@ -2326,6 +2330,93 @@ describe("billing HTTP pending plan changes", () => {
   }
 
   const seats = (extra: number) => seatCount("team", extra);
+
+  it("clears an applied upgrade marker from a same-revision read and does not repeat its PATCH", async () => {
+    const org = await setup(0, "standard");
+    provider.changePlan = async (
+      input: ChangePlanInput,
+      options?: { onDispatch?: () => Promise<void> },
+    ) => {
+      provider.changePlanRequests.push(input);
+      advance(5);
+      await options?.onDispatch?.();
+      Object.assign(org.live, {
+        plan: "team",
+        interval: "month",
+        extraSeats: 2,
+        occurredAt: clock.current,
+      });
+      throw new Error("provider timed out");
+    };
+    expect(await org.change(2, "month", "team")).toBe(502);
+    const marker = await org.row();
+    expect(marker).toMatchObject({
+      pendingSeatLimit: 1,
+      pendingPlan: "team",
+      pendingInterval: "month",
+      pendingExtraSeats: 2,
+      pendingSettledAt: null,
+    });
+    expect(await org.seatLimit()).toBe(1);
+
+    provider.changePlan = originalChangePlan;
+    expect(await org.webhook({ ...org.live })).toBe("applied");
+    expect(await org.row()).toMatchObject({
+      plan: "team",
+      extraSeats: 2,
+      pendingOperationId: marker.pendingOperationId,
+      pendingSeatLimit: 1,
+      pendingSeatLimitAt: marker.pendingSeatLimitAt,
+      pendingPlan: "team",
+      pendingInterval: "month",
+      pendingExtraSeats: 2,
+      pendingSettledAt: null,
+    });
+    expect(await org.seatLimit()).toBe(1);
+
+    const blockedInvite = await request(
+      baseUrl,
+      "POST /api/v1/organization/invitations",
+      org.cookie,
+      undefined,
+      JSON.stringify({ email: `invite-${randomUUID()}@example.com` }),
+    );
+    expect(blockedInvite.status).toBe(403);
+    expect((await blockedInvite.json() as { error?: { code?: string } }).error?.code).toBe(
+      "LIMIT_REACHED",
+    );
+
+    await org.reconcile();
+    expect(await org.row()).toMatchObject({
+      plan: "team",
+      extraSeats: 2,
+      pendingOperationId: null,
+      pendingDispatchDeadlineAt: null,
+      pendingSettledAt: null,
+      pendingSeatLimit: null,
+      pendingSeatLimitAt: null,
+      pendingPlan: null,
+      pendingInterval: null,
+      pendingExtraSeats: null,
+    });
+    expect(await org.seatLimit()).toBe(seats(2));
+
+    const invite = await request(
+      baseUrl,
+      "POST /api/v1/organization/invitations",
+      org.cookie,
+      undefined,
+      JSON.stringify({ email: `invite-${randomUUID()}@example.com` }),
+    );
+    expect(invite.status).toBe(201);
+
+    advance(15);
+    expect(await org.change(2, "month", "team")).toBe(202);
+    expect(provider.changePlanRequests.map((sent) => sent.extraSeats)).toEqual([2]);
+
+    expect(await org.change(3, "month", "team")).toBe(202);
+    expect(provider.changePlanRequests.map((sent) => sent.extraSeats)).toEqual([2, 3]);
+  });
 
   it("keeps an ambiguous reservation after the deadline and retries only the identical change", async () => {
     const org = await setup(5);

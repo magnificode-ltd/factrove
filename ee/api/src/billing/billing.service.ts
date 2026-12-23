@@ -1430,6 +1430,18 @@ export class BillingService {
       pendingMarkerMatchesRead &&
       pendingForDecision !== null &&
       resolvesPendingChange(pendingForDecision, s, freshReadAt);
+    // A fresh snapshot at the stored revision can independently confirm an unsettled marker, even
+    // when a webhook already stored the same requested terms. Only the snapshot's own terms may
+    // release an unsettled marker here; stored terms alone cannot.
+    const freshSnapshotConfirmsPending =
+      freshReadAt !== null &&
+      row !== null &&
+      pendingMarkerExists &&
+      pendingMarkerMatchesRead &&
+      pendingForDecision !== null &&
+      row.providerSubscriptionId === s.providerSubscriptionId &&
+      s.occurredAt.getTime() === row.providerUpdatedAt.getTime() &&
+      resolvesPendingChange(pendingForDecision, s, freshReadAt);
     if (
       row &&
       row.provider === provider &&
@@ -1439,15 +1451,17 @@ export class BillingService {
     ) {
       // Otherwise the row is at least as new as this read, so its terms are the ones to judge by.
       // An unsettled marker cannot be released from stored terms: those may come from a delayed
-      // webhook or snapshot, not from an observed provider write outcome.
+      // webhook or snapshot, not from an observed provider write outcome. A fresh snapshot at the
+      // stored revision that itself confirms the requested terms is conclusive and clears it.
       if (
-        freshReadAt !== null &&
-        !unrevisedDifference &&
-        pendingMarkerExists &&
-        pendingMarkerMatchesRead &&
-        pendingForDecision !== null &&
-        (pendingForDecision.pendingSettledAt != null || row.status === "canceled") &&
-        resolvesPendingChange(pendingForDecision, row, freshReadAt)
+        freshSnapshotConfirmsPending ||
+        (freshReadAt !== null &&
+          !unrevisedDifference &&
+          pendingMarkerExists &&
+          pendingMarkerMatchesRead &&
+          pendingForDecision !== null &&
+          (pendingForDecision.pendingSettledAt != null || row.status === "canceled") &&
+          resolvesPendingChange(pendingForDecision, row, freshReadAt))
       ) {
         await tx.subscription.updateMany({
           where: {

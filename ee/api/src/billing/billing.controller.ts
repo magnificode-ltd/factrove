@@ -638,12 +638,17 @@ export class BillingController {
       const held = await this.readHeldPendingChange(organizationId);
       if (held !== null) {
         // An ambiguous write keeps its reservation until it is conclusive, so a different change
-        // stays blocked. Retrying the identical change after its recorded deadline is safe: any
-        // paused older dispatch has already lost its deadline, and the retry either settles the
-        // reservation or releases it on a definitive rejection.
+        // stays blocked. Retrying the identical change after its recorded deadline is safe only
+        // when the provider snapshot has not already settled the requested terms: terms already in
+        // effect must not receive another PATCH. Any paused older dispatch has already lost its
+        // deadline, and the retry either settles the reservation or releases it on a rejection.
         const dispatchDeadlineAt =
           held.marker.pendingDispatchDeadlineAt ??
           new Date(held.marker.pendingSeatLimitAt.getTime() + PENDING_CHANGE_SETTLE_MS);
+        const requestedTermsInEffect =
+          actual.plan === change.plan &&
+          actual.interval === change.interval &&
+          actual.extraSeats === change.extraSeats;
         const retryIdentical =
           held.marker.pendingSettledAt === null &&
           held.marker.pendingPlan === change.plan &&
@@ -651,6 +656,7 @@ export class BillingController {
           held.marker.pendingExtraSeats === change.extraSeats &&
           held.providerSubscriptionId === storedSubscription.providerSubscriptionId &&
           actual.status !== "canceled" &&
+          !requestedTermsInEffect &&
           this.clock.now().getTime() >= dispatchDeadlineAt.getTime();
         if (!retryIdentical) {
           throw billingError(409, "PLAN_CHANGE_IN_PROGRESS", PREVIOUS_PLAN_CHANGE_MESSAGE);
