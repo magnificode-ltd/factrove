@@ -83,6 +83,7 @@ export interface CustomerTransaction {
   status: string;
   providerCustomerId: string | null;
   providerSubscriptionId: string | null;
+  origin?: string | null;
   items?: TransactionItem[];
 }
 

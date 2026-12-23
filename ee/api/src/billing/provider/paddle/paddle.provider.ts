@@ -853,6 +853,7 @@ export class PaddleProvider implements BillingProvider {
     let url =
       this.baseUrl +
       "/transactions?customer_id=" + encodeURIComponent(providerCustomerId) + "&per_page=30";
+    const matches: CustomerTransaction[] = [];
     for (let page = 0; page < MAX_TRANSACTION_LIST_PAGES; page += 1) {
       if (options?.deadline !== undefined && this.clock() >= options.deadline) {
         throw new PaddleApiError(200, "incomplete_transaction_list");
@@ -876,6 +877,12 @@ export class PaddleProvider implements BillingProvider {
         if (correlatedAttemptId !== attemptId) {
           continue;
         }
+        // Only the API checkout transaction is the original purchase. Renewals can inherit
+        // custom_data, including attemptId, and must never be adopted as the checkout transaction.
+        const origin = stringField(record, "origin");
+        if (origin !== "api") {
+          continue;
+        }
         const customerId = stringField(record, "customer_id");
         // custom_data is only a correlation hint; the transaction must belong to the bound customer.
         if (customerId !== providerCustomerId) {
@@ -885,17 +892,21 @@ export class PaddleProvider implements BillingProvider {
         if (status === null) {
           throw new PaddleApiError(200, "missing_transaction_status");
         }
-        return {
+        matches.push({
           providerTransactionId: id,
           status,
           providerCustomerId: providerCustomerId,
           providerSubscriptionId: stringField(record, "subscription_id"),
+          origin: "api",
           items: optionalTransactionItems(record),
-        };
+        });
+        if (matches.length > 1) {
+          throw new PaddleApiError(200, "ambiguous_attempt_transaction");
+        }
       }
       const pagination = requirePagination(raw, "incomplete_transaction_list");
       if (!pagination.has_more) {
-        return null;
+        return matches.length === 0 ? null : matches[0];
       }
       const next = stringField(pagination, "next");
       if (next === null) {

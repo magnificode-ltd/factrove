@@ -5,7 +5,8 @@
 import type { Prisma } from "@prisma/client";
 import { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
 import type { AlertDetails } from "./alerts.js";
-import { isPlanKey } from "./plans.js";
+import { isPlanKey, seatCount } from "./plans.js";
+import { countSeatsInUse } from "./plan-entitlements.js";
 import { lockOrganization } from "./purge-port.js";
 import type { Interval } from "./provider/billing-provider.js";
 import type {
@@ -328,6 +329,10 @@ export type CreatingAttempt = {
   providerTransactionId: string;
   providerCustomerId: string | null;
   transactionDispatched: boolean;
+  plan: string;
+  interval: string;
+  extraSeats: number;
+  expectedItems?: Prisma.JsonValue | null;
 };
 
 export type CreatingAttemptResolution =
@@ -401,6 +406,10 @@ function normalizeCustomerTransaction(value: CustomerTransaction): CustomerTrans
   if (rawSubscriptionId !== undefined && rawSubscriptionId !== null && typeof rawSubscriptionId !== "string") {
     return null;
   }
+  const rawOrigin = value.origin;
+  if (rawOrigin !== undefined && rawOrigin !== null && typeof rawOrigin !== "string") {
+    return null;
+  }
   let items: TransactionItem[] | undefined;
   if (value.items !== undefined) {
     const parsed = transactionItems(value.items);
@@ -414,6 +423,7 @@ function normalizeCustomerTransaction(value: CustomerTransaction): CustomerTrans
     status,
     providerCustomerId: rawCustomerId === undefined || rawCustomerId === "" ? null : rawCustomerId,
     providerSubscriptionId: rawSubscriptionId === undefined || rawSubscriptionId === "" ? null : rawSubscriptionId,
+    origin: rawOrigin === undefined || rawOrigin === "" ? null : rawOrigin,
     ...(items === undefined ? {} : { items }),
   };
 }
@@ -483,6 +493,13 @@ export async function resolveCreatingAttempt(
     ) {
       return { kind: "unresolved", reason: "transaction_mismatch" };
     }
+    if (
+      normalized.origin !== undefined &&
+      normalized.origin !== null &&
+      normalized.origin !== "api"
+    ) {
+      return { kind: "unresolved", reason: "transaction_mismatch" };
+    }
     transaction = {
       ...normalized,
       providerCustomerId: normalized.providerCustomerId ?? attempt.providerCustomerId,
@@ -510,6 +527,13 @@ export async function resolveCreatingAttempt(
       (rawSubscriptionId !== null && typeof rawSubscriptionId !== "string")
     ) {
       return { kind: "unresolved", reason: "lookup_failed" };
+    }
+    if (
+      details.origin !== undefined &&
+      details.origin !== null &&
+      details.origin !== "api"
+    ) {
+      return { kind: "unresolved", reason: "transaction_mismatch" };
     }
     if (
       attempt.providerCustomerId !== null &&
@@ -581,10 +605,115 @@ export async function updateCreatingAttempt(
   }
 }
 
+function liveSubscription(row: { provider: string; status: string } | null): boolean {
+  return (
+    row !== null &&
+    row.provider !== "grant" &&
+    (
+      row.status === "active" ||
+      row.status === "trialing" ||
+      row.status === "past_due" ||
+      row.status === "paused"
+    )
+  );
+}
+
+async function attributableCustomerIdsForRecovery(
+  db: IntentDb,
+  organizationId: string,
+  providerName: string,
+  ownedCustomerIds: readonly (string | null | undefined)[],
+): Promise<string[]> {
+  const owned = new Set<string>();
+  const addOwned = (providerCustomerId: string | null | undefined) => {
+    if (typeof providerCustomerId === "string" && providerCustomerId.length > 0) {
+      owned.add(providerCustomerId);
+    }
+  };
+  for (const providerCustomerId of ownedCustomerIds) {
+    addOwned(providerCustomerId);
+  }
+  const organizationIntents = await db.billingCheckoutIntent.findMany({
+    where: { organizationId, provider: providerName },
+    select: { providerCustomerId: true },
+  });
+  for (const intent of organizationIntents) {
+    addOwned(intent.providerCustomerId);
+  }
+  if (owned.size === 0) {
+    return [];
+  }
+  const customerIds = [...owned];
+  const [otherSubscriptions, otherIntents] = await Promise.all([
+    db.subscription.findMany({
+      where: {
+        providerCustomerId: { in: customerIds },
+        organizationId: { not: organizationId },
+      },
+      select: { providerCustomerId: true },
+    }),
+    db.billingCheckoutIntent.findMany({
+      where: {
+        providerCustomerId: { in: customerIds },
+        organizationId: { not: organizationId },
+      },
+      select: { providerCustomerId: true },
+    }),
+  ]);
+  const shared = new Set<string>();
+  for (const subscription of otherSubscriptions) {
+    if (subscription.providerCustomerId !== null) {
+      shared.add(subscription.providerCustomerId);
+    }
+  }
+  for (const intent of otherIntents) {
+    if (intent.providerCustomerId !== null) {
+      shared.add(intent.providerCustomerId);
+    }
+  }
+  return customerIds.filter((providerCustomerId) => !shared.has(providerCustomerId));
+}
+
+async function bindRecoveredCustomer(
+  prisma: PrismaService,
+  provider: BillingProvider,
+  organizationId: string,
+  providerCustomerId: string,
+): Promise<boolean> {
+  if (typeof provider.ensureCustomerBound !== "function") {
+    return false;
+  }
+  let attributableCustomerIds: string[];
+  try {
+    attributableCustomerIds = await attributableCustomerIdsForRecovery(
+      prisma,
+      organizationId,
+      provider.name,
+      [providerCustomerId],
+    );
+  } catch {
+    return false;
+  }
+  let binding;
+  try {
+    binding = await provider.ensureCustomerBound({
+      organizationId,
+      providerCustomerId,
+      attributableCustomerIds,
+    });
+  } catch {
+    return false;
+  }
+  return binding.status === "bound" && binding.providerCustomerId === providerCustomerId;
+}
+
+// Recovered attempts must pass the same purchase checks as a normal checkout before they
+// become payable or complete. Provider calls stay outside the locked finalization transaction.
 export async function commitCreatingAttemptResolution(
   prisma: PrismaService,
   attempt: CreatingAttempt,
   resolution: CreatingAttemptResolution,
+  provider?: BillingProvider,
 ): Promise<CreatingAttemptUpdateResult> {
   if (resolution.kind === "unresolved") {
     return "failed";
@@ -594,18 +723,126 @@ export async function commitCreatingAttemptResolution(
   }
   const transaction = resolution.transaction;
   const providerCustomerId = transaction.providerCustomerId ?? attempt.providerCustomerId;
-  if (providerCustomerId === null) {
+  if (providerCustomerId === null || providerCustomerId.length === 0) {
     return "failed";
   }
-  return updateCreatingAttempt(prisma, attempt, {
-    providerTransactionId: transaction.providerTransactionId,
+  if (resolution.status === "closed") {
+    return updateCreatingAttempt(prisma, attempt, {
+      providerTransactionId: transaction.providerTransactionId,
+      providerCustomerId,
+      status: "closed",
+    });
+  }
+  if (
+    !isPlanKey(attempt.plan) ||
+    (attempt.interval !== "month" && attempt.interval !== "year") ||
+    !Number.isInteger(attempt.extraSeats) ||
+    attempt.extraSeats < 0
+  ) {
+    return "failed";
+  }
+  const plan = attempt.plan;
+  const interval: Interval = attempt.interval;
+  const storedItems = storedExpectedItems(attempt.expectedItems);
+  if (storedItems === null) {
+    return "failed";
+  }
+  let expectedItems: TransactionItem[] | null;
+  if (storedItems === undefined) {
+    if (provider === undefined) {
+      return "failed";
+    }
+    try {
+      expectedItems = await provider.expectedCheckoutItems(
+        plan,
+        interval,
+        attempt.extraSeats,
+      );
+    } catch {
+      return "failed";
+    }
+  } else {
+    expectedItems = storedItems;
+  }
+  if (expectedItems === null) {
+    return "failed";
+  }
+  if (transaction.items === undefined || !sameItems(transaction.items, expectedItems)) {
+    return "failed";
+  }
+  const statusValid =
+    resolution.status === "open" ||
+    transaction.status === "completed" ||
+    (transaction.status === "paid" && transaction.providerSubscriptionId !== null);
+  if (!statusValid) {
+    return "failed";
+  }
+  if (provider !== undefined && !(await bindRecoveredCustomer(
+    prisma,
+    provider,
+    attempt.organizationId,
     providerCustomerId,
-    status: resolution.status,
-    ...(transaction.providerSubscriptionId === null
-      ? {}
-      : { providerSubscriptionId: transaction.providerSubscriptionId }),
-    ...(transaction.items === undefined
-      ? {}
-      : { expectedItems: transaction.items as unknown as Prisma.InputJsonValue }),
-  });
+  ))) {
+    return "failed";
+  }
+  try {
+    return await prisma.$transaction(
+      async (tx) => {
+        await lockOrganization(tx, attempt.organizationId);
+        await tx.$queryRaw`SELECT id FROM organization WHERE id = ${attempt.organizationId} FOR UPDATE`;
+        const intent = await tx.billingCheckoutIntent.findUnique({
+          where: { id: attempt.id },
+          select: {
+            organizationId: true,
+            providerTransactionId: true,
+            status: true,
+            plan: true,
+            interval: true,
+            extraSeats: true,
+          },
+        });
+        if (
+          intent === null ||
+          intent.organizationId !== attempt.organizationId ||
+          intent.status !== "creating" ||
+          intent.providerTransactionId !== attempt.providerTransactionId ||
+          intent.plan !== attempt.plan ||
+          intent.interval !== attempt.interval ||
+          intent.extraSeats !== attempt.extraSeats
+        ) {
+          return "stale";
+        }
+        if (resolution.status === "open") {
+          const row = await tx.subscription.findUnique({
+            where: { organizationId: attempt.organizationId },
+            select: { provider: true, status: true },
+          });
+          if (liveSubscription(row)) {
+            return "failed";
+          }
+          const used = await countSeatsInUse(tx, attempt.organizationId);
+          if (seatCount(plan, attempt.extraSeats) < used.members + used.pending) {
+            return "failed";
+          }
+        }
+        const updated = await tx.billingCheckoutIntent.updateMany({
+          where: {
+            id: attempt.id,
+            organizationId: attempt.organizationId,
+            status: "creating",
+            providerTransactionId: attempt.providerTransactionId,
+          },
+          data: {
+            providerTransactionId: transaction.providerTransactionId,
+            providerCustomerId,
+            status: resolution.status,
+          },
+        });
+        return updated.count === 1 ? "updated" : "stale";
+      },
+      { maxWait: 10_000, timeout: 20_000 },
+    );
+  } catch {
+    return "failed";
+  }
 }

@@ -312,8 +312,18 @@ class FakeProvider implements BillingProvider {
     return null;
   }
 
-  async expectedCheckoutItems(): Promise<null> {
-    return null;
+  async expectedCheckoutItems(
+    plan: string,
+    interval: string,
+    extraSeats: number,
+  ): Promise<TransactionItem[]> {
+    const items: TransactionItem[] = [
+      { priceId: `pri_01hv${plan}_${interval}_base`, quantity: 1 },
+    ];
+    if (plan === "team" && extraSeats > 0) {
+      items.push({ priceId: `pri_01hv${plan}_${interval}_seat`, quantity: extraSeats });
+    }
+    return items;
   }
 
   async listSubscriptionTransactionIds(providerSubscriptionId: string): Promise<string[]> {

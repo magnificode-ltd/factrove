@@ -17,6 +17,7 @@ import {
 import type {
   BillingProvider,
   CheckoutTransaction,
+  CustomerBindingResult,
   CustomerSubscriptionState,
   CustomerTransaction,
   SubscriptionSnapshot,
@@ -62,6 +63,7 @@ type IntentRow = {
   plan: string;
   interval: string;
   extraSeats: number;
+  expectedItems?: unknown | null;
   status: string;
   transactionDispatched: boolean;
   createdAt?: Date;
@@ -434,6 +436,11 @@ class FakeProvider {
     attemptId: string;
     options?: { deadline?: number };
   }> = [];
+  readonly customerBindingRequests: Array<{
+    organizationId: string;
+    providerCustomerId: string;
+    attributableCustomerIds: readonly string[];
+  }> = [];
   readonly customerReplies = new Map<string, CustomerSubscriptionState[] | Error>();
   readonly listReplies: SubscriptionSnapshot[] = [];
   readonly transactionIdsBySubscription = new Map<string, string[] | Error>();
@@ -529,6 +536,25 @@ class FakeProvider {
       throw reply;
     }
     return reply ?? null;
+  }
+
+  async ensureCustomerBound(input: {
+    organizationId: string;
+    providerCustomerId: string;
+    attributableCustomerIds: readonly string[];
+  }): Promise<CustomerBindingResult> {
+    this.customerBindingRequests.push(input);
+    return input.attributableCustomerIds.includes(input.providerCustomerId)
+      ? {
+          status: "bound",
+          providerCustomerId: input.providerCustomerId,
+          taggedOrganizationId: input.organizationId,
+        }
+      : {
+          status: "ambiguous",
+          providerCustomerId: input.providerCustomerId,
+          taggedOrganizationId: null,
+        };
   }
 
   async expectedCheckoutItems(
@@ -633,6 +659,7 @@ function seedIntent(prisma: FakePrisma, over: Partial<IntentRow> = {}): IntentRo
     plan: "team",
     interval: "month",
     extraSeats: 0,
+    expectedItems: null,
     status: "completed",
     transactionDispatched: false,
     ...over,
@@ -2827,6 +2854,7 @@ describe("BillingReconciliation abandoned checkouts", () => {
       status: "completed",
       providerCustomerId: "ctm_lost",
       providerSubscriptionId: "sub_lost",
+      origin: "api",
       items: [{ priceId: "pri_01hvteam_month_base", quantity: 1 }],
     });
 
@@ -2836,7 +2864,7 @@ describe("BillingReconciliation abandoned checkouts", () => {
     expect(intent?.status).toBe("completed");
     expect(intent?.providerTransactionId).toBe("txn_lost");
     expect(intent?.providerCustomerId).toBe("ctm_lost");
-    expect(intent?.providerSubscriptionId).toBe("sub_lost");
+    expect(intent?.providerSubscriptionId).toBeNull();
     expect(provider.attemptTransactionLookups).toEqual([
       { providerCustomerId: "ctm_lost", attemptId: "creating_lost", options: undefined },
     ]);
@@ -3061,6 +3089,8 @@ describe("BillingReconciliation abandoned checkouts", () => {
       status: "ready",
       providerCustomerId: "ctm_lost",
       providerSubscriptionId: null,
+      origin: "api",
+      items: [{ priceId: "pri_01hvteam_month_base", quantity: 1 }],
     });
     provider.transactionReplies.set("txn_finalized", {
       status: "ready",
@@ -3127,6 +3157,10 @@ describe("BillingReconciliation abandoned checkouts", () => {
         organizationId: true,
         providerTransactionId: true,
         providerCustomerId: true,
+        plan: true,
+        interval: true,
+        extraSeats: true,
+        expectedItems: true,
         transactionDispatched: true,
         createdAt: true,
       },

@@ -2197,6 +2197,8 @@ describe("BillingController.createCheckoutSession", () => {
     failDispatchMark?: boolean;
     staleDispatchMark?: boolean;
     purgeClaimed?: boolean;
+    seatsUsed?: number;
+    pendingSeats?: number;
     attemptTransactions?: Record<string, CustomerTransaction | Error | null>;
     transactionDetails?: Record<string, TransactionDetails | null>;
     intents?: IntentRow[];
@@ -2245,7 +2247,8 @@ describe("BillingController.createCheckoutSession", () => {
       if (openTransactions > 0) callsInsideTransaction.push(call);
     };
     let storedRow: typeof row = row === null ? null : { ...row, providerCustomerId: row.providerCustomerId ?? null };
-    let seatsUsed = 0;
+    let seatsUsed = options.seatsUsed ?? 0;
+    const pendingSeats = options.pendingSeats ?? 0;
     let purgeClaimed = options.purgeClaimed ?? false;
     const transactions = options.transactions ?? {};
     const intentQueries: Array<{ organizationId: string; provider: string; status: string[] }> = [];
@@ -2527,7 +2530,7 @@ describe("BillingController.createCheckoutSession", () => {
           user: { email: "owner@example.com", emailVerified: options.emailVerified ?? true },
         }),
       },
-      $queryRaw: async () => [{ members: seatsUsed, pending: 0 }],
+      $queryRaw: async () => [{ members: seatsUsed, pending: pendingSeats }],
       $executeRaw: async () => 0,
       $transaction: async <T>(callback: (tx: unknown) => Promise<T>): Promise<T> => {
         if (options.failCommit === true) {
@@ -2627,6 +2630,17 @@ describe("BillingController.createCheckoutSession", () => {
           providerCustomerId: input.providerCustomerId,
           taggedOrganizationId: null,
         };
+      },
+      async expectedCheckoutItems(
+        plan: string,
+        interval: string,
+        extraSeats: number,
+      ): Promise<{ priceId: string; quantity: number }[]> {
+        const items = [{ priceId: `pri_01hv${plan}_${interval}_base`, quantity: 1 }];
+        if (plan === "team" && extraSeats > 0) {
+          items.push({ priceId: `pri_01hv${plan}_${interval}_seat`, quantity: extraSeats });
+        }
+        return items;
       },
       async createCheckoutSession(input: {
         organizationId: string;
@@ -2965,6 +2979,8 @@ describe("BillingController.createCheckoutSession", () => {
           status: "completed",
           providerCustomerId: "ctm_lost",
           providerSubscriptionId: null,
+          origin: "api",
+          items: [{ priceId: "pri_01hvteam_month_base", quantity: 1 }],
         },
       },
       transactions: {
@@ -2982,7 +2998,7 @@ describe("BillingController.createCheckoutSession", () => {
     expect(checkoutRequests).toEqual([]);
     expect(intentRequests).toEqual([]);
     expect(cancelRequests).toEqual([]);
-    expect(providerCalls).toEqual(["findAttempt:creating_lost", "get:txn_lost"]);
+    expect(providerCalls).toEqual(["findAttempt:creating_lost", "bind:ctm_lost", "get:txn_lost"]);
     expect(sent).toEqual([
       {
         condition: "checkout.creating_expired",

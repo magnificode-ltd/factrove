@@ -16,7 +16,7 @@ import { jsonBody } from "@factrove/api/dist/controllers/json-body.js";
 import { ActorService, type ActorWithOrganization } from "@factrove/api/dist/auth/actor.service.js";
 import { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
 import { ApiErrorException, type ApiErrorCode } from "@factrove/api/dist/services/api-error.js";
-import { BILLING_PROVIDER, type BillingProvider, type CheckoutSessionResult, type CheckoutTransaction, type SubscriptionSnapshot, type TransactionDetails } from "./provider/billing-provider.js";
+import { BILLING_PROVIDER, type BillingProvider, type CheckoutSessionResult, type CheckoutTransaction, type SubscriptionSnapshot, type TransactionDetails, type TransactionItem } from "./provider/billing-provider.js";
 import { BillingAlerts } from "./alerts.js";
 import { BillingRateLimiter } from "./billing-rate-limit.js";
 import { CLOCK, type Clock } from "./clock.js";
@@ -782,7 +782,7 @@ export class BillingController {
         await this.alertCreatingAttemptExpired(attempt.id, organizationId);
         return { result: "provider_error" };
       }
-      const committed = await commitCreatingAttemptResolution(this.prisma, attempt, resolution);
+      const committed = await commitCreatingAttemptResolution(this.prisma, attempt, resolution, provider);
       if (committed === "failed") {
         await this.alertCreatingAttemptExpired(attempt.id, organizationId);
         return { result: "provider_error" };
@@ -952,6 +952,21 @@ export class BillingController {
       return outcome;
     }
 
+    let expectedItems: TransactionItem[];
+    try {
+      const resolvedItems = await provider.expectedCheckoutItems(
+        change.plan,
+        change.interval,
+        change.extraSeats,
+      );
+      if (resolvedItems === null) {
+        return settle({ result: "provider_error" });
+      }
+      expectedItems = resolvedItems;
+    } catch {
+      return settle({ result: "provider_error" });
+    }
+
     const attempt = await this.commitCheckout<CheckoutAttemptCreated | CheckoutOutcome>(
       organizationId,
       provider.name,
@@ -981,6 +996,7 @@ export class BillingController {
             plan: change.plan,
             interval: change.interval,
             extraSeats: change.extraSeats,
+            expectedItems: expectedItems as unknown as Prisma.InputJsonValue,
             status: "creating",
             transactionDispatched: false,
           },
@@ -1374,6 +1390,10 @@ export class BillingController {
         organizationId: true,
         providerTransactionId: true,
         providerCustomerId: true,
+        plan: true,
+        interval: true,
+        extraSeats: true,
+        expectedItems: true,
         transactionDispatched: true,
       },
       orderBy: [{ updatedAt: "asc" }, { createdAt: "asc" }],
@@ -1384,6 +1404,10 @@ export class BillingController {
       providerTransactionId: attempt.providerTransactionId,
       providerCustomerId: attempt.providerCustomerId ?? null,
       transactionDispatched: attempt.transactionDispatched ?? false,
+      plan: attempt.plan,
+      interval: attempt.interval,
+      extraSeats: attempt.extraSeats,
+      expectedItems: attempt.expectedItems ?? null,
     }));
   }
 

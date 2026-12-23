@@ -290,6 +290,10 @@ export class BillingReconciliation {
         providerTransactionId: string;
         providerCustomerId: string | null;
         transactionDispatched: boolean;
+        plan: string;
+        interval: string;
+        extraSeats: number;
+        expectedItems: Prisma.JsonValue | null;
         createdAt: Date;
       }>;
       try {
@@ -305,6 +309,10 @@ export class BillingReconciliation {
             providerTransactionId: true,
             providerCustomerId: true,
             transactionDispatched: true,
+            plan: true,
+            interval: true,
+            extraSeats: true,
+            expectedItems: true,
             createdAt: true,
           },
           orderBy: [{ updatedAt: "asc" }, { createdAt: "asc" }],
@@ -325,6 +333,10 @@ export class BillingReconciliation {
           providerTransactionId: intent.providerTransactionId,
           providerCustomerId: intent.providerCustomerId ?? null,
           transactionDispatched: intent.transactionDispatched ?? false,
+          plan: intent.plan,
+          interval: intent.interval,
+          extraSeats: intent.extraSeats,
+          expectedItems: intent.expectedItems ?? null,
         };
         const resolution = await resolveCreatingAttempt(
           this.provider,
@@ -353,7 +365,7 @@ export class BillingReconciliation {
           result.truncated = true;
           break;
         }
-        const committed = await commitCreatingAttemptResolution(this.prisma, attempt, resolution);
+        const committed = await commitCreatingAttemptResolution(this.prisma, attempt, resolution, this.provider);
         if (committed === "updated") {
           result.repaired += 1;
         } else if (committed === "failed") {

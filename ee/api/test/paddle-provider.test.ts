@@ -2161,6 +2161,7 @@ describe("findCustomerTransactionByAttemptId", () => {
                     customer_id: "ctm_1",
                     subscription_id: "sub_1",
                     status: "completed",
+                    origin: "api",
                     custom_data: { attemptId: "creating_attempt" },
                     items: [{ price: { id: "pri_01hvteam_month_base" }, quantity: 1 }],
                   },
@@ -2179,6 +2180,7 @@ describe("findCustomerTransactionByAttemptId", () => {
       providerCustomerId: "ctm_1",
       providerSubscriptionId: "sub_1",
       status: "completed",
+      origin: "api",
       items: [{ priceId: "pri_01hvteam_month_base", quantity: 1 }],
     });
     expect(calls.map((call) => call.url)).toEqual([firstUrl, nextUrl]);
@@ -2238,6 +2240,7 @@ describe("findCustomerTransactionByAttemptId", () => {
                     id: "txn_1",
                     customer_id: "ctm_foreign",
                     status: "ready",
+                    origin: "api",
                     custom_data: { attemptId: "creating_attempt" },
                   },
                 ],
@@ -2251,6 +2254,74 @@ describe("findCustomerTransactionByAttemptId", () => {
     await expect(
       provider.findCustomerTransactionByAttemptId("ctm_1", "creating_attempt"),
     ).rejects.toThrow(new PaddleApiError(200, "transaction_customer_mismatch"));
+  });
+
+  it("ignores renewal transactions that inherit attemptId metadata", async () => {
+    const firstUrl =
+      "https://sandbox-api.paddle.com/transactions?customer_id=ctm_1&per_page=30";
+    const { fetchImpl } = makeFetch([
+      (call) =>
+        call.url === firstUrl
+          ? {
+              status: 200,
+              body: {
+                data: [
+                  {
+                    id: "txn_renewal",
+                    customer_id: "ctm_1",
+                    subscription_id: "sub_renewal",
+                    status: "completed",
+                    origin: "subscription_renewal",
+                    custom_data: { attemptId: "creating_attempt" },
+                  },
+                ],
+                meta: { pagination: { has_more: false, next: null } },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(
+      provider.findCustomerTransactionByAttemptId("ctm_1", "creating_attempt"),
+    ).resolves.toBeNull();
+  });
+
+  it("throws when more than one original purchase matches the attempt", async () => {
+    const firstUrl =
+      "https://sandbox-api.paddle.com/transactions?customer_id=ctm_1&per_page=30";
+    const { fetchImpl } = makeFetch([
+      (call) =>
+        call.url === firstUrl
+          ? {
+              status: 200,
+              body: {
+                data: [
+                  {
+                    id: "txn_a",
+                    customer_id: "ctm_1",
+                    status: "ready",
+                    origin: "api",
+                    custom_data: { attemptId: "creating_attempt" },
+                  },
+                  {
+                    id: "txn_b",
+                    customer_id: "ctm_1",
+                    status: "ready",
+                    origin: "api",
+                    custom_data: { attemptId: "creating_attempt" },
+                  },
+                ],
+                meta: { pagination: { has_more: false, next: null } },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(
+      provider.findCustomerTransactionByAttemptId("ctm_1", "creating_attempt"),
+    ).rejects.toThrow(new PaddleApiError(200, "ambiguous_attempt_transaction"));
   });
 
   it("throws when the transaction list cannot be completed", async () => {
