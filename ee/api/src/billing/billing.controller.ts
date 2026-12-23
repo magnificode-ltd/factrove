@@ -1720,8 +1720,10 @@ export class BillingController {
   // attempt before the provider is called, so even a worker that never reaches the adapter's send
   // check leaves evidence that this PATCH may already be in flight or land later. The adapter
   // commits the dispatch deadline immediately before send and refuses to send past it. Only a
-  // PATCH known to be unsent or definitively rejected releases the reservation; ambiguous outcomes
-  // leave it held until a conclusive provider read or operator resolution.
+  // PATCH known to be unsent or definitively rejected releases the reservation; retiring a retry
+  // marker replaces or clears the operation id, so a paused original worker fails its pre-send
+  // check and cannot send. Ambiguous outcomes leave it held until a conclusive provider read or
+  // operator resolution.
   private async dispatchPlanChange(
     provider: BillingProvider,
     organizationId: string,
@@ -1872,13 +1874,15 @@ export class BillingController {
         await this.prisma
           .$transaction(async (tx) => {
             await lockOrganization(tx, organizationId);
-            if (previousMarker === undefined) {
-              await clearMarker(tx);
-            } else {
+            if (previousMarker !== undefined && !isKnownUnsentMarker(previousMarker)) {
               // A rejected retry does not prove the earlier ambiguous write failed. Restore the
               // reservation it replaced so the seat cap stays, different changes stay blocked, and
               // provider evidence can still settle the earlier write.
               await restorePreviousMarker(tx);
+            } else {
+              // The earlier reservation never dispatched, so a rejected or unsent retry retires it
+              // under the retry's own marker; the cleared operation id fences the original worker.
+              await clearMarker(tx);
             }
           })
           .catch(() => undefined);

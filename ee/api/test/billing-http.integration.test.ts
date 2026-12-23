@@ -2594,6 +2594,81 @@ describe("billing HTTP pending plan changes", () => {
     expect(provider.changePlanRequests.map((sent) => sent.extraSeats)).toEqual([0]);
   });
 
+  it("retires an undispatched reservation when an identical retry is rejected, fencing its worker and freeing seats", async () => {
+    const org = await setup(5);
+    const abandonedAt = clock.current;
+    const abandonedOperationId = randomUUID();
+    const abandonedMarker = {
+      pendingOperationId: abandonedOperationId,
+      pendingDispatchDeadlineAt: null,
+      pendingDispatchMayHaveSent: false,
+      pendingSettledAt: null,
+      pendingSeatLimit: seats(0),
+      pendingSeatLimitAt: abandonedAt,
+      pendingPlan: "team",
+      pendingInterval: "month",
+      pendingExtraSeats: 0,
+    };
+    await prisma.subscription.update({
+      where: { organizationId: org.organizationId },
+      data: abandonedMarker,
+    });
+    expect(await org.seatLimit()).toBe(seats(0));
+
+    advance(16);
+    provider.changePlan = async (
+      input: ChangePlanInput,
+      options?: { onDispatch?: () => Promise<void> },
+    ) => {
+      provider.changePlanRequests.push(input);
+      await options?.onDispatch?.();
+      throw Object.assign(new Error("provider rejected"), { status: 400 });
+    };
+    expect(await org.change(0)).toBe(502);
+    expect(await org.row()).toMatchObject({
+      pendingOperationId: null,
+      pendingDispatchDeadlineAt: null,
+      pendingDispatchMayHaveSent: false,
+      pendingSettledAt: null,
+      pendingSeatLimit: null,
+      pendingSeatLimitAt: null,
+      pendingPlan: null,
+      pendingInterval: null,
+      pendingExtraSeats: null,
+    });
+    expect(await org.seatLimit()).toBe(seats(5));
+
+    const controller = app.get(BillingController) as unknown as {
+      dispatchPlanChange(
+        billingProvider: BillingProvider,
+        organizationId: string,
+        pending: {
+          providerSubscriptionId: string;
+          marker: typeof abandonedMarker;
+        },
+        change: { plan: "team"; interval: "month"; extraSeats: number },
+      ): Promise<void>;
+    };
+    await expect(controller.dispatchPlanChange(
+      provider,
+      org.organizationId,
+      { providerSubscriptionId: org.live.providerSubscriptionId, marker: abandonedMarker },
+      { plan: "team", interval: "month", extraSeats: 0 },
+    )).rejects.toMatchObject({
+      status: 409,
+      code: "PLAN_CHANGE_IN_PROGRESS",
+    });
+    expect(provider.changePlanRequests.map((sent) => sent.extraSeats)).toEqual([0]);
+
+    provider.changePlan = originalChangePlan;
+    expect(await org.change(3)).toBe(202);
+    expect(provider.changePlanRequests.map((sent) => sent.extraSeats)).toEqual([0, 3]);
+    expect(await org.row()).toMatchObject({
+      pendingExtraSeats: 3,
+      pendingSeatLimit: seats(3),
+    });
+  });
+
   it("keeps the earlier ambiguous reservation after an identical retry is refused, until a fresh read confirms the terms", async () => {
     const org = await setup(5);
     provider.changePlan = async (
