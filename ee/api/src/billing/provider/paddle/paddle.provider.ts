@@ -585,22 +585,23 @@ export class PaddleProvider implements BillingProvider {
     );
   }
 
-  async ensureCustomerBound(i: {
-    organizationId: string;
-    providerCustomerId: string;
-    attributableCustomerIds: readonly string[];
-  }): Promise<CustomerBindingResult> {
+  private async customerBinding(
+    organizationId: string,
+    providerCustomerId: string,
+    attributableCustomerIds: readonly string[],
+    bindLegacy: boolean,
+  ): Promise<CustomerBindingResult> {
     let raw: Record<string, unknown>;
     try {
       raw = await this.request(
         "GET",
-        `${this.baseUrl}/customers/${encodeURIComponent(i.providerCustomerId)}`,
+        `${this.baseUrl}/customers/${encodeURIComponent(providerCustomerId)}`,
       );
     } catch (error) {
       if (error instanceof PaddleApiError && error.status === 404) {
         return {
           status: "ambiguous",
-          providerCustomerId: i.providerCustomerId,
+          providerCustomerId,
           taggedOrganizationId: null,
         };
       }
@@ -608,37 +609,65 @@ export class PaddleProvider implements BillingProvider {
     }
     const customer = unwrapData(raw);
     const tag = customerOrganizationTag(customer);
-    if (tag.tagged && tag.organizationId === i.organizationId) {
+    if (tag.tagged && tag.organizationId === organizationId) {
       return {
         status: "bound",
-        providerCustomerId: i.providerCustomerId,
+        providerCustomerId,
         taggedOrganizationId: tag.organizationId,
       };
     }
     if (tag.tagged) {
       return {
         status: "foreign",
-        providerCustomerId: i.providerCustomerId,
+        providerCustomerId,
         taggedOrganizationId: tag.organizationId,
       };
     }
-    if (i.attributableCustomerIds.includes(i.providerCustomerId)) {
-      await this.bindLegacyCustomer(
-        i.providerCustomerId,
-        i.organizationId,
-        asRecord(customer.custom_data),
-      );
+    if (attributableCustomerIds.includes(providerCustomerId)) {
+      if (bindLegacy) {
+        await this.bindLegacyCustomer(
+          providerCustomerId,
+          organizationId,
+          asRecord(customer.custom_data),
+        );
+      }
       return {
         status: "bound",
-        providerCustomerId: i.providerCustomerId,
-        taggedOrganizationId: i.organizationId,
+        providerCustomerId,
+        taggedOrganizationId: bindLegacy ? organizationId : tag.organizationId,
       };
     }
     return {
       status: "ambiguous",
-      providerCustomerId: i.providerCustomerId,
+      providerCustomerId,
       taggedOrganizationId: null,
     };
+  }
+
+  async checkCustomerBound(i: {
+    organizationId: string;
+    providerCustomerId: string;
+    attributableCustomerIds: readonly string[];
+  }): Promise<CustomerBindingResult> {
+    return this.customerBinding(
+      i.organizationId,
+      i.providerCustomerId,
+      i.attributableCustomerIds,
+      false,
+    );
+  }
+
+  async ensureCustomerBound(i: {
+    organizationId: string;
+    providerCustomerId: string;
+    attributableCustomerIds: readonly string[];
+  }): Promise<CustomerBindingResult> {
+    return this.customerBinding(
+      i.organizationId,
+      i.providerCustomerId,
+      i.attributableCustomerIds,
+      true,
+    );
   }
 
   async previewPlanChange(i: {

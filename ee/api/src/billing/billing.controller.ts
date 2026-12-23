@@ -292,31 +292,22 @@ export class BillingController {
         currentPeriodEnd: true,
         cancelAtPeriodEnd: true,
         provider: true,
-        providerCustomerId: true,
       },
     });
     const membership = actor.membershipId === null
       ? null
       : await this.prisma.member.findUnique({
           where: { id: actor.membershipId },
-          select: { role: true, user: { select: { emailVerified: true } } },
+          select: { role: true },
         });
     const canManage = membership?.role === "owner";
     const openIntent =
-      canManage &&
-      membership?.user.emailVerified === true &&
-      !hasLiveSubscription(row)
+      canManage && !hasLiveSubscription(row)
         ? await this.openCheckoutIntent(actor.organization.id, provider.name)
         : null;
     const openCheckoutTransactionId =
       openIntent !== null &&
-      !isCheckoutAttemptTransactionId(openIntent.providerTransactionId) &&
-      await this.checkoutCustomerIsLocallyOwned(
-        actor.organization.id,
-        provider.name,
-        openIntent.providerCustomerId,
-        row?.providerCustomerId ?? null,
-      )
+      !isCheckoutAttemptTransactionId(openIntent.providerTransactionId)
         ? openIntent.providerTransactionId
         : null;
     return billingSubscriptionResponseSchema.parse({
@@ -910,6 +901,7 @@ export class BillingController {
         intent.providerCustomerId,
         transaction.providerCustomerId ?? null,
         attributableCustomerIds,
+        true,
       );
       if (bindingStatus === "provider_error") {
         await this.sendCustomerBindingAlert(organizationId);
@@ -1133,6 +1125,7 @@ export class BillingController {
     intentCustomerId: string | null,
     transactionCustomerId: string | null,
     attributableCustomerIds: readonly string[],
+    bindLegacy: boolean,
   ): Promise<"bound" | "foreign" | "ambiguous" | "provider_error"> {
     const customerMismatch =
       intentCustomerId !== null &&
@@ -1142,15 +1135,15 @@ export class BillingController {
       return "ambiguous";
     }
     const providerCustomerId = intentCustomerId ?? transactionCustomerId;
-    if (
-      providerCustomerId === null ||
-      typeof provider.ensureCustomerBound !== "function"
-    ) {
+    const binding = bindLegacy
+      ? provider.ensureCustomerBound
+      : provider.checkCustomerBound;
+    if (providerCustomerId === null || typeof binding !== "function") {
       return "ambiguous";
     }
     try {
       return (
-        await provider.ensureCustomerBound({
+        await binding.call(provider, {
           organizationId,
           providerCustomerId,
           attributableCustomerIds,
@@ -1159,24 +1152,6 @@ export class BillingController {
     } catch {
       return "provider_error";
     }
-  }
-
-  private async checkoutCustomerIsLocallyOwned(
-    organizationId: string,
-    providerName: string,
-    intentCustomerId: string | null,
-    subscriptionCustomerId: string | null,
-  ): Promise<boolean> {
-    const customerId = intentCustomerId ?? subscriptionCustomerId;
-    if (customerId === null || customerId.length === 0) {
-      return false;
-    }
-    const attributableCustomerIds = await this.attributableCustomerIdsForOwnership(
-      organizationId,
-      providerName,
-      [intentCustomerId, subscriptionCustomerId],
-    );
-    return attributableCustomerIds.includes(customerId);
   }
 
   private async existingPurchaseIsReopenable(
@@ -1212,6 +1187,7 @@ export class BillingController {
       intent.providerCustomerId,
       transaction.providerCustomerId ?? null,
       attributableCustomerIds,
+      false,
     );
     if (bindingStatus === "provider_error") {
       await this.sendCustomerBindingAlert(organizationId);

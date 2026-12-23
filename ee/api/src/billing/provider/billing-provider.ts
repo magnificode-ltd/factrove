@@ -128,6 +128,13 @@ export interface BillingProvider {
     // Must commit before POST /transactions; if it rejects, the transaction POST must not be sent.
     onBeforeTransactionCreate?: () => Promise<void>;
   }): Promise<CheckoutSessionResult>;
+  // Checks whether the customer belongs to this organization without writing provider state.
+  // An untagged customer is accepted only when attributableCustomerIds establishes unique ownership.
+  checkCustomerBound(i: {
+    organizationId: string;
+    providerCustomerId: string;
+    attributableCustomerIds: readonly string[];
+  }): Promise<CustomerBindingResult>;
   // Verifies the customer is bound to this organization, backfilling the tag when the
   // caller established that legacy attribution is unique.
   ensureCustomerBound(i: {

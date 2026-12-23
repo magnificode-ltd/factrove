@@ -173,6 +173,8 @@ class FakeProvider implements BillingProvider {
   readonly previewRequests: PreviewPlanChangeInput[] = [];
   readonly changePlanRequests: ChangePlanInput[] = [];
   readonly portalRequests: PortalSessionInput[] = [];
+  readonly customerBindingChecks: Parameters<BillingProvider["checkCustomerBound"]>[0][] = [];
+  readonly customerBindingWrites: Parameters<BillingProvider["ensureCustomerBound"]>[0][] = [];
   readonly transactionIdsBySubscription = new Map<string, string[]>();
   offeredPrices: OfferedPrice[] = [];
 
@@ -181,6 +183,8 @@ class FakeProvider implements BillingProvider {
     this.previewRequests.length = 0;
     this.changePlanRequests.length = 0;
     this.portalRequests.length = 0;
+    this.customerBindingChecks.length = 0;
+    this.customerBindingWrites.length = 0;
     this.transactionIdsBySubscription.clear();
     this.offeredPrices = [];
   }
@@ -209,16 +213,42 @@ class FakeProvider implements BillingProvider {
     };
   }
 
+  async checkCustomerBound(input: {
+    organizationId: string;
+    providerCustomerId: string;
+    attributableCustomerIds: readonly string[];
+  }): Promise<CustomerBindingResult> {
+    this.customerBindingChecks.push(input);
+    return input.attributableCustomerIds.includes(input.providerCustomerId)
+      ? {
+          status: "bound",
+          providerCustomerId: input.providerCustomerId,
+          taggedOrganizationId: null,
+        }
+      : {
+          status: "ambiguous",
+          providerCustomerId: input.providerCustomerId,
+          taggedOrganizationId: null,
+        };
+  }
+
   async ensureCustomerBound(input: {
     organizationId: string;
     providerCustomerId: string;
     attributableCustomerIds: readonly string[];
   }): Promise<CustomerBindingResult> {
-    return {
-      status: "bound",
-      providerCustomerId: input.providerCustomerId,
-      taggedOrganizationId: input.organizationId,
-    };
+    this.customerBindingWrites.push(input);
+    return input.attributableCustomerIds.includes(input.providerCustomerId)
+      ? {
+          status: "bound",
+          providerCustomerId: input.providerCustomerId,
+          taggedOrganizationId: input.organizationId,
+        }
+      : {
+          status: "ambiguous",
+          providerCustomerId: input.providerCustomerId,
+          taggedOrganizationId: null,
+        };
   }
 
   async previewPlanChange(input: PreviewPlanChangeInput): Promise<PlanChangePreview> {
@@ -1676,7 +1706,7 @@ describe("billing HTTP", () => {
     }
   });
 
-  it("refuses to reopen a legacy checkout for a foreign customer", async () => {
+  it("shows and cancels a local checkout when its legacy customer binding is foreign", async () => {
     const owner = await createOwnerFromNewAddress("foreign-reopen");
     const transactionId = `txn_${randomUUID().replace(/-/g, "").slice(0, 26)}`;
     await seedIntent({
@@ -1688,19 +1718,28 @@ describe("billing HTTP", () => {
       status: "open",
     });
     const originalGetCheckoutTransaction = provider.getCheckoutTransaction;
-    const originalEnsureCustomerBound = provider.ensureCustomerBound;
-    const bindingRequests: Parameters<BillingProvider["ensureCustomerBound"]>[0][] = [];
+    const originalCheckCustomerBound = provider.checkCustomerBound;
+    let transactionStatus = "ready";
+    const canceledTransactions: string[] = [];
+    const bindingChecks: Parameters<BillingProvider["checkCustomerBound"]>[0][] = [];
     provider.getCheckoutTransaction = async (id?: string) =>
       id === transactionId
         ? {
-            status: "ready",
+            status: transactionStatus,
             url: `https://example.com/checkout/${transactionId}`,
             providerSubscriptionId: null,
             providerCustomerId: "ctm_foreign",
           }
         : null;
-    provider.ensureCustomerBound = async (input) => {
-      bindingRequests.push(input);
+    provider.cancelCheckoutTransaction = async (id?: string) => {
+      if (id !== transactionId) {
+        return;
+      }
+      canceledTransactions.push(id);
+      transactionStatus = "canceled";
+    };
+    provider.checkCustomerBound = async (input) => {
+      bindingChecks.push(input);
       return {
         status: "foreign",
         providerCustomerId: input.providerCustomerId,
@@ -1710,7 +1749,12 @@ describe("billing HTTP", () => {
     try {
       const subscription = await request(baseUrl, SUBSCRIPTION_ROUTE, owner.cookie);
       expect(subscription.status).toBe(200);
-      expect(await subscription.json()).not.toHaveProperty("openCheckout");
+      expect(await subscription.json()).toMatchObject({
+        openCheckout: true,
+        openCheckoutTransactionId: transactionId,
+      });
+      expect(bindingChecks).toEqual([]);
+      expect(provider.customerBindingWrites).toEqual([]);
 
       const pay = await request(
         baseUrl,
@@ -1718,20 +1762,31 @@ describe("billing HTTP", () => {
         owner.cookie,
       );
       await expectApiError(pay, 404, "CHECKOUT_NOT_FOUND", "No open checkout was found for that transaction.");
-      expect(bindingRequests).toEqual([
+      expect(bindingChecks).toEqual([
         {
           organizationId: owner.organizationId,
           providerCustomerId: "ctm_foreign",
           attributableCustomerIds: [],
         },
       ]);
+      expect(provider.customerBindingWrites).toEqual([]);
+
+      const cancel = await request(
+        baseUrl,
+        `${CANCEL_CHECKOUT_ROUTE}?transactionId=${transactionId}`,
+        owner.cookie,
+      );
+      expect(cancel.status).toBe(204);
+      expect(canceledTransactions).toEqual([transactionId]);
+      expect(provider.customerBindingWrites).toEqual([]);
     } finally {
       provider.getCheckoutTransaction = originalGetCheckoutTransaction;
-      provider.ensureCustomerBound = originalEnsureCustomerBound;
+      provider.checkCustomerBound = originalCheckCustomerBound;
+      delete (provider as { cancelCheckoutTransaction?: unknown }).cancelCheckoutTransaction;
     }
   });
 
-  it("refuses to reopen a legacy checkout tied to a customer shared with another organization", async () => {
+  it("shows and cancels a local checkout when its legacy customer is shared with another organization", async () => {
     const owner = await createOwnerFromNewAddress("shared-reopen-owner");
     const other = await createOwnerFromNewAddress("shared-reopen-other");
     const transactionId = `txn_${randomUUID().replace(/-/g, "").slice(0, 26)}`;
@@ -1759,19 +1814,28 @@ describe("billing HTTP", () => {
       status: "open",
     });
     const originalGetCheckoutTransaction = provider.getCheckoutTransaction;
-    const originalEnsureCustomerBound = provider.ensureCustomerBound;
-    const bindingRequests: Parameters<BillingProvider["ensureCustomerBound"]>[0][] = [];
+    const originalCheckCustomerBound = provider.checkCustomerBound;
+    let transactionStatus = "ready";
+    const canceledTransactions: string[] = [];
+    const bindingChecks: Parameters<BillingProvider["checkCustomerBound"]>[0][] = [];
     provider.getCheckoutTransaction = async (id?: string) =>
       id === transactionId
         ? {
-            status: "ready",
+            status: transactionStatus,
             url: `https://example.com/checkout/${transactionId}`,
             providerSubscriptionId: null,
             providerCustomerId: customerId,
           }
         : null;
-    provider.ensureCustomerBound = async (input) => {
-      bindingRequests.push(input);
+    provider.cancelCheckoutTransaction = async (id?: string) => {
+      if (id !== transactionId) {
+        return;
+      }
+      canceledTransactions.push(id);
+      transactionStatus = "canceled";
+    };
+    provider.checkCustomerBound = async (input) => {
+      bindingChecks.push(input);
       return input.attributableCustomerIds.includes(input.providerCustomerId)
         ? {
             status: "bound",
@@ -1787,7 +1851,12 @@ describe("billing HTTP", () => {
     try {
       const subscription = await request(baseUrl, SUBSCRIPTION_ROUTE, owner.cookie);
       expect(subscription.status).toBe(200);
-      expect(await subscription.json()).not.toHaveProperty("openCheckout");
+      expect(await subscription.json()).toMatchObject({
+        openCheckout: true,
+        openCheckoutTransactionId: transactionId,
+      });
+      expect(bindingChecks).toEqual([]);
+      expect(provider.customerBindingWrites).toEqual([]);
 
       const pay = await request(
         baseUrl,
@@ -1795,16 +1864,27 @@ describe("billing HTTP", () => {
         owner.cookie,
       );
       await expectApiError(pay, 404, "CHECKOUT_NOT_FOUND", "No open checkout was found for that transaction.");
-      expect(bindingRequests).toEqual([
+      expect(bindingChecks).toEqual([
         {
           organizationId: owner.organizationId,
           providerCustomerId: customerId,
           attributableCustomerIds: [],
         },
       ]);
+      expect(provider.customerBindingWrites).toEqual([]);
+
+      const cancel = await request(
+        baseUrl,
+        `${CANCEL_CHECKOUT_ROUTE}?transactionId=${transactionId}`,
+        owner.cookie,
+      );
+      expect(cancel.status).toBe(204);
+      expect(canceledTransactions).toEqual([transactionId]);
+      expect(provider.customerBindingWrites).toEqual([]);
     } finally {
       provider.getCheckoutTransaction = originalGetCheckoutTransaction;
-      provider.ensureCustomerBound = originalEnsureCustomerBound;
+      provider.checkCustomerBound = originalCheckCustomerBound;
+      delete (provider as { cancelCheckoutTransaction?: unknown }).cancelCheckoutTransaction;
     }
   });
 
@@ -1827,8 +1907,8 @@ describe("billing HTTP", () => {
       status: "open",
     });
     const originalGetCheckoutTransaction = provider.getCheckoutTransaction;
-    const originalEnsureCustomerBound = provider.ensureCustomerBound;
-    const bindingRequests: Parameters<BillingProvider["ensureCustomerBound"]>[0][] = [];
+    const originalCheckCustomerBound = provider.checkCustomerBound;
+    const bindingChecks: Parameters<BillingProvider["checkCustomerBound"]>[0][] = [];
     provider.getCheckoutTransaction = async (id?: string) =>
       id === transactionId
         ? {
@@ -1838,12 +1918,12 @@ describe("billing HTTP", () => {
             providerCustomerId: "ctm_legacy_unique",
           }
         : null;
-    provider.ensureCustomerBound = async (input) => {
-      bindingRequests.push(input);
+    provider.checkCustomerBound = async (input) => {
+      bindingChecks.push(input);
       return {
         status: "bound",
         providerCustomerId: input.providerCustomerId,
-        taggedOrganizationId: input.organizationId,
+        taggedOrganizationId: null,
       };
     };
     try {
@@ -1853,6 +1933,8 @@ describe("billing HTTP", () => {
         openCheckout: true,
         openCheckoutTransactionId: transactionId,
       });
+      expect(bindingChecks).toEqual([]);
+      expect(provider.customerBindingWrites).toEqual([]);
 
       const pay = await request(
         baseUrl,
@@ -1861,16 +1943,17 @@ describe("billing HTTP", () => {
       );
       expect(pay.status).toBe(200);
       expect(await pay.json()).toEqual({ kind: "purchase" });
-      expect(bindingRequests).toEqual([
+      expect(bindingChecks).toEqual([
         {
           organizationId: owner.organizationId,
           providerCustomerId: "ctm_legacy_unique",
           attributableCustomerIds: ["ctm_legacy_unique"],
         },
       ]);
+      expect(provider.customerBindingWrites).toEqual([]);
     } finally {
       provider.getCheckoutTransaction = originalGetCheckoutTransaction;
-      provider.ensureCustomerBound = originalEnsureCustomerBound;
+      provider.checkCustomerBound = originalCheckCustomerBound;
     }
   });
 
@@ -1886,8 +1969,8 @@ describe("billing HTTP", () => {
       status: "open",
     });
     const originalGetCheckoutTransaction = provider.getCheckoutTransaction;
-    const originalEnsureCustomerBound = provider.ensureCustomerBound;
-    const bindingRequests: Parameters<BillingProvider["ensureCustomerBound"]>[0][] = [];
+    const originalCheckCustomerBound = provider.checkCustomerBound;
+    const bindingChecks: Parameters<BillingProvider["checkCustomerBound"]>[0][] = [];
     provider.getCheckoutTransaction = async (id?: string) =>
       id === transactionId
         ? {
@@ -1897,8 +1980,8 @@ describe("billing HTTP", () => {
             providerCustomerId: "ctm_bound",
           }
         : null;
-    provider.ensureCustomerBound = async (input) => {
-      bindingRequests.push(input);
+    provider.checkCustomerBound = async (input) => {
+      bindingChecks.push(input);
       return {
         status: "bound",
         providerCustomerId: input.providerCustomerId,
@@ -1912,6 +1995,8 @@ describe("billing HTTP", () => {
         openCheckout: true,
         openCheckoutTransactionId: transactionId,
       });
+      expect(bindingChecks).toEqual([]);
+      expect(provider.customerBindingWrites).toEqual([]);
 
       const pay = await request(
         baseUrl,
@@ -1920,20 +2005,21 @@ describe("billing HTTP", () => {
       );
       expect(pay.status).toBe(200);
       expect(await pay.json()).toEqual({ kind: "purchase" });
-      expect(bindingRequests).toEqual([
+      expect(bindingChecks).toEqual([
         {
           organizationId: owner.organizationId,
           providerCustomerId: "ctm_bound",
           attributableCustomerIds: ["ctm_bound"],
         },
       ]);
+      expect(provider.customerBindingWrites).toEqual([]);
     } finally {
       provider.getCheckoutTransaction = originalGetCheckoutTransaction;
-      provider.ensureCustomerBound = originalEnsureCustomerBound;
+      provider.checkCustomerBound = originalCheckCustomerBound;
     }
   });
 
-  it("refuses to reopen a purchase checkout for an owner whose email is unverified", async () => {
+  it("shows cancellation to an unverified owner, refuses reopen, and cancels the draft", async () => {
     const owner = await createOwnerFromNewAddress("unverified-reopen");
     const transactionId = `txn_${randomUUID().replace(/-/g, "").slice(0, 26)}`;
     await seedIntent({
@@ -1949,32 +2035,37 @@ describe("billing HTTP", () => {
       data: { emailVerified: false },
     });
     const originalGetCheckoutTransaction = provider.getCheckoutTransaction;
-    const originalEnsureCustomerBound = provider.ensureCustomerBound;
+    let transactionStatus = "ready";
+    const canceledTransactions: string[] = [];
     let transactionLookups = 0;
-    const bindingRequests: Parameters<BillingProvider["ensureCustomerBound"]>[0][] = [];
     provider.getCheckoutTransaction = async (id?: string) => {
       transactionLookups += 1;
       return id === transactionId
         ? {
-            status: "ready",
+            status: transactionStatus,
             url: `https://example.com/checkout/${transactionId}`,
             providerSubscriptionId: null,
             providerCustomerId: "ctm_bound",
           }
         : null;
     };
-    provider.ensureCustomerBound = async (input) => {
-      bindingRequests.push(input);
-      return {
-        status: "bound",
-        providerCustomerId: input.providerCustomerId,
-        taggedOrganizationId: input.organizationId,
-      };
+    provider.cancelCheckoutTransaction = async (id?: string) => {
+      if (id !== transactionId) {
+        return;
+      }
+      canceledTransactions.push(id);
+      transactionStatus = "canceled";
     };
     try {
       const subscription = await request(baseUrl, SUBSCRIPTION_ROUTE, owner.cookie);
       expect(subscription.status).toBe(200);
-      expect(await subscription.json()).not.toHaveProperty("openCheckout");
+      expect(await subscription.json()).toMatchObject({
+        openCheckout: true,
+        openCheckoutTransactionId: transactionId,
+      });
+      expect(transactionLookups).toBe(0);
+      expect(provider.customerBindingChecks).toEqual([]);
+      expect(provider.customerBindingWrites).toEqual([]);
 
       const pay = await request(
         baseUrl,
@@ -1988,10 +2079,22 @@ describe("billing HTTP", () => {
         "Verify your email address before starting checkout.",
       );
       expect(transactionLookups).toBe(0);
-      expect(bindingRequests).toEqual([]);
+      expect(provider.customerBindingChecks).toEqual([]);
+      expect(provider.customerBindingWrites).toEqual([]);
+
+      const cancel = await request(
+        baseUrl,
+        `${CANCEL_CHECKOUT_ROUTE}?transactionId=${transactionId}`,
+        owner.cookie,
+      );
+      expect(cancel.status).toBe(204);
+      expect(canceledTransactions).toEqual([transactionId]);
+      expect(transactionLookups).toBe(2);
+      expect(provider.customerBindingChecks).toEqual([]);
+      expect(provider.customerBindingWrites).toEqual([]);
     } finally {
       provider.getCheckoutTransaction = originalGetCheckoutTransaction;
-      provider.ensureCustomerBound = originalEnsureCustomerBound;
+      delete (provider as { cancelCheckoutTransaction?: unknown }).cancelCheckoutTransaction;
     }
   });
 
@@ -2007,9 +2110,14 @@ describe("billing HTTP", () => {
       status: "open",
     });
     const originalGetCheckoutTransaction = provider.getCheckoutTransaction;
+    const originalCheckCustomerBound = provider.checkCustomerBound;
     const originalEnsureCustomerBound = provider.ensureCustomerBound;
     let providerCalls = 0;
     provider.getCheckoutTransaction = async () => {
+      providerCalls += 1;
+      throw new Error("subscription summary must not call the provider");
+    };
+    provider.checkCustomerBound = async () => {
       providerCalls += 1;
       throw new Error("subscription summary must not call the provider");
     };
@@ -2029,6 +2137,7 @@ describe("billing HTTP", () => {
       expect(providerCalls).toBe(0);
     } finally {
       provider.getCheckoutTransaction = originalGetCheckoutTransaction;
+      provider.checkCustomerBound = originalCheckCustomerBound;
       provider.ensureCustomerBound = originalEnsureCustomerBound;
     }
   });

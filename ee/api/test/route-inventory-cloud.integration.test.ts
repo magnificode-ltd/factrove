@@ -17,6 +17,7 @@ import {
   BILLING_PROVIDER,
   WebhookRejected,
   type BillingProvider,
+  type CustomerBindingResult,
   type OfferedPrice,
   type PlanChangePreview,
   type SubscriptionSnapshot,
@@ -103,6 +104,30 @@ class FakeProvider implements BillingProvider {
 
   async createPortalSession(): Promise<{ url: string }> {
     return { url: "https://example.com/portal" };
+  }
+
+  async checkCustomerBound(input: {
+    organizationId: string;
+    providerCustomerId: string;
+    attributableCustomerIds: readonly string[];
+  }): Promise<CustomerBindingResult> {
+    return {
+      status: input.attributableCustomerIds.includes(input.providerCustomerId) ? "bound" : "ambiguous",
+      providerCustomerId: input.providerCustomerId,
+      taggedOrganizationId: null,
+    };
+  }
+
+  async ensureCustomerBound(input: {
+    organizationId: string;
+    providerCustomerId: string;
+    attributableCustomerIds: readonly string[];
+  }): Promise<CustomerBindingResult> {
+    return {
+      status: input.attributableCustomerIds.includes(input.providerCustomerId) ? "bound" : "ambiguous",
+      providerCustomerId: input.providerCustomerId,
+      taggedOrganizationId: input.organizationId,
+    };
   }
 
   async verifyWebhookEnvelope(): Promise<{ eventId: string; type: string }> {
