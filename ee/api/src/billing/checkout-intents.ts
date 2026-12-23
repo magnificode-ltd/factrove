@@ -15,10 +15,12 @@ import type {
   CustomerTransaction,
   ProviderListOptions,
   SubscriptionSnapshot,
+  TransactionDetails,
   TransactionItem,
 } from "./provider/billing-provider.js";
 
 export const CHECKOUT_INTENT_MISMATCH_CONDITION = "subscription.checkout_intent_mismatch";
+export const CHECKOUT_INTENT_OPERATOR_STATE = "needs_operator";
 export const CHECKOUT_ATTEMPT_PREFIX = "creating_";
 export const CHECKOUT_SEND_DEADLINE_MS = 15 * 60 * 1000;
 
@@ -362,6 +364,7 @@ export type CreatingAttemptUpdateData = {
 };
 
 export type CreatingAttemptUpdateResult = "updated" | "stale" | "failed";
+export type CreatingAttemptCommitResult = CreatingAttemptUpdateResult | "operator_review";
 
 function transactionItems(value: unknown): TransactionItem[] | null {
   if (!Array.isArray(value)) {
@@ -882,23 +885,97 @@ async function cancelRecoveredOpenDraft(
   return { kind: "failed" };
 }
 
-function completedTransactionValid(transaction: CheckoutTransaction): boolean {
-  return (
-    transaction.status === "completed" ||
-    (transaction.status === "paid" && transaction.providerSubscriptionId !== null)
-  );
+type RecoveredPaidTransactionCheck =
+  | { kind: "matched"; details: TransactionDetails }
+  | { kind: "mismatch" }
+  | { kind: "lookup_failed" };
+
+// Re-reads the paid transaction before adopting it: recovery must apply the same customer,
+// item and binding checks as a normal completion, never trust the status-only checkout read.
+async function checkRecoveredPaidTransactionDetails(
+  provider: BillingProvider,
+  attempt: CreatingAttempt,
+  transactionId: string,
+  providerCustomerId: string,
+  expectedItems: TransactionItem[] | null,
+): Promise<RecoveredPaidTransactionCheck> {
+  if (
+    expectedItems === null ||
+    !isPlanKey(attempt.plan) ||
+    (attempt.interval !== "month" && attempt.interval !== "year") ||
+    !Number.isInteger(attempt.extraSeats) ||
+    attempt.extraSeats < 0
+  ) {
+    return { kind: "mismatch" };
+  }
+  let details: TransactionDetails | null;
+  try {
+    details = await provider.getTransactionDetails(transactionId);
+  } catch {
+    return { kind: "lookup_failed" };
+  }
+  if (details === null || typeof details !== "object") {
+    return { kind: "lookup_failed" };
+  }
+  if (typeof details.status !== "string" || details.status.length === 0) {
+    return { kind: "lookup_failed" };
+  }
+  const rawCustomerId = details.providerCustomerId;
+  const rawSubscriptionId = details.providerSubscriptionId;
+  if (
+    (rawCustomerId !== null && typeof rawCustomerId !== "string") ||
+    (rawSubscriptionId !== null && typeof rawSubscriptionId !== "string")
+  ) {
+    return { kind: "lookup_failed" };
+  }
+  const items = transactionItems(details.items);
+  if (items === null) {
+    return { kind: "lookup_failed" };
+  }
+  if (
+    details.origin !== undefined &&
+    details.origin !== null &&
+    details.origin !== "api"
+  ) {
+    return { kind: "mismatch" };
+  }
+  const subscriptionId =
+    rawSubscriptionId !== null && rawSubscriptionId !== "" ? rawSubscriptionId : null;
+  const statusValid =
+    details.status === "completed" ||
+    (details.status === "paid" && subscriptionId !== null);
+  if (
+    rawCustomerId !== providerCustomerId ||
+    !statusValid ||
+    !sameItems(items, expectedItems)
+  ) {
+    return { kind: "mismatch" };
+  }
+  return {
+    kind: "matched",
+    details: {
+      status: details.status,
+      providerCustomerId,
+      providerSubscriptionId: subscriptionId,
+      items,
+      ...(details.origin === undefined ? {} : { origin: details.origin }),
+    },
+  };
 }
 
 // A recovered draft that fails finalization is owned and unpaid. Keep its real transaction id
 // first, cancel outside the database transaction, and close the exact attempt only after the
-// provider confirms the cancellation (or that the transaction is absent).
+// provider confirms the cancellation (or that the transaction is absent). If the cancellation
+// races with payment, adopt a matching transaction only after re-reading its full details;
+// a mismatch is parked in an explicit operator-resolvable state instead of completed.
 async function rejectRecoveredOpenDraft(
   prisma: PrismaService,
   attempt: CreatingAttempt,
   transaction: CustomerTransaction,
   providerCustomerId: string,
   provider: BillingProvider,
-): Promise<CreatingAttemptUpdateResult> {
+  expectedItems: TransactionItem[] | null,
+): Promise<CreatingAttemptCommitResult> {
   const transactionId = transaction.providerTransactionId;
   const retained = await updateExactCreatingAttempt(
     prisma,
@@ -922,15 +999,31 @@ async function rejectRecoveredOpenDraft(
   }
   if (cancellation.kind === "completed") {
     const fresh = cancellation.transaction;
-    if (
-      fresh.providerCustomerId !== undefined &&
-      fresh.providerCustomerId !== null &&
-      fresh.providerCustomerId !== providerCustomerId
-    ) {
+    const checked = await checkRecoveredPaidTransactionDetails(
+      provider,
+      attempt,
+      transactionId,
+      providerCustomerId,
+      expectedItems,
+    );
+    if (checked.kind === "lookup_failed") {
       return "failed";
     }
-    if (!completedTransactionValid(fresh)) {
-      return "failed";
+    const freshCustomerMismatch =
+      fresh.providerCustomerId !== undefined &&
+      fresh.providerCustomerId !== null &&
+      fresh.providerCustomerId !== providerCustomerId;
+    const freshSubscriptionMismatch =
+      fresh.providerSubscriptionId !== null &&
+      checked.kind === "matched" &&
+      checked.details.providerSubscriptionId !== fresh.providerSubscriptionId;
+    if (checked.kind === "mismatch" || freshCustomerMismatch || freshSubscriptionMismatch) {
+      const parked = await updateExactCreatingAttempt(prisma, attempt, transactionId, {
+        providerTransactionId: transactionId,
+        providerCustomerId,
+        status: CHECKOUT_INTENT_OPERATOR_STATE,
+      });
+      return parked === "updated" ? "operator_review" : parked;
     }
     return updateExactCreatingAttempt(prisma, attempt, transactionId, {
       providerTransactionId: transactionId,
@@ -948,7 +1041,7 @@ export async function commitCreatingAttemptResolution(
   attempt: CreatingAttempt,
   resolution: CreatingAttemptResolution,
   provider?: BillingProvider,
-): Promise<CreatingAttemptUpdateResult> {
+): Promise<CreatingAttemptCommitResult> {
   if (resolution.kind === "unresolved") {
     return "failed";
   }
@@ -978,22 +1071,29 @@ export async function commitCreatingAttemptResolution(
   }
   const rejectOpen =
     resolution.status === "open" && provider !== undefined
-      ? async (): Promise<CreatingAttemptUpdateResult> =>
-          rejectRecoveredOpenDraft(prisma, attempt, transaction, providerCustomerId, provider)
-      : async (): Promise<CreatingAttemptUpdateResult> => "failed";
+      ? async (expectedItems: TransactionItem[] | null): Promise<CreatingAttemptCommitResult> =>
+          rejectRecoveredOpenDraft(
+            prisma,
+            attempt,
+            transaction,
+            providerCustomerId,
+            provider,
+            expectedItems,
+          )
+      : async (): Promise<CreatingAttemptCommitResult> => "failed";
   if (
     !isPlanKey(attempt.plan) ||
     (attempt.interval !== "month" && attempt.interval !== "year") ||
     !Number.isInteger(attempt.extraSeats) ||
     attempt.extraSeats < 0
   ) {
-    return rejectOpen();
+    return rejectOpen(null);
   }
   const plan = attempt.plan;
   const interval: Interval = attempt.interval;
   const storedItems = storedExpectedItems(attempt.expectedItems);
   if (storedItems === null) {
-    return rejectOpen();
+    return rejectOpen(null);
   }
   let expectedItems: TransactionItem[] | null;
   if (storedItems === undefined) {
@@ -1016,14 +1116,14 @@ export async function commitCreatingAttemptResolution(
     return "failed";
   }
   if (transaction.items === undefined || !sameItems(transaction.items, expectedItems)) {
-    return rejectOpen();
+    return rejectOpen(expectedItems);
   }
   const statusValid =
     resolution.status === "open" ||
     transaction.status === "completed" ||
     (transaction.status === "paid" && transaction.providerSubscriptionId !== null);
   if (!statusValid) {
-    return "failed";
+    return rejectOpen(expectedItems);
   }
   let outcome: CreatingAttemptUpdateResult | "rejected";
   try {
@@ -1093,7 +1193,14 @@ export async function commitCreatingAttemptResolution(
     if (provider === undefined) {
       return "failed";
     }
-    return rejectRecoveredOpenDraft(prisma, attempt, transaction, providerCustomerId, provider);
+    return rejectRecoveredOpenDraft(
+      prisma,
+      attempt,
+      transaction,
+      providerCustomerId,
+      provider,
+      expectedItems,
+    );
   }
   return outcome;
 }

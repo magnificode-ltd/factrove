@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { ActorService, ActorWithOrganization } from "@factrove/api/dist/auth/actor.service.js";
 import type { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
 import { BillingController } from "../src/billing/billing.controller.js";
+import { CHECKOUT_INTENT_OPERATOR_STATE } from "../src/billing/checkout-intents.js";
 import type { Clock } from "../src/billing/clock.js";
 import type {
   BillingProvider,
@@ -1104,7 +1105,11 @@ describe("BillingController.cancelCheckoutSession", () => {
       message: "No open checkout was found for that transaction.",
     });
     expect(billingCheckoutIntentFindMany).toHaveBeenCalledWith({
-      where: { organizationId: "org_active", provider: "paddle", status: { in: ["open", "completed"] } },
+      where: {
+        organizationId: "org_active",
+        provider: "paddle",
+        status: { in: ["open", "completed", CHECKOUT_INTENT_OPERATOR_STATE] },
+      },
       orderBy: { createdAt: "desc" },
       select: {
         id: true,

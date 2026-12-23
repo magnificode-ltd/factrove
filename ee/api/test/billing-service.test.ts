@@ -8,7 +8,11 @@ import { describe, expect, it, vi } from "vitest";
 import { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
 import type { ActorService, ActorWithOrganization } from "@factrove/api/dist/auth/actor.service.js";
 import { BillingController } from "../src/billing/billing.controller.js";
-import { CHECKOUT_SEND_DEADLINE_MS } from "../src/billing/checkout-intents.js";
+import {
+  CHECKOUT_INTENT_MISMATCH_CONDITION,
+  CHECKOUT_INTENT_OPERATOR_STATE,
+  CHECKOUT_SEND_DEADLINE_MS,
+} from "../src/billing/checkout-intents.js";
 import { BillingWebhookController } from "../src/billing/webhook.js";
 import type { BillingAlerts } from "../src/billing/alerts.js";
 import type { Clock } from "../src/billing/clock.js";
@@ -3457,6 +3461,172 @@ describe("BillingController.createCheckoutSession", () => {
     ]);
   });
 
+  it("parks a rejected mismatched draft after a payment race and allows replacement once the provider subscription is canceled", async () => {
+    const staleAttempt = openIntent({
+      id: "intent_stale",
+      providerTransactionId: "creating_mismatch",
+      providerCustomerId: "ctm_mismatch",
+      status: "creating",
+      transactionDispatched: true,
+      plan: "standard",
+      interval: "month",
+      extraSeats: 0,
+      expectedItems: [{ priceId: "pri_01hvstandard_month_base", quantity: 1 }],
+      createdAt: new Date(clockNow().getTime() - 25 * 60 * 60 * 1000),
+    });
+    const transactions: Record<string, CheckoutTransaction | null> = {
+      txn_mismatch: {
+        status: "ready",
+        url: null,
+        providerSubscriptionId: null,
+        providerCustomerId: "ctm_mismatch",
+      },
+    };
+    const { controller, checkoutRequests, cancelRequests, intents, providerCalls, sent } = setup(null, {
+      intents: [staleAttempt],
+      attemptTransactions: {
+        creating_mismatch: {
+          providerTransactionId: "txn_mismatch",
+          status: "ready",
+          providerCustomerId: "ctm_mismatch",
+          providerSubscriptionId: null,
+          origin: "api",
+          items: [{ priceId: "pri_01hvteam_month_base", quantity: 1 }],
+        },
+      },
+      transactions,
+      transactionDetails: {
+        txn_mismatch: {
+          status: "paid",
+          providerCustomerId: "ctm_mismatch",
+          providerSubscriptionId: "sub_mismatch",
+          origin: "api",
+          items: [{ priceId: "pri_01hvteam_month_base", quantity: 1 }],
+        },
+      },
+      cancelTransaction: () => {
+        transactions.txn_mismatch = {
+          status: "paid",
+          url: null,
+          providerSubscriptionId: "sub_mismatch",
+          providerCustomerId: "ctm_mismatch",
+        };
+      },
+      subscriptionSnapshots: {
+        sub_mismatch: snapshot({
+          providerSubscriptionId: "sub_mismatch",
+          providerCustomerId: "ctm_mismatch",
+          organizationId: null,
+          status: "canceled",
+        }),
+      },
+    });
+
+    await expect(controller.createCheckoutSession(request)).resolves.toEqual({
+      url: "https://example.com/checkout",
+    });
+
+    const intent = intents.get("intent_stale");
+    expect(intent?.status).toBe(CHECKOUT_INTENT_OPERATOR_STATE);
+    expect(intent?.status).not.toBe("completed");
+    expect(intent?.providerTransactionId).toBe("txn_mismatch");
+    expect(intent?.providerCustomerId).toBe("ctm_mismatch");
+    expect(intent?.providerSubscriptionId).toBeNull();
+    expect(cancelRequests).toEqual(["txn_mismatch"]);
+    expect(checkoutRequests).toHaveLength(1);
+    expect(providerCalls).toEqual([
+      "findAttempt:creating_mismatch",
+      "bind:ctm_mismatch",
+      "get:txn_mismatch",
+      "cancel:txn_mismatch",
+      "get:txn_mismatch",
+      "getDetails:txn_mismatch",
+      "get:txn_mismatch",
+      "create",
+    ]);
+    expect(sent).toEqual([
+      {
+        condition: CHECKOUT_INTENT_MISMATCH_CONDITION,
+        subjectId: "intent_stale",
+        details: { organizationId: "org_1" },
+      },
+      {
+        condition: "checkout.creating_expired",
+        subjectId: "intent_stale",
+        details: { organizationId: "org_1" },
+      },
+    ]);
+  });
+
+  it("refuses replacement while an operator-review intent still names a live provider subscription", async () => {
+    const staleAttempt = openIntent({
+      id: "intent_stale",
+      providerTransactionId: "creating_live",
+      providerCustomerId: "ctm_live",
+      status: "creating",
+      transactionDispatched: true,
+      plan: "standard",
+      interval: "month",
+      extraSeats: 0,
+      expectedItems: [{ priceId: "pri_01hvstandard_month_base", quantity: 1 }],
+      createdAt: new Date(clockNow().getTime() - 25 * 60 * 60 * 1000),
+    });
+    const transactions: Record<string, CheckoutTransaction | null> = {
+      txn_live: {
+        status: "ready",
+        url: null,
+        providerSubscriptionId: null,
+        providerCustomerId: "ctm_live",
+      },
+    };
+    const { controller, checkoutRequests, intents } = setup(null, {
+      intents: [staleAttempt],
+      attemptTransactions: {
+        creating_live: {
+          providerTransactionId: "txn_live",
+          status: "ready",
+          providerCustomerId: "ctm_live",
+          providerSubscriptionId: null,
+          origin: "api",
+          items: [{ priceId: "pri_01hvteam_month_base", quantity: 1 }],
+        },
+      },
+      transactions,
+      transactionDetails: {
+        txn_live: {
+          status: "paid",
+          providerCustomerId: "ctm_live",
+          providerSubscriptionId: "sub_live",
+          origin: "api",
+          items: [{ priceId: "pri_01hvteam_month_base", quantity: 1 }],
+        },
+      },
+      cancelTransaction: () => {
+        transactions.txn_live = {
+          status: "paid",
+          url: null,
+          providerSubscriptionId: "sub_live",
+          providerCustomerId: "ctm_live",
+        };
+      },
+      subscriptionSnapshots: {
+        sub_live: snapshot({
+          providerSubscriptionId: "sub_live",
+          providerCustomerId: "ctm_live",
+          organizationId: null,
+          status: "active",
+        }),
+      },
+    });
+
+    await expect(controller.createCheckoutSession(request)).rejects.toMatchObject({
+      status: 409,
+      code: "SUBSCRIPTION_EXISTS",
+    });
+    expect(intents.get("intent_stale")?.status).toBe(CHECKOUT_INTENT_OPERATOR_STATE);
+    expect(checkoutRequests).toEqual([]);
+  });
+
   it("closes a stale attempt after the provider confirms it absent, then retries checkout", async () => {
     const staleAttempt = openIntent({
       id: "intent_stale",
@@ -3814,7 +3984,7 @@ describe("BillingController.createCheckoutSession", () => {
     expect(intentRequests).toHaveLength(1);
   });
 
-  it("reads completed and open intents together in one query", async () => {
+  it("reads open, completed and operator-review intents together in one query", async () => {
     const { controller, intentQueries } = setup(null, {
       intents: [completedIntent(), openIntent()],
       subscriptionSnapshots: {
@@ -3828,7 +3998,11 @@ describe("BillingController.createCheckoutSession", () => {
       url: "https://example.com/reused",
     });
     // Once before provider calls, once for stale attempts, and once again under the lock.
-    const query = { organizationId: "org_1", provider: "paddle", status: ["open", "completed"] };
+    const query = {
+      organizationId: "org_1",
+      provider: "paddle",
+      status: ["open", "completed", CHECKOUT_INTENT_OPERATOR_STATE],
+    };
     expect(intentQueries).toEqual([
       query,
       { organizationId: "org_1", provider: "paddle", status: ["creating"] },

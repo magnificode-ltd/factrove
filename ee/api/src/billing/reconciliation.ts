@@ -9,6 +9,7 @@ import { BillingAlerts } from "./alerts.js";
 import {
   attributeSnapshot,
   bindSnapshotIntent,
+  CHECKOUT_INTENT_MISMATCH_CONDITION,
   commitCreatingAttemptResolution,
   isCheckoutAttemptTransactionId,
   resolveCreatingAttempt,
@@ -370,11 +371,16 @@ export class BillingReconciliation {
           break;
         }
         const committed = await commitCreatingAttemptResolution(this.prisma, attempt, resolution, this.provider);
-        if (committed === "updated") {
+        if (committed === "updated" || committed === "operator_review") {
           result.repaired += 1;
         } else if (committed === "failed") {
           result.failed += 1;
           await touchCreatingAttempt(this.prisma, attempt, this.clock.now());
+        }
+        if (committed === "operator_review") {
+          await this.alerts.send(CHECKOUT_INTENT_MISMATCH_CONDITION, intent.id, {
+            organizationId: intent.organizationId,
+          });
         }
         await this.alerts.send("checkout.creating_expired", intent.id, {
           organizationId: intent.organizationId,

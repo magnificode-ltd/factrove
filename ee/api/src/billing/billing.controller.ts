@@ -26,6 +26,8 @@ import { lockOrganization } from "./purge-port.js";
 import { isPlanKey, planDisplay, plans, seatCount, type PlanKey } from "./plans.js";
 import { CHECKOUT_EXPIRY_MS } from "./reconciliation.js";
 import {
+  CHECKOUT_INTENT_MISMATCH_CONDITION,
+  CHECKOUT_INTENT_OPERATOR_STATE,
   CHECKOUT_SEND_DEADLINE_MS,
   checkoutAttemptTransactionId,
   commitCreatingAttemptResolution,
@@ -792,6 +794,9 @@ export class BillingController {
         await this.alertCreatingAttemptExpired(attempt.id, organizationId);
         return { result: "provider_error" };
       }
+      if (committed === "operator_review") {
+        await this.alertCheckoutIntentMismatch(attempt.id, organizationId);
+      }
       await this.alertCreatingAttemptExpired(attempt.id, organizationId);
     }
     if (staleAttempts.length > 0) {
@@ -808,6 +813,51 @@ export class BillingController {
       provider.name,
       seen,
     );
+    // An operator-review intent was paid but failed recovery validation. Its transaction can
+    // still name a live provider subscription, so block only while that subscription is live;
+    // once the provider cancels it, replacement checkout is no longer permanently blocked.
+    for (const intent of seen.intents.filter(
+      (candidate) => candidate.status === CHECKOUT_INTENT_OPERATOR_STATE,
+    )) {
+      if (isCheckoutAttemptTransactionId(intent.providerTransactionId)) {
+        return { result: "provider_error" };
+      }
+      let transaction: CheckoutTransaction | null;
+      try {
+        transaction = await provider.getCheckoutTransaction(intent.providerTransactionId);
+      } catch {
+        return { result: "provider_error" };
+      }
+      if (transaction === null || transaction.status === "canceled") {
+        continue;
+      }
+      if (
+        transaction.status === "paid" ||
+        transaction.status === "completed" ||
+        transaction.status === "billed"
+      ) {
+        if (transaction.providerSubscriptionId === null) {
+          return { result: "subscription_exists" };
+        }
+        let subscription: SubscriptionSnapshot | null;
+        try {
+          subscription = await provider.getSubscription(transaction.providerSubscriptionId);
+        } catch {
+          return { result: "provider_error" };
+        }
+        if (subscription === null) {
+          return { result: "provider_error" };
+        }
+        if (
+          subscription.status === "active" ||
+          subscription.status === "trialing" ||
+          subscription.status === "past_due" ||
+          subscription.status === "paused"
+        ) {
+          return { result: "subscription_exists" };
+        }
+      }
+    }
     for (const intent of seen.intents.filter((candidate) => candidate.status === "completed")) {
       if (isCheckoutAttemptTransactionId(intent.providerTransactionId)) {
         return { result: "provider_error" };
@@ -1330,7 +1380,11 @@ export class BillingController {
       select: { provider: true, status: true, providerSubscriptionId: true, providerCustomerId: true },
     });
     const intents = await db.billingCheckoutIntent.findMany({
-      where: { organizationId, provider: providerName, status: { in: ["open", "completed"] } },
+      where: {
+        organizationId,
+        provider: providerName,
+        status: { in: ["open", "completed", CHECKOUT_INTENT_OPERATOR_STATE] },
+      },
       orderBy: { createdAt: "desc" },
       select: {
         id: true,
@@ -1479,6 +1533,18 @@ export class BillingController {
     }
     await this.alerts
       .send("checkout.creating_expired", intentId, { organizationId })
+      .catch(() => undefined);
+  }
+
+  private async alertCheckoutIntentMismatch(
+    intentId: string,
+    organizationId: string,
+  ): Promise<void> {
+    if (this.alerts === undefined) {
+      return;
+    }
+    await this.alerts
+      .send(CHECKOUT_INTENT_MISMATCH_CONDITION, intentId, { organizationId })
       .catch(() => undefined);
   }
 
