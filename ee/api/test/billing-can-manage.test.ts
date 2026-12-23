@@ -907,6 +907,28 @@ describe("BillingController.getPayTransaction", () => {
     },
   );
 
+  it("classifies a past_due recurring renewal as recovery while the local subscription is still active", async () => {
+    const { provider, getTransactionDetails } = providerWithTransaction(
+      transactionDetails({
+        status: "past_due",
+        origin: "subscription_recurring",
+        collectionMode: "automatic",
+      }),
+    );
+    const { controller } = createController(
+      sessionActor("org_active", "membership_owner"),
+      "owner",
+      provider,
+      null,
+      storedSubscription,
+    );
+
+    await expect(controller.getPayTransaction(request, transactionId)).resolves.toEqual({
+      kind: "recovery",
+    });
+    expect(getTransactionDetails).toHaveBeenCalledWith(transactionId);
+  });
+
   it.each([
     {
       label: "a paid recurring renewal",
@@ -931,6 +953,40 @@ describe("BillingController.getPayTransaction", () => {
     {
       label: "an overdue recurring renewal on a subscription that is not past_due",
       transaction: transactionDetails({ status: "billed", origin: "subscription_recurring", collectionMode: "automatic" }),
+      subscriptionStatus: "active",
+    },
+    {
+      label: "a manually collected past_due renewal",
+      transaction: transactionDetails({ status: "past_due", origin: "subscription_recurring", collectionMode: "manual" }),
+      subscriptionStatus: "active",
+    },
+    {
+      label: "a past_due renewal attached to another organization's subscription",
+      transaction: transactionDetails({
+        status: "past_due",
+        origin: "subscription_recurring",
+        collectionMode: "automatic",
+        providerSubscriptionId: "sub_other",
+      }),
+      subscriptionStatus: "active",
+    },
+    {
+      label: "a past_due renewal attached to another customer",
+      transaction: transactionDetails({
+        status: "past_due",
+        origin: "subscription_recurring",
+        collectionMode: "automatic",
+        providerCustomerId: "ctm_other",
+      }),
+      subscriptionStatus: "active",
+    },
+    {
+      label: "a past_due renewal with an unrelated origin",
+      transaction: transactionDetails({
+        status: "past_due",
+        origin: "subscription_renewal",
+        collectionMode: "automatic",
+      }),
       subscriptionStatus: "active",
     },
   ])("returns 404 for $label", async ({ transaction, subscriptionStatus }) => {

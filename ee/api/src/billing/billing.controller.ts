@@ -388,9 +388,9 @@ export class BillingController {
           transaction.origin === null ||
           transaction.origin === "subscription_payment_method_change" ||
           (transaction.origin === "subscription_recurring" &&
-            row?.status === "past_due" &&
             transaction.collectionMode === "automatic" &&
-            (transaction.status === "past_due" || transaction.status === "billed")));
+            (transaction.status === "past_due" ||
+              (row?.status === "past_due" && transaction.status === "billed"))));
       if (
         transaction === null ||
         row === null ||
