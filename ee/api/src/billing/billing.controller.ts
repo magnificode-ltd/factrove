@@ -17,6 +17,7 @@ import { ActorService, type ActorWithOrganization } from "@factrove/api/dist/aut
 import { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
 import { ApiErrorException, type ApiErrorCode } from "@factrove/api/dist/services/api-error.js";
 import { BILLING_PROVIDER, type BillingProvider, type CheckoutSessionResult, type CheckoutTransaction, type SubscriptionSnapshot, type TransactionDetails } from "./provider/billing-provider.js";
+import { BillingAlerts } from "./alerts.js";
 import { BillingRateLimiter } from "./billing-rate-limit.js";
 import { CLOCK, type Clock } from "./clock.js";
 import { BillingService } from "./billing.service.js";
@@ -65,11 +66,17 @@ type CheckoutAttemptCreated = {
 type CheckoutOwner = { organizationId: string; email: string };
 
 type CheckoutState = {
-  row: { provider: string; status: string; providerSubscriptionId: string | null } | null;
+  row: {
+    provider: string;
+    status: string;
+    providerSubscriptionId: string | null;
+    providerCustomerId: string | null;
+  } | null;
   intents: Array<{
     id: string;
     providerTransactionId: string;
     providerSubscriptionId: string | null;
+    providerCustomerId: string | null;
     plan: string;
     interval: string;
     extraSeats: number;
@@ -125,6 +132,11 @@ function isDefinitiveProviderRejection(error: unknown): boolean {
   }
   const status = (error as { status?: unknown }).status;
   return typeof status === "number" && status >= 400 && status < 500 && status !== 408;
+}
+
+function isCustomerBindingConflict(error: unknown): boolean {
+  return typeof error === "object" && error !== null &&
+    (error as { code?: unknown }).code === "customer_email_conflict";
 }
 
 const CHECKOUT_TRANSACTION_ID_PATTERN = /^txn_[a-z0-9]{26}$/;
@@ -237,6 +249,7 @@ export class BillingController {
     @Inject(BILLING_PROVIDER) private readonly provider: BillingProvider | null,
     @Inject(CLOCK) private readonly clock: Clock,
     @Inject(BillingService) private readonly billing: BillingService,
+    @Inject(BillingAlerts) private readonly alerts?: BillingAlerts,
   ) {}
 
   @Get("billing/availability")
@@ -696,6 +709,11 @@ export class BillingController {
     if (hasLiveSubscription(row)) {
       return { result: "subscription_exists" };
     }
+    const attributableCustomerIds = await this.attributableCustomerIds(
+      organizationId,
+      provider.name,
+      seen,
+    );
     for (const intent of seen.intents.filter((candidate) => candidate.status === "completed")) {
       if (isCheckoutAttemptTransactionId(intent.providerTransactionId)) {
         return { result: "provider_error" };
@@ -796,6 +814,41 @@ export class BillingController {
       if (url === null) {
         return settle({ result: "subscription_exists" });
       }
+      const intentCustomerId = intent.providerCustomerId;
+      const transactionCustomerId = transaction.providerCustomerId ?? null;
+      const customerMismatch =
+        intentCustomerId !== null &&
+        transactionCustomerId !== null &&
+        intentCustomerId !== transactionCustomerId;
+      const providerCustomerId = intentCustomerId ?? transactionCustomerId;
+      let bindingStatus: "bound" | "foreign" | "ambiguous" = "ambiguous";
+      if (
+        !customerMismatch &&
+        providerCustomerId !== null &&
+        typeof provider.ensureCustomerBound === "function"
+      ) {
+        try {
+          bindingStatus = (
+            await provider.ensureCustomerBound({
+              organizationId,
+              providerCustomerId,
+              attributableCustomerIds,
+            })
+          ).status;
+        } catch {
+          await this.sendCustomerBindingAlert(organizationId);
+          return settle({ result: "provider_error" });
+        }
+      }
+      if (bindingStatus !== "bound") {
+        await this.sendCustomerBindingAlert(organizationId);
+        const cancellation = await cancelProviderCheckout(provider, intent.providerTransactionId);
+        if (cancellation !== "canceled") {
+          return settle({ result: cancellation });
+        }
+        canceled.push(intent.id);
+        continue;
+      }
       const outcome = await this.commitCheckout<CheckoutOutcome>(
         organizationId,
         provider.name,
@@ -872,8 +925,12 @@ export class BillingController {
         plan: change.plan,
         interval: change.interval,
         extraSeats: change.extraSeats,
+        attributableCustomerIds,
       });
     } catch (error) {
+      if (isCustomerBindingConflict(error)) {
+        await this.sendCustomerBindingAlert(organizationId);
+      }
       if (isDefinitiveProviderRejection(error)) {
         await this.deleteCreatingAttempt(
           organizationId,
@@ -942,6 +999,72 @@ export class BillingController {
     return outcome;
   }
 
+  private async attributableCustomerIds(
+    organizationId: string,
+    providerName: string,
+    seen: CheckoutState,
+  ): Promise<string[]> {
+    const owned = new Set<string>();
+    const addOwned = (providerCustomerId: string | null | undefined) => {
+      if (typeof providerCustomerId === "string" && providerCustomerId.length > 0) {
+        owned.add(providerCustomerId);
+      }
+    };
+    addOwned(seen.row?.providerCustomerId);
+    for (const intent of seen.intents) {
+      addOwned(intent.providerCustomerId);
+    }
+    const organizationIntents = await this.prisma.billingCheckoutIntent.findMany({
+      where: { organizationId, provider: providerName },
+      select: { providerCustomerId: true },
+    });
+    for (const intent of organizationIntents) {
+      addOwned(intent.providerCustomerId);
+    }
+    if (owned.size === 0) {
+      return [];
+    }
+    const customerIds = [...owned];
+    const [otherSubscriptions, otherIntents] = await Promise.all([
+      this.prisma.subscription.findMany({
+        where: {
+          providerCustomerId: { in: customerIds },
+          organizationId: { not: organizationId },
+        },
+        select: { providerCustomerId: true },
+      }),
+      this.prisma.billingCheckoutIntent.findMany({
+        where: {
+          providerCustomerId: { in: customerIds },
+          organizationId: { not: organizationId },
+        },
+        select: { providerCustomerId: true },
+      }),
+    ]);
+    const shared = new Set<string>();
+    const addShared = (providerCustomerId: string | null | undefined) => {
+      if (typeof providerCustomerId === "string" && providerCustomerId.length > 0) {
+        shared.add(providerCustomerId);
+      }
+    };
+    for (const subscription of otherSubscriptions) {
+      addShared(subscription.providerCustomerId);
+    }
+    for (const intent of otherIntents) {
+      addShared(intent.providerCustomerId);
+    }
+    return customerIds.filter((providerCustomerId) => !shared.has(providerCustomerId));
+  }
+
+  private async sendCustomerBindingAlert(organizationId: string): Promise<void> {
+    if (this.alerts === undefined) {
+      return;
+    }
+    await this.alerts
+      .send("billing.customer_binding_conflict", organizationId, { organizationId })
+      .catch(() => undefined);
+  }
+
   private async readCheckoutState(
     db: Prisma.TransactionClient | PrismaService,
     organizationId: string,
@@ -949,7 +1072,7 @@ export class BillingController {
   ): Promise<CheckoutState> {
     const row = await db.subscription.findUnique({
       where: { organizationId },
-      select: { provider: true, status: true, providerSubscriptionId: true },
+      select: { provider: true, status: true, providerSubscriptionId: true, providerCustomerId: true },
     });
     const intents = await db.billingCheckoutIntent.findMany({
       where: { organizationId, provider: providerName, status: { in: ["open", "completed"] } },
@@ -958,6 +1081,7 @@ export class BillingController {
         id: true,
         providerTransactionId: true,
         providerSubscriptionId: true,
+        providerCustomerId: true,
         plan: true,
         interval: true,
         extraSeats: true,
@@ -966,7 +1090,13 @@ export class BillingController {
       },
     });
     // Copies, so the state stays what was read even if the rows change later.
-    return { row: row === null ? null : { ...row }, intents: intents.map((intent) => ({ ...intent })) };
+    return {
+      row: row === null ? null : { ...row, providerCustomerId: row.providerCustomerId ?? null },
+      intents: intents.map((intent) => ({
+        ...intent,
+        providerCustomerId: intent.providerCustomerId ?? null,
+      })),
+    };
   }
 
   // A short transaction under the organization lock: closes the canceled intents, then lets

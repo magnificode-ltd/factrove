@@ -7,6 +7,7 @@ import { OFFERED, plans } from "../../plans.js";
 import type {
   BillingProvider,
   CheckoutSessionResult,
+  CustomerBindingResult,
   CustomerSubscriptionState,
   Interval,
   OfferedPrice,
@@ -17,6 +18,7 @@ import type {
   SubscriptionSnapshot,
   TransactionDetails,
   TransactionItem,
+  CheckoutTransaction,
   WebhookEnvelope,
   WebhookResult,
 } from "../billing-provider.js";
@@ -111,6 +113,38 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 function stringField(record: Record<string, unknown> | null, name: string): string | null {
   const value = record?.[name];
   return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+type CustomerOrganizationTag = {
+  tagged: boolean;
+  organizationId: string | null;
+};
+
+type PaddleCustomer = {
+  id: string;
+  customData: Record<string, unknown> | null;
+  tagged: boolean;
+  organizationId: string | null;
+};
+
+function customerOrganizationTag(customer: Record<string, unknown>): CustomerOrganizationTag {
+  const rawCustomData = customer.custom_data;
+  if (rawCustomData === undefined || rawCustomData === null) {
+    return { tagged: false, organizationId: null };
+  }
+  const customData = asRecord(rawCustomData);
+  if (customData === null) {
+    return { tagged: true, organizationId: null };
+  }
+  if (!Object.prototype.hasOwnProperty.call(customData, "organization_id")) {
+    return { tagged: false, organizationId: null };
+  }
+  const organizationId = customData.organization_id;
+  return {
+    tagged: true,
+    organizationId:
+      typeof organizationId === "string" && organizationId.length > 0 ? organizationId : null,
+  };
 }
 
 function requirePagination(raw: Record<string, unknown>, code: string): Record<string, unknown> {
@@ -369,9 +403,14 @@ export class PaddleProvider implements BillingProvider {
     plan: PlanKey;
     interval: Interval;
     extraSeats: number;
+    attributableCustomerIds?: readonly string[];
   }): Promise<CheckoutSessionResult> {
     const items = await this.buildItems(i.plan, i.interval, i.extraSeats);
-    const customerId = await this.findOrCreateCustomer(i.email, i.organizationId);
+    const customerId = await this.findOrCreateCustomer(
+      i.email,
+      i.organizationId,
+      i.attributableCustomerIds ?? [],
+    );
     const raw = await this.request("POST", this.baseUrl + "/transactions", {
       items,
       customer_id: customerId,
@@ -395,10 +434,16 @@ export class PaddleProvider implements BillingProvider {
     };
   }
 
-  private async findOrCreateCustomer(email: string, organizationId: string): Promise<string> {
-    const existing = await this.customerIdByEmail(email, organizationId);
-    if (existing !== null) {
-      return existing;
+  private async findOrCreateCustomer(
+    email: string,
+    organizationId: string,
+    attributableCustomerIds: readonly string[],
+  ): Promise<string> {
+    const attributable = new Set(attributableCustomerIds);
+    const existing = await this.customersByEmail(email);
+    const resolved = await this.resolveEmailCustomer(existing, organizationId, attributable);
+    if (resolved !== null) {
+      return resolved;
     }
     try {
       const created = await this.request("POST", this.baseUrl + "/customers", {
@@ -416,38 +461,146 @@ export class PaddleProvider implements BillingProvider {
         error.status === 409 &&
         error.code === "customer_already_exists"
       ) {
-        const raced = await this.customerIdByEmail(email, organizationId);
-        if (raced !== null) {
-          return raced;
+        const raced = await this.customersByEmail(email);
+        const resolvedRace = await this.resolveEmailCustomer(raced, organizationId, attributable);
+        if (resolvedRace !== null) {
+          return resolvedRace;
         }
-        throw new PaddleApiError(409, "customer_email_conflict");
+        throw this.customerConflict();
       }
       throw error;
     }
   }
 
-  private async customerIdByEmail(email: string, organizationId: string): Promise<string | null> {
+  private async resolveEmailCustomer(
+    customers: readonly PaddleCustomer[],
+    organizationId: string,
+    attributableCustomerIds: ReadonlySet<string>,
+  ): Promise<string | null> {
+    const taggedForOrganization = customers.find(
+      (customer) =>
+        customer.tagged && customer.organizationId === organizationId,
+    );
+    if (taggedForOrganization !== undefined) {
+      return taggedForOrganization.id;
+    }
+    const taggedForOtherOrganization = customers.filter(
+      (customer) => customer.tagged && customer.organizationId !== organizationId,
+    );
+    if (taggedForOtherOrganization.length > 0) {
+      throw this.customerConflict();
+    }
+    const untagged = customers.filter((customer) => !customer.tagged);
+    if (untagged.length === 0) {
+      return null;
+    }
+    if (untagged.length === 1 && attributableCustomerIds.has(untagged[0].id)) {
+      await this.bindLegacyCustomer(untagged[0].id, organizationId, untagged[0].customData);
+      return untagged[0].id;
+    }
+    throw this.customerConflict();
+  }
+
+  private async customersByEmail(email: string): Promise<PaddleCustomer[]> {
     const page = asRecord(
       await this.request("GET", this.baseUrl + "/customers?email=" + encodeURIComponent(email)),
     );
     if (!Array.isArray(page?.data)) {
-      return null;
+      return [];
     }
+    const customers: PaddleCustomer[] = [];
     for (const value of page.data) {
       const customer = asRecord(value);
       if (customer === null) {
         continue;
       }
-      const customData = asRecord(customer.custom_data);
-      if (stringField(customData, "organization_id") !== organizationId) {
+      const id = stringField(customer, "id");
+      if (id === null) {
         continue;
       }
-      const id = stringField(customer, "id");
-      if (id !== null) {
-        return id;
-      }
+      const tag = customerOrganizationTag(customer);
+      customers.push({
+        id,
+        customData: asRecord(customer.custom_data),
+        tagged: tag.tagged,
+        organizationId: tag.organizationId,
+      });
     }
-    return null;
+    return customers;
+  }
+
+  private customerConflict(): PaddleApiError {
+    return new PaddleApiError(409, "customer_email_conflict");
+  }
+
+  private async bindLegacyCustomer(
+    providerCustomerId: string,
+    organizationId: string,
+    existingCustomData: Record<string, unknown> | null,
+  ): Promise<void> {
+    const customData = existingCustomData === null ? {} : { ...existingCustomData };
+    customData.organization_id = organizationId;
+    await this.request(
+      "PATCH",
+      `${this.baseUrl}/customers/${encodeURIComponent(providerCustomerId)}`,
+      { custom_data: customData },
+    );
+  }
+
+  async ensureCustomerBound(i: {
+    organizationId: string;
+    providerCustomerId: string;
+    attributableCustomerIds: readonly string[];
+  }): Promise<CustomerBindingResult> {
+    let raw: Record<string, unknown>;
+    try {
+      raw = await this.request(
+        "GET",
+        `${this.baseUrl}/customers/${encodeURIComponent(i.providerCustomerId)}`,
+      );
+    } catch (error) {
+      if (error instanceof PaddleApiError && error.status === 404) {
+        return {
+          status: "ambiguous",
+          providerCustomerId: i.providerCustomerId,
+          taggedOrganizationId: null,
+        };
+      }
+      throw error;
+    }
+    const customer = unwrapData(raw);
+    const tag = customerOrganizationTag(customer);
+    if (tag.tagged && tag.organizationId === i.organizationId) {
+      return {
+        status: "bound",
+        providerCustomerId: i.providerCustomerId,
+        taggedOrganizationId: tag.organizationId,
+      };
+    }
+    if (tag.tagged) {
+      return {
+        status: "foreign",
+        providerCustomerId: i.providerCustomerId,
+        taggedOrganizationId: tag.organizationId,
+      };
+    }
+    if (i.attributableCustomerIds.includes(i.providerCustomerId)) {
+      await this.bindLegacyCustomer(
+        i.providerCustomerId,
+        i.organizationId,
+        asRecord(customer.custom_data),
+      );
+      return {
+        status: "bound",
+        providerCustomerId: i.providerCustomerId,
+        taggedOrganizationId: i.organizationId,
+      };
+    }
+    return {
+      status: "ambiguous",
+      providerCustomerId: i.providerCustomerId,
+      taggedOrganizationId: null,
+    };
   }
 
   async previewPlanChange(i: {
@@ -579,7 +732,7 @@ export class PaddleProvider implements BillingProvider {
   async getCheckoutTransaction(
     providerTransactionId: string,
     options?: ProviderListOptions,
-  ): Promise<{ status: string; url: string | null; providerSubscriptionId: string | null } | null> {
+  ): Promise<CheckoutTransaction | null> {
     let raw: Record<string, unknown>;
     try {
       raw = await this.request(
@@ -603,6 +756,7 @@ export class PaddleProvider implements BillingProvider {
       status,
       url: stringField(asRecord(transaction.checkout), "url"),
       providerSubscriptionId: stringField(transaction, "subscription_id"),
+      providerCustomerId: stringField(transaction, "customer_id"),
     };
   }
 

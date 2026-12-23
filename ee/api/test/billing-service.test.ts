@@ -20,7 +20,7 @@ import type {
   TransactionDetails,
   WebhookResult,
 } from "../src/billing/provider/billing-provider.js";
-import type { BillingProvider } from "../src/billing/provider/billing-provider.js";
+import type { BillingProvider, CustomerBindingResult } from "../src/billing/provider/billing-provider.js";
 import { addDays, resolveState } from "../src/billing/plan-entitlements.js";
 
 type SubscriptionRow = {
@@ -2101,6 +2101,12 @@ describe("BillingController.createCheckoutSession", () => {
     intents?: IntentRow[];
     transactions?: Record<string, CheckoutTransaction | null>;
     subscriptionSnapshots?: Record<string, SubscriptionSnapshot | null>;
+    customerBindings?: Record<string, CustomerBindingResult>;
+    otherSubscriptions?: Array<{
+      organizationId: string;
+      provider: string;
+      providerCustomerId: string | null;
+    }>;
     // Runs while the provider is creating a transaction, as a concurrent writer would.
     duringCreate?: (state: {
       addIntent: (intent: IntentRow) => void;
@@ -2112,7 +2118,12 @@ describe("BillingController.createCheckoutSession", () => {
   };
 
   function setup(
-    row: { provider: string; status: string; providerSubscriptionId?: string | null } | null,
+    row: {
+      provider: string;
+      status: string;
+      providerSubscriptionId?: string | null;
+      providerCustomerId?: string | null;
+    } | null,
     options: CheckoutSetupOptions = {},
   ) {
     const clock = new FixedClock();
@@ -2121,12 +2132,13 @@ describe("BillingController.createCheckoutSession", () => {
     const intentRequests: unknown[] = [];
     const cancelRequests: string[] = [];
     const providerCalls: string[] = [];
+    const sent: SentAlert[] = [];
     let openTransactions = 0;
     const callsInsideTransaction: string[] = [];
     const note = (call: string) => {
       if (openTransactions > 0) callsInsideTransaction.push(call);
     };
-    let storedRow: typeof row = row;
+    let storedRow: typeof row = row === null ? null : { ...row, providerCustomerId: row.providerCustomerId ?? null };
     let seatsUsed = 0;
     let purgeClaimed = options.purgeClaimed ?? false;
     const transactions = options.transactions ?? {};
@@ -2151,15 +2163,57 @@ describe("BillingController.createCheckoutSession", () => {
     const rawPrisma = {
       subscription: {
         findUnique: async () => storedRow,
+        findMany: async ({
+          where,
+        }: {
+          where: {
+            organizationId?: string | { not: string };
+            provider?: string;
+            providerCustomerId?: { in: string[] };
+          };
+        }) => {
+          const subscriptions = [
+            ...(storedRow === null
+              ? []
+              : [{
+                  organizationId: "org_1",
+                  provider: storedRow.provider,
+                  providerCustomerId: storedRow.providerCustomerId ?? null,
+                }]),
+            ...(options.otherSubscriptions ?? []),
+          ];
+          return subscriptions.filter((subscription) => {
+            if (typeof where.organizationId === "string" && subscription.organizationId !== where.organizationId) {
+              return false;
+            }
+            if (
+              typeof where.organizationId === "object" &&
+              subscription.organizationId === where.organizationId.not
+            ) {
+              return false;
+            }
+            if (where.provider !== undefined && subscription.provider !== where.provider) {
+              return false;
+            }
+            if (
+              where.providerCustomerId !== undefined &&
+              !where.providerCustomerId.in.includes(subscription.providerCustomerId ?? "")
+            ) {
+              return false;
+            }
+            return true;
+          });
+        },
       },
       billingCheckoutIntent: {
         findMany: async ({
           where,
         }: {
           where: {
-            organizationId: string;
-            provider: string;
+            organizationId: string | { not: string };
+            provider?: string;
             status?: string | string[] | { in: string[] };
+            providerCustomerId?: { in: string[] };
             createdAt?: { gt?: Date; lte?: Date };
           };
         }) => {
@@ -2171,21 +2225,35 @@ describe("BillingController.createCheckoutSession", () => {
                 : Array.isArray(where.status)
                   ? where.status
                   : where.status.in;
-          intentQueries.push({
-            organizationId: where.organizationId,
-            provider: where.provider,
-            status: statuses ?? [],
-          });
+          if (statuses !== undefined) {
+            intentQueries.push({
+              organizationId:
+                typeof where.organizationId === "string"
+                  ? where.organizationId
+                  : where.organizationId.not,
+              provider: where.provider ?? "",
+              status: statuses,
+            });
+          }
           return [...intents.values()]
             .filter(
-              (intent) =>
-                intent.organizationId === where.organizationId &&
-                intent.provider === where.provider &&
-                (statuses === undefined || statuses.includes(intent.status)) &&
-                (where.createdAt?.gt === undefined ||
-                  intent.createdAt.getTime() > where.createdAt.gt.getTime()) &&
-                (where.createdAt?.lte === undefined ||
-                  intent.createdAt.getTime() <= where.createdAt.lte.getTime()),
+              (intent) => {
+                if (typeof where.organizationId === "string") {
+                  if (intent.organizationId !== where.organizationId) return false;
+                } else if (intent.organizationId === where.organizationId.not) {
+                  return false;
+                }
+                return (
+                  (where.provider === undefined || intent.provider === where.provider) &&
+                  (statuses === undefined || statuses.includes(intent.status)) &&
+                  (where.providerCustomerId === undefined ||
+                    where.providerCustomerId.in.includes(intent.providerCustomerId ?? "")) &&
+                  (where.createdAt?.gt === undefined ||
+                    intent.createdAt.getTime() > where.createdAt.gt.getTime()) &&
+                  (where.createdAt?.lte === undefined ||
+                    intent.createdAt.getTime() <= where.createdAt.lte.getTime())
+                );
+              },
             )
             .sort((left, right) => right.createdAt.getTime() - left.createdAt.getTime());
         },
@@ -2317,6 +2385,12 @@ describe("BillingController.createCheckoutSession", () => {
       },
     };
     const prisma = rawPrisma as unknown as PrismaService;
+    const alerts = {
+      async send(condition: string, subjectId: string, details: Record<string, unknown> = {}) {
+        sent.push({ condition, subjectId, details });
+        return true;
+      },
+    } as unknown as BillingAlerts;
     const provider = {
       name: "paddle",
       async cancelCheckoutTransaction(providerTransactionId: string): Promise<void> {
@@ -2350,12 +2424,37 @@ describe("BillingController.createCheckoutSession", () => {
         }
         return options.subscriptionSnapshots?.[providerSubscriptionId] ?? null;
       },
+      async ensureCustomerBound(input: {
+        organizationId: string;
+        providerCustomerId: string;
+        attributableCustomerIds: readonly string[];
+      }): Promise<CustomerBindingResult> {
+        note("bind");
+        providerCalls.push(`bind:${input.providerCustomerId}`);
+        const configured = options.customerBindings?.[input.providerCustomerId];
+        if (configured !== undefined) {
+          return configured;
+        }
+        if (input.attributableCustomerIds.includes(input.providerCustomerId)) {
+          return {
+            status: "bound",
+            providerCustomerId: input.providerCustomerId,
+            taggedOrganizationId: input.organizationId,
+          };
+        }
+        return {
+          status: "ambiguous",
+          providerCustomerId: input.providerCustomerId,
+          taggedOrganizationId: null,
+        };
+      },
       async createCheckoutSession(input: {
         organizationId: string;
         email: string;
         plan: string;
         interval: string;
         extraSeats: number;
+        attributableCustomerIds?: readonly string[];
       }) {
         note("create");
         providerCalls.push("create");
@@ -2396,7 +2495,14 @@ describe("BillingController.createCheckoutSession", () => {
     } as unknown as BillingProvider;
     return {
       // Checkout routes never reach the billing service.
-      controller: new BillingController(actors, prisma, provider, clock, undefined as unknown as BillingService),
+      controller: new BillingController(
+        actors,
+        prisma,
+        provider,
+        clock,
+        undefined as unknown as BillingService,
+        alerts,
+      ),
       checkoutRequests,
       attemptRequests,
       intentRequests,
@@ -2405,6 +2511,7 @@ describe("BillingController.createCheckoutSession", () => {
       intentQueries,
       intents,
       callsInsideTransaction,
+      sent,
     };
   }
 
@@ -2414,7 +2521,7 @@ describe("BillingController.createCheckoutSession", () => {
       organizationId: "org_1",
       provider: "paddle",
       providerTransactionId: "txn_open",
-      providerCustomerId: null,
+      providerCustomerId: "ctm_open",
       providerSubscriptionId: null,
       plan: "team",
       interval: "month",
@@ -2626,11 +2733,16 @@ describe("BillingController.createCheckoutSession", () => {
       status: 502,
       code: "PROVIDER_ERROR",
     });
-    expect(providerCalls).toEqual(["get:txn_open", "cancel:txn_open"]);
+    expect(providerCalls).toEqual(["get:txn_open", "bind:ctm_open", "cancel:txn_open"]);
     expect(cancelRequests).toEqual(["txn_open"]);
   });
 
-  const ready = { status: "ready", url: "https://example.com/reused", providerSubscriptionId: null };
+  const ready = {
+    status: "ready",
+    url: "https://example.com/reused",
+    providerSubscriptionId: null,
+    providerCustomerId: "ctm_open",
+  };
 
   it("refuses to report a cancellation once a subscription exists", async () => {
     // The leftover open intent shows the refusal comes before any provider call.
@@ -2840,6 +2952,237 @@ describe("BillingController.createCheckoutSession", () => {
     expect(checkoutRequests).toEqual([]);
     expect(intentRequests).toEqual([]);
     expect(intents.get("intent_1")?.status).toBe("open");
+  });
+
+  it("passes only uniquely attributable subscription and intent customers into checkout", async () => {
+    const { controller, checkoutRequests, sent } = setup(
+      {
+        provider: "paddle",
+        status: "canceled",
+        providerSubscriptionId: "sub_old",
+        providerCustomerId: "ctm_subscription",
+      },
+      {
+        intents: [
+          openIntent({
+            id: "intent_intent",
+            providerTransactionId: "txn_intent",
+            providerCustomerId: "ctm_intent",
+            status: "closed",
+          }),
+          openIntent({
+            id: "intent_shared",
+            providerTransactionId: "txn_shared",
+            providerCustomerId: "ctm_shared",
+            status: "closed",
+          }),
+          openIntent({
+            id: "intent_other",
+            organizationId: "org_other",
+            providerTransactionId: "txn_other",
+            providerCustomerId: "ctm_shared",
+            status: "closed",
+          }),
+        ],
+        otherSubscriptions: [
+          {
+            organizationId: "org_other",
+            provider: "paddle",
+            providerCustomerId: "ctm_shared",
+          },
+        ],
+      },
+    );
+    await expect(controller.createCheckoutSession(request)).resolves.toEqual({
+      url: "https://example.com/checkout",
+    });
+    expect(checkoutRequests).toHaveLength(1);
+    const input = checkoutRequests[0] as { attributableCustomerIds?: readonly string[] };
+    expect(input.attributableCustomerIds).toEqual(
+      expect.arrayContaining(["ctm_subscription", "ctm_intent"]),
+    );
+    expect(input.attributableCustomerIds).not.toContain("ctm_shared");
+    expect(sent).toEqual([]);
+  });
+
+  it("refuses a legacy customer shared with another organization and alerts", async () => {
+    const conflict = Object.assign(new Error("conflict"), {
+      status: 409,
+      code: "customer_email_conflict",
+    });
+    const { controller, checkoutRequests, sent } = setup(
+      {
+        provider: "paddle",
+        status: "canceled",
+        providerCustomerId: "ctm_shared",
+      },
+      {
+        otherSubscriptions: [
+          {
+            organizationId: "org_other",
+            provider: "paddle",
+            providerCustomerId: "ctm_shared",
+          },
+        ],
+        checkoutError: conflict,
+      },
+    );
+    await expect(controller.createCheckoutSession(request)).rejects.toMatchObject({
+      status: 502,
+      code: "PROVIDER_ERROR",
+    });
+    expect(checkoutRequests).toHaveLength(1);
+    expect((checkoutRequests[0] as { attributableCustomerIds?: readonly string[] }).attributableCustomerIds)
+      .toEqual([]);
+    expect(sent).toEqual([
+      {
+        condition: "billing.customer_binding_conflict",
+        subjectId: "org_1",
+        details: { organizationId: "org_1" },
+      },
+    ]);
+  });
+
+  it("does not reopen an open intent whose customer is bound to another organization", async () => {
+    const { controller, checkoutRequests, cancelRequests, intents, sent } = setup(null, {
+      intents: [openIntent({ providerCustomerId: "ctm_foreign" })],
+      transactions: {
+        txn_open: {
+          ...ready,
+          url: "https://example.com/reused",
+          providerCustomerId: "ctm_foreign",
+        },
+      },
+      customerBindings: {
+        ctm_foreign: {
+          status: "foreign",
+          providerCustomerId: "ctm_foreign",
+          taggedOrganizationId: "org_other",
+        },
+      },
+    });
+    await expect(controller.createCheckoutSession(request)).resolves.toEqual({
+      url: "https://example.com/checkout",
+    });
+    expect(cancelRequests).toEqual(["txn_open"]);
+    expect(intents.get("intent_1")?.status).toBe("closed");
+    expect(checkoutRequests).toHaveLength(1);
+    expect(sent).toEqual([
+      {
+        condition: "billing.customer_binding_conflict",
+        subjectId: "org_1",
+        details: { organizationId: "org_1" },
+      },
+    ]);
+  });
+
+  it("does not reopen an open intent when the customer binding is ambiguous", async () => {
+    const { controller, cancelRequests, intents, sent } = setup(null, {
+      intents: [openIntent({ providerCustomerId: "ctm_ambiguous" })],
+      transactions: {
+        txn_open: {
+          ...ready,
+          url: "https://example.com/reused",
+          providerCustomerId: "ctm_ambiguous",
+        },
+      },
+      customerBindings: {
+        ctm_ambiguous: {
+          status: "ambiguous",
+          providerCustomerId: "ctm_ambiguous",
+          taggedOrganizationId: null,
+        },
+      },
+    });
+    await expect(controller.createCheckoutSession(request)).resolves.toEqual({
+      url: "https://example.com/checkout",
+    });
+    expect(cancelRequests).toEqual(["txn_open"]);
+    expect(intents.get("intent_1")?.status).toBe("closed");
+    expect(sent).toEqual([
+      {
+        condition: "billing.customer_binding_conflict",
+        subjectId: "org_1",
+        details: { organizationId: "org_1" },
+      },
+    ]);
+  });
+
+  it("does not reopen an open intent when the transaction customer differs from the intent customer", async () => {
+    const { controller, cancelRequests, sent } = setup(null, {
+      intents: [openIntent({ providerCustomerId: "ctm_intent" })],
+      transactions: {
+        txn_open: {
+          ...ready,
+          url: "https://example.com/reused",
+          providerCustomerId: "ctm_transaction",
+        },
+      },
+    });
+    await expect(controller.createCheckoutSession(request)).resolves.toEqual({
+      url: "https://example.com/checkout",
+    });
+    expect(cancelRequests).toEqual(["txn_open"]);
+    expect(sent).toEqual([
+      {
+        condition: "billing.customer_binding_conflict",
+        subjectId: "org_1",
+        details: { organizationId: "org_1" },
+      },
+    ]);
+  });
+
+  it("reopens a legacy intent whose customer is uniquely attributable", async () => {
+    const { controller, cancelRequests, checkoutRequests, sent } = setup(
+      {
+        provider: "paddle",
+        status: "canceled",
+        providerCustomerId: "ctm_legacy",
+      },
+      {
+        intents: [openIntent({ providerCustomerId: null })],
+        transactions: {
+          txn_open: {
+            ...ready,
+            url: "https://example.com/reused",
+            providerCustomerId: "ctm_legacy",
+          },
+        },
+      },
+    );
+    await expect(controller.createCheckoutSession(request)).resolves.toEqual({
+      url: "https://example.com/reused",
+    });
+    expect(cancelRequests).toEqual([]);
+    expect(checkoutRequests).toEqual([]);
+    expect(sent).toEqual([]);
+  });
+
+  it("reopens an open intent unchanged when its customer is tagged for this organization", async () => {
+    const { controller, cancelRequests, checkoutRequests, intents, sent } = setup(null, {
+      intents: [openIntent({ providerCustomerId: "ctm_bound" })],
+      transactions: {
+        txn_open: {
+          ...ready,
+          url: "https://example.com/reused",
+          providerCustomerId: "ctm_bound",
+        },
+      },
+      customerBindings: {
+        ctm_bound: {
+          status: "bound",
+          providerCustomerId: "ctm_bound",
+          taggedOrganizationId: "org_1",
+        },
+      },
+    });
+    await expect(controller.createCheckoutSession(request)).resolves.toEqual({
+      url: "https://example.com/reused",
+    });
+    expect(cancelRequests).toEqual([]);
+    expect(checkoutRequests).toEqual([]);
+    expect(intents.get("intent_1")?.status).toBe("open");
+    expect(sent).toEqual([]);
   });
 
   it.each(["paid", "completed", "billed"])(

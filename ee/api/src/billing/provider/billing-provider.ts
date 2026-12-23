@@ -53,6 +53,15 @@ export interface CheckoutTransaction {
   status: string;
   url: string | null;
   providerSubscriptionId: string | null;
+  providerCustomerId?: string | null;
+}
+
+export type CustomerBindingStatus = "bound" | "foreign" | "ambiguous";
+
+export interface CustomerBindingResult {
+  status: CustomerBindingStatus;
+  providerCustomerId: string;
+  taggedOrganizationId: string | null;
 }
 
 export interface TransactionItem {
@@ -89,7 +98,21 @@ export type PaidHistoryScanStepResult =
 
 export interface BillingProvider {
   readonly name: string; // 'paddle'
-  createCheckoutSession(i: { organizationId: string; email: string; plan: PlanKey; interval: Interval; extraSeats: number }): Promise<CheckoutSessionResult>;
+  createCheckoutSession(i: {
+    organizationId: string;
+    email: string;
+    plan: PlanKey;
+    interval: Interval;
+    extraSeats: number;
+    attributableCustomerIds?: readonly string[];
+  }): Promise<CheckoutSessionResult>;
+  // Verifies the customer is bound to this organization, backfilling the tag when the
+  // caller established that legacy attribution is unique.
+  ensureCustomerBound(i: {
+    organizationId: string;
+    providerCustomerId: string;
+    attributableCustomerIds: readonly string[];
+  }): Promise<CustomerBindingResult>;
   previewPlanChange(i: { providerSubscriptionId: string; plan: PlanKey; interval: Interval; extraSeats: number }): Promise<PlanChangePreview>;
   changePlan(i: { providerSubscriptionId: string; plan: PlanKey; interval: Interval; extraSeats: number }): Promise<void>;
   createPortalSession(i: { providerCustomerId: string; providerSubscriptionId: string }): Promise<{ url: string }>;

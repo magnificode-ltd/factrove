@@ -258,46 +258,203 @@ describe("createCheckoutSession", () => {
     expect(transaction?.body).toMatchObject({ customer_id: "ctm_existing" });
   });
 
-  it.each([
-    ["unbound", { id: "ctm_unbound" }],
-    ["foreign", { id: "ctm_foreign", custom_data: { organization_id: "org_456" } }],
-  ])(
-    "creates a new organization-scoped customer instead of reusing a %s customer",
-    async (_label, customer) => {
-      const { fetchImpl, calls } = makeFetch([
-        pricesRoute(),
-        (call) =>
-          call.method === "GET" && call.url.includes("/customers?email=")
-            ? { status: 200, body: { data: [customer] } }
-            : undefined,
-        (call) =>
-          call.method === "POST" && call.url.endsWith("/customers")
-            ? { status: 201, body: { data: { id: "ctm_new" } } }
-            : undefined,
-        (call) =>
-          call.method === "POST" && call.url.endsWith("/transactions")
-            ? { status: 201, body: { data: { id: "txn_5", checkout: { url: "https://pay.example.com/c" } } } }
-            : undefined,
-      ]);
-      const provider = new PaddleProvider(CONFIG, fetchImpl);
+  it("reuses a tagged customer for the same organization without patching it", async () => {
+    const { fetchImpl, calls } = makeFetch([
+      pricesRoute(),
+      (call) =>
+        call.method === "GET" && call.url.includes("/customers?email=")
+          ? {
+              status: 200,
+              body: {
+                data: [
+                  {
+                    id: "ctm_existing",
+                    custom_data: { organization_id: "org_123", note: "keep" },
+                  },
+                ],
+              },
+            }
+          : undefined,
+      (call) =>
+        call.method === "POST" && call.url.endsWith("/transactions")
+          ? { status: 201, body: { data: { id: "txn_tagged", checkout: { url: "https://pay.example.com/c" } } } }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
 
-      await provider.createCheckoutSession({
+    const result = await provider.createCheckoutSession({
+      organizationId: "org_123",
+      email: "user@example.com",
+      plan: "team",
+      interval: "month",
+      extraSeats: 0,
+    });
+
+    expect(findCall(calls, "POST", "/customers")).toBeUndefined();
+    expect(findCall(calls, "PATCH", "/customers/")).toBeUndefined();
+    expect(findCall(calls, "POST", "/transactions")?.body).toMatchObject({
+      customer_id: "ctm_existing",
+    });
+    expect(result.providerCustomerId).toBe("ctm_existing");
+  });
+
+  it("adopts and tags a uniquely attributable legacy customer while preserving custom data", async () => {
+    const { fetchImpl, calls } = makeFetch([
+      pricesRoute(),
+      (call) =>
+        call.method === "GET" && call.url.includes("/customers?email=")
+          ? {
+              status: 200,
+              body: {
+                data: [
+                  {
+                    id: "ctm_legacy",
+                    custom_data: { note: "keep", region: "EU" },
+                  },
+                ],
+              },
+            }
+          : undefined,
+      (call) =>
+        call.method === "PATCH" && call.url.endsWith("/customers/ctm_legacy")
+          ? { status: 200, body: { data: { id: "ctm_legacy" } } }
+          : undefined,
+      (call) =>
+        call.method === "POST" && call.url.endsWith("/transactions")
+          ? { status: 201, body: { data: { id: "txn_legacy", checkout: { url: "https://pay.example.com/c" } } } }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    const result = await provider.createCheckoutSession({
+      organizationId: "org_123",
+      email: "user@example.com",
+      plan: "team",
+      interval: "month",
+      extraSeats: 0,
+      attributableCustomerIds: ["ctm_legacy"],
+    });
+
+    const patch = findCall(calls, "PATCH", "/customers/ctm_legacy");
+    expect(patch?.body).toEqual({
+      custom_data: { note: "keep", region: "EU", organization_id: "org_123" },
+    });
+    expect(findCall(calls, "POST", "/customers")).toBeUndefined();
+    expect(findCall(calls, "POST", "/transactions")?.body).toMatchObject({
+      customer_id: "ctm_legacy",
+    });
+    expect(result.providerCustomerId).toBe("ctm_legacy");
+  });
+
+  it.each([
+    [
+      "unattributable legacy",
+      { id: "ctm_unbound" },
+      [] as readonly string[],
+    ],
+    [
+      "foreign tagged",
+      { id: "ctm_foreign", custom_data: { organization_id: "org_456" } },
+      ["ctm_foreign"] as readonly string[],
+    ],
+  ])("refuses to reuse an %s customer", async (_label, customer, attributableCustomerIds) => {
+    const { fetchImpl, calls } = makeFetch([
+      pricesRoute(),
+      (call) =>
+        call.method === "GET" && call.url.includes("/customers?email=")
+          ? { status: 200, body: { data: [customer] } }
+          : undefined,
+      (call) =>
+        call.method === "POST" && call.url.endsWith("/customers")
+          ? { status: 201, body: { data: { id: "ctm_new" } } }
+          : undefined,
+      (call) =>
+        call.method === "POST" && call.url.endsWith("/transactions")
+          ? { status: 201, body: { data: { id: "txn_5", checkout: { url: "https://pay.example.com/c" } } } }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(
+      provider.createCheckoutSession({
         organizationId: "org_123",
         email: "user@example.com",
         plan: "team",
         interval: "month",
         extraSeats: 0,
-      });
+        attributableCustomerIds,
+      }),
+    ).rejects.toThrow(new PaddleApiError(409, "customer_email_conflict"));
 
-      const customerCreate = findCall(calls, "POST", "/customers");
-      expect(customerCreate?.body).toEqual({
+    expect(findCall(calls, "POST", "/customers")).toBeUndefined();
+    expect(findCall(calls, "POST", "/transactions")).toBeUndefined();
+  });
+
+  it("refuses ambiguous legacy customer records even when one is attributable", async () => {
+    const { fetchImpl, calls } = makeFetch([
+      pricesRoute(),
+      (call) =>
+        call.method === "GET" && call.url.includes("/customers?email=")
+          ? {
+              status: 200,
+              body: {
+                data: [
+                  { id: "ctm_legacy", custom_data: { note: "keep" } },
+                  { id: "ctm_ambiguous" },
+                ],
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(
+      provider.createCheckoutSession({
+        organizationId: "org_123",
         email: "user@example.com",
-        custom_data: { organization_id: "org_123" },
-      });
-      const transaction = findCall(calls, "POST", "/transactions");
-      expect(transaction?.body).toMatchObject({ customer_id: "ctm_new" });
-    },
-  );
+        plan: "team",
+        interval: "month",
+        extraSeats: 0,
+        attributableCustomerIds: ["ctm_legacy"],
+      }),
+    ).rejects.toThrow(new PaddleApiError(409, "customer_email_conflict"));
+
+    expect(findCall(calls, "POST", "/customers")).toBeUndefined();
+    expect(findCall(calls, "POST", "/transactions")).toBeUndefined();
+  });
+
+  it("never adopts an attributable legacy customer when a foreign tagged customer shares the email", async () => {
+    const { fetchImpl, calls } = makeFetch([
+      pricesRoute(),
+      (call) =>
+        call.method === "GET" && call.url.includes("/customers?email=")
+          ? {
+              status: 200,
+              body: {
+                data: [
+                  { id: "ctm_legacy", custom_data: { note: "keep" } },
+                  { id: "ctm_foreign", custom_data: { organization_id: "org_456" } },
+                ],
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(
+      provider.createCheckoutSession({
+        organizationId: "org_123",
+        email: "user@example.com",
+        plan: "team",
+        interval: "month",
+        extraSeats: 0,
+        attributableCustomerIds: ["ctm_legacy"],
+      }),
+    ).rejects.toThrow(new PaddleApiError(409, "customer_email_conflict"));
+
+    expect(findCall(calls, "POST", "/customers")).toBeUndefined();
+    expect(findCall(calls, "POST", "/transactions")).toBeUndefined();
+  });
 
   it("recovers only the matching organization's customer after a 409 customer_already_exists", async () => {
     let customerLookups = 0;
@@ -454,6 +611,156 @@ describe("createCheckoutSession", () => {
         extraSeats: 0,
       }),
     ).rejects.toThrow(PaddleApiError);
+  });
+});
+
+describe("ensureCustomerBound", () => {
+  it("accepts a customer tagged for the same organization without patching it", async () => {
+    const { fetchImpl, calls } = makeFetch([
+      (call) =>
+        call.method === "GET" && call.url.endsWith("/customers/ctm_bound")
+          ? {
+              status: 200,
+              body: {
+                data: {
+                  id: "ctm_bound",
+                  custom_data: { organization_id: "org_123", note: "keep" },
+                },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(
+      provider.ensureCustomerBound({
+        organizationId: "org_123",
+        providerCustomerId: "ctm_bound",
+        attributableCustomerIds: [],
+      }),
+    ).resolves.toEqual({
+      status: "bound",
+      providerCustomerId: "ctm_bound",
+      taggedOrganizationId: "org_123",
+    });
+    expect(findCall(calls, "PATCH", "/customers/")).toBeUndefined();
+  });
+
+  it("reports a customer tagged for another organization and never patches it", async () => {
+    const { fetchImpl, calls } = makeFetch([
+      (call) =>
+        call.method === "GET" && call.url.endsWith("/customers/ctm_foreign")
+          ? {
+              status: 200,
+              body: {
+                data: {
+                  id: "ctm_foreign",
+                  custom_data: { organization_id: "org_456", note: "keep" },
+                },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(
+      provider.ensureCustomerBound({
+        organizationId: "org_123",
+        providerCustomerId: "ctm_foreign",
+        attributableCustomerIds: ["ctm_foreign"],
+      }),
+    ).resolves.toEqual({
+      status: "foreign",
+      providerCustomerId: "ctm_foreign",
+      taggedOrganizationId: "org_456",
+    });
+    expect(findCall(calls, "PATCH", "/customers/")).toBeUndefined();
+  });
+
+  it("backfills a uniquely attributable legacy customer without wiping custom data", async () => {
+    const { fetchImpl, calls } = makeFetch([
+      (call) =>
+        call.method === "GET" && call.url.endsWith("/customers/ctm_legacy")
+          ? {
+              status: 200,
+              body: {
+                data: {
+                  id: "ctm_legacy",
+                  custom_data: { note: "keep", region: "EU" },
+                },
+              },
+            }
+          : undefined,
+      (call) =>
+        call.method === "PATCH" && call.url.endsWith("/customers/ctm_legacy")
+          ? { status: 200, body: { data: { id: "ctm_legacy" } } }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(
+      provider.ensureCustomerBound({
+        organizationId: "org_123",
+        providerCustomerId: "ctm_legacy",
+        attributableCustomerIds: ["ctm_legacy"],
+      }),
+    ).resolves.toEqual({
+      status: "bound",
+      providerCustomerId: "ctm_legacy",
+      taggedOrganizationId: "org_123",
+    });
+    expect(findCall(calls, "PATCH", "/customers/ctm_legacy")?.body).toEqual({
+      custom_data: { note: "keep", region: "EU", organization_id: "org_123" },
+    });
+  });
+
+  it("reports an untagged customer with no unique attribution as ambiguous", async () => {
+    const { fetchImpl, calls } = makeFetch([
+      (call) =>
+        call.method === "GET" && call.url.endsWith("/customers/ctm_ambiguous")
+          ? {
+              status: 200,
+              body: { data: { id: "ctm_ambiguous", custom_data: { note: "keep" } } },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(
+      provider.ensureCustomerBound({
+        organizationId: "org_123",
+        providerCustomerId: "ctm_ambiguous",
+        attributableCustomerIds: ["ctm_other"],
+      }),
+    ).resolves.toEqual({
+      status: "ambiguous",
+      providerCustomerId: "ctm_ambiguous",
+      taggedOrganizationId: null,
+    });
+    expect(findCall(calls, "PATCH", "/customers/")).toBeUndefined();
+  });
+
+  it("reports a missing customer as ambiguous", async () => {
+    const { fetchImpl, calls } = makeFetch([
+      (call) =>
+        call.method === "GET" && call.url.endsWith("/customers/ctm_missing")
+          ? { status: 404, body: { error: { code: "not_found" } } }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(
+      provider.ensureCustomerBound({
+        organizationId: "org_123",
+        providerCustomerId: "ctm_missing",
+        attributableCustomerIds: ["ctm_missing"],
+      }),
+    ).resolves.toEqual({
+      status: "ambiguous",
+      providerCustomerId: "ctm_missing",
+      taggedOrganizationId: null,
+    });
+    expect(findCall(calls, "PATCH", "/customers/")).toBeUndefined();
   });
 });
 
@@ -1552,6 +1859,7 @@ describe("getCheckoutTransaction", () => {
                   id: "txn_1",
                   status: "completed",
                   subscription_id: "sub_1",
+                  customer_id: "ctm_1",
                   checkout: { url: "https://pay.example.com/checkout?_ptxn=txn_1" },
                 },
               },
@@ -1566,6 +1874,7 @@ describe("getCheckoutTransaction", () => {
       status: "completed",
       url: "https://pay.example.com/checkout?_ptxn=txn_1",
       providerSubscriptionId: "sub_1",
+      providerCustomerId: "ctm_1",
     });
     expect(findCall(calls, "GET", "/transactions/txn_1")?.url).toBe(
       "https://sandbox-api.paddle.com/transactions/txn_1",
@@ -1585,6 +1894,7 @@ describe("getCheckoutTransaction", () => {
       status: "draft",
       url: null,
       providerSubscriptionId: null,
+      providerCustomerId: null,
     });
   });
 
