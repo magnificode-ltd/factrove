@@ -1357,6 +1357,74 @@ describe("billing HTTP", () => {
     }
   });
 
+  it("classifies overdue recurring renewals as recovery and refuses to cancel recovery transactions", async () => {
+    const owner = await createOwnerFromNewAddress("recovery-checkout");
+    const transactions = fakeTransactions();
+    const providerSubscriptionId = `sub_${randomUUID().replace(/-/g, "")}`;
+    const providerCustomerId = `customer_${randomUUID().replace(/-/g, "")}`;
+    const transactionId = () => `txn_${randomUUID().replace(/-/g, "").slice(0, 26)}`;
+    const details = (overrides: Partial<{
+      status: string;
+      providerCustomerId: string | null;
+      providerSubscriptionId: string | null;
+      origin: string;
+      collectionMode: string;
+    }> = {}) => ({
+      status: "billed",
+      providerCustomerId,
+      providerSubscriptionId,
+      items: [],
+      origin: "subscription_recurring",
+      collectionMode: "automatic",
+      ...overrides,
+    });
+    const recovery = transactionId();
+    const paymentMethodChange = transactionId();
+    const subscriptionMismatch = transactionId();
+    const customerMismatch = transactionId();
+    const unrelatedOrigin = transactionId();
+    const listedTransactions: Record<string, ReturnType<typeof details>> = {
+      [recovery]: details(),
+      [paymentMethodChange]: details({ status: "ready", origin: "subscription_payment_method_change" }),
+      [subscriptionMismatch]: details({ providerSubscriptionId: "sub_other" }),
+      [customerMismatch]: details({ providerCustomerId: "ctm_other" }),
+      [unrelatedOrigin]: details({ origin: "subscription_renewal" }),
+    };
+    const originalGetTransactionDetails = provider.getTransactionDetails;
+    provider.getTransactionDetails = async (id?: string) =>
+      listedTransactions[id ?? ""] ?? null;
+    try {
+      await seedSubscription(owner.organizationId, {
+        plan: "team",
+        interval: "month",
+        status: "past_due",
+        providerSubscriptionId,
+        providerCustomerId,
+      });
+
+      for (const accepted of [recovery, paymentMethodChange]) {
+        const response = await request(baseUrl, `GET /api/v1/billing/pay-transactions/${accepted}`, owner.cookie);
+        expect(response.status).toBe(200);
+        expect(await response.json()).toEqual({ kind: "recovery" });
+      }
+      for (const rejected of [subscriptionMismatch, customerMismatch, unrelatedOrigin]) {
+        const response = await request(baseUrl, `GET /api/v1/billing/pay-transactions/${rejected}`, owner.cookie);
+        await expectApiError(response, 404, "CHECKOUT_NOT_FOUND", "No open checkout was found for that transaction.");
+      }
+
+      const cancel = await request(
+        baseUrl,
+        `${CANCEL_CHECKOUT_ROUTE}?transactionId=${recovery}`,
+        owner.cookie,
+      );
+      await expectApiError(cancel, 404, "CHECKOUT_NOT_FOUND", "No open checkout was found for that transaction.");
+      expect(transactions.canceled).toEqual([]);
+    } finally {
+      provider.getTransactionDetails = originalGetTransactionDetails;
+      transactions.restore();
+    }
+  });
+
   it("shows the open checkout to owners only, and lets an owner cancel it", async () => {
     const owner = await createOwnerFromNewAddress("cancel-checkout");
     const transactions = fakeTransactions();

@@ -831,12 +831,14 @@ export class PaddleProvider implements BillingProvider {
     }
     const items = transactionItems(transaction.items);
     const origin = stringField(transaction, "origin");
+    const collectionMode = stringField(transaction, "collection_mode");
     return {
       status,
       providerCustomerId: stringField(transaction, "customer_id"),
       providerSubscriptionId: stringField(transaction, "subscription_id"),
       items,
       ...(origin === null ? {} : { origin }),
+      ...(collectionMode === null ? {} : { collectionMode }),
     };
   }
 

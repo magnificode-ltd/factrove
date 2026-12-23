@@ -343,6 +343,15 @@ export class BillingController {
       } catch {
         throw providerError();
       }
+      const originAccepted =
+        transaction !== null &&
+        (transaction.origin === undefined ||
+          transaction.origin === null ||
+          transaction.origin === "subscription_payment_method_change" ||
+          (transaction.origin === "subscription_recurring" &&
+            row?.status === "past_due" &&
+            transaction.collectionMode === "automatic" &&
+            (transaction.status === "past_due" || transaction.status === "billed")));
       if (
         transaction === null ||
         row === null ||
@@ -351,9 +360,7 @@ export class BillingController {
         transaction.providerSubscriptionId !== row.providerSubscriptionId ||
         (transaction.providerCustomerId !== null &&
           transaction.providerCustomerId !== row.providerCustomerId) ||
-        (transaction.origin !== undefined &&
-          transaction.origin !== null &&
-          transaction.origin !== "subscription_payment_method_change")
+        !originAccepted
       ) {
         throw billingError(404, "CHECKOUT_NOT_FOUND", CHECKOUT_NOT_FOUND_MESSAGE);
       }

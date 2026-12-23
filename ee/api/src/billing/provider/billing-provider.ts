@@ -75,6 +75,7 @@ export interface TransactionDetails {
   providerSubscriptionId: string | null;
   items: TransactionItem[];
   origin?: string | null;
+  collectionMode?: string | null;
 }
 
 export interface CustomerTransaction {
