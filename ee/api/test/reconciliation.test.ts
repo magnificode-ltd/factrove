@@ -182,6 +182,7 @@ class FakePrisma {
         provider?: string;
         providerTransactionId?: string;
         status?: string | string[] | { in: string[] };
+        transactionDispatched?: boolean;
       };
       data: Partial<IntentRow>;
     }): Promise<{ count: number }> => {
@@ -201,7 +202,9 @@ class FakePrisma {
           (where.provider === undefined || intent.provider === where.provider) &&
           (where.providerTransactionId === undefined ||
             intent.providerTransactionId === where.providerTransactionId) &&
-          (statuses === undefined || statuses.includes(intent.status))
+          (statuses === undefined || statuses.includes(intent.status)) &&
+          (where.transactionDispatched === undefined ||
+            (intent.transactionDispatched ?? false) === where.transactionDispatched)
         ) {
           Object.assign(intent, data);
           count += 1;
@@ -3186,6 +3189,34 @@ describe("BillingReconciliation abandoned checkouts", () => {
     expect(provider.checkoutTransactionReads).toEqual([]);
     expect(await reconciliation.confirmForPurge("org_1")).toBe(true);
     expect(result.repaired).toBe(1);
+    expect(result.failed).toBe(0);
+  });
+
+  it("does not close an undispatched attempt after dispatch commits during expiry", async () => {
+    const provider = new FakeProvider();
+    const { prisma, reconciliation } = makeReconciliation(provider);
+    seedIntent(prisma, {
+      status: "creating",
+      providerTransactionId: "creating_undispatched_race",
+      providerSubscriptionId: null,
+      providerCustomerId: null,
+      transactionDispatched: false,
+      createdAt: hoursAgo(25),
+    });
+    prisma.transactionHook = () => {
+      const intent = prisma.intents.get("intent_1");
+      if (intent !== undefined) {
+        intent.transactionDispatched = true;
+      }
+    };
+
+    const result = await reconciliation.expireCheckouts();
+
+    const intent = prisma.intents.get("intent_1");
+    expect(intent?.status).toBe("creating");
+    expect(intent?.transactionDispatched).toBe(true);
+    expect(provider.attemptTransactionLookups).toEqual([]);
+    expect(result.repaired).toBe(0);
     expect(result.failed).toBe(0);
   });
 

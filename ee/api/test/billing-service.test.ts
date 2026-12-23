@@ -2429,6 +2429,7 @@ describe("BillingController.createCheckoutSession", () => {
     preCustomerErrorOnce?: unknown;
     failDispatchMark?: boolean;
     staleDispatchMark?: boolean;
+    closeBeforeDispatch?: boolean;
     purgeClaimed?: boolean;
     seatsUsed?: number;
     pendingSeats?: number;
@@ -2654,6 +2655,7 @@ describe("BillingController.createCheckoutSession", () => {
             provider?: string;
             providerTransactionId?: string;
             status?: string | string[] | { in: string[] };
+            transactionDispatched?: boolean;
           };
           data: Partial<IntentRow & { updatedAt?: Date }>;
         }): Promise<{ count: number }> => {
@@ -2687,7 +2689,9 @@ describe("BillingController.createCheckoutSession", () => {
               (where.provider === undefined || intent.provider === where.provider) &&
               (where.providerTransactionId === undefined ||
                 intent.providerTransactionId === where.providerTransactionId) &&
-              (statuses === undefined || statuses.includes(intent.status))
+              (statuses === undefined || statuses.includes(intent.status)) &&
+              (where.transactionDispatched === undefined ||
+                (intent.transactionDispatched ?? false) === where.transactionDispatched)
             ) {
               Object.assign(intent, data);
               count += 1;
@@ -2726,6 +2730,7 @@ describe("BillingController.createCheckoutSession", () => {
             provider?: string;
             providerTransactionId?: string;
             status?: string;
+            transactionDispatched?: boolean;
           };
         }) => {
           let count = 0;
@@ -2736,7 +2741,9 @@ describe("BillingController.createCheckoutSession", () => {
               (where.provider === undefined || intent.provider === where.provider) &&
               (where.providerTransactionId === undefined ||
                 intent.providerTransactionId === where.providerTransactionId) &&
-              (where.status === undefined || intent.status === where.status)
+              (where.status === undefined || intent.status === where.status) &&
+              (where.transactionDispatched === undefined ||
+                (intent.transactionDispatched ?? false) === where.transactionDispatched)
             ) {
               intents.delete(id);
               count += 1;
@@ -2897,6 +2904,13 @@ describe("BillingController.createCheckoutSession", () => {
           throw options.preCustomerErrorOnce;
         }
         await input.onCustomerResolved?.("ctm_checkout");
+        if (options.closeBeforeDispatch === true) {
+          for (const intent of intents.values()) {
+            if (intent.status === "creating") {
+              intent.status = "closed";
+            }
+          }
+        }
         await input.onBeforeTransactionCreate?.();
         transactionPostState.count += 1;
         transactionPostState.intent = {
@@ -3118,6 +3132,24 @@ describe("BillingController.createCheckoutSession", () => {
     );
     expect(finalized?.status).toBe("open");
     expect(finalized?.providerTransactionId).toBe("txn_finalized");
+  });
+
+  it("does not send the transaction POST when the attempt is closed before dispatch", async () => {
+    const { controller, checkoutRequests, intents, transactionPostState } = setup(null, {
+      closeBeforeDispatch: true,
+    });
+
+    await expect(controller.createCheckoutSession(request)).rejects.toMatchObject({
+      status: 502,
+      code: "PROVIDER_ERROR",
+    });
+    expect(checkoutRequests).toHaveLength(1);
+    expect(transactionPostState.count).toBe(0);
+    const attempt = [...intents.values()].find(
+      (intent) => intent.providerTransactionId.startsWith("creating_"),
+    );
+    expect(attempt?.status).toBe("closed");
+    expect(attempt?.transactionDispatched).toBe(false);
   });
 
   it("persists the resolved customer on the creating attempt when the checkout response is lost", async () => {

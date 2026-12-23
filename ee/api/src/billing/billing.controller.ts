@@ -29,6 +29,7 @@ import {
   checkoutAttemptTransactionId,
   commitCreatingAttemptResolution,
   isCheckoutAttemptTransactionId,
+  markCreatingAttemptDispatched,
   resolveCreatingAttempt,
   updateCreatingAttempt,
   type CreatingAttempt,
@@ -1049,6 +1050,7 @@ export class BillingController {
     }
 
     let session: CheckoutSessionResult;
+    let dispatchMarked = false;
     try {
       session = await provider.createCheckoutSession({
         organizationId,
@@ -1065,6 +1067,7 @@ export class BillingController {
               id: attempt.intentId,
               organizationId,
               providerTransactionId: attempt.providerTransactionId,
+              transactionDispatched: false,
             },
             { providerCustomerId },
           );
@@ -1073,18 +1076,18 @@ export class BillingController {
           }
         },
         onBeforeTransactionCreate: async () => {
-          const marked = await updateCreatingAttempt(
+          const marked = await markCreatingAttemptDispatched(
             this.prisma,
             {
               id: attempt.intentId,
               organizationId,
               providerTransactionId: attempt.providerTransactionId,
             },
-            { transactionDispatched: true },
           );
           if (marked !== "updated") {
             throw providerError();
           }
+          dispatchMarked = true;
         },
       });
     } catch (error) {
@@ -1097,6 +1100,7 @@ export class BillingController {
           provider.name,
           attempt.intentId,
           attempt.providerTransactionId,
+          dispatchMarked,
         );
       }
       return settle({ result: "provider_error" });
@@ -1120,13 +1124,15 @@ export class BillingController {
               organizationId: true,
               providerTransactionId: true,
               status: true,
+              transactionDispatched: true,
             },
           });
           if (
             pending === null ||
             pending.organizationId !== organizationId ||
             pending.providerTransactionId !== attempt.providerTransactionId ||
-            pending.status !== "creating"
+            pending.status !== "creating" ||
+            pending.transactionDispatched !== true
           ) {
             return { result: "stale" };
           }
@@ -1479,6 +1485,7 @@ export class BillingController {
         id: attempt.intentId,
         organizationId,
         providerTransactionId: attempt.providerTransactionId,
+        transactionDispatched: true,
       },
       {
         providerTransactionId: session.providerTransactionId,
@@ -1506,6 +1513,7 @@ export class BillingController {
     providerName: string,
     intentId: string,
     providerTransactionId: string,
+    transactionDispatched: boolean,
   ): Promise<void> {
     try {
       await this.prisma.$transaction(
@@ -1519,6 +1527,7 @@ export class BillingController {
               provider: providerName,
               providerTransactionId,
               status: "creating",
+              transactionDispatched,
             },
           });
         },

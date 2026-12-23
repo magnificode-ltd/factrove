@@ -582,6 +582,7 @@ export async function updateCreatingAttempt(
     id: string;
     organizationId: string;
     providerTransactionId: string;
+    transactionDispatched?: boolean;
   },
   data: CreatingAttemptUpdateData,
 ): Promise<CreatingAttemptUpdateResult> {
@@ -589,11 +590,19 @@ export async function updateCreatingAttempt(
     return await prisma.$transaction(
       async (tx) => {
         await lockOrganization(tx, attempt.organizationId);
+        const transactionDispatched =
+          data.transactionDispatched === true
+            ? false
+            : attempt.transactionDispatched;
         const updated = await tx.billingCheckoutIntent.updateMany({
           where: {
             id: attempt.id,
+            organizationId: attempt.organizationId,
             status: "creating",
             providerTransactionId: attempt.providerTransactionId,
+            ...(transactionDispatched === undefined
+              ? {}
+              : { transactionDispatched }),
           },
           data,
         });
@@ -604,6 +613,22 @@ export async function updateCreatingAttempt(
   } catch {
     return "failed";
   }
+}
+
+// Dispatch is a conditional false -> true transition on the exact creating attempt.
+export async function markCreatingAttemptDispatched(
+  prisma: PrismaService,
+  attempt: {
+    id: string;
+    organizationId: string;
+    providerTransactionId: string;
+  },
+): Promise<CreatingAttemptUpdateResult> {
+  return updateCreatingAttempt(
+    prisma,
+    { ...attempt, transactionDispatched: false },
+    { transactionDispatched: true },
+  );
 }
 
 // Advances only the attempt's backoff timestamp, without requiring its original transaction id.
@@ -757,6 +782,7 @@ async function updateExactCreatingAttempt(
             organizationId: true,
             providerTransactionId: true,
             status: true,
+            transactionDispatched: true,
             plan: true,
             interval: true,
             extraSeats: true,
@@ -767,6 +793,7 @@ async function updateExactCreatingAttempt(
           intent.organizationId !== attempt.organizationId ||
           intent.status !== "creating" ||
           intent.providerTransactionId !== expectedTransactionId ||
+          intent.transactionDispatched !== attempt.transactionDispatched ||
           intent.plan !== attempt.plan ||
           intent.interval !== attempt.interval ||
           intent.extraSeats !== attempt.extraSeats
@@ -779,6 +806,7 @@ async function updateExactCreatingAttempt(
             organizationId: attempt.organizationId,
             status: "creating",
             providerTransactionId: expectedTransactionId,
+            transactionDispatched: attempt.transactionDispatched,
           },
           data,
         });
@@ -996,6 +1024,7 @@ export async function commitCreatingAttemptResolution(
             organizationId: true,
             providerTransactionId: true,
             status: true,
+            transactionDispatched: true,
             plan: true,
             interval: true,
             extraSeats: true,
@@ -1006,6 +1035,7 @@ export async function commitCreatingAttemptResolution(
           intent.organizationId !== attempt.organizationId ||
           intent.status !== "creating" ||
           intent.providerTransactionId !== attempt.providerTransactionId ||
+          intent.transactionDispatched !== attempt.transactionDispatched ||
           intent.plan !== attempt.plan ||
           intent.interval !== attempt.interval ||
           intent.extraSeats !== attempt.extraSeats
@@ -1031,6 +1061,7 @@ export async function commitCreatingAttemptResolution(
             organizationId: attempt.organizationId,
             status: "creating",
             providerTransactionId: attempt.providerTransactionId,
+            transactionDispatched: attempt.transactionDispatched,
           },
           data: {
             providerTransactionId: transaction.providerTransactionId,
