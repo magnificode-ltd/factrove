@@ -10,6 +10,7 @@ import {
   attributeSnapshot,
   bindSnapshotIntent,
   CHECKOUT_INTENT_MISMATCH_CONDITION,
+  checkoutSubscriptionLifecycle,
   commitCreatingAttemptResolution,
   isCheckoutAttemptTransactionId,
   resolveCreatingAttempt,
@@ -26,6 +27,7 @@ import {
   type BillingProvider,
   type CheckoutTransaction,
   type SubscriptionSnapshot,
+  type SubscriptionLifecycle,
 } from "./provider/billing-provider.js";
 
 const UNPROCESSED_EVENT_AGE_MS = 60 * 60 * 1000;
@@ -121,7 +123,7 @@ async function verifyPaidThrough(
 function canceledPurgeDeferred(
   providerName: string,
   verifiedEnd: Date | null,
-  snapshot: SubscriptionSnapshot,
+  snapshot: SubscriptionSnapshot | SubscriptionLifecycle,
   storedRow: PurgeSubscriptionRow | null,
   now: Date,
 ): boolean {
@@ -136,8 +138,14 @@ function canceledPurgeDeferred(
     storedRow.provider === providerName &&
     storedRow.providerSubscriptionId === snapshot.providerSubscriptionId &&
     storedRow.status === snapshot.status;
+  const cancellationAt =
+    snapshot.occurredAt ??
+    (storedMatches && storedRow !== null ? storedRow.providerUpdatedAt : null);
+  if (cancellationAt === null) {
+    return true;
+  }
   // The same access end as resolveState, taking the newest cancellation time either side knows.
-  let accessEndedAt = canceledAccessEnd(verifiedEnd, snapshot.occurredAt);
+  let accessEndedAt = canceledAccessEnd(verifiedEnd, cancellationAt);
   if (storedRow !== null && storedMatches) {
     accessEndedAt = canceledAccessEnd(accessEndedAt, storedRow.providerUpdatedAt);
   }
@@ -1047,28 +1055,26 @@ export class BillingReconciliation {
       const matchesConfirmed =
         confirmedSubscriptionId !== null &&
         intent.providerSubscriptionId === confirmedSubscriptionId;
-      let boundSnapshot: SubscriptionSnapshot | null = null;
+      let boundLifecycle: SubscriptionLifecycle | null = null;
       if (intent.providerSubscriptionId !== null && !matchesConfirmed) {
         if (deadline !== undefined && Date.now() >= deadline) {
           return false;
         }
-        try {
-          boundSnapshot = await provider.getSubscription(
-            intent.providerSubscriptionId,
-            deadline === undefined ? undefined : { deadline },
-          );
-        } catch {
+        boundLifecycle = await checkoutSubscriptionLifecycle(
+          provider,
+          intent.providerSubscriptionId,
+          intent.providerCustomerId ?? storedCustomerId,
+          deadline === undefined ? undefined : { deadline },
+        );
+        if (boundLifecycle === null || boundLifecycle.status !== "canceled") {
           return false;
         }
-        if (boundSnapshot === null || boundSnapshot.status !== "canceled") {
-          return false;
-        }
-        const verifiedEnd = await verifyPaidThrough(provider, boundSnapshot.providerSubscriptionId, deadline);
+        const verifiedEnd = await verifyPaidThrough(provider, boundLifecycle.providerSubscriptionId, deadline);
         if (
           canceledPurgeDeferred(
             provider.name,
             verifiedEnd,
-            boundSnapshot,
+            boundLifecycle,
             storedSubscriptionRow,
             this.clock.now(),
           )
@@ -1102,38 +1108,38 @@ export class BillingReconciliation {
             return false;
           }
           attributedSubscriptionIds.add(transaction.providerSubscriptionId);
-          let transactionSnapshot: SubscriptionSnapshot | null;
+          let transactionLifecycle: SubscriptionLifecycle | null;
           if (
-            boundSnapshot !== null &&
+            boundLifecycle !== null &&
             intent.providerSubscriptionId === transaction.providerSubscriptionId
           ) {
-            transactionSnapshot = boundSnapshot;
+            transactionLifecycle = boundLifecycle;
           } else {
             if (deadline !== undefined && Date.now() >= deadline) {
               return false;
             }
-            try {
-              transactionSnapshot = await provider.getSubscription(
-                transaction.providerSubscriptionId,
-                deadline === undefined ? undefined : { deadline },
-              );
-            } catch {
-              return false;
-            }
+            transactionLifecycle = await checkoutSubscriptionLifecycle(
+              provider,
+              transaction.providerSubscriptionId,
+              transaction.providerCustomerId ??
+                intent.providerCustomerId ??
+                storedCustomerId,
+              deadline === undefined ? undefined : { deadline },
+            );
           }
-          if (transactionSnapshot === null || transactionSnapshot.status !== "canceled") {
+          if (transactionLifecycle === null || transactionLifecycle.status !== "canceled") {
             return false;
           }
           const verifiedEnd = await verifyPaidThrough(
             provider,
-            transactionSnapshot.providerSubscriptionId,
+            transactionLifecycle.providerSubscriptionId,
             deadline,
           );
           if (
             canceledPurgeDeferred(
               provider.name,
               verifiedEnd,
-              transactionSnapshot,
+              transactionLifecycle,
               storedSubscriptionRow,
               this.clock.now(),
             )
@@ -1147,7 +1153,7 @@ export class BillingReconciliation {
             return false;
           }
           if (transaction.providerSubscriptionId === null) {
-            if (boundSnapshot === null || boundSnapshot.status !== "canceled") {
+            if (boundLifecycle === null || boundLifecycle.status !== "canceled") {
               return false;
             }
           }

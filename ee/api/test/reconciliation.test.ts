@@ -25,6 +25,7 @@ import type {
   CustomerBindingResult,
   CustomerSubscriptionState,
   CustomerTransaction,
+  SubscriptionLifecycle,
   SubscriptionSnapshot,
   TransactionDetails,
 } from "../src/billing/provider/billing-provider.js";
@@ -435,6 +436,7 @@ class FakeBilling {
 class FakeProvider {
   readonly name = "paddle";
   readonly subscriptionReads: string[] = [];
+  readonly subscriptionLifecycleReads: string[] = [];
   readonly checkoutTransactionReads: string[] = [];
   readonly transactionDetailsReads: string[] = [];
   readonly lastPaidPeriodEndCalls: Array<{
@@ -443,6 +445,7 @@ class FakeProvider {
   }> = [];
   listSubscriptionCallCount = 0;
   readonly replies = new Map<string, SubscriptionSnapshot | Error | null>();
+  readonly subscriptionLifecycleReplies = new Map<string, SubscriptionLifecycle | Error | null>();
   readonly transactionReplies = new Map<string, CheckoutTransaction | Error | null>();
   readonly transactionDetailsReplies = new Map<string, TransactionDetails | Error | null>();
   readonly attemptTransactionReplies = new Map<string, CustomerTransaction | Error | null>();
@@ -465,6 +468,17 @@ class FakeProvider {
   async getSubscription(providerSubscriptionId: string): Promise<SubscriptionSnapshot | null> {
     this.subscriptionReads.push(providerSubscriptionId);
     const reply = this.replies.get(providerSubscriptionId);
+    if (reply instanceof Error) {
+      throw reply;
+    }
+    return reply ?? null;
+  }
+
+  async getSubscriptionLifecycle(
+    providerSubscriptionId: string,
+  ): Promise<SubscriptionLifecycle | null> {
+    this.subscriptionLifecycleReads.push(providerSubscriptionId);
+    const reply = this.subscriptionLifecycleReplies.get(providerSubscriptionId);
     if (reply instanceof Error) {
       throw reply;
     }
@@ -3293,6 +3307,296 @@ describe("BillingReconciliation abandoned checkouts", () => {
         details: { organizationId: "org_1" },
       },
     ]);
+  });
+
+  it("parks a recovered paid transaction whose items do not match when first seen during attempt lookup", async () => {
+    const provider = new FakeProvider();
+    const { prisma, sent, reconciliation } = makeReconciliation(provider);
+    seedIntent(prisma, {
+      status: "creating",
+      providerTransactionId: "creating_paid_items",
+      providerSubscriptionId: null,
+      providerCustomerId: "ctm_paid_items",
+      transactionDispatched: true,
+      plan: "standard",
+      interval: "month",
+      extraSeats: 0,
+      expectedItems: [{ priceId: "pri_01hvstandard_month_base", quantity: 1 }],
+      createdAt: hoursAgo(25),
+    });
+    provider.attemptTransactionReplies.set("ctm_paid_items|creating_paid_items", {
+      providerTransactionId: "txn_paid_items",
+      status: "paid",
+      providerCustomerId: "ctm_paid_items",
+      providerSubscriptionId: "sub_paid_items",
+      origin: "api",
+      items: [{ priceId: "pri_01hvteam_month_base", quantity: 1 }],
+    });
+    provider.transactionReplies.set("txn_paid_items", {
+      status: "paid",
+      url: null,
+      providerSubscriptionId: "sub_paid_items",
+      providerCustomerId: "ctm_paid_items",
+    });
+    provider.subscriptionLifecycleReplies.set("sub_paid_items", {
+      providerSubscriptionId: "sub_paid_items",
+      status: "active",
+      occurredAt: new Date("2026-01-15T00:00:00Z"),
+    });
+
+    const result = await reconciliation.expireCheckouts();
+
+    const intent = prisma.intents.get("intent_1");
+    expect(intent?.status).toBe(CHECKOUT_INTENT_OPERATOR_STATE);
+    expect(intent?.providerTransactionId).toBe("txn_paid_items");
+    expect(intent?.providerCustomerId).toBe("ctm_paid_items");
+    expect(intent?.providerSubscriptionId).toBeNull();
+    expect(result).toEqual({ checked: 0, repaired: 1, failed: 0, truncated: false });
+    expect(sent).toEqual([
+      {
+        condition: CHECKOUT_INTENT_MISMATCH_CONDITION,
+        subjectId: "intent_1",
+        details: { organizationId: "org_1" },
+      },
+      {
+        condition: "checkout.creating_expired",
+        subjectId: "intent_1",
+        details: { organizationId: "org_1" },
+      },
+    ]);
+    expect(provider.checkoutTransactionReads).toEqual([]);
+    expect(provider.transactionDetailsReads).toEqual([]);
+    expect(await reconciliation.confirmForPurge("org_1")).toBe(false);
+    expect(provider.subscriptionLifecycleReads).toEqual(["sub_paid_items"]);
+  });
+
+  it("parks a recovered paid transaction when attempt lookup rejects another customer", async () => {
+    const provider = new FakeProvider();
+    const { prisma, sent, reconciliation } = makeReconciliation(provider);
+    seedIntent(prisma, {
+      status: "creating",
+      providerTransactionId: "creating_foreign",
+      providerSubscriptionId: null,
+      providerCustomerId: "ctm_bound",
+      transactionDispatched: true,
+      createdAt: hoursAgo(25),
+    });
+    provider.attemptTransactionReplies.set(
+      "ctm_bound|creating_foreign",
+      Object.assign(new Error("transaction_customer_mismatch"), {
+        code: "transaction_customer_mismatch",
+        attemptTransaction: {
+          providerTransactionId: "txn_foreign",
+          providerCustomerId: "ctm_foreign",
+          status: "paid",
+          providerSubscriptionId: "sub_foreign",
+        },
+      }),
+    );
+    provider.transactionReplies.set("txn_foreign", {
+      status: "paid",
+      url: null,
+      providerSubscriptionId: "sub_foreign",
+      providerCustomerId: "ctm_foreign",
+    });
+    provider.subscriptionLifecycleReplies.set("sub_foreign", {
+      providerSubscriptionId: "sub_foreign",
+      status: "active",
+      occurredAt: new Date("2026-01-15T00:00:00Z"),
+    });
+
+    const result = await reconciliation.expireCheckouts();
+
+    const intent = prisma.intents.get("intent_1");
+    expect(intent?.status).toBe(CHECKOUT_INTENT_OPERATOR_STATE);
+    expect(intent?.providerTransactionId).toBe("txn_foreign");
+    expect(intent?.providerCustomerId).toBe("ctm_bound");
+    expect(intent?.providerSubscriptionId).toBeNull();
+    expect(result).toEqual({ checked: 0, repaired: 1, failed: 0, truncated: false });
+    expect(sent).toContainEqual({
+      condition: CHECKOUT_INTENT_MISMATCH_CONDITION,
+      subjectId: "intent_1",
+      details: { organizationId: "org_1" },
+    });
+    expect(await reconciliation.confirmForPurge("org_1")).toBe(false);
+    expect(provider.subscriptionLifecycleReads).toEqual(["sub_foreign"]);
+  });
+
+  it("parks a recovered paid transaction when the customer binding does not match", async () => {
+    const provider = new FakeProvider();
+    const { prisma, sent, reconciliation } = makeReconciliation(provider);
+    seedIntent(prisma, {
+      status: "creating",
+      providerTransactionId: "creating_binding",
+      providerSubscriptionId: null,
+      providerCustomerId: "ctm_binding",
+      transactionDispatched: true,
+      createdAt: hoursAgo(25),
+    });
+    provider.attemptTransactionReplies.set("ctm_binding|creating_binding", {
+      providerTransactionId: "txn_binding",
+      status: "paid",
+      providerCustomerId: "ctm_binding",
+      providerSubscriptionId: "sub_binding",
+      origin: "api",
+      items: [{ priceId: "pri_01hvteam_month_base", quantity: 1 }],
+    });
+    provider.transactionReplies.set("txn_binding", {
+      status: "paid",
+      url: null,
+      providerSubscriptionId: "sub_binding",
+      providerCustomerId: "ctm_binding",
+    });
+    provider.subscriptionLifecycleReplies.set("sub_binding", {
+      providerSubscriptionId: "sub_binding",
+      status: "active",
+      occurredAt: new Date("2026-01-15T00:00:00Z"),
+    });
+    Object.assign(provider, {
+      async ensureCustomerBound(input: {
+        providerCustomerId: string;
+        organizationId: string;
+      }) {
+        return {
+          status: "ambiguous",
+          providerCustomerId: input.providerCustomerId,
+          taggedOrganizationId: null,
+        };
+      },
+    });
+
+    const result = await reconciliation.expireCheckouts();
+
+    const intent = prisma.intents.get("intent_1");
+    expect(intent?.status).toBe(CHECKOUT_INTENT_OPERATOR_STATE);
+    expect(intent?.providerTransactionId).toBe("txn_binding");
+    expect(intent?.providerCustomerId).toBe("ctm_binding");
+    expect(intent?.providerSubscriptionId).toBeNull();
+    expect(result).toEqual({ checked: 0, repaired: 1, failed: 0, truncated: false });
+    expect(sent).toContainEqual({
+      condition: CHECKOUT_INTENT_MISMATCH_CONDITION,
+      subjectId: "intent_1",
+      details: { organizationId: "org_1" },
+    });
+    expect(provider.transactionDetailsReads).toEqual([]);
+    expect(await reconciliation.confirmForPurge("org_1")).toBe(false);
+  });
+
+  it("parks a recovered draft whose post-cancellation reread timed out and the next run sees a mismatched payment", async () => {
+    const provider = new FakeProvider();
+    const { prisma, reconciliation } = makeReconciliation(provider);
+    prisma.seatUsage = { members: 2, pending: 0 };
+    seedIntent(prisma, {
+      status: "creating",
+      providerTransactionId: "creating_timeout",
+      providerSubscriptionId: null,
+      providerCustomerId: "ctm_timeout",
+      transactionDispatched: true,
+      plan: "standard",
+      interval: "month",
+      extraSeats: 0,
+      expectedItems: [{ priceId: "pri_01hvstandard_month_base", quantity: 1 }],
+      createdAt: hoursAgo(25),
+    });
+    provider.attemptTransactionReplies.set("ctm_timeout|creating_timeout", {
+      providerTransactionId: "txn_timeout",
+      status: "ready",
+      providerCustomerId: "ctm_timeout",
+      providerSubscriptionId: null,
+      origin: "api",
+      items: [{ priceId: "pri_01hvstandard_month_base", quantity: 1 }],
+    });
+    provider.transactionReplies.set("txn_timeout", {
+      status: "ready",
+      url: null,
+      providerSubscriptionId: null,
+      providerCustomerId: "ctm_timeout",
+    });
+    const canceled: string[] = [];
+    Object.assign(provider, {
+      async cancelCheckoutTransaction(id: string) {
+        canceled.push(id);
+        provider.transactionReplies.set(id, new Error("post-cancel read timed out"));
+      },
+    });
+
+    const first = await reconciliation.expireCheckouts();
+    let intent = prisma.intents.get("intent_1");
+    expect(canceled).toEqual(["txn_timeout"]);
+    expect(intent?.status).toBe("creating");
+    expect(intent?.providerTransactionId).toBe("txn_timeout");
+    expect(intent?.providerCustomerId).toBe("ctm_timeout");
+    expect(first).toEqual({ checked: 0, repaired: 0, failed: 1, truncated: false });
+    expect(provider.checkoutTransactionReads).toEqual(["txn_timeout", "txn_timeout"]);
+
+    provider.transactionReplies.set("txn_timeout", {
+      status: "paid",
+      url: null,
+      providerSubscriptionId: "sub_timeout",
+      providerCustomerId: "ctm_timeout",
+    });
+    provider.transactionDetailsReplies.set("txn_timeout", {
+      status: "paid",
+      providerCustomerId: "ctm_timeout",
+      providerSubscriptionId: "sub_timeout",
+      origin: "api",
+      items: [{ priceId: "pri_01hvteam_month_base", quantity: 1 }],
+    });
+    provider.subscriptionLifecycleReplies.set("sub_timeout", {
+      providerSubscriptionId: "sub_timeout",
+      status: "active",
+      occurredAt: new Date("2026-01-15T00:00:00Z"),
+    });
+
+    const second = await reconciliation.expireCheckouts();
+    intent = prisma.intents.get("intent_1");
+    expect(intent?.status).toBe(CHECKOUT_INTENT_OPERATOR_STATE);
+    expect(intent?.providerTransactionId).toBe("txn_timeout");
+    expect(intent?.providerCustomerId).toBe("ctm_timeout");
+    expect(intent?.providerSubscriptionId).toBeNull();
+    expect(second).toEqual({ checked: 0, repaired: 1, failed: 0, truncated: false });
+    expect(provider.transactionDetailsReads).toEqual(["txn_timeout"]);
+    expect(await reconciliation.confirmForPurge("org_1")).toBe(false);
+  });
+
+  it("releases purge for a parked paid mismatch after its subscription is canceled even when items cannot map to a plan", async () => {
+    const provider = new FakeProvider();
+    const { prisma, reconciliation } = makeReconciliation(provider);
+    seedIntent(prisma, {
+      status: CHECKOUT_INTENT_OPERATOR_STATE,
+      providerTransactionId: "txn_unmappable",
+      providerSubscriptionId: null,
+      providerCustomerId: "ctm_unmappable",
+    });
+    provider.transactionReplies.set("txn_unmappable", {
+      status: "paid",
+      url: null,
+      providerSubscriptionId: "sub_unmappable",
+      providerCustomerId: "ctm_unmappable",
+    });
+    provider.subscriptionLifecycleReplies.set("sub_unmappable", {
+      providerSubscriptionId: "sub_unmappable",
+      status: "active",
+      occurredAt: new Date("2025-10-15T00:00:00Z"),
+    });
+
+    expect(await reconciliation.confirmForPurge("org_1")).toBe(false);
+    expect(provider.subscriptionLifecycleReads).toEqual(["sub_unmappable"]);
+    expect(provider.subscriptionReads).toEqual([]);
+
+    provider.subscriptionLifecycleReplies.set("sub_unmappable", {
+      providerSubscriptionId: "sub_unmappable",
+      status: "canceled",
+      occurredAt: new Date("2025-10-15T00:00:00Z"),
+    });
+    provider.lastPaidPeriodEndReplies.set("sub_unmappable", new Date("2025-11-01T00:00:00Z"));
+
+    expect(await reconciliation.confirmForPurge("org_1")).toBe(true);
+    expect(provider.subscriptionLifecycleReads).toEqual([
+      "sub_unmappable",
+      "sub_unmappable",
+    ]);
+    expect(provider.subscriptionReads).toEqual([]);
   });
 
   it("leaves an attempt unresolved after a lookup failure, backs it off, and blocks purge", async () => {

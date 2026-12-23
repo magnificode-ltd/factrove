@@ -22,6 +22,7 @@ import type {
   CustomerTransaction,
   PaidHistoryScanCursor,
   PaidHistoryScanStepResult,
+  SubscriptionLifecycle,
   SubscriptionSnapshot,
   TransactionDetails,
   WebhookResult,
@@ -2583,6 +2584,7 @@ describe("BillingController.createCheckoutSession", () => {
     intents?: IntentRow[];
     transactions?: Record<string, CheckoutTransaction | null>;
     subscriptionSnapshots?: Record<string, SubscriptionSnapshot | null>;
+    subscriptionLifecycles?: Record<string, SubscriptionLifecycle | null>;
     customerBindings?: Record<string, CustomerBindingResult>;
     otherSubscriptions?: Array<{
       organizationId: string;
@@ -2992,6 +2994,17 @@ describe("BillingController.createCheckoutSession", () => {
         }
         return options.subscriptionSnapshots?.[providerSubscriptionId] ?? null;
       },
+      ...(options.subscriptionLifecycles === undefined
+        ? {}
+        : {
+            async getSubscriptionLifecycle(
+              providerSubscriptionId: string,
+            ): Promise<SubscriptionLifecycle | null> {
+              note("getSubscriptionLifecycle");
+              providerCalls.push(`lifecycle:${providerSubscriptionId}`);
+              return options.subscriptionLifecycles?.[providerSubscriptionId] ?? null;
+            },
+          }),
       async ensureCustomerBound(input: {
         organizationId: string;
         providerCustomerId: string;
@@ -3594,6 +3607,98 @@ describe("BillingController.createCheckoutSession", () => {
         details: { organizationId: "org_1" },
       },
     ]);
+  });
+
+  it("uses the raw subscription lifecycle for an unmappable parked mismatch and allows replacement once canceled", async () => {
+    const staleAttempt = openIntent({
+      id: "intent_stale",
+      providerTransactionId: "creating_unmappable",
+      providerCustomerId: "ctm_unmappable",
+      status: "creating",
+      transactionDispatched: true,
+      plan: "standard",
+      interval: "month",
+      extraSeats: 0,
+      expectedItems: [{ priceId: "pri_01hvstandard_month_base", quantity: 1 }],
+      createdAt: new Date(clockNow().getTime() - 25 * 60 * 60 * 1000),
+    });
+    const transactions: Record<string, CheckoutTransaction | null> = {
+      txn_unmappable: {
+        status: "ready",
+        url: null,
+        providerSubscriptionId: null,
+        providerCustomerId: "ctm_unmappable",
+      },
+    };
+    const subscriptionLifecycles: Record<string, SubscriptionLifecycle | null> = {
+      sub_unmappable: {
+        providerSubscriptionId: "sub_unmappable",
+        status: "active",
+        occurredAt: new Date("2026-01-15T00:00:00Z"),
+      },
+    };
+    const { controller, checkoutRequests, cancelRequests, intents, providerCalls, sent } = setup(null, {
+      intents: [staleAttempt],
+      attemptTransactions: {
+        creating_unmappable: {
+          providerTransactionId: "txn_unmappable",
+          status: "ready",
+          providerCustomerId: "ctm_unmappable",
+          providerSubscriptionId: null,
+          origin: "api",
+          items: [{ priceId: "pri_01hvteam_month_base", quantity: 1 }],
+        },
+      },
+      transactions,
+      transactionDetails: {
+        txn_unmappable: {
+          status: "paid",
+          providerCustomerId: "ctm_unmappable",
+          providerSubscriptionId: "sub_unmappable",
+          origin: "api",
+          items: [{ priceId: "pri_01hvteam_month_base", quantity: 1 }],
+        },
+      },
+      cancelTransaction: () => {
+        transactions.txn_unmappable = {
+          status: "paid",
+          url: null,
+          providerSubscriptionId: "sub_unmappable",
+          providerCustomerId: "ctm_unmappable",
+        };
+      },
+      subscriptionLifecycles,
+    });
+
+    await expect(controller.createCheckoutSession(request)).rejects.toMatchObject({
+      status: 409,
+      code: "SUBSCRIPTION_EXISTS",
+    });
+    const intent = intents.get("intent_stale");
+    expect(intent?.status).toBe(CHECKOUT_INTENT_OPERATOR_STATE);
+    expect(intent?.providerTransactionId).toBe("txn_unmappable");
+    expect(intent?.providerSubscriptionId).toBeNull();
+    expect(cancelRequests).toEqual(["txn_unmappable"]);
+    expect(checkoutRequests).toEqual([]);
+    expect(providerCalls.filter((call) => call === "lifecycle:sub_unmappable")).toHaveLength(1);
+    expect(sent).toContainEqual({
+      condition: CHECKOUT_INTENT_MISMATCH_CONDITION,
+      subjectId: "intent_stale",
+      details: { organizationId: "org_1" },
+    });
+
+    subscriptionLifecycles.sub_unmappable = {
+      providerSubscriptionId: "sub_unmappable",
+      status: "canceled",
+      occurredAt: new Date("2026-01-15T00:00:00Z"),
+    };
+
+    await expect(controller.createCheckoutSession(request)).resolves.toEqual({
+      url: "https://example.com/checkout",
+    });
+    expect(intent?.status).toBe(CHECKOUT_INTENT_OPERATOR_STATE);
+    expect(checkoutRequests).toHaveLength(1);
+    expect(providerCalls.filter((call) => call === "lifecycle:sub_unmappable")).toHaveLength(2);
   });
 
   it("refuses replacement while an operator-review intent still names a live provider subscription", async () => {

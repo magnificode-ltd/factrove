@@ -17,6 +17,7 @@ import type {
   PlanChangePreview,
   ProviderListOptions,
   SubscriptionSnapshot,
+  SubscriptionLifecycle,
   TransactionDetails,
   TransactionItem,
   CheckoutTransaction,
@@ -109,6 +110,12 @@ export class PaddleApiError extends Error {
   constructor(
     readonly status: number,
     code: string,
+    readonly attemptTransaction?: {
+      providerTransactionId: string;
+      providerCustomerId: string | null;
+      status: string;
+      providerSubscriptionId: string | null;
+    },
   ) {
     const sanitizedCode = /^[A-Za-z0-9_.-]{1,64}$/.test(code) ? code : "unknown";
     super(`Paddle API request failed (status ${status}, code ${sanitizedCode})`);
@@ -833,6 +840,40 @@ export class PaddleProvider implements BillingProvider {
     return result.ok ? result.snapshot : null;
   }
 
+  async getSubscriptionLifecycle(
+    providerSubscriptionId: string,
+    options?: ProviderListOptions,
+  ): Promise<SubscriptionLifecycle | null> {
+    let raw: Record<string, unknown>;
+    try {
+      raw = await this.request(
+        "GET",
+        `${this.baseUrl}/subscriptions/${encodeURIComponent(providerSubscriptionId)}`,
+        undefined,
+        options,
+      );
+    } catch (error) {
+      if (error instanceof PaddleApiError && error.status === 404) {
+        return null;
+      }
+      throw error;
+    }
+    const subscription = unwrapData(raw);
+    const status = stringField(subscription, "status");
+    if (status === null) {
+      throw new PaddleApiError(200, "missing_subscription_status");
+    }
+    const occurredAt = subscriptionRevisionTime(subscription);
+    if (occurredAt === null) {
+      throw new PaddleApiError(200, "missing_revision");
+    }
+    return {
+      providerSubscriptionId,
+      status,
+      occurredAt,
+    };
+  }
+
   async cancelCheckoutTransaction(providerTransactionId: string, options?: ProviderListOptions): Promise<void> {
     await this.request(
       "PATCH",
@@ -960,13 +1001,18 @@ export class PaddleProvider implements BillingProvider {
           continue;
         }
         const customerId = stringField(record, "customer_id");
-        // custom_data is only a correlation hint; the transaction must belong to the bound customer.
-        if (customerId !== providerCustomerId) {
-          throw new PaddleApiError(200, "transaction_customer_mismatch");
-        }
         const status = stringField(record, "status");
         if (status === null) {
           throw new PaddleApiError(200, "missing_transaction_status");
+        }
+        // custom_data is only a correlation hint; the transaction must belong to the bound customer.
+        if (customerId !== providerCustomerId) {
+          throw new PaddleApiError(200, "transaction_customer_mismatch", {
+            providerTransactionId: id,
+            providerCustomerId: customerId,
+            status,
+            providerSubscriptionId: stringField(record, "subscription_id"),
+          });
         }
         matches.push({
           providerTransactionId: id,

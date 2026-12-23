@@ -16,7 +16,7 @@ import { jsonBody } from "@factrove/api/dist/controllers/json-body.js";
 import { ActorService, type ActorWithOrganization } from "@factrove/api/dist/auth/actor.service.js";
 import { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
 import { ApiErrorException, type ApiErrorCode } from "@factrove/api/dist/services/api-error.js";
-import { BILLING_PROVIDER, type BillingProvider, type ChangePlanOptions, type CheckoutSessionResult, type CheckoutTransaction, type SubscriptionSnapshot, type TransactionDetails, type TransactionItem } from "./provider/billing-provider.js";
+import { BILLING_PROVIDER, type BillingProvider, type ChangePlanOptions, type CheckoutSessionResult, type CheckoutTransaction, type SubscriptionLifecycle, type SubscriptionSnapshot, type TransactionDetails, type TransactionItem } from "./provider/billing-provider.js";
 import { BillingAlerts } from "./alerts.js";
 import { BillingRateLimiter } from "./billing-rate-limit.js";
 import { CLOCK, type Clock } from "./clock.js";
@@ -30,6 +30,7 @@ import {
   CHECKOUT_INTENT_OPERATOR_STATE,
   CHECKOUT_SEND_DEADLINE_MS,
   checkoutAttemptTransactionId,
+  checkoutSubscriptionLifecycle,
   commitCreatingAttemptResolution,
   isCheckoutAttemptTransactionId,
   markCreatingAttemptDispatched,
@@ -831,8 +832,9 @@ export class BillingController {
       seen,
     );
     // An operator-review intent was paid but failed recovery validation. Its transaction can
-    // still name a live provider subscription, so block only while that subscription is live;
-    // once the provider cancels it, replacement checkout is no longer permanently blocked.
+    // still name a provider subscription; read that subscription's raw lifecycle so a catalog
+    // mapping failure cannot keep checkout locked forever. Block while the subscription is live
+    // or unknown, and allow replacement only once the provider reports it canceled.
     for (const intent of seen.intents.filter(
       (candidate) => candidate.status === CHECKOUT_INTENT_OPERATOR_STATE,
     )) {
@@ -848,32 +850,34 @@ export class BillingController {
       if (transaction === null || transaction.status === "canceled") {
         continue;
       }
-      if (
-        transaction.status === "paid" ||
-        transaction.status === "completed" ||
-        transaction.status === "billed"
-      ) {
-        if (transaction.providerSubscriptionId === null) {
-          return { result: "subscription_exists" };
-        }
-        let subscription: SubscriptionSnapshot | null;
-        try {
-          subscription = await provider.getSubscription(transaction.providerSubscriptionId);
-        } catch {
-          return { result: "provider_error" };
-        }
-        if (subscription === null) {
-          return { result: "provider_error" };
-        }
-        if (
-          subscription.status === "active" ||
-          subscription.status === "trialing" ||
-          subscription.status === "past_due" ||
-          subscription.status === "paused"
-        ) {
-          return { result: "subscription_exists" };
-        }
+      if (transaction.providerSubscriptionId === null) {
+        return { result: "subscription_exists" };
       }
+      let lifecycle: SubscriptionLifecycle | null;
+      try {
+        lifecycle = await checkoutSubscriptionLifecycle(
+          provider,
+          transaction.providerSubscriptionId,
+          transaction.providerCustomerId ?? intent.providerCustomerId,
+        );
+      } catch {
+        return { result: "provider_error" };
+      }
+      if (lifecycle === null) {
+        return { result: "provider_error" };
+      }
+      if (lifecycle.status === "canceled") {
+        continue;
+      }
+      if (
+        lifecycle.status === "active" ||
+        lifecycle.status === "trialing" ||
+        lifecycle.status === "past_due" ||
+        lifecycle.status === "paused"
+      ) {
+        return { result: "subscription_exists" };
+      }
+      return { result: "provider_error" };
     }
     for (const intent of seen.intents.filter((candidate) => candidate.status === "completed")) {
       if (isCheckoutAttemptTransactionId(intent.providerTransactionId)) {

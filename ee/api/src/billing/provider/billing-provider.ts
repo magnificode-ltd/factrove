@@ -57,6 +57,12 @@ export interface CustomerSubscriptionState {
   status: string;
 }
 
+export interface SubscriptionLifecycle {
+  providerSubscriptionId: string;
+  status: string;
+  occurredAt: Date | null;
+}
+
 export interface CheckoutTransaction {
   status: string;
   url: string | null;
@@ -160,6 +166,8 @@ export interface BillingProvider {
   parseStoredEvent(payload: unknown): Promise<WebhookResult>;
   // Null when the subscription does not exist; reconciliation treats null as a failed check.
   getSubscription(providerSubscriptionId: string, options?: ProviderListOptions): Promise<SubscriptionSnapshot | null>;
+  // Null when the subscription does not exist. Reads status and revision without catalog mapping.
+  getSubscriptionLifecycle?(providerSubscriptionId: string, options?: ProviderListOptions): Promise<SubscriptionLifecycle | null>;
   // Null when the checkout transaction does not exist.
   getCheckoutTransaction(providerTransactionId: string, options?: ProviderListOptions): Promise<CheckoutTransaction | null>;
   // Finds a transaction created for an attempt within the customer's transactions. Null when none matches.

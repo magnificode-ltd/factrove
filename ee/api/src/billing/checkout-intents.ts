@@ -14,6 +14,7 @@ import type {
   CheckoutTransaction,
   CustomerTransaction,
   ProviderListOptions,
+  SubscriptionLifecycle,
   SubscriptionSnapshot,
   TransactionDetails,
   TransactionItem,
@@ -23,6 +24,63 @@ export const CHECKOUT_INTENT_MISMATCH_CONDITION = "subscription.checkout_intent_
 export const CHECKOUT_INTENT_OPERATOR_STATE = "needs_operator";
 export const CHECKOUT_ATTEMPT_PREFIX = "creating_";
 export const CHECKOUT_SEND_DEADLINE_MS = 15 * 60 * 1000;
+
+function paidTransactionStatus(status: string): boolean {
+  return status === "paid" || status === "completed" || status === "billed";
+}
+
+function paidAttemptTransactionMismatch(error: unknown): CustomerTransaction | null {
+  if (typeof error !== "object" || error === null) {
+    return null;
+  }
+  const record = error as {
+    code?: unknown;
+    attemptTransaction?: {
+      providerTransactionId?: unknown;
+      providerCustomerId?: unknown;
+      status?: unknown;
+      providerSubscriptionId?: unknown;
+    };
+    providerTransactionId?: unknown;
+    providerCustomerId?: unknown;
+    status?: unknown;
+    providerSubscriptionId?: unknown;
+  };
+  if (record.code !== "transaction_customer_mismatch") {
+    return null;
+  }
+  const details = record.attemptTransaction ?? record;
+  const providerTransactionId = details.providerTransactionId;
+  const providerCustomerId = details.providerCustomerId;
+  const status = details.status;
+  const providerSubscriptionId = details.providerSubscriptionId;
+  if (
+    typeof providerTransactionId !== "string" ||
+    providerTransactionId.length === 0 ||
+    typeof status !== "string" ||
+    !paidTransactionStatus(status) ||
+    (providerCustomerId !== null && typeof providerCustomerId !== "string") ||
+    (providerSubscriptionId !== null && typeof providerSubscriptionId !== "string")
+  ) {
+    return null;
+  }
+  return {
+    providerTransactionId,
+    status,
+    providerCustomerId: providerCustomerId ?? null,
+    providerSubscriptionId,
+  };
+}
+
+function mismatchedTransactionResolution(
+  transaction: CustomerTransaction,
+): CreatingAttemptResolution {
+  const status = checkoutStatusFromTransaction(transaction.status);
+  if (status === "completed") {
+    return { kind: "matched", transaction, status, mismatch: true };
+  }
+  return { kind: "unresolved", reason: "transaction_mismatch" };
+}
 
 export function checkoutAttemptTransactionId(): string {
   return CHECKOUT_ATTEMPT_PREFIX + (globalThis as { crypto: { randomUUID(): string } }).crypto.randomUUID();
@@ -100,6 +158,66 @@ function storedExpectedItems(value: Prisma.JsonValue | null | undefined): Transa
     items.push({ priceId, quantity });
   }
   return items;
+}
+
+// Reads a subscription's lifecycle without requiring its items to map to a plan. The raw
+// adapter lookup is preferred; mapped snapshots and customer subscription states are fallbacks.
+export async function checkoutSubscriptionLifecycle(
+  provider: BillingProvider,
+  providerSubscriptionId: string,
+  providerCustomerId: string | null,
+  options?: ProviderListOptions,
+): Promise<SubscriptionLifecycle | null> {
+  if (typeof provider.getSubscriptionLifecycle === "function") {
+    try {
+      const lifecycle = await provider.getSubscriptionLifecycle(providerSubscriptionId, options);
+      if (lifecycle !== null && lifecycle.providerSubscriptionId === providerSubscriptionId) {
+        return lifecycle;
+      }
+    } catch {
+      // Fall through to the mapped lookup and the raw customer list.
+    }
+  }
+  try {
+    const snapshot = await provider.getSubscription(providerSubscriptionId, options);
+    if (snapshot !== null && snapshot.providerSubscriptionId === providerSubscriptionId) {
+      return {
+        providerSubscriptionId,
+        status: snapshot.status,
+        occurredAt: snapshot.occurredAt,
+      };
+    }
+  } catch {
+    // Fall through to the raw customer list.
+  }
+  if (
+    providerCustomerId !== null &&
+    providerCustomerId.length > 0 &&
+    typeof provider.listCustomerSubscriptionStates === "function"
+  ) {
+    try {
+      const states = await provider.listCustomerSubscriptionStates(providerCustomerId, options);
+      if (Array.isArray(states)) {
+        const state = states.find(
+          (candidate) =>
+            candidate !== null &&
+            typeof candidate === "object" &&
+            candidate.providerSubscriptionId === providerSubscriptionId &&
+            typeof candidate.status === "string",
+        );
+        if (state !== undefined) {
+          return {
+            providerSubscriptionId,
+            status: state.status,
+            occurredAt: null,
+          };
+        }
+      }
+    } catch {
+      // No lifecycle could be read.
+    }
+  }
+  return null;
 }
 
 // Resolves an unattributed snapshot to its organization without writing. Callers lock the
@@ -346,6 +464,7 @@ export type CreatingAttemptResolution =
       kind: "matched";
       transaction: CustomerTransaction;
       status: "open" | "completed" | "closed";
+      mismatch?: true;
     }
   | { kind: "absent" }
   | {
@@ -493,7 +612,11 @@ export async function resolveCreatingAttempt(
         attempt.providerTransactionId,
         options,
       );
-    } catch {
+    } catch (error) {
+      const mismatch = paidAttemptTransactionMismatch(error);
+      if (mismatch !== null) {
+        return mismatchedTransactionResolution(mismatch);
+      }
       return { kind: "unresolved", reason: "lookup_failed" };
     }
     if (matched === null) {
@@ -520,17 +643,13 @@ export async function resolveCreatingAttempt(
       return { kind: "unresolved", reason: "lookup_failed" };
     }
     if (
-      normalized.providerCustomerId !== null &&
-      normalized.providerCustomerId !== attempt.providerCustomerId
+      (normalized.providerCustomerId !== null &&
+        normalized.providerCustomerId !== attempt.providerCustomerId) ||
+      (normalized.origin !== undefined &&
+        normalized.origin !== null &&
+        normalized.origin !== "api")
     ) {
-      return { kind: "unresolved", reason: "transaction_mismatch" };
-    }
-    if (
-      normalized.origin !== undefined &&
-      normalized.origin !== null &&
-      normalized.origin !== "api"
-    ) {
-      return { kind: "unresolved", reason: "transaction_mismatch" };
+      return mismatchedTransactionResolution(normalized);
     }
     transaction = {
       ...normalized,
@@ -560,27 +679,6 @@ export async function resolveCreatingAttempt(
     ) {
       return { kind: "unresolved", reason: "lookup_failed" };
     }
-    if (
-      details.origin !== undefined &&
-      details.origin !== null &&
-      details.origin !== "api"
-    ) {
-      return { kind: "unresolved", reason: "transaction_mismatch" };
-    }
-    if (
-      attempt.providerCustomerId !== null &&
-      rawCustomerId !== null &&
-      rawCustomerId !== attempt.providerCustomerId
-    ) {
-      return { kind: "unresolved", reason: "transaction_mismatch" };
-    }
-    const customerId =
-      rawCustomerId !== null && rawCustomerId !== ""
-        ? rawCustomerId
-        : attempt.providerCustomerId;
-    if (customerId === null) {
-      return { kind: "unresolved", reason: "transaction_mismatch" };
-    }
     let items: TransactionItem[] | undefined;
     if (details.items !== undefined) {
       const parsed = transactionItems(details.items);
@@ -589,6 +687,10 @@ export async function resolveCreatingAttempt(
       }
       items = parsed;
     }
+    const customerId =
+      rawCustomerId !== null && rawCustomerId !== ""
+        ? rawCustomerId
+        : attempt.providerCustomerId;
     transaction = {
       providerTransactionId: attempt.providerTransactionId,
       status: details.status,
@@ -597,6 +699,17 @@ export async function resolveCreatingAttempt(
         rawSubscriptionId !== null && rawSubscriptionId !== "" ? rawSubscriptionId : null,
       ...(items === undefined ? {} : { items }),
     };
+    if (
+      (details.origin !== undefined &&
+        details.origin !== null &&
+        details.origin !== "api") ||
+      (attempt.providerCustomerId !== null &&
+        rawCustomerId !== null &&
+        rawCustomerId !== attempt.providerCustomerId) ||
+      customerId === null
+    ) {
+      return mismatchedTransactionResolution(transaction);
+    }
   }
   const status = checkoutStatusFromTransaction(transaction.status);
   if (status === null) {
@@ -812,7 +925,7 @@ async function updateExactCreatingAttempt(
   expectedTransactionId: string,
   data: {
     providerTransactionId: string;
-    providerCustomerId: string;
+    providerCustomerId: string | null;
     status?: string;
   },
 ): Promise<CreatingAttemptUpdateResult> {
@@ -992,6 +1105,25 @@ async function checkRecoveredPaidTransactionDetails(
   };
 }
 
+async function parkRecoveredPaidMismatch(
+  prisma: PrismaService,
+  attempt: CreatingAttempt,
+  transaction: CustomerTransaction,
+): Promise<CreatingAttemptCommitResult> {
+  const providerCustomerId = attempt.providerCustomerId ?? transaction.providerCustomerId;
+  const parked = await updateExactCreatingAttempt(
+    prisma,
+    attempt,
+    attempt.providerTransactionId,
+    {
+      providerTransactionId: transaction.providerTransactionId,
+      providerCustomerId,
+      status: CHECKOUT_INTENT_OPERATOR_STATE,
+    },
+  );
+  return parked === "updated" ? "operator_review" : parked;
+}
+
 // A recovered draft that fails finalization is owned and unpaid. Keep its real transaction id
 // first, cancel outside the database transaction, and close the exact attempt only after the
 // provider confirms the cancellation (or that the transaction is absent). If the cancellation
@@ -1078,9 +1210,15 @@ export async function commitCreatingAttemptResolution(
     return updateCreatingAttempt(prisma, attempt, { status: "closed" });
   }
   const transaction = resolution.transaction;
+  if (resolution.mismatch === true) {
+    return parkRecoveredPaidMismatch(prisma, attempt, transaction);
+  }
+  const paid = paidTransactionStatus(transaction.status);
   const providerCustomerId = transaction.providerCustomerId ?? attempt.providerCustomerId;
   if (providerCustomerId === null || providerCustomerId.length === 0) {
-    return "failed";
+    return paid
+      ? parkRecoveredPaidMismatch(prisma, attempt, transaction)
+      : "failed";
   }
   if (resolution.status === "closed") {
     return updateCreatingAttempt(prisma, attempt, {
@@ -1096,7 +1234,9 @@ export async function commitCreatingAttemptResolution(
     attempt.organizationId,
     providerCustomerId,
   ))) {
-    return "failed";
+    return paid
+      ? parkRecoveredPaidMismatch(prisma, attempt, transaction)
+      : "failed";
   }
   const rejectOpen =
     resolution.status === "open" && provider !== undefined
@@ -1110,19 +1250,25 @@ export async function commitCreatingAttemptResolution(
             expectedItems,
           )
       : async (): Promise<CreatingAttemptCommitResult> => "failed";
+  const rejectMismatched = async (
+    expectedItems: TransactionItem[] | null,
+  ): Promise<CreatingAttemptCommitResult> =>
+    paid
+      ? parkRecoveredPaidMismatch(prisma, attempt, transaction)
+      : rejectOpen(expectedItems);
   if (
     !isPlanKey(attempt.plan) ||
     (attempt.interval !== "month" && attempt.interval !== "year") ||
     !Number.isInteger(attempt.extraSeats) ||
     attempt.extraSeats < 0
   ) {
-    return rejectOpen(null);
+    return rejectMismatched(null);
   }
   const plan = attempt.plan;
   const interval: Interval = attempt.interval;
   const storedItems = storedExpectedItems(attempt.expectedItems);
   if (storedItems === null) {
-    return rejectOpen(null);
+    return rejectMismatched(null);
   }
   let expectedItems: TransactionItem[] | null;
   if (storedItems === undefined) {
@@ -1145,14 +1291,14 @@ export async function commitCreatingAttemptResolution(
     return "failed";
   }
   if (transaction.items === undefined || !sameItems(transaction.items, expectedItems)) {
-    return rejectOpen(expectedItems);
+    return rejectMismatched(expectedItems);
   }
   const statusValid =
     resolution.status === "open" ||
     transaction.status === "completed" ||
     (transaction.status === "paid" && transaction.providerSubscriptionId !== null);
   if (!statusValid) {
-    return rejectOpen(expectedItems);
+    return rejectMismatched(expectedItems);
   }
   let outcome: CreatingAttemptUpdateResult | "rejected";
   try {
