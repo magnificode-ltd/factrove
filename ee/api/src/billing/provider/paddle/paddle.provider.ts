@@ -431,6 +431,7 @@ export class PaddleProvider implements BillingProvider {
     attemptId: string;
     attributableCustomerIds?: readonly string[];
     onCustomerResolved?: (providerCustomerId: string) => Promise<void>;
+    onBeforeTransactionCreate?: () => Promise<void>;
   }): Promise<CheckoutSessionResult> {
     const items = await this.buildItems(i.plan, i.interval, i.extraSeats);
     const customerId = await this.findOrCreateCustomer(
@@ -441,6 +442,11 @@ export class PaddleProvider implements BillingProvider {
     // Persisting the customer before creating the transaction lets a lost transaction response be reconciled.
     if (typeof i.onCustomerResolved === "function") {
       await i.onCustomerResolved(customerId);
+    }
+    // Committing the dispatch mark before the POST distinguishes attempts that may have reached
+    // Paddle from attempts that can be retired safely. A failed mark prevents sending the POST.
+    if (typeof i.onBeforeTransactionCreate === "function") {
+      await i.onBeforeTransactionCreate();
     }
     const raw = await this.request("POST", this.baseUrl + "/transactions", {
       items,

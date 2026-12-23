@@ -171,6 +171,7 @@ export async function purgeStateFingerprint(
       id: true,
       status: true,
       providerSubscriptionId: true,
+      transactionDispatched: true,
       updatedAt: true,
     },
   });
@@ -189,6 +190,7 @@ export async function purgeStateFingerprint(
       id: intent.id,
       status: intent.status,
       providerSubscriptionId: intent.providerSubscriptionId,
+      transactionDispatched: intent.transactionDispatched,
       updatedAt: intent.updatedAt.toISOString(),
     }))
     .sort((left, right) => left.id.localeCompare(right.id));
@@ -264,6 +266,7 @@ export class BillingReconciliation {
         organizationId: string;
         providerTransactionId: string;
         providerCustomerId: string | null;
+        transactionDispatched: boolean;
         createdAt: Date;
       }>;
       try {
@@ -278,6 +281,7 @@ export class BillingReconciliation {
             organizationId: true,
             providerTransactionId: true,
             providerCustomerId: true,
+            transactionDispatched: true,
             createdAt: true,
           },
           orderBy: [{ updatedAt: "asc" }, { createdAt: "asc" }],
@@ -296,6 +300,7 @@ export class BillingReconciliation {
           organizationId: intent.organizationId,
           providerTransactionId: intent.providerTransactionId,
           providerCustomerId: intent.providerCustomerId ?? null,
+          transactionDispatched: intent.transactionDispatched ?? false,
         };
         const resolution = await resolveCreatingAttempt(
           this.provider,

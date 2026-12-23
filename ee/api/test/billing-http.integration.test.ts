@@ -198,6 +198,7 @@ class FakeProvider implements BillingProvider {
     }
     const providerCustomerId = `ctm_${randomUUID()}`;
     await input.onCustomerResolved?.(providerCustomerId);
+    await input.onBeforeTransactionCreate?.();
     return {
       url: "https://example.com/checkout",
       providerTransactionId: `txn_${randomUUID()}`,
@@ -464,6 +465,7 @@ type IntentSeed = {
   interval: "month" | "year";
   extraSeats?: number;
   status?: string;
+  transactionDispatched?: boolean;
 };
 
 async function seedIntent(input: IntentSeed): Promise<void> {
@@ -479,6 +481,7 @@ async function seedIntent(input: IntentSeed): Promise<void> {
       interval: input.interval,
       extraSeats: input.extraSeats ?? 0,
       status: input.status ?? "completed",
+      transactionDispatched: input.transactionDispatched ?? false,
     },
   });
 }
@@ -590,13 +593,13 @@ describe("billing HTTP", () => {
     expect(allowedPost.status).toBe(201);
     expect(await allowedPost.json()).toEqual({ url: "https://example.com/checkout" });
     expect(provider.checkoutRequests).toEqual([
-      {
+      expect.objectContaining({
         organizationId: owner.organizationId,
         email: owner.email,
         plan: "team",
         interval: "month",
         extraSeats: 1,
-      },
+      }),
     ]);
 
     await seedSubscription(owner.organizationId, {
@@ -1308,6 +1311,48 @@ describe("billing HTTP", () => {
       expect(await seats()).toBe(trialSeats);
       expect(await openCheckout()).toBeUndefined();
     } finally {
+      transactions.restore();
+    }
+  });
+
+  it("retires an undispatched attempt after a customer lookup failure, then allows retry and purge", async () => {
+    const owner = await createOwnerFromNewAddress("undispatched");
+    await prisma.organization.update({ where: { id: owner.organizationId }, data: { createdAt: clock.current } });
+    const transactions = fakeTransactions();
+    const retryCreate = provider.createCheckoutSession;
+    provider.createCheckoutSession = async () => {
+      throw Object.assign(new Error("customer lookup timed out"), { name: "AbortError" });
+    };
+    try {
+      const checkout = await request(baseUrl, CHECKOUT_ROUTE, owner.cookie, undefined, teamCheckout);
+      await expectApiError(checkout, 502, "PROVIDER_ERROR", "Billing provider request failed. Try again.");
+      const intent = await prisma.billingCheckoutIntent.findFirstOrThrow({
+        where: { organizationId: owner.organizationId },
+      });
+      expect(intent.status).toBe("creating");
+      expect(intent.providerTransactionId).toMatch(/^creating_/);
+      expect(intent.providerCustomerId).toBeNull();
+      expect(intent.transactionDispatched).toBe(false);
+
+      await prisma.billingCheckoutIntent.update({
+        where: { id: intent.id },
+        data: { createdAt: new Date(clock.current.getTime() - 25 * 60 * 60 * 1000) },
+      });
+      await app.get(BillingReconciliation).reconcileAll();
+      expect(
+        (await prisma.billingCheckoutIntent.findUniqueOrThrow({ where: { id: intent.id } })).status,
+      ).toBe("closed");
+      expect(await app.get(BillingReconciliation).confirmForPurge(owner.organizationId)).toBe(true);
+
+      provider.createCheckoutSession = retryCreate;
+      const retry = await request(baseUrl, CHECKOUT_ROUTE, owner.cookie, undefined, teamCheckout);
+      expect(retry.status).toBe(201);
+      const attempts = await prisma.billingCheckoutIntent.findMany({
+        where: { organizationId: owner.organizationId },
+      });
+      expect(attempts.some((attempt) => attempt.id !== intent.id && attempt.status === "open")).toBe(true);
+    } finally {
+      provider.createCheckoutSession = retryCreate;
       transactions.restore();
     }
   });

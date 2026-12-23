@@ -950,6 +950,7 @@ export class BillingController {
             interval: change.interval,
             extraSeats: change.extraSeats,
             status: "creating",
+            transactionDispatched: false,
           },
         });
         return { result: "attempt", intentId: created.id, providerTransactionId };
@@ -980,6 +981,20 @@ export class BillingController {
             { providerCustomerId },
           );
           if (updated !== "updated") {
+            throw providerError();
+          }
+        },
+        onBeforeTransactionCreate: async () => {
+          const marked = await updateCreatingAttempt(
+            this.prisma,
+            {
+              id: attempt.intentId,
+              organizationId,
+              providerTransactionId: attempt.providerTransactionId,
+            },
+            { transactionDispatched: true },
+          );
+          if (marked !== "updated") {
             throw providerError();
           }
         },
@@ -1212,6 +1227,7 @@ export class BillingController {
         organizationId: true,
         providerTransactionId: true,
         providerCustomerId: true,
+        transactionDispatched: true,
       },
       orderBy: [{ updatedAt: "asc" }, { createdAt: "asc" }],
     });
@@ -1220,6 +1236,7 @@ export class BillingController {
       organizationId: attempt.organizationId,
       providerTransactionId: attempt.providerTransactionId,
       providerCustomerId: attempt.providerCustomerId ?? null,
+      transactionDispatched: attempt.transactionDispatched ?? false,
     }));
   }
 

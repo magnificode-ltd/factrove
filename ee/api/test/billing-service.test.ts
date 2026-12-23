@@ -2192,6 +2192,10 @@ describe("BillingController.createCheckoutSession", () => {
     failSubscriptionLookup?: boolean;
     failAttemptLookup?: boolean;
     cancelTransaction?: (providerTransactionId: string) => Promise<void> | void;
+    preCustomerError?: unknown;
+    preCustomerErrorOnce?: unknown;
+    failDispatchMark?: boolean;
+    staleDispatchMark?: boolean;
     purgeClaimed?: boolean;
     attemptTransactions?: Record<string, CustomerTransaction | Error | null>;
     transactionDetails?: Record<string, TransactionDetails | null>;
@@ -2231,6 +2235,11 @@ describe("BillingController.createCheckoutSession", () => {
     const providerCalls: string[] = [];
     const sent: SentAlert[] = [];
     let openTransactions = 0;
+    const transactionPostState: {
+      count: number;
+      intent: IntentRow & { createdAt: Date } | undefined;
+    } = { count: 0, intent: undefined };
+    let preCustomerErrorUsed = false;
     const callsInsideTransaction: string[] = [];
     const note = (call: string) => {
       if (openTransactions > 0) callsInsideTransaction.push(call);
@@ -2412,6 +2421,20 @@ describe("BillingController.createCheckoutSession", () => {
           };
           data: Partial<IntentRow & { updatedAt?: Date }>;
         }): Promise<{ count: number }> => {
+          if (data.transactionDispatched === true) {
+            if (options.failDispatchMark === true) {
+              throw new Error("dispatch mark failed");
+            }
+            if (options.staleDispatchMark === true) {
+              const intent = intents.get(where.id ?? "");
+              if (intent !== undefined) {
+                intent.status = "open";
+                intent.providerTransactionId = "txn_finalized";
+                intent.providerCustomerId = "ctm_finalized";
+              }
+              return { count: 0 };
+            }
+          }
           const statuses =
             where.status === undefined
               ? undefined
@@ -2614,11 +2637,24 @@ describe("BillingController.createCheckoutSession", () => {
         attemptId: string;
         attributableCustomerIds?: readonly string[];
         onCustomerResolved?: (providerCustomerId: string) => Promise<void>;
+        onBeforeTransactionCreate?: () => Promise<void>;
       }) {
         note("create");
         providerCalls.push("create");
         checkoutRequests.push(input);
+        if (options.preCustomerError !== undefined) {
+          throw options.preCustomerError;
+        }
+        if (options.preCustomerErrorOnce !== undefined && !preCustomerErrorUsed) {
+          preCustomerErrorUsed = true;
+          throw options.preCustomerErrorOnce;
+        }
         await input.onCustomerResolved?.("ctm_checkout");
+        await input.onBeforeTransactionCreate?.();
+        transactionPostState.count += 1;
+        transactionPostState.intent = {
+          ...([...intents.values()].find((intent) => intent.status === "creating") as IntentRow & { createdAt: Date }),
+        };
         options.duringCreate?.({
           addIntent: (intent) => intents.set(intent.id, { ...intent, createdAt: clock.now() }),
           setRow: (next) => {
@@ -2672,6 +2708,7 @@ describe("BillingController.createCheckoutSession", () => {
       intents,
       callsInsideTransaction,
       sent,
+      transactionPostState,
     };
   }
 
@@ -2786,6 +2823,56 @@ describe("BillingController.createCheckoutSession", () => {
     expect(attempt?.providerCustomerId).toBe("ctm_checkout");
   });
 
+  it("persists the dispatch mark before sending the transaction POST", async () => {
+    const { controller, transactionPostState } = setup(null);
+
+    await expect(controller.createCheckoutSession(request)).resolves.toEqual({
+      url: "https://example.com/checkout",
+    });
+    expect(transactionPostState.count).toBe(1);
+    expect(transactionPostState.intent).toEqual(expect.objectContaining({
+      status: "creating",
+      providerCustomerId: "ctm_checkout",
+      transactionDispatched: true,
+    }));
+  });
+
+  it("does not send the transaction POST when persisting the dispatch mark fails", async () => {
+    const { controller, attemptRequests, checkoutRequests, intents, transactionPostState } = setup(null, {
+      failDispatchMark: true,
+    });
+
+    await expect(controller.createCheckoutSession(request)).rejects.toMatchObject({
+      status: 502,
+      code: "PROVIDER_ERROR",
+    });
+    expect(checkoutRequests).toHaveLength(1);
+    expect(transactionPostState.count).toBe(0);
+    expect(attemptRequests).toHaveLength(1);
+    const attempt = [...intents.values()].find((intent) => intent.status === "creating");
+    expect(attempt?.providerTransactionId).toMatch(/^creating_/);
+    expect(attempt?.providerCustomerId).toBe("ctm_checkout");
+    expect(attempt?.transactionDispatched).toBe(false);
+  });
+
+  it("does not send the transaction POST when the dispatch mark no longer matches the attempt", async () => {
+    const { controller, checkoutRequests, intents, transactionPostState } = setup(null, {
+      staleDispatchMark: true,
+    });
+
+    await expect(controller.createCheckoutSession(request)).rejects.toMatchObject({
+      status: 502,
+      code: "PROVIDER_ERROR",
+    });
+    expect(checkoutRequests).toHaveLength(1);
+    expect(transactionPostState.count).toBe(0);
+    const finalized = [...intents.values()].find(
+      (intent) => intent.providerTransactionId === "txn_finalized",
+    );
+    expect(finalized?.status).toBe("open");
+    expect(finalized?.providerTransactionId).toBe("txn_finalized");
+  });
+
   it("persists the resolved customer on the creating attempt when the checkout response is lost", async () => {
     const { controller, checkoutRequests, callsInsideTransaction, intents } = setup(null, {
       failCheckout: true,
@@ -2802,12 +2889,72 @@ describe("BillingController.createCheckoutSession", () => {
     expect(callsInsideTransaction).toEqual([]);
   });
 
+  it("closes an undispatched attempt after a customer lookup failure, then retries checkout", async () => {
+    const timeout = Object.assign(new Error("customer lookup timed out"), { name: "AbortError" });
+    const { controller, attemptRequests, checkoutRequests, intents, transactionPostState } = setup(null, {
+      preCustomerErrorOnce: timeout,
+    });
+
+    await expect(controller.createCheckoutSession(request)).rejects.toMatchObject({
+      status: 502,
+      code: "PROVIDER_ERROR",
+    });
+    const failed = [...intents.values()].find((intent) => intent.status === "creating");
+    expect(failed?.providerTransactionId).toMatch(/^creating_/);
+    expect(failed?.providerCustomerId ?? null).toBeNull();
+    expect(failed?.transactionDispatched).toBe(false);
+    expect(transactionPostState.count).toBe(0);
+    expect(attemptRequests).toHaveLength(1);
+
+    failed!.createdAt = new Date(clockNow().getTime() - 25 * 60 * 60 * 1000);
+    await expect(controller.createCheckoutSession(request)).resolves.toEqual({
+      url: "https://example.com/checkout",
+    });
+    expect(intents.get(failed!.id)?.status).toBe("closed");
+    expect(attemptRequests).toHaveLength(2);
+    expect(transactionPostState.count).toBe(1);
+    expect(checkoutRequests).toHaveLength(2);
+  });
+
+  it("keeps a dispatched attempt with an unknown customer unresolved and blocks retry", async () => {
+    const staleAttempt = openIntent({
+      id: "intent_stale",
+      providerTransactionId: "creating_lost",
+      providerCustomerId: null,
+      status: "creating",
+      transactionDispatched: true,
+      createdAt: new Date(clockNow().getTime() - 25 * 60 * 60 * 1000),
+    });
+    const { controller, checkoutRequests, attemptRequests, intents, providerCalls, sent } = setup(null, {
+      intents: [staleAttempt],
+      failAttemptLookup: true,
+    });
+
+    await expect(controller.createCheckoutSession(request)).rejects.toMatchObject({
+      status: 502,
+      code: "PROVIDER_ERROR",
+    });
+    expect(intents.get("intent_stale")?.status).toBe("creating");
+    expect(intents.get("intent_stale")?.transactionDispatched).toBe(true);
+    expect(checkoutRequests).toEqual([]);
+    expect(attemptRequests).toEqual([]);
+    expect(providerCalls).toEqual([]);
+    expect(sent).toEqual([
+      {
+        condition: "checkout.creating_expired",
+        subjectId: "intent_stale",
+        details: { organizationId: "org_1" },
+      },
+    ]);
+  });
+
   it("reconciles a stale lost create response and refuses a duplicate when the transaction was paid", async () => {
     const staleAttempt = openIntent({
       id: "intent_stale",
       providerTransactionId: "creating_lost",
       providerCustomerId: "ctm_lost",
       status: "creating",
+      transactionDispatched: true,
       createdAt: new Date(clockNow().getTime() - 25 * 60 * 60 * 1000),
     });
     const { controller, checkoutRequests, intentRequests, cancelRequests, intents, providerCalls, sent } = setup(null, {
@@ -2851,6 +2998,7 @@ describe("BillingController.createCheckoutSession", () => {
       providerTransactionId: "creating_stale",
       providerCustomerId: "ctm_stale",
       status: "creating",
+      transactionDispatched: true,
       createdAt: new Date(clockNow().getTime() - 25 * 60 * 60 * 1000),
     });
     const { controller, checkoutRequests, attemptRequests, cancelRequests, intents, providerCalls, sent } = setup(null, {
@@ -2882,6 +3030,7 @@ describe("BillingController.createCheckoutSession", () => {
       providerTransactionId: "creating_lost",
       providerCustomerId: "ctm_lost",
       status: "creating",
+      transactionDispatched: true,
       createdAt: new Date(clockNow().getTime() - 25 * 60 * 60 * 1000),
     });
     const { controller, checkoutRequests, attemptRequests, intents, providerCalls, sent } = setup(null, {

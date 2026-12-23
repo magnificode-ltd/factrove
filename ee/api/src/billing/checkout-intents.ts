@@ -327,6 +327,7 @@ export type CreatingAttempt = {
   organizationId: string;
   providerTransactionId: string;
   providerCustomerId: string | null;
+  transactionDispatched: boolean;
 };
 
 export type CreatingAttemptResolution =
@@ -347,6 +348,7 @@ export type CreatingAttemptUpdateData = {
   providerSubscriptionId?: string | null;
   expectedItems?: Prisma.InputJsonValue;
   status?: string;
+  transactionDispatched?: boolean;
   updatedAt?: Date;
 };
 
@@ -436,11 +438,17 @@ export async function resolveCreatingAttempt(
   attempt: CreatingAttempt,
   options?: ProviderListOptions,
 ): Promise<CreatingAttemptResolution> {
+  const placeholder = isCheckoutAttemptTransactionId(attempt.providerTransactionId);
+  // The dispatch mark commits before POST /transactions, so an undispatched attempt without a
+  // real transaction id could not have created a transaction and may be closed as absent.
+  if (!attempt.transactionDispatched && (attempt.providerTransactionId.length === 0 || placeholder)) {
+    return { kind: "absent" };
+  }
   if (attempt.providerTransactionId.length === 0) {
     return { kind: "unresolved", reason: "lookup_failed" };
   }
   let transaction: CustomerTransaction;
-  if (isCheckoutAttemptTransactionId(attempt.providerTransactionId)) {
+  if (placeholder) {
     if (attempt.providerCustomerId === null || attempt.providerCustomerId.length === 0) {
       return { kind: "unresolved", reason: "customer_unknown" };
     }

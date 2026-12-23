@@ -115,6 +115,8 @@ export interface BillingProvider {
     attemptId: string;
     attributableCustomerIds?: readonly string[];
     onCustomerResolved?: (providerCustomerId: string) => Promise<void>;
+    // Must commit before POST /transactions; if it rejects, the transaction POST must not be sent.
+    onBeforeTransactionCreate?: () => Promise<void>;
   }): Promise<CheckoutSessionResult>;
   // Verifies the customer is bound to this organization, backfilling the tag when the
   // caller established that legacy attribution is unique.

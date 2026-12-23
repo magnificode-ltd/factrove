@@ -63,6 +63,7 @@ type IntentRow = {
   interval: string;
   extraSeats: number;
   status: string;
+  transactionDispatched: boolean;
   createdAt?: Date;
 };
 
@@ -633,6 +634,7 @@ function seedIntent(prisma: FakePrisma, over: Partial<IntentRow> = {}): IntentRo
     interval: "month",
     extraSeats: 0,
     status: "completed",
+    transactionDispatched: false,
     ...over,
   };
   prisma.intents.set(intent.id, intent);
@@ -1976,6 +1978,7 @@ describe("BillingReconciliation.confirmForPurge", () => {
       providerSubscriptionId: null,
       providerCustomerId: null,
       status: "creating",
+      transactionDispatched: true,
     });
 
     expect(await reconciliation.confirmForPurge("org_missing")).toBe(false);
@@ -2782,6 +2785,7 @@ describe("BillingReconciliation abandoned checkouts", () => {
       providerTransactionId: "creating_lost",
       providerSubscriptionId: null,
       providerCustomerId: "ctm_lost",
+      transactionDispatched: true,
       createdAt: hoursAgo(25),
     });
     provider.attemptTransactionReplies.set("ctm_lost|creating_lost", {
@@ -2822,6 +2826,7 @@ describe("BillingReconciliation abandoned checkouts", () => {
       providerTransactionId: "creating_stale",
       providerSubscriptionId: null,
       providerCustomerId: "ctm_stale",
+      transactionDispatched: true,
       createdAt: hoursAgo(25),
     });
     provider.attemptTransactionReplies.set("ctm_stale|creating_stale", null);
@@ -2849,6 +2854,7 @@ describe("BillingReconciliation abandoned checkouts", () => {
       providerTransactionId: "creating_stale",
       providerSubscriptionId: null,
       providerCustomerId: "ctm_stale",
+      transactionDispatched: true,
       createdAt: hoursAgo(25),
     });
     provider.attemptTransactionReplies.set(
@@ -2878,6 +2884,128 @@ describe("BillingReconciliation abandoned checkouts", () => {
     expect(result.failed).toBe(1);
   });
 
+  it("closes a stale undispatched attempt as absent without calling Paddle and allows purge", async () => {
+    const provider = new FakeProvider();
+    const { prisma, sent, reconciliation } = makeReconciliation(provider);
+    seedIntent(prisma, {
+      status: "creating",
+      providerTransactionId: "creating_undispatched",
+      providerSubscriptionId: null,
+      providerCustomerId: null,
+      transactionDispatched: false,
+      createdAt: hoursAgo(25),
+    });
+
+    const result = await reconciliation.expireCheckouts();
+
+    expect(prisma.intents.get("intent_1")?.status).toBe("closed");
+    expect(sent).toEqual([
+      {
+        condition: "checkout.creating_expired",
+        subjectId: "intent_1",
+        details: { organizationId: "org_1" },
+      },
+    ]);
+    expect(provider.attemptTransactionLookups).toEqual([]);
+    expect(provider.checkoutTransactionReads).toEqual([]);
+    expect(await reconciliation.confirmForPurge("org_1")).toBe(true);
+    expect(result.repaired).toBe(1);
+    expect(result.failed).toBe(0);
+  });
+
+  it("closes a stale undispatched attempt with a resolved customer as absent", async () => {
+    const provider = new FakeProvider();
+    const { prisma, sent, reconciliation } = makeReconciliation(provider);
+    seedIntent(prisma, {
+      status: "creating",
+      providerTransactionId: "creating_undispatched_customer",
+      providerSubscriptionId: null,
+      providerCustomerId: "ctm_undispatched",
+      transactionDispatched: false,
+      createdAt: hoursAgo(25),
+    });
+
+    const result = await reconciliation.expireCheckouts();
+
+    expect(prisma.intents.get("intent_1")?.status).toBe("closed");
+    expect(sent).toEqual([
+      {
+        condition: "checkout.creating_expired",
+        subjectId: "intent_1",
+        details: { organizationId: "org_1" },
+      },
+    ]);
+    expect(provider.attemptTransactionLookups).toEqual([]);
+    expect(await reconciliation.confirmForPurge("org_1")).toBe(true);
+    expect(result.repaired).toBe(1);
+    expect(result.failed).toBe(0);
+  });
+
+  it("keeps a dispatched attempt with an unknown customer unresolved and blocks purge", async () => {
+    const provider = new FakeProvider();
+    const { prisma, sent, reconciliation } = makeReconciliation(provider);
+    seedIntent(prisma, {
+      status: "creating",
+      providerTransactionId: "creating_dispatched_unknown",
+      providerSubscriptionId: null,
+      providerCustomerId: null,
+      transactionDispatched: true,
+      createdAt: hoursAgo(25),
+    });
+
+    const result = await reconciliation.expireCheckouts();
+
+    expect(prisma.intents.get("intent_1")?.status).toBe("creating");
+    expect(prisma.intents.get("intent_1")?.transactionDispatched).toBe(true);
+    expect(prisma.intents.get("intent_1")?.updatedAt.getTime()).toBe(now);
+    expect(sent).toEqual([
+      {
+        condition: "checkout.creating_expired",
+        subjectId: "intent_1",
+        details: { organizationId: "org_1" },
+      },
+      {
+        condition: "reconcile.failed",
+        subjectId: "job",
+        details: { count: 1 },
+      },
+    ]);
+    expect(provider.attemptTransactionLookups).toEqual([]);
+    expect(await reconciliation.confirmForPurge("org_1")).toBe(false);
+    expect(result.repaired).toBe(0);
+    expect(result.failed).toBe(1);
+  });
+
+  it("does not overwrite a late finalization while retiring an undispatched attempt", async () => {
+    const provider = new FakeProvider();
+    const { prisma, reconciliation } = makeReconciliation(provider);
+    seedIntent(prisma, {
+      status: "creating",
+      providerTransactionId: "creating_undispatched_late",
+      providerSubscriptionId: null,
+      providerCustomerId: "ctm_late",
+      transactionDispatched: false,
+      createdAt: hoursAgo(25),
+    });
+    prisma.transactionHook = () => {
+      const intent = prisma.intents.get("intent_1");
+      if (intent !== undefined) {
+        intent.status = "open";
+        intent.providerTransactionId = "txn_finalized";
+        intent.providerCustomerId = "ctm_late";
+      }
+    };
+
+    const result = await reconciliation.expireCheckouts();
+
+    const intent = prisma.intents.get("intent_1");
+    expect(intent?.status).toBe("open");
+    expect(intent?.providerTransactionId).toBe("txn_finalized");
+    expect(provider.attemptTransactionLookups).toEqual([]);
+    expect(result.failed).toBe(0);
+    expect(result.repaired).toBe(0);
+  });
+
   it("does not overwrite a late finalization while reconciling an expired attempt", async () => {
     const provider = new FakeProvider();
     const { prisma, reconciliation } = makeReconciliation(provider);
@@ -2886,6 +3014,7 @@ describe("BillingReconciliation abandoned checkouts", () => {
       providerTransactionId: "creating_lost",
       providerSubscriptionId: null,
       providerCustomerId: "ctm_lost",
+      transactionDispatched: true,
       createdAt: hoursAgo(25),
     });
     provider.attemptTransactionReplies.set("ctm_lost|creating_lost", {
@@ -2954,6 +3083,7 @@ describe("BillingReconciliation abandoned checkouts", () => {
         organizationId: true,
         providerTransactionId: true,
         providerCustomerId: true,
+        transactionDispatched: true,
         createdAt: true,
       },
       orderBy: [{ updatedAt: "asc" }, { createdAt: "asc" }],

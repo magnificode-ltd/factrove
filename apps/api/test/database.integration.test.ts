@@ -156,6 +156,7 @@ describe("PostgreSQL artifact persistence", () => {
       "20261220050000_add_checkout_intents_and_paused_at",
       "20261222190000_billing_notice_delivered_at",
       "20261223120000_subscription_pending_operation",
+      "20261223130000_checkout_transaction_dispatch",
     ]);
   });
 
@@ -832,16 +833,19 @@ describe("billing tables on an existing database", () => {
       const checkoutMigration = "20261220050000_add_checkout_intents_and_paused_at";
       const noticeMigration = "20261222190000_billing_notice_delivered_at";
       const pendingOperationMigration = "20261223120000_subscription_pending_operation";
+      const dispatchMigration = "20261223130000_checkout_transaction_dispatch";
       expect(names).toContain(billingMigration);
       expect(names).toContain(checkoutMigration);
       expect(names).toContain(noticeMigration);
       expect(names).toContain(pendingOperationMigration);
+      expect(names).toContain(dispatchMigration);
       for (const name of names) {
         if (
           name === billingMigration ||
           name === checkoutMigration ||
           name === noticeMigration ||
-          name === pendingOperationMigration
+          name === pendingOperationMigration ||
+          name === dispatchMigration
         ) {
           continue;
         }
@@ -889,6 +893,11 @@ describe("billing tables on an existing database", () => {
         "utf8",
       );
       await client.query(pendingOperationSql);
+      const dispatchSql = await readFile(
+        fileURLToPath(new URL(`../prisma/migrations/${dispatchMigration}/migration.sql`, import.meta.url)),
+        "utf8",
+      );
+      await client.query(dispatchSql);
 
       const artifact = await client.query<{ object_key: string; mime_type: string; type: string }>(
         `SELECT "object_key", "mime_type", "type"::text AS type FROM "artifact" WHERE "id" = '00000000-0000-4000-8000-000000000099'`,

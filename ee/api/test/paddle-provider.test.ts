@@ -195,6 +195,82 @@ describe("createCheckoutSession", () => {
     expect(resolvedBeforeTransaction).toBe(true);
   });
 
+  it("marks dispatch after customer resolution and before posting the transaction", async () => {
+    const { fetchImpl, calls } = makeFetch([
+      pricesRoute(),
+      (call) =>
+        call.method === "GET" && call.url.includes("/customers?email=")
+          ? { status: 200, body: { data: [] } }
+          : undefined,
+      (call) =>
+        call.method === "POST" && call.url.endsWith("/customers")
+          ? { status: 201, body: { data: { id: "ctm_new" } } }
+          : undefined,
+      (call) =>
+        call.method === "POST" && call.url.endsWith("/transactions")
+          ? { status: 201, body: { data: { id: "txn_1", checkout: { url: "https://pay.example.com/c" } } } }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+    const events: string[] = [];
+
+    await provider.createCheckoutSession({
+      organizationId: "org_123",
+      email: "user@example.com",
+      plan: "team",
+      interval: "month",
+      extraSeats: 0,
+      attemptId: "creating_test",
+      onCustomerResolved: async () => {
+        events.push("customer");
+      },
+      onBeforeTransactionCreate: async () => {
+        events.push("dispatch");
+        expect(findCall(calls, "POST", "/transactions")).toBeUndefined();
+      },
+    });
+
+    expect(events).toEqual(["customer", "dispatch"]);
+    expect(findCall(calls, "POST", "/transactions")).toBeDefined();
+  });
+
+  it("does not post the transaction when the dispatch mark fails", async () => {
+    const { fetchImpl, calls } = makeFetch([
+      pricesRoute(),
+      (call) =>
+        call.method === "GET" && call.url.includes("/customers?email=")
+          ? { status: 200, body: { data: [] } }
+          : undefined,
+      (call) =>
+        call.method === "POST" && call.url.endsWith("/customers")
+          ? { status: 201, body: { data: { id: "ctm_new" } } }
+          : undefined,
+      (call) =>
+        call.method === "POST" && call.url.endsWith("/transactions")
+          ? { status: 201, body: { data: { id: "txn_1", checkout: { url: "https://pay.example.com/c" } } } }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(
+      provider.createCheckoutSession({
+        organizationId: "org_123",
+        email: "user@example.com",
+        plan: "team",
+        interval: "month",
+        extraSeats: 0,
+        attemptId: "creating_test",
+        onCustomerResolved: async () => undefined,
+        onBeforeTransactionCreate: async () => {
+          throw new Error("dispatch mark failed");
+        },
+      }),
+    ).rejects.toThrow("dispatch mark failed");
+
+    expect(findCall(calls, "POST", "/customers")).toBeDefined();
+    expect(findCall(calls, "POST", "/transactions")).toBeUndefined();
+  });
+
   it("omits the seat item for a plan that does not allow extra seats", async () => {
     const { fetchImpl, calls } = makeFetch([
       pricesRoute(),

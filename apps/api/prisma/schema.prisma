@@ -284,6 +284,7 @@ model BillingCheckoutIntent {
   extraSeats             Int             @default(0) @map("extra_seats")
   expectedItems          Json?           @map("expected_items")
   status                 String          @default("open")
+  transactionDispatched  Boolean         @default(false) @map("transaction_dispatched")
   createdAt              DateTime        @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt              DateTime        @updatedAt @map("updated_at") @db.Timestamptz(3)
 
