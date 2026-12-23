@@ -2900,7 +2900,7 @@ describe("BillingReconciliation abandoned checkouts", () => {
     expect(intent?.status).toBe("completed");
     expect(intent?.providerTransactionId).toBe("txn_lost");
     expect(intent?.providerCustomerId).toBe("ctm_lost");
-    expect(intent?.providerSubscriptionId).toBeNull();
+    expect(intent?.providerSubscriptionId).toBe("sub_lost");
     expect(provider.attemptTransactionLookups).toEqual([
       { providerCustomerId: "ctm_lost", attemptId: "creating_lost", options: undefined },
     ]);
@@ -3161,7 +3161,7 @@ describe("BillingReconciliation abandoned checkouts", () => {
     expect(provider.transactionDetailsReads).toEqual(["txn_race"]);
     expect(intent?.status).toBe("completed");
     expect(intent?.providerTransactionId).toBe("txn_race");
-    expect(intent?.providerSubscriptionId).toBeNull();
+    expect(intent?.providerSubscriptionId).toBe("sub_race");
     expect(result).toEqual({ checked: 0, repaired: 1, failed: 0, truncated: false });
   });
 
@@ -3223,7 +3223,7 @@ describe("BillingReconciliation abandoned checkouts", () => {
     expect(provider.transactionDetailsReads).toEqual(["txn_race"]);
     expect(intent?.status).toBe("completed");
     expect(intent?.providerTransactionId).toBe("txn_race");
-    expect(intent?.providerSubscriptionId).toBeNull();
+    expect(intent?.providerSubscriptionId).toBe("sub_race");
     expect(result).toEqual({ checked: 0, repaired: 1, failed: 0, truncated: false });
     expect(sent).toEqual([
       {
@@ -3598,6 +3598,36 @@ describe("BillingReconciliation abandoned checkouts", () => {
     expect(prisma.intents.get("intent_1")?.status).toBe("completed");
   });
 
+  it("retries parking with the subscription link after a database error", async () => {
+    const provider = new FakeProvider();
+    const { prisma, reconciliation } = makeReconciliation(provider);
+    seedPaidAttempt(provider, prisma, "sub_wait");
+    const update = prisma.billingCheckoutIntent.updateMany;
+    let failures = 1;
+    Object.assign(prisma.billingCheckoutIntent, {
+      async updateMany(input: Parameters<typeof update>[0]) {
+        if (input.data.status === CHECKOUT_INTENT_OPERATOR_STATE && failures-- > 0) {
+          throw new Error("database unavailable");
+        }
+        return update(input);
+      },
+    });
+    Object.assign(provider, {
+      async ensureCustomerBound() {
+        return { status: "ambiguous", providerCustomerId: "ct_1", taggedOrganizationId: null };
+      },
+    });
+
+    await reconciliation.expireCheckouts();
+    expect(prisma.intents.get("intent_1")?.status).toBe("creating");
+
+    await reconciliation.expireCheckouts();
+    expect(prisma.intents.get("intent_1")).toMatchObject({
+      status: CHECKOUT_INTENT_OPERATOR_STATE,
+      providerSubscriptionId: "sub_wait",
+    });
+  });
+
   it("keeps a paid attempt without a subscription id retryable and settles it once linked", async () => {
     const provider = new FakeProvider();
     const { prisma, sent, reconciliation } = makeReconciliationWithService(provider);
@@ -3651,7 +3681,7 @@ describe("BillingReconciliation abandoned checkouts", () => {
     expect(prisma.intents.get("intent_1")?.status).toBe("creating");
   });
 
-  it.each([CHECKOUT_INTENT_OPERATOR_STATE, "completed"])(
+  it.each([CHECKOUT_INTENT_OPERATOR_STATE, "refused", "completed"])(
     "defers purge for a %s intent whose transaction is missing and has no subscription link",
     async (status) => {
       const provider = new FakeProvider();
@@ -3663,10 +3693,12 @@ describe("BillingReconciliation abandoned checkouts", () => {
     },
   );
 
-  it("releases a quarantined missing transaction only once its linked cancellation passes the purge gates", async () => {
+  it.each([CHECKOUT_INTENT_OPERATOR_STATE, "refused"])(
+    "releases a %s missing transaction only once its linked cancellation passes the purge gates",
+    async (heldStatus) => {
     const provider = new FakeProvider();
     const { prisma, reconciliation } = makeReconciliation(provider);
-    seedIntent(prisma, { status: CHECKOUT_INTENT_OPERATOR_STATE, providerSubscriptionId: "sub_q" });
+    seedIntent(prisma, { status: heldStatus, providerSubscriptionId: "sub_q" });
     provider.customerReplies.set("ct_1", []);
     const lifecycle = (status: string, occurredAt: string) =>
       provider.subscriptionLifecycleReplies.set("sub_q", {
@@ -3684,7 +3716,8 @@ describe("BillingReconciliation abandoned checkouts", () => {
     lifecycle("canceled", "2025-10-15T00:00:00Z");
     provider.lastPaidPeriodEndReplies.set("sub_q", new Date("2025-11-01T00:00:00Z"));
     expect(await reconciliation.confirmForPurge("org_1")).toBe(true);
-  });
+  },
+  );
 
   it("does not defer purge for an ordinary unpaid intent whose transaction is missing", async () => {
     const provider = new FakeProvider();

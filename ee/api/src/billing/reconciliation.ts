@@ -9,7 +9,7 @@ import { BillingAlerts } from "./alerts.js";
 import {
   attributeSnapshot,
   bindSnapshotIntent,
-  CHECKOUT_INTENT_OPERATOR_STATE,
+  isHeldCheckoutIntent,
   CHECKOUT_INTENT_MISMATCH_CONDITION,
   checkoutSubscriptionLifecycle,
   commitCreatingAttemptResolution,
@@ -1101,7 +1101,7 @@ export class BillingReconciliation {
           // A 404 proves nothing about a payment already seen. Only the linked subscription,
           // confirmed canceled above, releases it.
           if (
-            (intent.status === CHECKOUT_INTENT_OPERATOR_STATE || intent.status === "completed") &&
+            (isHeldCheckoutIntent(intent.status) || intent.status === "completed") &&
             boundLifecycle === null
           ) {
             return false;

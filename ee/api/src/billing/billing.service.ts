@@ -6,7 +6,7 @@ import { Inject, Injectable, Logger } from "@nestjs/common";
 import { Prisma } from "@prisma/client";
 import { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
 import { BillingAlerts, type AlertDetails } from "./alerts.js";
-import { attributeSnapshot, bindSnapshotIntent, CHECKOUT_INTENT_OPERATOR_STATE, completeSnapshotIntent, type SnapshotAttribution, type SnapshotIntentBinding } from "./checkout-intents.js";
+import { attributeSnapshot, bindSnapshotIntent, CHECKOUT_INTENT_OPERATOR_STATE, completeSnapshotIntent, isHeldCheckoutIntent, type SnapshotAttribution, type SnapshotIntentBinding } from "./checkout-intents.js";
 import { CLOCK, type Clock } from "./clock.js";
 import { lockOrganization } from "./purge-port.js";
 import { addDays, canceledAccessEnd, countSeatsInUse } from "./plan-entitlements.js";
@@ -1466,8 +1466,8 @@ export class BillingService {
         },
         select: { status: true },
       });
-      if (linked?.status === CHECKOUT_INTENT_OPERATOR_STATE) {
-        if (!currentSnapshot) {
+      if (linked !== null && isHeldCheckoutIntent(linked.status)) {
+        if (linked.status === CHECKOUT_INTENT_OPERATOR_STATE && !currentSnapshot) {
           throw new AttributionRetryError();
         }
         return { outcome: "ignored_no_organization" };

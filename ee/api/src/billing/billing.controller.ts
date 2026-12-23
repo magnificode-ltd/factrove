@@ -28,6 +28,8 @@ import { CHECKOUT_EXPIRY_MS } from "./reconciliation.js";
 import {
   CHECKOUT_INTENT_MISMATCH_CONDITION,
   CHECKOUT_INTENT_OPERATOR_STATE,
+  CHECKOUT_INTENT_REFUSED_STATE,
+  isHeldCheckoutIntent,
   CHECKOUT_SEND_DEADLINE_MS,
   checkoutAttemptTransactionId,
   checkoutSubscriptionLifecycle,
@@ -831,13 +833,11 @@ export class BillingController {
       provider.name,
       seen,
     );
-    // An operator-review intent was paid but failed recovery validation. Its transaction can
+    // An operator-review or refused intent was paid but failed recovery validation. Its transaction can
     // still name a provider subscription; read that subscription's raw lifecycle so a catalog
     // mapping failure cannot keep checkout locked forever. Block while the subscription is live
     // or unknown, and allow replacement only once the provider reports it canceled.
-    for (const intent of seen.intents.filter(
-      (candidate) => candidate.status === CHECKOUT_INTENT_OPERATOR_STATE,
-    )) {
+    for (const intent of seen.intents.filter((candidate) => isHeldCheckoutIntent(candidate.status))) {
       if (isCheckoutAttemptTransactionId(intent.providerTransactionId)) {
         return { result: "provider_error" };
       }
@@ -1427,7 +1427,7 @@ export class BillingController {
       where: {
         organizationId,
         provider: providerName,
-        status: { in: ["open", "completed", CHECKOUT_INTENT_OPERATOR_STATE] },
+        status: { in: ["open", "completed", CHECKOUT_INTENT_OPERATOR_STATE, CHECKOUT_INTENT_REFUSED_STATE] },
       },
       orderBy: { createdAt: "desc" },
       select: {

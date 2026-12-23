@@ -1,5 +1,6 @@
 import "reflect-metadata";
 import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
@@ -292,6 +293,7 @@ describe("billing integration", () => {
 
 describe("quarantined recovered payments", () => {
   const items = [{ priceId: "pri_01hvteam_month_base", quantity: 1 }];
+  const otherItems = [{ priceId: "pri_01hvstandard_month_base", quantity: 1 }];
   const sent: Array<{ condition: string; subjectId: string }> = [];
   const alerts = {
     async send(condition: string, subjectId: string) {
@@ -299,138 +301,352 @@ describe("quarantined recovered payments", () => {
       return true;
     },
   } as unknown as BillingAlerts;
+  const database = () => prisma as unknown as PrismaService;
 
-  async function park(linkedSubscription: boolean) {
+  type Reason = "binding" | "items" | "customer" | "none";
+
+  // One organization with a checkout intent, and a provider that knows its transaction and
+  // subscription. Tests change `state` to move the provider on.
+  async function world(intentStatus: "creating" | "closed", reason: Reason = "binding") {
     const key = randomUUID().replace(/-/g, "").slice(0, 16);
     const { organizationId } = await seedOrganization("quarantine", new Date("2027-01-01T00:00:00Z"), 1);
     const transactionId = "txn_" + key;
     const subscriptionId = "sub_" + key;
     const customerId = "ctm_" + key;
-    const attempt = await prisma.billingCheckoutIntent.create({
+    const paidCustomerId = reason === "customer" ? "ctm_other_" + key : customerId;
+    const paidItems = reason === "items" ? otherItems : items;
+    const intent = await prisma.billingCheckoutIntent.create({
       data: {
         organizationId,
         provider: "paddle",
-        providerTransactionId: "creating_" + key,
+        providerTransactionId: intentStatus === "creating" ? "creating_" + key : transactionId,
         providerCustomerId: customerId,
         plan: "team",
         interval: "month",
         extraSeats: 0,
         expectedItems: items,
-        status: "creating",
+        status: intentStatus,
         transactionDispatched: true,
       },
     });
-    const snapshot: SubscriptionSnapshot = {
+    const state = { status: "active" as SubscriptionSnapshot["status"], failReads: 0 };
+    const snapshot = (status = state.status): SubscriptionSnapshot => ({
       providerSubscriptionId: subscriptionId,
-      providerCustomerId: customerId,
+      providerCustomerId: paidCustomerId,
       organizationId: null,
-      originTransactionId: transactionId,
       plan: "team",
       interval: "month",
-      status: "active",
+      status,
       currentPeriodEnd: new Date("2027-07-01T00:00:00Z"),
       cancelAtPeriodEnd: false,
       extraSeats: 0,
-      occurredAt: new Date("2027-05-30T00:00:00Z"),
-    };
+      occurredAt: new Date(status === "canceled" ? "2027-02-01T00:00:00Z" : "2027-01-30T00:00:00Z"),
+    });
     const provider = {
       name: "paddle",
       async ensureCustomerBound() {
-        return { status: "ambiguous", providerCustomerId: customerId, taggedOrganizationId: null };
+        return {
+          status: reason === "binding" ? "ambiguous" : "bound",
+          providerCustomerId: customerId,
+          taggedOrganizationId: null,
+        };
       },
-      async parseStoredEvent() {
-        return { kind: "subscription", eventId: "evt_" + key, type: "subscription.activated", snapshot };
+      async parseStoredEvent(payload: { event_id: string; data: { status: SubscriptionSnapshot["status"] } }) {
+        return {
+          kind: "subscription",
+          eventId: payload.event_id,
+          type: "subscription.updated",
+          snapshot: snapshot(payload.data.status),
+        };
       },
-      async getSubscription() {
-        return snapshot;
+      async getSubscription(id: string) {
+        if (id !== subscriptionId) return null;
+        if (state.failReads > 0) {
+          state.failReads -= 1;
+          throw new Error("provider unavailable");
+        }
+        return snapshot();
+      },
+      async listSubscriptions() {
+        return [snapshot()];
       },
       async getTransactionDetails() {
-        return { status: "completed", providerCustomerId: customerId, providerSubscriptionId: subscriptionId, items };
+        return {
+          status: "completed",
+          providerCustomerId: paidCustomerId,
+          providerSubscriptionId: subscriptionId,
+          items: paidItems,
+        };
       },
       async getCheckoutTransaction() {
-        return { status: "completed", url: null, providerSubscriptionId: subscriptionId, providerCustomerId: customerId };
+        return { status: "completed", url: null, providerSubscriptionId: subscriptionId, providerCustomerId: paidCustomerId };
       },
       async getSubscriptionLifecycle() {
-        return { providerSubscriptionId: subscriptionId, status: "active", occurredAt: snapshot.occurredAt };
+        const current = snapshot();
+        return { providerSubscriptionId: subscriptionId, status: current.status, occurredAt: current.occurredAt };
       },
-      async listSubscriptionTransactionIds() {
-        return [transactionId];
+      async getLastPaidPeriodEnd() {
+        return new Date("2027-02-01T00:00:00Z");
+      },
+      async listSubscriptionTransactionIds(id: string) {
+        return id === subscriptionId ? [transactionId] : [];
       },
       async expectedCheckoutItems() {
         return items;
       },
     } as unknown as BillingProvider;
-    const database = prisma as unknown as PrismaService;
-    const committed = await commitCreatingAttemptResolution(
-      database,
-      attempt,
+    const billing = new BillingService(database(), clock, alerts, provider);
+    const reconciliation = new BillingReconciliation(database(), provider, billing, alerts, clock);
+    let events = 0;
+    const enqueue = async (status: SubscriptionSnapshot["status"] = "active") => {
+      events += 1;
+      const eventId = `evt_${key}_${events}`;
+      await billing.enqueueEvent("paddle", {
+        eventId,
+        type: "subscription.updated",
+        payload: { event_id: eventId, data: { id: subscriptionId, status } },
+      });
+      return eventId;
+    };
+    return {
+      organizationId,
+      transactionId,
+      subscriptionId,
+      customerId,
+      paidCustomerId,
+      paidItems,
+      intent,
+      state,
+      provider,
+      billing,
+      reconciliation,
+      enqueue,
+      readIntent: () => prisma.billingCheckoutIntent.findUniqueOrThrow({ where: { id: intent.id } }),
+      readRow: () => prisma.subscription.findUnique({ where: { organizationId } }),
+      readEvent: (eventId: string) =>
+        prisma.billingEvent.findUniqueOrThrow({
+          where: { provider_providerEventId: { provider: "paddle", providerEventId: eventId } },
+        }),
+    };
+  }
+
+  type World = Awaited<ReturnType<typeof world>>;
+
+  async function recover(w: World, reason: Reason, linked: boolean) {
+    return commitCreatingAttemptResolution(
+      database(),
+      w.intent,
       {
         kind: "matched",
         status: "completed",
+        ...(reason === "customer" ? { mismatch: true as const } : {}),
         transaction: {
-          providerTransactionId: transactionId,
+          providerTransactionId: w.transactionId,
           status: "paid",
-          providerCustomerId: customerId,
+          providerCustomerId: w.paidCustomerId,
           // A payment can be rejected before the provider has linked its subscription.
-          providerSubscriptionId: linkedSubscription ? subscriptionId : null,
-          items,
+          providerSubscriptionId: linked ? w.subscriptionId : null,
+          items: w.paidItems,
         },
       },
-      provider,
+      w.provider,
     );
-    expect(committed).toBe("operator_review");
-    const billing = new BillingService(database, clock, alerts, provider);
-    const reconciliation = new BillingReconciliation(database, provider, billing, alerts, clock);
-    return { organizationId, subscriptionId, intentId: attempt.id, eventId: "evt_" + key, billing, reconciliation, snapshot };
   }
 
-  it.each([
-    ["the linked subscription id", true],
-    ["the transaction id", false],
-  ])("keeps a parked payment quarantined by %s through delivery and replay, then applies the kept event on release", async (_label, linked) => {
-    const parked = await park(linked);
-    const { billing, organizationId } = parked;
-    await billing.enqueueEvent("paddle", { eventId: parked.eventId, type: "subscription.activated", payload: {} });
-    sent.length = 0;
-    const eventKey = { provider_providerEventId: { provider: "paddle", providerEventId: parked.eventId } };
+  const later = () => {
+    clock.current = new Date(clock.current.getTime() + 2 * 60 * 60 * 1000);
+  };
 
-    for (let delivery = 0; delivery < 2; delivery += 1) {
-      await expect(billing.processStoredEvent("paddle", parked.eventId)).rejects.toThrow();
-      clock.current = new Date(clock.current.getTime() + 2 * 60 * 60 * 1000);
+  async function deadLetter(w: World, eventId: string) {
+    for (let attempt = 0; attempt < 12; attempt += 1) {
+      await expect(w.billing.processStoredEvent("paddle", eventId)).rejects.toThrow();
+      later();
     }
+    expect(await w.readEvent(eventId)).toMatchObject({ processedAt: null, attempts: 12 });
+    expect((await w.readEvent(eventId)).failedAt).not.toBeNull();
+  }
 
-    expect(await prisma.billingCheckoutIntent.findUnique({ where: { id: parked.intentId } })).toMatchObject({
-      status: "needs_operator",
-      providerSubscriptionId: linked ? parked.subscriptionId : null,
-    });
-    expect(await prisma.subscription.findUnique({ where: { organizationId } })).toBeNull();
-    expect(await prisma.billingEvent.findUnique({ where: eventKey })).toMatchObject({
-      processedAt: null,
-      attempts: 2,
-    });
-    expect(sent).toContainEqual({ condition: "subscription.checkout_intent_mismatch", subjectId: parked.intentId });
-    expect(await parked.reconciliation.confirmForPurge(organizationId)).toBe(false);
+  // Runs the SQL exactly as the operator instructions in ee/README.md give it.
+  async function follow(heading: string, w: World) {
+    const readme = await readFile(new URL("../../README.md", import.meta.url), "utf8");
+    const section = readme.slice(readme.indexOf("#### " + heading));
+    const sql = /```sql\n([\s\S]*?)```/.exec(section)![1]!
+      .replaceAll("<subscription id>", w.subscriptionId)
+      .replaceAll("<intent id>", w.intent.id)
+      .replaceAll("<customer id>", w.paidCustomerId);
+    await prisma.$transaction(
+      sql
+        .split(";")
+        .filter((statement) => statement.trim() !== "")
+        .map((statement) => prisma.$executeRawUnsafe(statement)),
+    );
+  }
 
-    // A caller that already resolved the organization does not get in either.
-    if (linked) {
-      await expect(billing.applySnapshot("paddle", { ...parked.snapshot, organizationId }, false)).rejects.toThrow();
-      expect(await prisma.subscription.findUnique({ where: { organizationId } })).toBeNull();
-    }
+  const cases = (["binding", "items", "customer"] as const).flatMap((reason) =>
+    [true, false].map((linked) => [reason, linked ? "linked" : "unlinked", linked] as const),
+  );
 
-    await prisma.billingCheckoutIntent.update({ where: { id: parked.intentId }, data: { status: "open" } });
-    await expect(billing.processStoredEvent("paddle", parked.eventId)).resolves.toBe("applied");
-    expect(await prisma.subscription.findUnique({ where: { organizationId } })).toMatchObject({
-      providerSubscriptionId: parked.subscriptionId,
-      status: "active",
-    });
+  it.each(cases)(
+    "grants nothing after a %s failure (%s) until the documented accept steps run",
+    async (reason, _label, linked) => {
+      const w = await world("creating", reason);
+      expect(await recover(w, reason, linked)).toBe("operator_review");
+      const eventId = await w.enqueue();
+      sent.length = 0;
+      await deadLetter(w, eventId);
+
+      expect(await w.readIntent()).toMatchObject({
+        status: "needs_operator",
+        providerSubscriptionId: linked ? w.subscriptionId : null,
+      });
+      expect(await w.readRow()).toBeNull();
+      expect(sent).toContainEqual({ condition: "subscription.checkout_intent_mismatch", subjectId: w.intent.id });
+      expect(await w.reconciliation.confirmForPurge(w.organizationId)).toBe(false);
+      if (linked) {
+        // A caller that already resolved the organization does not get in either.
+        await expect(
+          w.billing.applySnapshot("paddle", {
+            ...(await w.provider.getSubscription(w.subscriptionId))!,
+            organizationId: w.organizationId,
+          }, false),
+        ).rejects.toThrow();
+        expect(await w.readRow()).toBeNull();
+      }
+
+      await follow("Accept the payment", w);
+      await expect(w.billing.processStoredEvent("paddle", eventId)).resolves.toBe("applied");
+      expect(await w.readRow()).toMatchObject({ providerSubscriptionId: w.subscriptionId, status: "active" });
+      expect(await w.readIntent()).toMatchObject({ status: "completed" });
+    },
+  );
+
+  it.each(cases)(
+    "never grants a payment refused by the documented steps after a %s failure (%s)",
+    async (reason, _label, linked) => {
+      const w = await world("creating", reason);
+      await recover(w, reason, linked);
+      const eventId = await w.enqueue();
+      await deadLetter(w, eventId);
+      expect(await w.reconciliation.confirmForPurge(w.organizationId)).toBe(false);
+
+      w.state.status = "canceled";
+      await follow("Refuse the payment", w);
+      expect(await w.readIntent()).toMatchObject({ status: "refused", providerSubscriptionId: w.subscriptionId });
+      expect((await w.readEvent(eventId)).processedAt).not.toBeNull();
+
+      const late = await w.enqueue("canceled");
+      await expect(w.billing.processStoredEvent("paddle", late)).resolves.toBe("ignored_no_organization");
+      await w.reconciliation.reconcileSubscriptions();
+      expect(await w.readRow()).toBeNull();
+      expect(await w.readIntent()).toMatchObject({ status: "refused" });
+      expect(await w.reconciliation.confirmForPurge(w.organizationId)).toBe(true);
+    },
+  );
+
+  it("never attributes a refused intent that holds no link", async () => {
+    const w = await world("closed");
+    await prisma.billingCheckoutIntent.update({ where: { id: w.intent.id }, data: { status: "refused" } });
+    const late = await w.enqueue("canceled");
+
+    await expect(w.billing.processStoredEvent("paddle", late)).resolves.toBe("ignored_no_organization");
+    expect(await w.readRow()).toBeNull();
+    expect(await w.readIntent()).toMatchObject({ status: "refused", providerSubscriptionId: null });
   });
 
-  it("does not attribute a late event through a linked intent an operator closed", async () => {
-    const parked = await park(true);
-    await prisma.billingCheckoutIntent.update({ where: { id: parked.intentId }, data: { status: "closed" } });
-    await parked.billing.enqueueEvent("paddle", { eventId: parked.eventId, type: "subscription.activated", payload: {} });
+  it.each(["needs_operator", "refused"])(
+    "does not grant through a closed link while the subscription's transaction is %s",
+    async (status) => {
+      const w = await world("closed");
+      await prisma.billingCheckoutIntent.update({ where: { id: w.intent.id }, data: { status } });
+      await prisma.billingCheckoutIntent.create({
+        data: {
+          organizationId: w.organizationId,
+          provider: "paddle",
+          providerTransactionId: w.transactionId + "_first",
+          providerSubscriptionId: w.subscriptionId,
+          plan: "team",
+          interval: "month",
+          status: "closed",
+        },
+      });
+      const eventId = await w.enqueue();
 
-    await expect(parked.billing.processStoredEvent("paddle", parked.eventId)).resolves.toBe("ignored_no_organization");
-    expect(await prisma.subscription.findUnique({ where: { organizationId: parked.organizationId } })).toBeNull();
+      await expect(w.billing.processStoredEvent("paddle", eventId)).rejects.toThrow();
+      expect(await w.readRow()).toBeNull();
+      expect((await w.readEvent(eventId)).processedAt).toBeNull();
+    },
+  );
+
+  // A checkout closed by expiry or owner cancel can still be paid.
+  it("applies a paid closed checkout through reconciliation alone", async () => {
+    const w = await world("closed");
+    await w.reconciliation.reconcileSubscriptions();
+
+    expect(await w.readRow()).toMatchObject({ providerSubscriptionId: w.subscriptionId, status: "active" });
+    expect(await w.readIntent()).toMatchObject({ status: "completed" });
+  });
+
+  it("applies a paid closed checkout when the webhook follows reconciliation", async () => {
+    const w = await world("closed");
+    const eventId = await w.enqueue();
+    await w.reconciliation.reconcileSubscriptions();
+    await w.billing.processStoredEvent("paddle", eventId);
+
+    expect(await w.readRow()).toMatchObject({ providerSubscriptionId: w.subscriptionId, status: "active" });
+  });
+
+  it.each([
+    ["a failed provider read over a canceled subscription", "canceled"],
+    ["another subscription still live", "active"],
+  ])("applies a paid closed checkout after %s", async (_label, oldStatus) => {
+    const w = await world("closed");
+    await prisma.subscription.create({
+      data: {
+        organizationId: w.organizationId,
+        provider: "paddle",
+        providerSubscriptionId: w.subscriptionId + "_old",
+        plan: "team",
+        interval: "month",
+        status: oldStatus as "active" | "canceled",
+        providerUpdatedAt: new Date("2027-01-01T00:00:00Z"),
+      },
+    });
+    w.state.failReads = oldStatus === "canceled" ? 1 : 0;
+    const eventId = await w.enqueue();
+    await w.billing.processStoredEvent("paddle", eventId);
+    expect((await w.readRow())?.providerSubscriptionId).toBe(w.subscriptionId + "_old");
+
+    await prisma.subscription.update({ where: { organizationId: w.organizationId }, data: { status: "canceled" } });
+    await w.reconciliation.reconcileSubscriptions();
+
+    expect(await w.readRow()).toMatchObject({ providerSubscriptionId: w.subscriptionId, status: "active" });
+  });
+
+  it.each([
+    ["parks", "items", "needs_operator"],
+    ["completes", "none", "completed"],
+  ] as const)("%s without the link only when another intent holds it", async (_label, kind, status) => {
+    for (const taken of [false, true]) {
+      const w = await world("creating", kind);
+      if (taken) {
+        await prisma.billingCheckoutIntent.create({
+          data: {
+            organizationId: w.organizationId,
+            provider: "paddle",
+            providerTransactionId: w.transactionId + "_first",
+            providerSubscriptionId: w.subscriptionId,
+            plan: "team",
+            interval: "month",
+            status: "closed",
+          },
+        });
+      }
+      await recover(w, kind, true);
+
+      expect(await w.readIntent()).toMatchObject({
+        status,
+        providerSubscriptionId: taken ? null : w.subscriptionId,
+      });
+    }
   });
 });
