@@ -55,6 +55,7 @@ export interface OfferedPrice {
 export interface CustomerSubscriptionState {
   providerSubscriptionId: string;
   status: string;
+  occurredAt?: Date | null;
 }
 
 export interface SubscriptionLifecycle {

@@ -209,7 +209,7 @@ export async function checkoutSubscriptionLifecycle(
           return {
             providerSubscriptionId,
             status: state.status,
-            occurredAt: null,
+            occurredAt: state.occurredAt ?? null,
           };
         }
       }
@@ -243,19 +243,6 @@ export async function attributeSnapshot(
       },
     },
   });
-  if (bound !== null) {
-    if (bound.status === "creating" || isCheckoutAttemptTransactionId(bound.providerTransactionId)) {
-      return { organizationId: null };
-    }
-    if (bound.status === "open") {
-      return {
-        organizationId: bound.organizationId,
-        binding: { intentId: bound.id, providerSubscriptionId: snapshot.providerSubscriptionId },
-      };
-    }
-    return { organizationId: bound.organizationId };
-  }
-
   const storedSubscriptionMapping = () =>
     db.subscription.findUnique({
       where: {
@@ -266,6 +253,46 @@ export async function attributeSnapshot(
       },
       select: { organizationId: true },
     });
+
+  // A quarantined payment grants nothing until an operator releases it. A subscription already
+  // stored for an organization was applied before and keeps updating. The result asks for a retry
+  // so the event is kept (and dead-lettered, still requeueable) until the quarantine is cleared.
+  const quarantined = async (intent: IntentRow): Promise<SnapshotAttribution> => {
+    const stored = await storedSubscriptionMapping();
+    if (stored !== null) {
+      return { organizationId: stored.organizationId };
+    }
+    return {
+      organizationId: null,
+      retry: true,
+      alert: {
+        condition: CHECKOUT_INTENT_MISMATCH_CONDITION,
+        subjectId: intent.id,
+        details: { organizationId: intent.organizationId },
+      },
+    };
+  };
+
+  if (bound !== null) {
+    if (bound.status === CHECKOUT_INTENT_OPERATOR_STATE) {
+      return quarantined(bound);
+    }
+    if (bound.status === "creating" || isCheckoutAttemptTransactionId(bound.providerTransactionId)) {
+      return { organizationId: null };
+    }
+    // Closing an intent refuses its payment, so a closed link alone attributes nothing.
+    if (bound.status === "closed") {
+      const stored = await storedSubscriptionMapping();
+      return { organizationId: stored?.organizationId ?? null };
+    }
+    if (bound.status === "open") {
+      return {
+        organizationId: bound.organizationId,
+        binding: { intentId: bound.id, providerSubscriptionId: snapshot.providerSubscriptionId },
+      };
+    }
+    return { organizationId: bound.organizationId };
+  }
 
   if (
     options?.allowStoredMappingShortcut === true &&
@@ -305,9 +332,16 @@ export async function attributeSnapshot(
   }
 
   if (intent !== null) {
+    if (intent.status === CHECKOUT_INTENT_OPERATOR_STATE) {
+      return quarantined(intent);
+    }
     // A creating attempt never names a real provider transaction; never send its placeholder.
-    if (intent.status === "creating" || isCheckoutAttemptTransactionId(intent.providerTransactionId)) {
+    if (isCheckoutAttemptTransactionId(intent.providerTransactionId)) {
       return { organizationId: null };
+    }
+    // An attempt that recovery has not finished yet; keep the event until it settles.
+    if (intent.status === "creating") {
+      return { organizationId: null, retry: true };
     }
     if (intent.providerSubscriptionId !== null && intent.providerSubscriptionId !== snapshot.providerSubscriptionId) {
       return { organizationId: null };
@@ -387,7 +421,7 @@ export async function bindSnapshotIntent(
     where: { id: binding.intentId },
     select: { providerSubscriptionId: true, status: true },
   });
-  if (intent === null || intent.status === "creating") {
+  if (intent === null || intent.status === "creating" || intent.status === CHECKOUT_INTENT_OPERATOR_STATE) {
     return false;
   }
   if (
@@ -431,7 +465,8 @@ export async function completeSnapshotIntent(
     intent === null ||
     intent.organizationId !== organizationId ||
     intent.providerSubscriptionId !== providerSubscriptionId ||
-    intent.status === "creating"
+    intent.status === "creating" ||
+    intent.status === CHECKOUT_INTENT_OPERATOR_STATE
   ) {
     return false;
   }
@@ -891,9 +926,9 @@ async function bindRecoveredCustomer(
   provider: BillingProvider,
   organizationId: string,
   providerCustomerId: string,
-): Promise<boolean> {
+): Promise<"bound" | "rejected" | "unavailable"> {
   if (typeof provider.ensureCustomerBound !== "function") {
-    return false;
+    return "unavailable";
   }
   let attributableCustomerIds: string[];
   try {
@@ -904,7 +939,7 @@ async function bindRecoveredCustomer(
       [providerCustomerId],
     );
   } catch {
-    return false;
+    return "unavailable";
   }
   let binding;
   try {
@@ -914,9 +949,11 @@ async function bindRecoveredCustomer(
       attributableCustomerIds,
     });
   } catch {
-    return false;
+    return "unavailable";
   }
-  return binding.status === "bound" && binding.providerCustomerId === providerCustomerId;
+  return binding.status === "bound" && binding.providerCustomerId === providerCustomerId
+    ? "bound"
+    : "rejected";
 }
 
 async function updateExactCreatingAttempt(
@@ -926,6 +963,7 @@ async function updateExactCreatingAttempt(
   data: {
     providerTransactionId: string;
     providerCustomerId: string | null;
+    providerSubscriptionId?: string;
     status?: string;
   },
 ): Promise<CreatingAttemptUpdateResult> {
@@ -1083,14 +1121,14 @@ async function checkRecoveredPaidTransactionDetails(
   }
   const subscriptionId =
     rawSubscriptionId !== null && rawSubscriptionId !== "" ? rawSubscriptionId : null;
-  const statusValid =
-    details.status === "completed" ||
-    (details.status === "paid" && subscriptionId !== null);
-  if (
-    rawCustomerId !== providerCustomerId ||
-    !statusValid ||
-    !sameItems(items, expectedItems)
-  ) {
+  if (rawCustomerId !== providerCustomerId || !sameItems(items, expectedItems)) {
+    return { kind: "mismatch" };
+  }
+  // Paid without a subscription id yet is transitional, not a mismatch.
+  if (details.status === "paid" && subscriptionId === null) {
+    return { kind: "lookup_failed" };
+  }
+  if (details.status !== "completed" && details.status !== "paid") {
     return { kind: "mismatch" };
   }
   return {
@@ -1111,16 +1149,37 @@ async function parkRecoveredPaidMismatch(
   transaction: CustomerTransaction,
 ): Promise<CreatingAttemptCommitResult> {
   const providerCustomerId = attempt.providerCustomerId ?? transaction.providerCustomerId;
-  const parked = await updateExactCreatingAttempt(
+  return quarantineAttempt(prisma, attempt, attempt.providerTransactionId, {
+    providerTransactionId: transaction.providerTransactionId,
+    providerCustomerId,
+    providerSubscriptionId: transaction.providerSubscriptionId,
+  });
+}
+
+// Parks an attempt for operator review, keeping the subscription the provider linked to the
+// payment so its lifecycle stays readable when the transaction lookup is inconclusive.
+async function quarantineAttempt(
+  prisma: PrismaService,
+  attempt: CreatingAttempt,
+  expectedTransactionId: string,
+  data: {
+    providerTransactionId: string;
+    providerCustomerId: string | null;
+    providerSubscriptionId: string | null | undefined;
+  },
+): Promise<CreatingAttemptCommitResult> {
+  const { providerSubscriptionId, ...rest } = data;
+  const quarantine = { ...rest, status: CHECKOUT_INTENT_OPERATOR_STATE };
+  let parked = await updateExactCreatingAttempt(
     prisma,
     attempt,
-    attempt.providerTransactionId,
-    {
-      providerTransactionId: transaction.providerTransactionId,
-      providerCustomerId,
-      status: CHECKOUT_INTENT_OPERATOR_STATE,
-    },
+    expectedTransactionId,
+    providerSubscriptionId ? { ...quarantine, providerSubscriptionId } : quarantine,
   );
+  // Another intent can already hold the subscription id; quarantine without the link then.
+  if (parked === "failed" && providerSubscriptionId) {
+    parked = await updateExactCreatingAttempt(prisma, attempt, expectedTransactionId, quarantine);
+  }
   return parked === "updated" ? "operator_review" : parked;
 }
 
@@ -1179,12 +1238,11 @@ async function rejectRecoveredOpenDraft(
       checked.kind === "matched" &&
       checked.details.providerSubscriptionId !== fresh.providerSubscriptionId;
     if (checked.kind === "mismatch" || freshCustomerMismatch || freshSubscriptionMismatch) {
-      const parked = await updateExactCreatingAttempt(prisma, attempt, transactionId, {
+      return quarantineAttempt(prisma, attempt, transactionId, {
         providerTransactionId: transactionId,
         providerCustomerId,
-        status: CHECKOUT_INTENT_OPERATOR_STATE,
+        providerSubscriptionId: fresh.providerSubscriptionId,
       });
-      return parked === "updated" ? "operator_review" : parked;
     }
     return updateExactCreatingAttempt(prisma, attempt, transactionId, {
       providerTransactionId: transactionId,
@@ -1228,15 +1286,19 @@ export async function commitCreatingAttemptResolution(
     });
   }
   // Ownership is verified before any recovered draft can be rejected or published.
-  if (provider !== undefined && !(await bindRecoveredCustomer(
-    prisma,
-    provider,
-    attempt.organizationId,
-    providerCustomerId,
-  ))) {
-    return paid
-      ? parkRecoveredPaidMismatch(prisma, attempt, transaction)
-      : "failed";
+  if (provider !== undefined) {
+    const binding = await bindRecoveredCustomer(
+      prisma,
+      provider,
+      attempt.organizationId,
+      providerCustomerId,
+    );
+    // A provider or database error says nothing about ownership; leave the attempt retryable.
+    if (binding !== "bound") {
+      return binding === "rejected" && paid
+        ? parkRecoveredPaidMismatch(prisma, attempt, transaction)
+        : "failed";
+    }
   }
   const rejectOpen =
     resolution.status === "open" && provider !== undefined
@@ -1293,10 +1355,14 @@ export async function commitCreatingAttemptResolution(
   if (transaction.items === undefined || !sameItems(transaction.items, expectedItems)) {
     return rejectMismatched(expectedItems);
   }
+  // A paid transaction gains its subscription id shortly after payment. Retry until it does.
+  if (transaction.status === "paid" && transaction.providerSubscriptionId === null) {
+    return "failed";
+  }
   const statusValid =
     resolution.status === "open" ||
     transaction.status === "completed" ||
-    (transaction.status === "paid" && transaction.providerSubscriptionId !== null);
+    transaction.status === "paid";
   if (!statusValid) {
     return rejectMismatched(expectedItems);
   }

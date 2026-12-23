@@ -6,7 +6,7 @@ import { Inject, Injectable, Logger } from "@nestjs/common";
 import { Prisma } from "@prisma/client";
 import { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
 import { BillingAlerts, type AlertDetails } from "./alerts.js";
-import { attributeSnapshot, bindSnapshotIntent, completeSnapshotIntent, type SnapshotAttribution, type SnapshotIntentBinding } from "./checkout-intents.js";
+import { attributeSnapshot, bindSnapshotIntent, CHECKOUT_INTENT_OPERATOR_STATE, completeSnapshotIntent, type SnapshotAttribution, type SnapshotIntentBinding } from "./checkout-intents.js";
 import { CLOCK, type Clock } from "./clock.js";
 import { lockOrganization } from "./purge-port.js";
 import { addDays, canceledAccessEnd, countSeatsInUse } from "./plan-entitlements.js";
@@ -345,6 +345,7 @@ export class BillingService {
           undefined,
           { allowStoredMappingShortcut: result.snapshot.status === "canceled" },
         );
+        await this.alertHeldAttribution(preAttribution);
       }
       const replacementOrganizationId =
         result.snapshot.organizationId ?? preAttribution?.organizationId ?? null;
@@ -569,6 +570,7 @@ export class BillingService {
           ) {
             throw new Error("Billing event claim lease is at risk.");
           }
+          await this.alertHeldAttribution(preAttribution);
           if (preAttribution.organizationId === null && preAttribution.retry) {
             throw new AttributionRetryError();
           }
@@ -1173,6 +1175,31 @@ export class BillingService {
     return { ...settled, processed };
   }
 
+  // A held (retried) attribution never reaches the settled alert, so it is sent here.
+  private async alertHeldAttribution(attribution: SnapshotAttribution): Promise<void> {
+    if (attribution.organizationId === null && attribution.retry && attribution.alert) {
+      await this.alerts.send(attribution.alert.condition, attribution.alert.subjectId, attribution.alert.details);
+    }
+  }
+
+  // A binding refused because the intent was quarantined after it was resolved must keep the event.
+  private async retryIfQuarantined(
+    tx: Prisma.TransactionClient,
+    binding: SnapshotIntentBinding,
+    currentSnapshot: boolean,
+  ): Promise<void> {
+    if (currentSnapshot) {
+      return;
+    }
+    const intent = await tx.billingCheckoutIntent.findUnique({
+      where: { id: binding.intentId },
+      select: { status: true },
+    });
+    if (intent?.status === CHECKOUT_INTENT_OPERATOR_STATE) {
+      throw new AttributionRetryError();
+    }
+  }
+
   private async settleAndAlert(settled: TransactionResult): Promise<ApplyOutcome> {
     if (settled.alert) {
       await this.alerts.send(settled.alert.condition, settled.alert.subjectId, settled.alert.details);
@@ -1202,6 +1229,7 @@ export class BillingService {
         deadlineMs,
         { allowStoredMappingShortcut: snapshot.status === "canceled" && !currentSnapshot },
       );
+      await this.alertHeldAttribution(preAttribution);
     }
     const replacementOrganizationId =
       snapshot.organizationId ?? preAttribution?.organizationId ?? null;
@@ -1414,6 +1442,7 @@ export class BillingService {
     await lockOrganization(tx, organizationId);
     await tx.$queryRaw`SELECT id FROM organization WHERE id = ${organizationId} FOR UPDATE`;
     if (binding !== undefined && !(await bindSnapshotIntent(tx, binding))) {
+      await this.retryIfQuarantined(tx, binding, currentSnapshot);
       return { outcome: "ignored_no_organization" };
     }
     const organization = await tx.organization.findUnique({ where: { id: organizationId }, select: { id: true } });
@@ -1428,6 +1457,22 @@ export class BillingService {
       };
     }
     const row = await tx.subscription.findUnique({ where: { organizationId } });
+    // Callers that already hold an organization id skip attribution, so check the quarantine here
+    // too. A subscription already stored for this organization keeps updating.
+    if (row === null || row.provider !== provider || row.providerSubscriptionId !== s.providerSubscriptionId) {
+      const linked = await tx.billingCheckoutIntent.findUnique({
+        where: {
+          provider_providerSubscriptionId: { provider, providerSubscriptionId: s.providerSubscriptionId },
+        },
+        select: { status: true },
+      });
+      if (linked?.status === CHECKOUT_INTENT_OPERATOR_STATE) {
+        if (!currentSnapshot) {
+          throw new AttributionRetryError();
+        }
+        return { outcome: "ignored_no_organization" };
+      }
+    }
     const pendingMarkerExists = row !== null && (row.pendingSeatLimit ?? null) !== null;
     const pendingMarkerMatchesRead =
       pendingRead === undefined ||
@@ -1599,6 +1644,7 @@ export class BillingService {
           confirmedBinding !== undefined &&
           !(await bindSnapshotIntent(tx, confirmedBinding))
         ) {
+          await this.retryIfQuarantined(tx, confirmedBinding, currentSnapshot);
           return { outcome: "ignored_other_subscription" };
         }
         s = preReplacementConfirmation.confirmed;

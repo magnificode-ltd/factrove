@@ -7,6 +7,7 @@ import { type INestApplication } from "@nestjs/common";
 import { Test } from "@nestjs/testing";
 import { PrismaClient, type Prisma } from "@prisma/client";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import type { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
 import { AppModule } from "@factrove/api/dist/app.module.js";
 import { API_CONFIG, type ApiConfig } from "@factrove/api/dist/services/api-config.js";
 import { BLOB_STORE, type BlobStore } from "@factrove/api/dist/storage/blob-store.js";
@@ -14,6 +15,10 @@ import { ENTITLEMENTS, type EntitlementCheck } from "@factrove/api/dist/entitlem
 import { ApiErrorException } from "@factrove/api/dist/services/api-error.js";
 import { type EntitlementAction } from "@factrove/contracts";
 import { billingApiOptions } from "../src/billing/billing.module.js";
+import { BillingService } from "../src/billing/billing.service.js";
+import { commitCreatingAttemptResolution } from "../src/billing/checkout-intents.js";
+import type { BillingProvider, SubscriptionSnapshot } from "../src/billing/provider/billing-provider.js";
+import { BillingReconciliation } from "../src/billing/reconciliation.js";
 import { CLOCK } from "../src/billing/clock.js";
 import { PlanEntitlements } from "../src/billing/plan-entitlements.js";
 import { BillingAlerts } from "../src/billing/alerts.js";
@@ -282,5 +287,150 @@ describe("billing integration", () => {
     expect(state.status).toBe("active");
     expect(state.limits.members).toBe(14);
     expect(state.banner).toBeNull();
+  });
+});
+
+describe("quarantined recovered payments", () => {
+  const items = [{ priceId: "pri_01hvteam_month_base", quantity: 1 }];
+  const sent: Array<{ condition: string; subjectId: string }> = [];
+  const alerts = {
+    async send(condition: string, subjectId: string) {
+      sent.push({ condition, subjectId });
+      return true;
+    },
+  } as unknown as BillingAlerts;
+
+  async function park(linkedSubscription: boolean) {
+    const key = randomUUID().replace(/-/g, "").slice(0, 16);
+    const { organizationId } = await seedOrganization("quarantine", new Date("2027-01-01T00:00:00Z"), 1);
+    const transactionId = "txn_" + key;
+    const subscriptionId = "sub_" + key;
+    const customerId = "ctm_" + key;
+    const attempt = await prisma.billingCheckoutIntent.create({
+      data: {
+        organizationId,
+        provider: "paddle",
+        providerTransactionId: "creating_" + key,
+        providerCustomerId: customerId,
+        plan: "team",
+        interval: "month",
+        extraSeats: 0,
+        expectedItems: items,
+        status: "creating",
+        transactionDispatched: true,
+      },
+    });
+    const snapshot: SubscriptionSnapshot = {
+      providerSubscriptionId: subscriptionId,
+      providerCustomerId: customerId,
+      organizationId: null,
+      originTransactionId: transactionId,
+      plan: "team",
+      interval: "month",
+      status: "active",
+      currentPeriodEnd: new Date("2027-07-01T00:00:00Z"),
+      cancelAtPeriodEnd: false,
+      extraSeats: 0,
+      occurredAt: new Date("2027-05-30T00:00:00Z"),
+    };
+    const provider = {
+      name: "paddle",
+      async ensureCustomerBound() {
+        return { status: "ambiguous", providerCustomerId: customerId, taggedOrganizationId: null };
+      },
+      async parseStoredEvent() {
+        return { kind: "subscription", eventId: "evt_" + key, type: "subscription.activated", snapshot };
+      },
+      async getSubscription() {
+        return snapshot;
+      },
+      async getTransactionDetails() {
+        return { status: "completed", providerCustomerId: customerId, providerSubscriptionId: subscriptionId, items };
+      },
+      async getCheckoutTransaction() {
+        return { status: "completed", url: null, providerSubscriptionId: subscriptionId, providerCustomerId: customerId };
+      },
+      async getSubscriptionLifecycle() {
+        return { providerSubscriptionId: subscriptionId, status: "active", occurredAt: snapshot.occurredAt };
+      },
+      async listSubscriptionTransactionIds() {
+        return [transactionId];
+      },
+      async expectedCheckoutItems() {
+        return items;
+      },
+    } as unknown as BillingProvider;
+    const database = prisma as unknown as PrismaService;
+    const committed = await commitCreatingAttemptResolution(
+      database,
+      attempt,
+      {
+        kind: "matched",
+        status: "completed",
+        transaction: {
+          providerTransactionId: transactionId,
+          status: "paid",
+          providerCustomerId: customerId,
+          // A payment can be rejected before the provider has linked its subscription.
+          providerSubscriptionId: linkedSubscription ? subscriptionId : null,
+          items,
+        },
+      },
+      provider,
+    );
+    expect(committed).toBe("operator_review");
+    const billing = new BillingService(database, clock, alerts, provider);
+    const reconciliation = new BillingReconciliation(database, provider, billing, alerts, clock);
+    return { organizationId, subscriptionId, intentId: attempt.id, eventId: "evt_" + key, billing, reconciliation, snapshot };
+  }
+
+  it.each([
+    ["the linked subscription id", true],
+    ["the transaction id", false],
+  ])("keeps a parked payment quarantined by %s through delivery and replay, then applies the kept event on release", async (_label, linked) => {
+    const parked = await park(linked);
+    const { billing, organizationId } = parked;
+    await billing.enqueueEvent("paddle", { eventId: parked.eventId, type: "subscription.activated", payload: {} });
+    sent.length = 0;
+    const eventKey = { provider_providerEventId: { provider: "paddle", providerEventId: parked.eventId } };
+
+    for (let delivery = 0; delivery < 2; delivery += 1) {
+      await expect(billing.processStoredEvent("paddle", parked.eventId)).rejects.toThrow();
+      clock.current = new Date(clock.current.getTime() + 2 * 60 * 60 * 1000);
+    }
+
+    expect(await prisma.billingCheckoutIntent.findUnique({ where: { id: parked.intentId } })).toMatchObject({
+      status: "needs_operator",
+      providerSubscriptionId: linked ? parked.subscriptionId : null,
+    });
+    expect(await prisma.subscription.findUnique({ where: { organizationId } })).toBeNull();
+    expect(await prisma.billingEvent.findUnique({ where: eventKey })).toMatchObject({
+      processedAt: null,
+      attempts: 2,
+    });
+    expect(sent).toContainEqual({ condition: "subscription.checkout_intent_mismatch", subjectId: parked.intentId });
+    expect(await parked.reconciliation.confirmForPurge(organizationId)).toBe(false);
+
+    // A caller that already resolved the organization does not get in either.
+    if (linked) {
+      await expect(billing.applySnapshot("paddle", { ...parked.snapshot, organizationId }, false)).rejects.toThrow();
+      expect(await prisma.subscription.findUnique({ where: { organizationId } })).toBeNull();
+    }
+
+    await prisma.billingCheckoutIntent.update({ where: { id: parked.intentId }, data: { status: "open" } });
+    await expect(billing.processStoredEvent("paddle", parked.eventId)).resolves.toBe("applied");
+    expect(await prisma.subscription.findUnique({ where: { organizationId } })).toMatchObject({
+      providerSubscriptionId: parked.subscriptionId,
+      status: "active",
+    });
+  });
+
+  it("does not attribute a late event through a linked intent an operator closed", async () => {
+    const parked = await park(true);
+    await prisma.billingCheckoutIntent.update({ where: { id: parked.intentId }, data: { status: "closed" } });
+    await parked.billing.enqueueEvent("paddle", { eventId: parked.eventId, type: "subscription.activated", payload: {} });
+
+    await expect(parked.billing.processStoredEvent("paddle", parked.eventId)).resolves.toBe("ignored_no_organization");
+    expect(await prisma.subscription.findUnique({ where: { organizationId: parked.organizationId } })).toBeNull();
   });
 });

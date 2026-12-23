@@ -1557,6 +1557,56 @@ describe("getSubscription", () => {
     expect(second?.occurredAt).toEqual(first?.occurredAt);
   });
 
+  it.each([
+    ["an item price is malformed", "sub_01hv7x2k9m3n4p5q6r7s8t9v0w", true],
+    ["another subscription is returned", "sub_other", false],
+  ])("reads the lifecycle by identity, status and revision when %s", async (_label, requested, usable) => {
+    const data = await signedSubscriptionData("subscription-created-team-yearly-3-seats.json");
+    data.status = "canceled";
+    data.updated_at = "2026-12-20T08:30:00Z";
+    if (usable) (data.items as Array<Record<string, unknown>>)[0]!.price = { id: "pri_broken" };
+    const { fetchImpl } = makeFetch([
+      pricesRoute(),
+      (call) =>
+        call.method === "GET" && call.url.includes("/subscriptions/")
+          ? { status: 200, body: { data } }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl, () => Date.parse("2027-01-15T09:00:00Z"));
+    const read = provider.getSubscriptionLifecycle(requested);
+
+    if (usable) {
+      await expect(read).resolves.toEqual({
+        providerSubscriptionId: requested,
+        status: "canceled",
+        occurredAt: new Date("2026-12-20T08:30:00Z"),
+      });
+    } else {
+      await expect(read).rejects.toThrow(PaddleApiError);
+    }
+  });
+
+  it("carries the revision time in customer subscription states", async () => {
+    const { fetchImpl } = makeFetch([
+      pricesRoute(),
+      (call) =>
+        call.url.includes("/subscriptions?customer_id=")
+          ? {
+              status: 200,
+              body: {
+                data: [{ id: "sub_1", status: "canceled", updated_at: "2026-12-20T08:30:00Z" }],
+                meta: { pagination: { has_more: false, next: null } },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(provider.listCustomerSubscriptionStates("ctm_1")).resolves.toEqual([
+      { providerSubscriptionId: "sub_1", status: "canceled", occurredAt: new Date("2026-12-20T08:30:00Z") },
+    ]);
+  });
+
   it("fails when updated_at is invalid", async () => {
     const data = await signedSubscriptionData("subscription-created-team-yearly-3-seats.json");
     data.updated_at = "not-a-date";

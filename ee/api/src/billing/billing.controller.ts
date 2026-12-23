@@ -847,18 +847,28 @@ export class BillingController {
       } catch {
         return { result: "provider_error" };
       }
-      if (transaction === null || transaction.status === "canceled") {
+      if (transaction?.status === "canceled") {
         continue;
       }
-      if (transaction.providerSubscriptionId === null) {
-        return { result: "subscription_exists" };
+      // A 404 proves nothing about a payment already seen (it can be an environment mismatch), so
+      // the subscription linked to the intent must be confirmed canceled.
+      const providerSubscriptionId =
+        transaction?.providerSubscriptionId ?? intent.providerSubscriptionId;
+      if (providerSubscriptionId === null) {
+        return { result: transaction === null ? "provider_error" : "subscription_exists" };
+      }
+      if (
+        intent.providerSubscriptionId !== null &&
+        intent.providerSubscriptionId !== providerSubscriptionId
+      ) {
+        return { result: "provider_error" };
       }
       let lifecycle: SubscriptionLifecycle | null;
       try {
         lifecycle = await checkoutSubscriptionLifecycle(
           provider,
-          transaction.providerSubscriptionId,
-          transaction.providerCustomerId ?? intent.providerCustomerId,
+          providerSubscriptionId,
+          transaction?.providerCustomerId ?? intent.providerCustomerId,
         );
       } catch {
         return { result: "provider_error" };
@@ -917,13 +927,14 @@ export class BillingController {
       } catch {
         return { result: "provider_error" };
       }
+      // The intent was paid, so a missing transaction is inconclusive.
+      if (transaction === null) {
+        return { result: "provider_error" };
+      }
       if (
-        transaction !== null &&
-        (
-          transaction.status === "paid" ||
-          transaction.status === "completed" ||
-          transaction.status === "billed"
-        )
+        transaction.status === "paid" ||
+        transaction.status === "completed" ||
+        transaction.status === "billed"
       ) {
         return { result: "subscription_exists" };
       }

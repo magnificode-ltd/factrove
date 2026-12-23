@@ -30,6 +30,7 @@ import {
   buildPriceCatalog,
   CatalogMismatch,
   parseEvent,
+  subscriptionLifecycle,
   subscriptionRevisionTime,
   toSnapshot,
   type PaddleEvent,
@@ -858,19 +859,16 @@ export class PaddleProvider implements BillingProvider {
       }
       throw error;
     }
-    const subscription = unwrapData(raw);
-    const status = stringField(subscription, "status");
-    if (status === null) {
-      throw new PaddleApiError(200, "missing_subscription_status");
-    }
-    const occurredAt = subscriptionRevisionTime(subscription);
-    if (occurredAt === null) {
-      throw new PaddleApiError(200, "missing_revision");
+    const data = unwrapData(raw);
+    const lifecycle = subscriptionLifecycle(data);
+    if (lifecycle === null || lifecycle.id !== providerSubscriptionId) {
+      const revised = !Number.isNaN(Date.parse(stringField(data, "updated_at") ?? ""));
+      throw new PaddleApiError(200, revised ? "invalid_subscription_lifecycle" : "missing_revision");
     }
     return {
       providerSubscriptionId,
-      status,
-      occurredAt,
+      status: lifecycle.status,
+      occurredAt: lifecycle.occurredAt,
     };
   }
 
@@ -1376,7 +1374,12 @@ export class PaddleProvider implements BillingProvider {
         if (providerSubscriptionId === null || status === null) {
           throw new PaddleApiError(200, "invalid_subscription_list");
         }
-        states.push({ providerSubscriptionId, status });
+        const updatedAt = new Date(stringField(record, "updated_at") ?? "");
+        states.push({
+          providerSubscriptionId,
+          status,
+          ...(Number.isNaN(updatedAt.getTime()) ? {} : { occurredAt: updatedAt }),
+        });
       }
       const pagination = requirePagination(raw, "incomplete_subscription_list");
       if (!pagination.has_more) {
