@@ -2502,15 +2502,97 @@ describe("billing HTTP pending plan changes", () => {
     expect((await org.row()).pendingInterval).toBe("year");
   });
 
-  it.each([400, 409, 429])("clears the marker on a %i from a change made after an abandoned one", async (status) => {
+  it.each([400, 409, 429])("keeps the earlier ambiguous reservation when an identical retry gets a %i", async (status) => {
     const org = await setup(5);
     failChangeWith();
     expect(await org.change(0)).toBe(502);
+    const earlier = await org.row();
     advance(16);
     failChangeWith(status);
     expect(await org.change(0)).toBe(502);
-    expect((await org.row()).pendingSeatLimit).toBeNull();
-    expect(await org.seatLimit()).toBe(seats(5));
+    expect(await org.row()).toMatchObject({
+      pendingOperationId: earlier.pendingOperationId,
+      pendingDispatchDeadlineAt: earlier.pendingDispatchDeadlineAt,
+      pendingSettledAt: null,
+      pendingSeatLimit: seats(0),
+      pendingSeatLimitAt: earlier.pendingSeatLimitAt,
+      pendingPlan: "team",
+      pendingInterval: "month",
+      pendingExtraSeats: 0,
+    });
+    expect(await org.seatLimit()).toBe(seats(0));
+    expect(await org.change(3)).toBe(409);
+  });
+
+  it("keeps the earlier ambiguous reservation when its identical retry is rejected, until a fresh read confirms the terms", async () => {
+    const org = await setup(5);
+    provider.changePlan = async (
+      input: ChangePlanInput,
+      options?: { onDispatch?: () => Promise<void> },
+    ) => {
+      provider.changePlanRequests.push(input);
+      advance(5);
+      await options?.onDispatch?.();
+      throw new Error("provider timed out");
+    };
+    expect(await org.change(0)).toBe(502);
+    const earlier = await org.row();
+    expect(earlier).toMatchObject({
+      pendingDispatchDeadlineAt: new Date(start.getTime() + 20 * 60_000),
+      pendingSettledAt: null,
+      pendingSeatLimit: seats(0),
+      pendingPlan: "team",
+      pendingInterval: "month",
+      pendingExtraSeats: 0,
+    });
+
+    // The provider still shows the old plan, so the timed-out downgrade remains unresolved.
+    expect(await getSubscriptionView(baseUrl, org.cookie)).toMatchObject({
+      subscription: {
+        plan: "team",
+        interval: "month",
+        extraSeats: 5,
+      },
+    });
+    expect(await org.seatLimit()).toBe(seats(0));
+
+    advance(16);
+    provider.changePlan = async (
+      input: ChangePlanInput,
+      options?: { onDispatch?: () => Promise<void> },
+    ) => {
+      provider.changePlanRequests.push(input);
+      await options?.onDispatch?.();
+      throw Object.assign(new Error("provider rejected"), { status: 429 });
+    };
+    expect(await org.change(0)).toBe(502);
+    expect(provider.changePlanRequests.map((sent) => sent.extraSeats)).toEqual([0, 0]);
+    expect(await org.row()).toMatchObject({
+      pendingOperationId: earlier.pendingOperationId,
+      pendingDispatchDeadlineAt: earlier.pendingDispatchDeadlineAt,
+      pendingSettledAt: null,
+      pendingSeatLimit: seats(0),
+      pendingSeatLimitAt: earlier.pendingSeatLimitAt,
+      pendingPlan: "team",
+      pendingInterval: "month",
+      pendingExtraSeats: 0,
+    });
+    expect(await org.seatLimit()).toBe(seats(0));
+    expect(await org.change(3)).toBe(409);
+
+    Object.assign(org.live, { extraSeats: 0, occurredAt: clock.current });
+    await org.reconcile();
+    expect(await org.row()).toMatchObject({
+      pendingOperationId: null,
+      pendingDispatchDeadlineAt: null,
+      pendingSettledAt: null,
+      pendingSeatLimit: null,
+      pendingSeatLimitAt: null,
+      pendingPlan: null,
+      pendingInterval: null,
+      pendingExtraSeats: null,
+    });
+    expect(await org.seatLimit()).toBe(seats(0));
   });
 
   it.each([408, 500])("keeps the marker on a %i", async (status) => {

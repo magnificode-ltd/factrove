@@ -641,7 +641,8 @@ export class BillingController {
         // stays blocked. Retrying the identical change after its recorded deadline is safe only
         // when the provider snapshot has not already settled the requested terms: terms already in
         // effect must not receive another PATCH. Any paused older dispatch has already lost its
-        // deadline, and the retry either settles the reservation or releases it on a rejection.
+        // deadline. A successful retry settles the reservation, but rejecting the retry does not
+        // release the earlier unresolved write; only provider evidence can clear it.
         const dispatchDeadlineAt =
           held.marker.pendingDispatchDeadlineAt ??
           new Date(held.marker.pendingSeatLimitAt.getTime() + PENDING_CHANGE_SETTLE_MS);
@@ -665,7 +666,7 @@ export class BillingController {
         if (retry === null) {
           throw billingError(409, "PLAN_CHANGE_IN_PROGRESS", PREVIOUS_PLAN_CHANGE_MESSAGE);
         }
-        await this.dispatchPlanChange(provider, organizationId, retry, change);
+        await this.dispatchPlanChange(provider, organizationId, retry, change, held.marker);
         return changeSubscriptionResponseSchema.parse({ status: "pending" });
       }
     }
@@ -1615,14 +1616,16 @@ export class BillingController {
   }
 
   // Sends one provider PATCH under a held reservation. The dispatch deadline is committed before
-  // the request and also enforced by the adapter immediately before send. Definitive rejections
-  // release the reservation; ambiguous outcomes leave it held until a conclusive provider read, or
-  // an identical retry settles or rejects it.
+  // the request and also enforced by the adapter immediately before send. A definitive rejection
+  // releases the reservation for a first attempt; when this dispatch retried an earlier unsettled
+  // reservation, its rejection restores that earlier marker so provider evidence must resolve it.
+  // Ambiguous outcomes leave the reservation held until a conclusive provider read.
   private async dispatchPlanChange(
     provider: BillingProvider,
     organizationId: string,
     pending: HeldPendingChange,
     change: ChangeRequest,
+    previousMarker?: PendingMarker,
   ): Promise<void> {
     const changeOptions: ChangePlanOptions = {
       operationId: pending.marker.pendingOperationId,
@@ -1683,23 +1686,44 @@ export class BillingController {
         await this.prisma
           .$transaction(async (tx) => {
             await lockOrganization(tx, organizationId);
-            await tx.subscription.updateMany({
-              where: {
-                organizationId,
-                pendingOperationId: pending.marker.pendingOperationId,
-                pendingSeatLimitAt: pending.marker.pendingSeatLimitAt,
-              },
-              data: {
-                pendingOperationId: null,
-                pendingDispatchDeadlineAt: null,
-                pendingSettledAt: null,
-                pendingSeatLimit: null,
-                pendingSeatLimitAt: null,
-                pendingPlan: null,
-                pendingInterval: null,
-                pendingExtraSeats: null,
-              },
-            });
+            const where = {
+              organizationId,
+              pendingOperationId: pending.marker.pendingOperationId,
+              pendingSeatLimitAt: pending.marker.pendingSeatLimitAt,
+              pendingSettledAt: null,
+            };
+            if (previousMarker === undefined) {
+              await tx.subscription.updateMany({
+                where,
+                data: {
+                  pendingOperationId: null,
+                  pendingDispatchDeadlineAt: null,
+                  pendingSettledAt: null,
+                  pendingSeatLimit: null,
+                  pendingSeatLimitAt: null,
+                  pendingPlan: null,
+                  pendingInterval: null,
+                  pendingExtraSeats: null,
+                },
+              });
+            } else {
+              // A rejected retry does not prove the earlier ambiguous write failed. Restore the
+              // reservation it replaced so the seat cap stays, different changes stay blocked, and
+              // provider evidence can still settle the earlier write.
+              await tx.subscription.updateMany({
+                where,
+                data: {
+                  pendingOperationId: previousMarker.pendingOperationId,
+                  pendingDispatchDeadlineAt: previousMarker.pendingDispatchDeadlineAt,
+                  pendingSettledAt: null,
+                  pendingSeatLimit: previousMarker.pendingSeatLimit,
+                  pendingSeatLimitAt: previousMarker.pendingSeatLimitAt,
+                  pendingPlan: previousMarker.pendingPlan,
+                  pendingInterval: previousMarker.pendingInterval,
+                  pendingExtraSeats: previousMarker.pendingExtraSeats,
+                },
+              });
+            }
           })
           .catch(() => undefined);
       }

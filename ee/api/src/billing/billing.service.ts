@@ -132,8 +132,9 @@ function resolvesPendingChange(
   // dispatch request or the provider write may still be outstanding: a timeout, network error, or
   // 5xx followed by an unchanged read does not prove the write will never land. Neither a webhook
   // nor a deadline window can release it. Only a fresh read that observes conclusive provider
-  // terms (the requested terms or a cancellation) releases it; definitive rejections clear it in
-  // the controller, and owners may retry the identical change to settle it.
+  // terms (the requested terms or a cancellation) releases it; a definitive rejection clears a
+  // first attempt's marker in the controller, while rejecting an identical retry restores the
+  // earlier reservation, and owners may retry the identical change to settle it.
   if (pending.pendingSettledAt == null) {
     if (freshReadAt === null) {
       return false;

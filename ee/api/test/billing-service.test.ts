@@ -4798,7 +4798,7 @@ describe("BillingController.changeSubscription", () => {
     });
   });
 
-  it("clears the pending marker when a definitive rejection follows an identical retry", async () => {
+  it("keeps the earlier ambiguous reservation when a definitive rejection follows an identical retry", async () => {
     const rejection = new Error("provider rejected the request");
     (rejection as { status?: number }).status = 400;
     const pendingSeatLimitAt = new Date("2026-01-16T00:00:00Z");
@@ -4830,11 +4830,24 @@ describe("BillingController.changeSubscription", () => {
       code: "PROVIDER_ERROR",
     });
     expect(subscriptions.get("org_1")).toMatchObject({
-      pendingSeatLimit: null,
-      pendingSeatLimitAt: null,
-      pendingPlan: null,
-      pendingInterval: null,
-      pendingExtraSeats: null,
+      pendingOperationId: "pending_op",
+      pendingDispatchDeadlineAt: null,
+      pendingSettledAt: null,
+      pendingSeatLimit: 1,
+      pendingSeatLimitAt,
+      pendingPlan: "standard",
+      pendingInterval: "month",
+      pendingExtraSeats: 0,
+    });
+    expect(requests).toHaveLength(1);
+    await expect(
+      controller.changeSubscription({
+        headers: request.headers,
+        body: { plan: "team", interval: "month", extraSeats: 3 },
+      }),
+    ).rejects.toMatchObject({
+      status: 409,
+      code: "PLAN_CHANGE_IN_PROGRESS",
     });
     expect(requests).toHaveLength(1);
   });
