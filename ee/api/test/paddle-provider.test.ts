@@ -292,21 +292,22 @@ describe("createCheckoutSession", () => {
     let now = nowStart;
     const provider = new PaddleProvider(CONFIG, fetchImpl, () => now);
 
-    await expect(
-      provider.createCheckoutSession({
-        organizationId: "org_123",
-        email: "user@example.com",
-        plan: "team",
-        interval: "month",
-        extraSeats: 0,
-        attemptId: "creating_test",
-        deadline,
-        onCustomerResolved: async () => undefined,
-        onBeforeTransactionCreate: async () => {
-          now = deadline + 1_000;
-        },
-      }),
-    ).rejects.toThrow("Paddle request deadline exceeded");
+    const refusal = await provider.createCheckoutSession({
+      organizationId: "org_123",
+      email: "user@example.com",
+      plan: "team",
+      interval: "month",
+      extraSeats: 0,
+      attemptId: "creating_test",
+      deadline,
+      onCustomerResolved: async () => undefined,
+      onBeforeTransactionCreate: async () => {
+        now = deadline + 1_000;
+      },
+    }).catch((error: unknown) => error);
+    expect(refusal).toBeInstanceOf(Error);
+    expect((refusal as Error).message).toBe("Paddle request deadline exceeded");
+    expect((refusal as { requestNotSent?: boolean }).requestNotSent).toBe(true);
 
     expect(findCall(calls, "POST", "/customers")).toBeDefined();
     expect(findCall(calls, "POST", "/transactions")).toBeUndefined();

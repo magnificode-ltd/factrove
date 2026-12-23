@@ -71,6 +71,7 @@ type IntentRow = {
   expectedItems?: unknown | null;
   status: string;
   transactionDispatched: boolean;
+  transactionSendRefused: boolean;
   sendDeadlineAt?: Date | null;
   createdAt?: Date;
 };
@@ -678,6 +679,7 @@ function seedIntent(prisma: FakePrisma, over: Partial<IntentRow> = {}): IntentRo
     expectedItems: null,
     status: "completed",
     transactionDispatched: false,
+    transactionSendRefused: false,
     sendDeadlineAt: null,
     ...over,
   };
@@ -2900,18 +2902,18 @@ describe("BillingReconciliation abandoned checkouts", () => {
     expect(result.failed).toBe(0);
   });
 
-  it("closes a stale creating attempt only after the provider confirms the transaction is absent", async () => {
+  it("closes a stale attempt the adapter definitively refused to send without calling Paddle", async () => {
     const provider = new FakeProvider();
     const { prisma, sent, reconciliation } = makeReconciliation(provider);
     seedIntent(prisma, {
       status: "creating",
-      providerTransactionId: "creating_stale",
+      providerTransactionId: "creating_refused",
       providerSubscriptionId: null,
-      providerCustomerId: "ctm_stale",
+      providerCustomerId: "ctm_refused",
       transactionDispatched: true,
+      transactionSendRefused: true,
       createdAt: hoursAgo(25),
     });
-    provider.attemptTransactionReplies.set("ctm_stale|creating_stale", null);
 
     const result = await reconciliation.reconcileAll();
 
@@ -2923,7 +2925,9 @@ describe("BillingReconciliation abandoned checkouts", () => {
         details: { organizationId: "org_1" },
       },
     ]);
+    expect(provider.attemptTransactionLookups).toEqual([]);
     expect(provider.checkoutTransactionReads).toEqual([]);
+    expect(await reconciliation.confirmForPurge("org_1")).toBe(true);
     expect(result.repaired).toBe(1);
     expect(result.failed).toBe(0);
   });
@@ -3531,7 +3535,7 @@ describe("BillingReconciliation abandoned checkouts", () => {
     expect(result.repaired).toBe(0);
   });
 
-  it("keeps an aged dispatched attempt reserved until its send deadline passes, then closes after a conclusive lookup", async () => {
+  it("keeps an aged dispatched attempt reserved before and after its send deadline when the transaction lookup is empty", async () => {
     const provider = new FakeProvider();
     const { prisma, reconciliation, clock, sent } = makeReconciliation(provider);
     const sendDeadlineAt = new Date(clock.current.getTime() + CHECKOUT_SEND_DEADLINE_MS);
@@ -3550,6 +3554,7 @@ describe("BillingReconciliation abandoned checkouts", () => {
 
     expect(prisma.intents.get("intent_1")?.status).toBe("creating");
     expect(prisma.intents.get("intent_1")?.transactionDispatched).toBe(true);
+    expect(prisma.intents.get("intent_1")?.transactionSendRefused).toBe(false);
     expect(prisma.intents.get("intent_1")?.sendDeadlineAt).toEqual(sendDeadlineAt);
     expect(provider.attemptTransactionLookups).toEqual([
       { providerCustomerId: "ctm_aged", attemptId: "creating_aged_worker", options: undefined },
@@ -3576,10 +3581,77 @@ describe("BillingReconciliation abandoned checkouts", () => {
       { providerCustomerId: "ctm_aged", attemptId: "creating_aged_worker", options: undefined },
       { providerCustomerId: "ctm_aged", attemptId: "creating_aged_worker", options: undefined },
     ]);
+    expect(prisma.intents.get("intent_1")?.status).toBe("creating");
+    expect(prisma.intents.get("intent_1")?.transactionDispatched).toBe(true);
+    expect(prisma.intents.get("intent_1")?.transactionSendRefused).toBe(false);
+    expect(await reconciliation.confirmForPurge("org_1")).toBe(false);
+    expect(afterDeadline.repaired).toBe(0);
+    expect(afterDeadline.failed).toBe(1);
+  });
+
+  it("keeps a late possibly sent attempt reserved after an empty list, then recovers it when a later list finds the transaction", async () => {
+    const provider = new FakeProvider();
+    const { prisma, reconciliation, clock } = makeReconciliation(provider);
+    const sendDeadlineAt = new Date(clock.current.getTime() - 1_000);
+    seedIntent(prisma, {
+      status: "creating",
+      providerTransactionId: "creating_late_race",
+      providerSubscriptionId: null,
+      providerCustomerId: "ctm_late_race",
+      transactionDispatched: true,
+      sendDeadlineAt,
+      createdAt: hoursAgo(25),
+    });
+    provider.attemptTransactionReplies.set("ctm_late_race|creating_late_race", null);
+
+    const empty = await reconciliation.expireCheckouts();
+
+    expect(provider.attemptTransactionLookups).toEqual([
+      {
+        providerCustomerId: "ctm_late_race",
+        attemptId: "creating_late_race",
+        options: undefined,
+      },
+    ]);
+    expect(prisma.intents.get("intent_1")?.status).toBe("creating");
+    expect(prisma.intents.get("intent_1")?.transactionDispatched).toBe(true);
+    expect(prisma.intents.get("intent_1")?.transactionSendRefused).toBe(false);
+    expect(await reconciliation.confirmForPurge("org_1")).toBe(false);
+    expect(empty.repaired).toBe(0);
+    expect(empty.failed).toBe(1);
+
+    provider.attemptTransactionReplies.set("ctm_late_race|creating_late_race", {
+      providerTransactionId: "txn_late_race",
+      status: "ready",
+      providerCustomerId: "ctm_late_race",
+      providerSubscriptionId: null,
+      origin: "api",
+      items: [{ priceId: "pri_01hvteam_month_base", quantity: 1 }],
+    });
+    provider.transactionReplies.set("txn_late_race", {
+      status: "ready",
+      url: null,
+      providerSubscriptionId: null,
+    });
+    Object.assign(provider, {
+      async cancelCheckoutTransaction(id: string) {
+        provider.transactionReplies.set(id, {
+          status: "canceled",
+          url: null,
+          providerSubscriptionId: null,
+        });
+      },
+    });
+
+    const recovered = await reconciliation.expireCheckouts();
+
+    expect(provider.attemptTransactionLookups).toHaveLength(2);
     expect(prisma.intents.get("intent_1")?.status).toBe("closed");
+    expect(prisma.intents.get("intent_1")?.providerTransactionId).toBe("txn_late_race");
+    expect(prisma.intents.get("intent_1")?.providerCustomerId).toBe("ctm_late_race");
     expect(await reconciliation.confirmForPurge("org_1")).toBe(true);
-    expect(afterDeadline.repaired).toBe(1);
-    expect(afterDeadline.failed).toBe(0);
+    expect(recovered.repaired).toBe(2);
+    expect(recovered.failed).toBe(0);
   });
 
   it("keeps a recent creating attempt unresolved", async () => {
@@ -3624,6 +3696,7 @@ describe("BillingReconciliation abandoned checkouts", () => {
         extraSeats: true,
         expectedItems: true,
         transactionDispatched: true,
+        transactionSendRefused: true,
         sendDeadlineAt: true,
         createdAt: true,
       },
@@ -3760,7 +3833,7 @@ describe("BillingReconciliation abandoned checkouts", () => {
     expect(provider.checkoutTransactionReads).toEqual(["txn_open", "txn_open"]);
     expect(prisma.intents.get("creating_slow")?.status).toBe("creating");
     expect(prisma.intents.get("open_expired")?.status).toBe("closed");
-    expect(result).toEqual({ checked: 0, repaired: 1, failed: 0, truncated: true });
+    expect(result).toEqual({ checked: 0, repaired: 1, failed: 1, truncated: true });
     vi.restoreAllMocks();
   });
 

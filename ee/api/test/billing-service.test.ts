@@ -2573,6 +2573,7 @@ describe("BillingController.createCheckoutSession", () => {
     preCustomerErrorOnce?: unknown;
     failDispatchMark?: boolean;
     staleDispatchMark?: boolean;
+    refuseTransactionSend?: boolean;
     closeBeforeDispatch?: boolean;
     purgeClaimed?: boolean;
     seatsUsed?: number;
@@ -3056,6 +3057,11 @@ describe("BillingController.createCheckoutSession", () => {
           }
         }
         await input.onBeforeTransactionCreate?.();
+        if (options.refuseTransactionSend === true) {
+          throw Object.assign(new Error("Paddle request deadline exceeded"), {
+            requestNotSent: true,
+          });
+        }
         transactionPostState.count += 1;
         transactionPostState.intent = {
           ...([...intents.values()].find((intent) => intent.status === "creating") as IntentRow & { createdAt: Date }),
@@ -3129,6 +3135,7 @@ describe("BillingController.createCheckoutSession", () => {
       interval: "month",
       extraSeats: 0,
       status: "open",
+      transactionSendRefused: false,
       ...over,
     };
   }
@@ -3240,12 +3247,13 @@ describe("BillingController.createCheckoutSession", () => {
       status: "creating",
       providerCustomerId: "ctm_checkout",
       transactionDispatched: true,
+      transactionSendRefused: false,
       sendDeadlineAt,
     }));
     expect((checkoutRequests[0] as { deadline?: number }).deadline).toBe(sendDeadlineAt.getTime());
   });
 
-  it("keeps an aged dispatched attempt reserved until its send deadline passes, then resolves it conclusively", async () => {
+  it("keeps an aged dispatched attempt reserved after its send deadline when the transaction lookup is empty", async () => {
     const staleAttempt = openIntent({
       id: "intent_stale",
       providerTransactionId: "creating_aged_worker",
@@ -3265,6 +3273,7 @@ describe("BillingController.createCheckoutSession", () => {
     });
     expect(intents.get("intent_stale")?.status).toBe("creating");
     expect(intents.get("intent_stale")?.transactionDispatched).toBe(true);
+    expect(intents.get("intent_stale")?.transactionSendRefused).toBe(false);
     expect(checkoutRequests).toEqual([]);
     expect(attemptRequests).toEqual([]);
     expect(providerCalls).toEqual(["findAttempt:creating_aged_worker"]);
@@ -3277,17 +3286,38 @@ describe("BillingController.createCheckoutSession", () => {
     ]);
 
     intents.get("intent_stale")!.sendDeadlineAt = new Date(clockNow().getTime() - 1_000);
-    await expect(controller.createCheckoutSession(request)).resolves.toEqual({
-      url: "https://example.com/checkout",
+    await expect(controller.createCheckoutSession(request)).rejects.toMatchObject({
+      status: 502,
+      code: "PROVIDER_ERROR",
     });
-    expect(intents.get("intent_stale")?.status).toBe("closed");
-    expect(checkoutRequests).toHaveLength(1);
-    expect(attemptRequests).toHaveLength(1);
+    expect(intents.get("intent_stale")?.status).toBe("creating");
+    expect(intents.get("intent_stale")?.transactionDispatched).toBe(true);
+    expect(intents.get("intent_stale")?.transactionSendRefused).toBe(false);
+    expect(checkoutRequests).toEqual([]);
+    expect(attemptRequests).toEqual([]);
     expect(providerCalls).toEqual([
       "findAttempt:creating_aged_worker",
       "findAttempt:creating_aged_worker",
-      "create",
     ]);
+    expect(sent).toHaveLength(2);
+  });
+
+  it("records a definitive refusal when the adapter rejects the transaction POST before sending it", async () => {
+    const { controller, checkoutRequests, attemptRequests, intents, transactionPostState } = setup(null, {
+      refuseTransactionSend: true,
+    });
+
+    await expect(controller.createCheckoutSession(request)).rejects.toMatchObject({
+      status: 502,
+      code: "PROVIDER_ERROR",
+    });
+    const attempt = [...intents.values()].find((intent) => intent.status === "creating");
+    expect(attempt?.providerTransactionId).toMatch(/^creating_/);
+    expect(attempt?.transactionDispatched).toBe(true);
+    expect(attempt?.transactionSendRefused).toBe(true);
+    expect(transactionPostState.count).toBe(0);
+    expect(checkoutRequests).toHaveLength(1);
+    expect(attemptRequests).toHaveLength(1);
   });
 
   it("does not send the transaction POST when persisting the dispatch mark fails", async () => {
@@ -3306,6 +3336,7 @@ describe("BillingController.createCheckoutSession", () => {
     expect(attempt?.providerTransactionId).toMatch(/^creating_/);
     expect(attempt?.providerCustomerId).toBe("ctm_checkout");
     expect(attempt?.transactionDispatched).toBe(false);
+    expect(attempt?.transactionSendRefused).toBe(true);
   });
 
   it("does not send the transaction POST when the dispatch mark no longer matches the attempt", async () => {
@@ -3324,6 +3355,7 @@ describe("BillingController.createCheckoutSession", () => {
     );
     expect(finalized?.status).toBe("open");
     expect(finalized?.providerTransactionId).toBe("txn_finalized");
+    expect(finalized?.transactionSendRefused).toBe(false);
   });
 
   it("does not send the transaction POST when the attempt is closed before dispatch", async () => {
@@ -3357,6 +3389,7 @@ describe("BillingController.createCheckoutSession", () => {
     const attempt = [...intents.values()].find((intent) => intent.status === "creating");
     expect(attempt?.providerTransactionId).toMatch(/^creating_/);
     expect(attempt?.providerCustomerId).toBe("ctm_checkout");
+    expect(attempt?.transactionSendRefused).toBe(false);
     expect(callsInsideTransaction).toEqual([]);
   });
 
@@ -3374,6 +3407,7 @@ describe("BillingController.createCheckoutSession", () => {
     expect(failed?.providerTransactionId).toMatch(/^creating_/);
     expect(failed?.providerCustomerId ?? null).toBeNull();
     expect(failed?.transactionDispatched).toBe(false);
+    expect(failed?.transactionSendRefused).toBe(true);
     expect(transactionPostState.count).toBe(0);
     expect(attemptRequests).toHaveLength(1);
 
@@ -3631,7 +3665,7 @@ describe("BillingController.createCheckoutSession", () => {
     expect(checkoutRequests).toEqual([]);
   });
 
-  it("closes a stale attempt after the provider confirms it absent, then retries checkout", async () => {
+  it("keeps a stale dispatched attempt reserved when the provider transaction lookup is empty", async () => {
     const staleAttempt = openIntent({
       id: "intent_stale",
       providerTransactionId: "creating_stale",
@@ -3645,6 +3679,40 @@ describe("BillingController.createCheckoutSession", () => {
       attemptTransactions: { creating_stale: null },
     });
 
+    await expect(controller.createCheckoutSession(request)).rejects.toMatchObject({
+      status: 502,
+      code: "PROVIDER_ERROR",
+    });
+    expect(intents.get("intent_stale")?.status).toBe("creating");
+    expect(intents.get("intent_stale")?.transactionSendRefused).toBe(false);
+    expect(checkoutRequests).toEqual([]);
+    expect(attemptRequests).toEqual([]);
+    expect(cancelRequests).toEqual([]);
+    expect(providerCalls).toEqual(["findAttempt:creating_stale"]);
+    expect(sent).toEqual([
+      {
+        condition: "checkout.creating_expired",
+        subjectId: "intent_stale",
+        details: { organizationId: "org_1" },
+      },
+    ]);
+  });
+
+  it("closes a stale refused attempt without calling Paddle, then retries checkout", async () => {
+    const staleAttempt = openIntent({
+      id: "intent_stale",
+      providerTransactionId: "creating_refused",
+      providerCustomerId: "ctm_refused",
+      status: "creating",
+      transactionDispatched: true,
+      transactionSendRefused: true,
+      sendDeadlineAt: new Date(clockNow().getTime() - 1_000),
+      createdAt: new Date(clockNow().getTime() - 25 * 60 * 60 * 1000),
+    });
+    const { controller, checkoutRequests, attemptRequests, cancelRequests, intents, providerCalls, sent } = setup(null, {
+      intents: [staleAttempt],
+    });
+
     await expect(controller.createCheckoutSession(request)).resolves.toEqual({
       url: "https://example.com/checkout",
     });
@@ -3653,7 +3721,7 @@ describe("BillingController.createCheckoutSession", () => {
     expect(attemptRequests).toHaveLength(1);
     expect(attemptRequests[0]?.status).toBe("creating");
     expect(cancelRequests).toEqual([]);
-    expect(providerCalls).toEqual(["findAttempt:creating_stale", "create"]);
+    expect(providerCalls).toEqual(["create"]);
     expect(sent).toEqual([
       {
         condition: "checkout.creating_expired",

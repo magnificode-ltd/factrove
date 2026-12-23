@@ -180,6 +180,7 @@ export async function purgeStateFingerprint(
       status: true,
       providerSubscriptionId: true,
       transactionDispatched: true,
+      transactionSendRefused: true,
       sendDeadlineAt: true,
       updatedAt: true,
     },
@@ -200,6 +201,7 @@ export async function purgeStateFingerprint(
       status: intent.status,
       providerSubscriptionId: intent.providerSubscriptionId,
       transactionDispatched: intent.transactionDispatched,
+      transactionSendRefused: intent.transactionSendRefused,
       sendDeadlineAt: intent.sendDeadlineAt?.toISOString() ?? null,
       updatedAt: intent.updatedAt.toISOString(),
     }))
@@ -300,6 +302,7 @@ export class BillingReconciliation {
         providerTransactionId: string;
         providerCustomerId: string | null;
         transactionDispatched: boolean;
+        transactionSendRefused: boolean;
         sendDeadlineAt: Date | null;
         plan: string;
         interval: string;
@@ -320,6 +323,7 @@ export class BillingReconciliation {
             providerTransactionId: true,
             providerCustomerId: true,
             transactionDispatched: true,
+            transactionSendRefused: true,
             sendDeadlineAt: true,
             plan: true,
             interval: true,
@@ -345,6 +349,7 @@ export class BillingReconciliation {
           providerTransactionId: intent.providerTransactionId,
           providerCustomerId: intent.providerCustomerId ?? null,
           transactionDispatched: intent.transactionDispatched ?? false,
+          transactionSendRefused: intent.transactionSendRefused ?? false,
           sendDeadlineAt: intent.sendDeadlineAt ?? null,
           plan: intent.plan,
           interval: intent.interval,

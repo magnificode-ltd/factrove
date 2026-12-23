@@ -333,6 +333,7 @@ export type CreatingAttempt = {
   providerTransactionId: string;
   providerCustomerId: string | null;
   transactionDispatched: boolean;
+  transactionSendRefused: boolean;
   sendDeadlineAt?: Date | null;
   plan: string;
   interval: string;
@@ -349,7 +350,13 @@ export type CreatingAttemptResolution =
   | { kind: "absent" }
   | {
       kind: "unresolved";
-      reason: "customer_unknown" | "lookup_failed" | "transaction_mismatch" | "unknown_status" | "dispatch_pending";
+      reason:
+        | "customer_unknown"
+        | "lookup_failed"
+        | "transaction_mismatch"
+        | "unknown_status"
+        | "dispatch_pending"
+        | "dispatch_unconfirmed";
     };
 
 export type CreatingAttemptUpdateData = {
@@ -359,6 +366,7 @@ export type CreatingAttemptUpdateData = {
   expectedItems?: Prisma.InputJsonValue;
   status?: string;
   transactionDispatched?: boolean;
+  transactionSendRefused?: boolean;
   sendDeadlineAt?: Date | null;
   updatedAt?: Date;
 };
@@ -457,8 +465,11 @@ export async function resolveCreatingAttempt(
   nowMs: number = Date.now(),
 ): Promise<CreatingAttemptResolution> {
   const placeholder = isCheckoutAttemptTransactionId(attempt.providerTransactionId);
-  // The dispatch mark commits before POST /transactions, so an undispatched attempt without a
-  // real transaction id could not have created a transaction and may be closed as absent.
+  // A recorded refusal means the adapter never started POST /transactions. An undispatched
+  // attempt without a real transaction id is also known unsent and may close as absent.
+  if (attempt.transactionSendRefused) {
+    return { kind: "absent" };
+  }
   if (!attempt.transactionDispatched && (attempt.providerTransactionId.length === 0 || placeholder)) {
     return { kind: "absent" };
   }
@@ -486,15 +497,20 @@ export async function resolveCreatingAttempt(
       return { kind: "unresolved", reason: "lookup_failed" };
     }
     if (matched === null) {
+      if (!attempt.transactionDispatched) {
+        return { kind: "absent" };
+      }
       if (
-        attempt.transactionDispatched &&
         attempt.sendDeadlineAt !== null &&
         attempt.sendDeadlineAt !== undefined &&
         attempt.sendDeadlineAt.getTime() > nowMs
       ) {
         return { kind: "unresolved", reason: "dispatch_pending" };
       }
-      return { kind: "absent" };
+      // A dispatched attempt may have sent just before its deadline, and Paddle can expose the
+      // transaction after an empty list. Neither a list miss nor passing the deadline proves
+      // the POST failed, so keep the attempt reserved until the outcome is confirmed or resolved.
+      return { kind: "unresolved", reason: "dispatch_unconfirmed" };
     }
     const normalized = normalizeCustomerTransaction(matched);
     if (
@@ -645,6 +661,19 @@ export async function markCreatingAttemptDispatched(
     { ...attempt, transactionDispatched: false },
     { transactionDispatched: true, sendDeadlineAt },
   );
+}
+
+// Records that the adapter definitively refused to send the transaction POST for this attempt.
+export async function markCreatingAttemptSendRefused(
+  prisma: PrismaService,
+  attempt: {
+    id: string;
+    organizationId: string;
+    providerTransactionId: string;
+    transactionDispatched: boolean;
+  },
+): Promise<CreatingAttemptUpdateResult> {
+  return updateCreatingAttempt(prisma, attempt, { transactionSendRefused: true });
 }
 
 // Advances only the attempt's backoff timestamp, without requiring its original transaction id.

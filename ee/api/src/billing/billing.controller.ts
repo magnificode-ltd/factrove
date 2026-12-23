@@ -33,6 +33,7 @@ import {
   commitCreatingAttemptResolution,
   isCheckoutAttemptTransactionId,
   markCreatingAttemptDispatched,
+  markCreatingAttemptSendRefused,
   resolveCreatingAttempt,
   updateCreatingAttempt,
   type CreatingAttempt,
@@ -166,8 +167,8 @@ function isKnownUnsentProviderError(error: unknown): boolean {
   if (typeof error !== "object" || error === null) {
     return false;
   }
-  const candidate = error as { requestNotSent?: unknown; message?: unknown };
-  return candidate.requestNotSent === true || candidate.message === "Paddle request deadline exceeded";
+  const candidate = error as { requestNotSent?: unknown };
+  return candidate.requestNotSent === true;
 }
 
 function isKnownUnsentMarker(marker: PendingMarker): boolean {
@@ -1071,6 +1072,7 @@ export class BillingController {
             expectedItems: expectedItems as unknown as Prisma.InputJsonValue,
             status: "creating",
             transactionDispatched: false,
+            transactionSendRefused: false,
           },
         });
         return { result: "attempt", intentId: created.id, providerTransactionId };
@@ -1129,6 +1131,17 @@ export class BillingController {
     } catch (error) {
       if (isCustomerBindingConflict(error)) {
         await this.sendCustomerBindingAlert(organizationId);
+      }
+      // The dispatch mark commits immediately before POST /transactions. If dispatch was never
+      // committed, or the adapter rejected the request before sending it, record a definitive
+      // refusal so expiry can retire the attempt without treating it as possibly transmitted.
+      if (!dispatchMarked || isKnownUnsentProviderError(error)) {
+        await markCreatingAttemptSendRefused(this.prisma, {
+          id: attempt.intentId,
+          organizationId,
+          providerTransactionId: attempt.providerTransactionId,
+          transactionDispatched: dispatchMarked,
+        });
       }
       if (isDefinitiveProviderRejection(error)) {
         await this.deleteCreatingAttempt(
@@ -1483,6 +1496,7 @@ export class BillingController {
         extraSeats: true,
         expectedItems: true,
         transactionDispatched: true,
+        transactionSendRefused: true,
         sendDeadlineAt: true,
       },
       orderBy: [{ updatedAt: "asc" }, { createdAt: "asc" }],
@@ -1493,6 +1507,7 @@ export class BillingController {
       providerTransactionId: attempt.providerTransactionId,
       providerCustomerId: attempt.providerCustomerId ?? null,
       transactionDispatched: attempt.transactionDispatched ?? false,
+      transactionSendRefused: attempt.transactionSendRefused ?? false,
       sendDeadlineAt: attempt.sendDeadlineAt ?? null,
       plan: attempt.plan,
       interval: attempt.interval,

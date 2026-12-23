@@ -288,6 +288,7 @@ model BillingCheckoutIntent {
   expectedItems          Json?           @map("expected_items")
   status                 String          @default("open")
   transactionDispatched  Boolean         @default(false) @map("transaction_dispatched")
+  transactionSendRefused Boolean         @default(false) @map("transaction_send_refused")
   sendDeadlineAt         DateTime?       @map("send_deadline_at") @db.Timestamptz(3)
   createdAt              DateTime        @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt              DateTime        @updatedAt @map("updated_at") @db.Timestamptz(3)

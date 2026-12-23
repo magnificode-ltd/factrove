@@ -160,6 +160,7 @@ describe("PostgreSQL artifact persistence", () => {
       "20261223140000_subscription_pending_dispatch_deadline",
       "20261223150000_checkout_intent_send_deadline",
       "20261223160000_subscription_pending_dispatch_may_have_sent",
+      "20261223170000_checkout_transaction_send_refused",
     ]);
   });
 
@@ -841,6 +842,8 @@ describe("billing tables on an existing database", () => {
       const checkoutSendDeadlineMigration = "20261223150000_checkout_intent_send_deadline";
       const pendingDispatchMayHaveSentMigration =
         "20261223160000_subscription_pending_dispatch_may_have_sent";
+      const checkoutTransactionSendRefusedMigration =
+        "20261223170000_checkout_transaction_send_refused";
       expect(names).toContain(billingMigration);
       expect(names).toContain(checkoutMigration);
       expect(names).toContain(noticeMigration);
@@ -849,6 +852,7 @@ describe("billing tables on an existing database", () => {
       expect(names).toContain(pendingDispatchDeadlineMigration);
       expect(names).toContain(checkoutSendDeadlineMigration);
       expect(names).toContain(pendingDispatchMayHaveSentMigration);
+      expect(names).toContain(checkoutTransactionSendRefusedMigration);
       for (const name of names) {
         if (
           name === billingMigration ||
@@ -858,7 +862,8 @@ describe("billing tables on an existing database", () => {
           name === dispatchMigration ||
           name === pendingDispatchDeadlineMigration ||
           name === checkoutSendDeadlineMigration ||
-          name === pendingDispatchMayHaveSentMigration
+          name === pendingDispatchMayHaveSentMigration ||
+          name === checkoutTransactionSendRefusedMigration
         ) {
           continue;
         }
@@ -926,6 +931,11 @@ describe("billing tables on an existing database", () => {
         "utf8",
       );
       await client.query(pendingDispatchMayHaveSentSql);
+      const checkoutTransactionSendRefusedSql = await readFile(
+        fileURLToPath(new URL(`../prisma/migrations/${checkoutTransactionSendRefusedMigration}/migration.sql`, import.meta.url)),
+        "utf8",
+      );
+      await client.query(checkoutTransactionSendRefusedSql);
 
       const artifact = await client.query<{ object_key: string; mime_type: string; type: string }>(
         `SELECT "object_key", "mime_type", "type"::text AS type FROM "artifact" WHERE "id" = '00000000-0000-4000-8000-000000000099'`,
@@ -979,12 +989,13 @@ describe("billing tables on an existing database", () => {
       const checkoutDispatchColumns = await client.query<{ column_name: string; data_type: string }>(
         `SELECT column_name, data_type FROM information_schema.columns
          WHERE table_schema = 'public' AND table_name = 'billing_checkout_intent'
-           AND column_name IN ('transaction_dispatched', 'send_deadline_at')
+           AND column_name IN ('transaction_dispatched', 'transaction_send_refused', 'send_deadline_at')
          ORDER BY column_name`,
       );
       expect(checkoutDispatchColumns.rows).toEqual([
         { column_name: "send_deadline_at", data_type: "timestamp with time zone" },
         { column_name: "transaction_dispatched", data_type: "boolean" },
+        { column_name: "transaction_send_refused", data_type: "boolean" },
       ]);
     } finally {
       await client.end();
