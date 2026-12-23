@@ -84,6 +84,10 @@ const LIVE_STATUSES: readonly string[] = [...ACTIVE_STATUSES, "paused"];
 // fresh read that does not show the requested terms can release them.
 export const PENDING_CHANGE_SETTLE_MS = 15 * 60 * 1000;
 
+// Allowed past a dispatch deadline before a matching read may release an unacknowledged marker: for
+// clock differences between instances, and a process that froze just before its send.
+const PENDING_RELEASE_MARGIN_MS = 30 * 1000;
+
 const NO_PENDING_CHANGE = {
   pendingOperationId: null,
   pendingDispatchDeadlineAt: null,
@@ -107,12 +111,38 @@ type PendingChange = {
   pendingExtraSeats?: number | null;
 };
 
+// A stored row as a request saw it. Passing it lets that request's provider read correct the row
+// although the revision time did not move.
+export type UnrevisedRepair = {
+  providerSubscriptionId: string;
+  providerUpdatedAt: Date;
+  plan: string;
+  interval: string;
+  extraSeats: number;
+  status: string;
+};
+
 export type PendingChangeBinding = {
   pendingOperationId: string | null;
   pendingSeatLimitAt: Date;
   pendingDispatchDeadlineAt?: Date | null;
   pendingDispatchMayHaveSent?: boolean;
 };
+
+// True when nothing was sent for this marker. A dispatch is recorded together with its deadline
+// before the PATCH leaves, so no deadline means no PATCH. Rows without an operation id can come from
+// a release that recorded nothing before sending, and are not known to be unsent.
+export function isKnownUnsentMarker(marker: {
+  pendingOperationId: string | null;
+  pendingDispatchDeadlineAt: Date | null;
+  pendingSettledAt: Date | null;
+}): boolean {
+  return (
+    marker.pendingOperationId !== null &&
+    marker.pendingDispatchDeadlineAt === null &&
+    marker.pendingSettledAt === null
+  );
+}
 
 type Terms = { plan: string; interval: string; status: string; extraSeats: number };
 
@@ -136,17 +166,28 @@ function resolvesPendingChange(
   // dispatch request or the provider write may still be outstanding: a timeout, network error, or
   // 5xx followed by an unchanged read does not prove the write will never land. Neither a webhook
   // nor a deadline window can release it. Only a fresh read that observes conclusive provider
-  // terms (the requested terms or a cancellation) releases it. A definitive rejection clears a
-  // first attempt's marker in the controller; rejecting an identical retry retires an earlier
-  // reservation known never to have dispatched (fencing its original worker), while an earlier
-  // reservation whose dispatch may have reached the provider stays held. Owners may retry an
-  // identical change only when the earlier dispatch is known to be unsent, never while it may have
-  // reached the provider.
+  // terms (the requested terms or a cancellation) releases it. A definitive rejection clears the
+  // marker in the controller, and an old marker that recorded no dispatch is retired.
   if (pending.pendingSettledAt == null) {
     if (freshReadAt === null) {
       return false;
     }
     if (freshReadAt.getTime() < pending.pendingSeatLimitAt.getTime()) {
+      return false;
+    }
+    // Until the dispatch deadline the PATCH may not even have left, so requested terms seen now can
+    // be someone else's and ours could still follow. A cancellation is final either way. A marker
+    // without an operation id recorded no deadline, so its age stands in for one.
+    const deadline =
+      pending.pendingDispatchDeadlineAt?.getTime() ??
+      (pending.pendingOperationId == null
+        ? pending.pendingSeatLimitAt.getTime() + PENDING_CHANGE_SETTLE_MS
+        : null);
+    if (
+      terms.status !== "canceled" &&
+      deadline !== null &&
+      freshReadAt.getTime() < deadline + PENDING_RELEASE_MARGIN_MS
+    ) {
       return false;
     }
     return matches;
@@ -156,6 +197,10 @@ function resolvesPendingChange(
     return matches;
   }
   if (freshReadAt.getTime() < pending.pendingSeatLimitAt.getTime()) {
+    return false;
+  }
+  // A read that started before the acknowledgement may not show the change yet.
+  if (terms.status !== "canceled" && freshReadAt.getTime() < pending.pendingSettledAt.getTime()) {
     return false;
   }
   return (
@@ -1207,6 +1252,28 @@ export class BillingService {
     return settled.outcome;
   }
 
+  // Drops a marker that sent nothing. It applies only while the same operation still has no recorded
+  // dispatch, so its worker, if it resumes, fails to record one and sends nothing.
+  async retireUnsentPendingChange(
+    organizationId: string,
+    marker: { pendingOperationId: string | null; pendingSeatLimitAt: Date },
+  ): Promise<boolean> {
+    return this.prisma.$transaction(async (tx) => {
+      await lockOrganization(tx, organizationId);
+      const updated = await tx.subscription.updateMany({
+        where: {
+          organizationId,
+          pendingOperationId: marker.pendingOperationId,
+          pendingSeatLimitAt: marker.pendingSeatLimitAt,
+          pendingDispatchDeadlineAt: null,
+          pendingSettledAt: null,
+        },
+        data: NO_PENDING_CHANGE,
+      });
+      return updated.count === 1;
+    });
+  }
+
   // Same rules as recordAndApply without the billing_event insert; used by reconciliation and plan
   // changes. freshReadAt is when the snapshot was requested from the provider, when the caller did
   // so just now: only such a read can show that a pending change did not happen.
@@ -1217,6 +1284,7 @@ export class BillingService {
     freshReadAt: Date | null = null,
     deadlineMs?: number,
     pendingRead?: PendingChangeBinding | null,
+    repair?: UnrevisedRepair,
   ): Promise<ApplyOutcome> {
     const verifiedPaidEnd = await this.verifyCanceledPaidThrough(snapshot, deadlineMs);
     let preAttribution: SnapshotAttribution | undefined;
@@ -1252,6 +1320,7 @@ export class BillingService {
         preAttribution,
         preReplacementConfirmation,
         pendingRead,
+        repair,
       ),
     );
     if (settled.alert) {
@@ -1413,6 +1482,7 @@ export class BillingService {
     preAttribution?: SnapshotAttribution,
     preReplacementConfirmation?: PreReplacementConfirmation,
     pendingRead?: PendingChangeBinding | null,
+    repair?: UnrevisedRepair,
   ): Promise<TransactionResult> {
     let organizationId: string;
     let binding: SnapshotIntentBinding | undefined;
@@ -1523,6 +1593,18 @@ export class BillingService {
       pendingMarkerMatchesRead &&
       pendingForDecision !== null &&
       resolvesPendingChange(pendingForDecision, s, freshReadAt);
+    // Only for the request that read the provider, with no change pending and the row still as that
+    // request saw it. Other reads and webhooks may be older than the row they would overwrite.
+    const unrevisedRepair =
+      repair !== undefined &&
+      unrevisedDifference &&
+      !pendingMarkerExists &&
+      row.providerSubscriptionId === repair.providerSubscriptionId &&
+      row.providerUpdatedAt.getTime() === repair.providerUpdatedAt.getTime() &&
+      row.plan === repair.plan &&
+      row.interval === repair.interval &&
+      row.extraSeats === repair.extraSeats &&
+      row.status === repair.status;
     // A fresh snapshot at the stored revision can independently confirm an unsettled marker, even
     // when a webhook already stored the same requested terms. Only the snapshot's own terms may
     // release an unsettled marker here; stored terms alone cannot.
@@ -1540,7 +1622,8 @@ export class BillingService {
       row.provider === provider &&
       (row.providerSubscriptionId === null || row.providerSubscriptionId === s.providerSubscriptionId) &&
       s.occurredAt <= row.providerUpdatedAt &&
-      !unrevisedChangeLanded
+      !unrevisedChangeLanded &&
+      !unrevisedRepair
     ) {
       // Otherwise the row is at least as new as this read, so its terms are the ones to judge by.
       // An unsettled marker cannot be released from stored terms: those may come from a delayed

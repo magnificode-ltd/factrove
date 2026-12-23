@@ -1212,7 +1212,7 @@ describe("changePlan", () => {
       plan: "team",
       interval: "year",
       extraSeats: 5,
-    });
+    }, { onDispatch: async () => {} });
 
     const patch = findCall(calls, "PATCH", "/subscriptions/sub_1");
     expect(patch?.body).toEqual({

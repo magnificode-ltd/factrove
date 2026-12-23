@@ -10,7 +10,9 @@ export type Interval = "month" | "year";
 export type SubStatus = "trialing" | "active" | "past_due" | "paused" | "canceled";
 export type ProviderListOptions = { deadline?: number };
 export type ChangePlanOptions = {
-  onDispatch?: () => Promise<void>;
+  // Called immediately before the PATCH. An adapter must not send unless it has resolved: the
+  // caller treats a change whose onDispatch never completed as not sent.
+  onDispatch: () => Promise<void>;
   // Milliseconds since epoch. The caller fills this from onDispatch (or sets it for a direct
   // call); the adapter refuses to send the PATCH once this deadline passes, so a worker paused
   // after committing the dispatch mark cannot apply a stale change late.
@@ -156,7 +158,7 @@ export interface BillingProvider {
   previewPlanChange(i: { providerSubscriptionId: string; plan: PlanKey; interval: Interval; extraSeats: number }): Promise<PlanChangePreview>;
   changePlan(
     i: { providerSubscriptionId: string; plan: PlanKey; interval: Interval; extraSeats: number },
-    options?: ChangePlanOptions,
+    options: ChangePlanOptions,
   ): Promise<void>;
   createPortalSession(i: { providerCustomerId: string; providerSubscriptionId: string }): Promise<{ url: string }>;
   verifyWebhookEnvelope(
