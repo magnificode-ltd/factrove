@@ -9,7 +9,10 @@ import { BillingAlerts } from "./alerts.js";
 import {
   attributeSnapshot,
   bindSnapshotIntent,
+  commitCreatingAttemptResolution,
   isCheckoutAttemptTransactionId,
+  resolveCreatingAttempt,
+  updateCreatingAttempt,
   type SnapshotAttribution,
 } from "./checkout-intents.js";
 import { BillingService, type PendingChangeBinding } from "./billing.service.js";
@@ -253,10 +256,16 @@ export class BillingReconciliation {
     };
     if (expireCheckouts) {
       const expiryCutoff = new Date(this.clock.now().getTime() - CHECKOUT_EXPIRY_MS);
-      // The provider interface has no cheap transaction listing by customer, so an ambiguous
-      // creating attempt cannot be matched to a provider transaction. Resolve it only after expiry
-      // and alert an operator to inspect the provider.
-      let staleCreatingIntents: Array<{ id: string; organizationId: string; createdAt: Date }>;
+      // A creating attempt can lose its transaction response. Reconcile it against the provider
+      // before closing: adopt a matching transaction, close only confirmed absence, and leave an
+      // unresolved attempt in place with a fresh updatedAt so later runs back off and retry.
+      let staleCreatingIntents: Array<{
+        id: string;
+        organizationId: string;
+        providerTransactionId: string;
+        providerCustomerId: string | null;
+        createdAt: Date;
+      }>;
       try {
         staleCreatingIntents = await this.prisma.billingCheckoutIntent.findMany({
           where: {
@@ -264,7 +273,13 @@ export class BillingReconciliation {
             status: "creating",
             createdAt: { lte: expiryCutoff },
           },
-          select: { id: true, organizationId: true, createdAt: true },
+          select: {
+            id: true,
+            organizationId: true,
+            providerTransactionId: true,
+            providerCustomerId: true,
+            createdAt: true,
+          },
           orderBy: [{ updatedAt: "asc" }, { createdAt: "asc" }],
           take: OPEN_INTENT_BATCH_LIMIT,
         });
@@ -276,15 +291,43 @@ export class BillingReconciliation {
         if (deadlinePassed()) {
           return stop();
         }
-        try {
-          await this.prisma.billingCheckoutIntent.update({
-            where: { id: intent.id },
-            data: { status: "closed" },
-          });
-          result.repaired += 1;
-        } catch {
+        const attempt = {
+          id: intent.id,
+          organizationId: intent.organizationId,
+          providerTransactionId: intent.providerTransactionId,
+          providerCustomerId: intent.providerCustomerId ?? null,
+        };
+        const resolution = await resolveCreatingAttempt(
+          this.provider,
+          attempt,
+          options.deadline === undefined ? undefined : { deadline: options.deadline },
+        );
+        if (resolution.kind === "unresolved") {
           result.failed += 1;
-          await this.touchCheckoutIntent(result, intent.id, "creating");
+          const touched = await updateCreatingAttempt(this.prisma, attempt, {
+            updatedAt: this.clock.now(),
+          });
+          if (touched === "failed") {
+            result.failed += 1;
+          }
+          await this.alerts.send("checkout.creating_expired", intent.id, {
+            organizationId: intent.organizationId,
+          });
+          if (deadlinePassed()) {
+            return stop();
+          }
+          continue;
+        }
+        if (deadlinePassed()) {
+          await updateCreatingAttempt(this.prisma, attempt, { updatedAt: this.clock.now() });
+          return stop();
+        }
+        const committed = await commitCreatingAttemptResolution(this.prisma, attempt, resolution);
+        if (committed === "updated") {
+          result.repaired += 1;
+        } else if (committed === "failed") {
+          result.failed += 1;
+          await updateCreatingAttempt(this.prisma, attempt, { updatedAt: this.clock.now() });
         }
         await this.alerts.send("checkout.creating_expired", intent.id, {
           organizationId: intent.organizationId,

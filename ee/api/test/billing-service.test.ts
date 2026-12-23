@@ -14,6 +14,7 @@ import type { Clock } from "../src/billing/clock.js";
 import { BillingService } from "../src/billing/billing.service.js";
 import type {
   CheckoutTransaction,
+  CustomerTransaction,
   PaidHistoryScanCursor,
   PaidHistoryScanStepResult,
   SubscriptionSnapshot,
@@ -2189,8 +2190,11 @@ describe("BillingController.createCheckoutSession", () => {
     checkoutError?: unknown;
     failTransactionLookup?: boolean;
     failSubscriptionLookup?: boolean;
+    failAttemptLookup?: boolean;
     cancelTransaction?: (providerTransactionId: string) => Promise<void> | void;
     purgeClaimed?: boolean;
+    attemptTransactions?: Record<string, CustomerTransaction | Error | null>;
+    transactionDetails?: Record<string, TransactionDetails | null>;
     intents?: IntentRow[];
     transactions?: Record<string, CheckoutTransaction | null>;
     subscriptionSnapshots?: Record<string, SubscriptionSnapshot | null>;
@@ -2395,6 +2399,43 @@ describe("BillingController.createCheckoutSession", () => {
           Object.assign(intent, data);
           return intent;
         },
+        updateMany: async ({
+          where,
+          data,
+        }: {
+          where: {
+            id?: string;
+            organizationId?: string;
+            provider?: string;
+            providerTransactionId?: string;
+            status?: string | string[] | { in: string[] };
+          };
+          data: Partial<IntentRow & { updatedAt?: Date }>;
+        }): Promise<{ count: number }> => {
+          const statuses =
+            where.status === undefined
+              ? undefined
+              : typeof where.status === "string"
+                ? [where.status]
+                : Array.isArray(where.status)
+                  ? where.status
+                  : where.status.in;
+          let count = 0;
+          for (const intent of intents.values()) {
+            if (
+              (where.id === undefined || intent.id === where.id) &&
+              (where.organizationId === undefined || intent.organizationId === where.organizationId) &&
+              (where.provider === undefined || intent.provider === where.provider) &&
+              (where.providerTransactionId === undefined ||
+                intent.providerTransactionId === where.providerTransactionId) &&
+              (statuses === undefined || statuses.includes(intent.status))
+            ) {
+              Object.assign(intent, data);
+              count += 1;
+            }
+          }
+          return { count };
+        },
         findUnique: async ({
           where,
         }: {
@@ -2510,6 +2551,29 @@ describe("BillingController.createCheckoutSession", () => {
         }
         return transactions[providerTransactionId] ?? null;
       },
+      async findCustomerTransactionByAttemptId(
+        providerCustomerId: string,
+        attemptId: string,
+      ): Promise<CustomerTransaction | null> {
+        note("findAttempt");
+        providerCalls.push(`findAttempt:${attemptId}`);
+        if (options.failAttemptLookup === true) {
+          throw new Error("provider attempt lookup failed");
+        }
+        const reply = options.attemptTransactions?.[attemptId];
+        if (reply instanceof Error) {
+          throw reply;
+        }
+        return reply === undefined ? null : reply;
+      },
+      async getTransactionDetails(providerTransactionId: string): Promise<TransactionDetails | null> {
+        note("getDetails");
+        providerCalls.push(`getDetails:${providerTransactionId}`);
+        if (options.failTransactionLookup === true) {
+          throw new Error("provider lookup failed");
+        }
+        return options.transactionDetails?.[providerTransactionId] ?? null;
+      },
       async getSubscription(providerSubscriptionId: string): Promise<SubscriptionSnapshot | null> {
         note("getSubscription");
         if (options.failSubscriptionLookup === true) {
@@ -2547,11 +2611,14 @@ describe("BillingController.createCheckoutSession", () => {
         plan: string;
         interval: string;
         extraSeats: number;
+        attemptId: string;
         attributableCustomerIds?: readonly string[];
+        onCustomerResolved?: (providerCustomerId: string) => Promise<void>;
       }) {
         note("create");
         providerCalls.push("create");
         checkoutRequests.push(input);
+        await input.onCustomerResolved?.("ctm_checkout");
         options.duringCreate?.({
           addIntent: (intent) => intents.set(intent.id, { ...intent, createdAt: clock.now() }),
           setRow: (next) => {
@@ -2563,7 +2630,7 @@ describe("BillingController.createCheckoutSession", () => {
           claimArtifacts: () => {
             purgeClaimed = true;
           },
-          intents: new Map(intents),
+          intents: new Map([...intents].map(([id, intent]) => [id, { ...intent }])),
         });
         if (options.checkoutError !== undefined) {
           throw options.checkoutError;
@@ -2678,11 +2745,13 @@ describe("BillingController.createCheckoutSession", () => {
     expect(canceled.callsInsideTransaction).toEqual([]);
   });
 
-  it("stores a creating attempt before calling the provider", async () => {
+  it("stores a creating attempt before calling the provider and sends its attempt id", async () => {
     let attemptSeenByProvider = false;
+    let creatingAttempt: IntentRow | undefined;
     const { controller, attemptRequests, checkoutRequests, intents } = setup(null, {
       duringCreate: ({ intents: snapshot }) => {
-        attemptSeenByProvider = [...snapshot.values()].some((intent) => intent.status === "creating");
+        creatingAttempt = [...snapshot.values()].find((intent) => intent.status === "creating");
+        attemptSeenByProvider = creatingAttempt !== undefined;
       },
     });
 
@@ -2690,7 +2759,15 @@ describe("BillingController.createCheckoutSession", () => {
       url: "https://example.com/checkout",
     });
     expect(attemptSeenByProvider).toBe(true);
+    expect(creatingAttempt?.status).toBe("creating");
+    expect(creatingAttempt?.providerCustomerId).toBe("ctm_checkout");
     expect(checkoutRequests).toHaveLength(1);
+    const checkoutInput = checkoutRequests[0] as {
+      attemptId?: string;
+      onCustomerResolved?: unknown;
+    };
+    expect(checkoutInput.attemptId).toBe(attemptRequests[0]?.providerTransactionId);
+    expect(typeof checkoutInput.onCustomerResolved).toBe("function");
     expect(attemptRequests).toEqual([
       expect.objectContaining({
         organizationId: "org_1",
@@ -2707,6 +2784,126 @@ describe("BillingController.createCheckoutSession", () => {
     expect(attempt?.status).toBe("open");
     expect(attempt?.providerTransactionId).toBe("txn_checkout");
     expect(attempt?.providerCustomerId).toBe("ctm_checkout");
+  });
+
+  it("persists the resolved customer on the creating attempt when the checkout response is lost", async () => {
+    const { controller, checkoutRequests, callsInsideTransaction, intents } = setup(null, {
+      failCheckout: true,
+    });
+
+    await expect(controller.createCheckoutSession(request)).rejects.toMatchObject({
+      status: 502,
+      code: "PROVIDER_ERROR",
+    });
+    expect(checkoutRequests).toHaveLength(1);
+    const attempt = [...intents.values()].find((intent) => intent.status === "creating");
+    expect(attempt?.providerTransactionId).toMatch(/^creating_/);
+    expect(attempt?.providerCustomerId).toBe("ctm_checkout");
+    expect(callsInsideTransaction).toEqual([]);
+  });
+
+  it("reconciles a stale lost create response and refuses a duplicate when the transaction was paid", async () => {
+    const staleAttempt = openIntent({
+      id: "intent_stale",
+      providerTransactionId: "creating_lost",
+      providerCustomerId: "ctm_lost",
+      status: "creating",
+      createdAt: new Date(clockNow().getTime() - 25 * 60 * 60 * 1000),
+    });
+    const { controller, checkoutRequests, intentRequests, cancelRequests, intents, providerCalls, sent } = setup(null, {
+      intents: [staleAttempt],
+      attemptTransactions: {
+        creating_lost: {
+          providerTransactionId: "txn_lost",
+          status: "completed",
+          providerCustomerId: "ctm_lost",
+          providerSubscriptionId: null,
+        },
+      },
+      transactions: {
+        txn_lost: { status: "paid", url: null, providerSubscriptionId: null },
+      },
+    });
+
+    await expect(controller.createCheckoutSession(request)).rejects.toMatchObject({
+      status: 409,
+      code: "SUBSCRIPTION_EXISTS",
+    });
+    expect(intents.get("intent_stale")?.status).toBe("completed");
+    expect(intents.get("intent_stale")?.providerTransactionId).toBe("txn_lost");
+    expect(intents.get("intent_stale")?.providerCustomerId).toBe("ctm_lost");
+    expect(checkoutRequests).toEqual([]);
+    expect(intentRequests).toEqual([]);
+    expect(cancelRequests).toEqual([]);
+    expect(providerCalls).toEqual(["findAttempt:creating_lost", "get:txn_lost"]);
+    expect(sent).toEqual([
+      {
+        condition: "checkout.creating_expired",
+        subjectId: "intent_stale",
+        details: { organizationId: "org_1" },
+      },
+    ]);
+  });
+
+  it("closes a stale attempt after the provider confirms it absent, then retries checkout", async () => {
+    const staleAttempt = openIntent({
+      id: "intent_stale",
+      providerTransactionId: "creating_stale",
+      providerCustomerId: "ctm_stale",
+      status: "creating",
+      createdAt: new Date(clockNow().getTime() - 25 * 60 * 60 * 1000),
+    });
+    const { controller, checkoutRequests, attemptRequests, cancelRequests, intents, providerCalls, sent } = setup(null, {
+      intents: [staleAttempt],
+      attemptTransactions: { creating_stale: null },
+    });
+
+    await expect(controller.createCheckoutSession(request)).resolves.toEqual({
+      url: "https://example.com/checkout",
+    });
+    expect(intents.get("intent_stale")?.status).toBe("closed");
+    expect(checkoutRequests).toHaveLength(1);
+    expect(attemptRequests).toHaveLength(1);
+    expect(attemptRequests[0]?.status).toBe("creating");
+    expect(cancelRequests).toEqual([]);
+    expect(providerCalls).toEqual(["findAttempt:creating_stale", "create"]);
+    expect(sent).toEqual([
+      {
+        condition: "checkout.creating_expired",
+        subjectId: "intent_stale",
+        details: { organizationId: "org_1" },
+      },
+    ]);
+  });
+
+  it("blocks retry when a stale creating attempt cannot be reconciled and alerts", async () => {
+    const staleAttempt = openIntent({
+      id: "intent_stale",
+      providerTransactionId: "creating_lost",
+      providerCustomerId: "ctm_lost",
+      status: "creating",
+      createdAt: new Date(clockNow().getTime() - 25 * 60 * 60 * 1000),
+    });
+    const { controller, checkoutRequests, attemptRequests, intents, providerCalls, sent } = setup(null, {
+      intents: [staleAttempt],
+      failAttemptLookup: true,
+    });
+
+    await expect(controller.createCheckoutSession(request)).rejects.toMatchObject({
+      status: 502,
+      code: "PROVIDER_ERROR",
+    });
+    expect(intents.get("intent_stale")?.status).toBe("creating");
+    expect(checkoutRequests).toEqual([]);
+    expect(attemptRequests).toEqual([]);
+    expect(providerCalls).toEqual(["findAttempt:creating_lost"]);
+    expect(sent).toEqual([
+      {
+        condition: "checkout.creating_expired",
+        subjectId: "intent_stale",
+        details: { organizationId: "org_1" },
+      },
+    ]);
   });
 
   it("does not call the provider when persisting the attempt fails", async () => {
@@ -3016,9 +3213,13 @@ describe("BillingController.createCheckoutSession", () => {
     await expect(controller.createCheckoutSession(request)).resolves.toEqual({
       url: "https://example.com/reused",
     });
-    // Once before the provider calls, once again under the lock.
+    // Once before provider calls, once for stale attempts, and once again under the lock.
     const query = { organizationId: "org_1", provider: "paddle", status: ["open", "completed"] };
-    expect(intentQueries).toEqual([query, query]);
+    expect(intentQueries).toEqual([
+      query,
+      { organizationId: "org_1", provider: "paddle", status: ["creating"] },
+      query,
+    ]);
   });
 
   it("returns a provider error without a url when storing the intent fails", async () => {

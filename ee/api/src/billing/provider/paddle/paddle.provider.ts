@@ -19,6 +19,7 @@ import type {
   TransactionDetails,
   TransactionItem,
   CheckoutTransaction,
+  CustomerTransaction,
   WebhookEnvelope,
   WebhookResult,
 } from "../billing-provider.js";
@@ -224,6 +225,30 @@ function unwrapData(raw: Record<string, unknown>): Record<string, unknown> {
   return asRecord(raw.data) ?? raw;
 }
 
+function transactionItems(rawItems: unknown): TransactionItem[] {
+  if (!Array.isArray(rawItems)) {
+    throw new PaddleApiError(200, "missing_transaction_items");
+  }
+  return rawItems.map((entry) => {
+    const item = asRecord(entry);
+    const price = asRecord(item?.price);
+    const priceId =
+      stringField(price, "id") ?? stringField(price, "price_id") ?? stringField(item, "price_id");
+    const quantity = item?.quantity;
+    if (priceId === null || typeof quantity !== "number" || !Number.isInteger(quantity) || quantity < 0) {
+      throw new PaddleApiError(200, "invalid_transaction_item");
+    }
+    return { priceId, quantity };
+  });
+}
+
+function optionalTransactionItems(record: Record<string, unknown>): TransactionItem[] | undefined {
+  if (record.items === undefined) {
+    return undefined;
+  }
+  return transactionItems(record.items);
+}
+
 // Plain class, not a Nest provider: the billing module builds it in a useFactory with
 // the Paddle config, so its constructor takes values, not injection tokens.
 export class PaddleProvider implements BillingProvider {
@@ -403,7 +428,9 @@ export class PaddleProvider implements BillingProvider {
     plan: PlanKey;
     interval: Interval;
     extraSeats: number;
+    attemptId: string;
     attributableCustomerIds?: readonly string[];
+    onCustomerResolved?: (providerCustomerId: string) => Promise<void>;
   }): Promise<CheckoutSessionResult> {
     const items = await this.buildItems(i.plan, i.interval, i.extraSeats);
     const customerId = await this.findOrCreateCustomer(
@@ -411,11 +438,15 @@ export class PaddleProvider implements BillingProvider {
       i.organizationId,
       i.attributableCustomerIds ?? [],
     );
+    // Persisting the customer before creating the transaction lets a lost transaction response be reconciled.
+    if (typeof i.onCustomerResolved === "function") {
+      await i.onCustomerResolved(customerId);
+    }
     const raw = await this.request("POST", this.baseUrl + "/transactions", {
       items,
       customer_id: customerId,
-      // Reference only: stored checkout intents decide attribution, never custom_data.
-      custom_data: { organizationId: i.organizationId },
+      // Custom data is only a correlation hint for reconciliation, never organization attribution.
+      custom_data: { organizationId: i.organizationId, attemptId: i.attemptId },
     });
     const data = asRecord(raw.data);
     const providerTransactionId = stringField(data, "id");
@@ -792,21 +823,7 @@ export class PaddleProvider implements BillingProvider {
     if (status === null) {
       throw new PaddleApiError(200, "missing_transaction_status");
     }
-    const rawItems = transaction.items;
-    if (!Array.isArray(rawItems)) {
-      throw new PaddleApiError(200, "missing_transaction_items");
-    }
-    const items: TransactionItem[] = rawItems.map((entry) => {
-      const item = asRecord(entry);
-      const price = asRecord(item?.price);
-      const priceId =
-        stringField(price, "id") ?? stringField(price, "price_id") ?? stringField(item, "price_id");
-      const quantity = item?.quantity;
-      if (priceId === null || typeof quantity !== "number" || !Number.isInteger(quantity) || quantity < 0) {
-        throw new PaddleApiError(200, "invalid_transaction_item");
-      }
-      return { priceId, quantity };
-    });
+    const items = transactionItems(transaction.items);
     const origin = stringField(transaction, "origin");
     return {
       status,
@@ -815,6 +832,75 @@ export class PaddleProvider implements BillingProvider {
       items,
       ...(origin === null ? {} : { origin }),
     };
+  }
+
+  async findCustomerTransactionByAttemptId(
+    providerCustomerId: string,
+    attemptId: string,
+    options?: ProviderListOptions,
+  ): Promise<CustomerTransaction | null> {
+    if (providerCustomerId.length === 0 || attemptId.length === 0) {
+      throw new PaddleApiError(200, "invalid_attempt_lookup");
+    }
+    let url =
+      this.baseUrl +
+      "/transactions?customer_id=" + encodeURIComponent(providerCustomerId) + "&per_page=30";
+    for (let page = 0; page < MAX_TRANSACTION_LIST_PAGES; page += 1) {
+      if (options?.deadline !== undefined && this.clock() >= options.deadline) {
+        throw new PaddleApiError(200, "incomplete_transaction_list");
+      }
+      const raw = await this.request("GET", url, undefined, options);
+      const entities = raw.data;
+      if (!Array.isArray(entities)) {
+        throw new PaddleApiError(200, "invalid_transaction_list");
+      }
+      for (const entity of entities) {
+        const record = asRecord(entity);
+        if (record === null) {
+          throw new PaddleApiError(200, "invalid_transaction_list");
+        }
+        const id = stringField(record, "id");
+        if (id === null) {
+          throw new PaddleApiError(200, "missing_transaction_id");
+        }
+        const customData = asRecord(record.custom_data);
+        const correlatedAttemptId = stringField(customData, "attemptId");
+        if (correlatedAttemptId !== attemptId) {
+          continue;
+        }
+        const customerId = stringField(record, "customer_id");
+        // custom_data is only a correlation hint; the transaction must belong to the bound customer.
+        if (customerId !== providerCustomerId) {
+          throw new PaddleApiError(200, "transaction_customer_mismatch");
+        }
+        const status = stringField(record, "status");
+        if (status === null) {
+          throw new PaddleApiError(200, "missing_transaction_status");
+        }
+        return {
+          providerTransactionId: id,
+          status,
+          providerCustomerId: providerCustomerId,
+          providerSubscriptionId: stringField(record, "subscription_id"),
+          items: optionalTransactionItems(record),
+        };
+      }
+      const pagination = requirePagination(raw, "incomplete_transaction_list");
+      if (!pagination.has_more) {
+        return null;
+      }
+      const next = stringField(pagination, "next");
+      if (next === null) {
+        throw new PaddleApiError(200, "incomplete_transaction_list");
+      }
+      this.validateApiUrl(next);
+      const nextCursor = cursorAfter(next);
+      if (nextCursor === null || nextCursor === cursorAfter(url)) {
+        throw new PaddleApiError(200, "incomplete_transaction_list");
+      }
+      url = next;
+    }
+    throw new PaddleApiError(200, "incomplete_transaction_list");
   }
 
   async listSubscriptionTransactionIds(

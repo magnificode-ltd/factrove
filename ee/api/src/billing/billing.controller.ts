@@ -27,7 +27,11 @@ import { isPlanKey, planDisplay, plans, seatCount, type PlanKey } from "./plans.
 import { CHECKOUT_EXPIRY_MS } from "./reconciliation.js";
 import {
   checkoutAttemptTransactionId,
+  commitCreatingAttemptResolution,
   isCheckoutAttemptTransactionId,
+  resolveCreatingAttempt,
+  updateCreatingAttempt,
+  type CreatingAttempt,
 } from "./checkout-intents.js";
 
 type JsonRequest = {
@@ -715,11 +719,38 @@ export class BillingController {
     change: ChangeRequest,
   ): Promise<CheckoutOutcome> {
     const { organizationId } = owner;
-    const seen = await this.readCheckoutState(this.prisma, organizationId, provider.name);
-    const { row } = seen;
-    if (hasLiveSubscription(row)) {
+    let seen = await this.readCheckoutState(this.prisma, organizationId, provider.name);
+    if (hasLiveSubscription(seen.row)) {
       return { result: "subscription_exists" };
     }
+    let staleAttempts: CreatingAttempt[];
+    try {
+      staleAttempts = await this.staleCreatingAttempts(organizationId, provider.name);
+    } catch {
+      return { result: "provider_error" };
+    }
+    for (const attempt of staleAttempts) {
+      const resolution = await resolveCreatingAttempt(provider, attempt);
+      if (resolution.kind === "unresolved") {
+        await this.alertCreatingAttemptExpired(attempt.id, organizationId);
+        return { result: "provider_error" };
+      }
+      const committed = await commitCreatingAttemptResolution(this.prisma, attempt, resolution);
+      if (committed === "failed") {
+        await this.alertCreatingAttemptExpired(attempt.id, organizationId);
+        return { result: "provider_error" };
+      }
+      await this.alertCreatingAttemptExpired(attempt.id, organizationId);
+    }
+    if (staleAttempts.length > 0) {
+      // Reconciliation may have adopted an open or completed transaction. Re-read so the
+      // existing reuse, paid-checkout, and subscription checks decide from the fresh rows.
+      seen = await this.readCheckoutState(this.prisma, organizationId, provider.name);
+      if (hasLiveSubscription(seen.row)) {
+        return { result: "subscription_exists" };
+      }
+    }
+    const row = seen.row;
     const attributableCustomerIds = await this.attributableCustomerIds(
       organizationId,
       provider.name,
@@ -903,7 +934,7 @@ export class BillingController {
         if (checkoutStateChanged(seen, current, canceled)) {
           return { result: "stale" };
         }
-        if (await this.freshCreatingAttemptExists(tx, organizationId, provider.name)) {
+        if (await this.unresolvedCreatingAttemptExists(tx, organizationId, provider.name)) {
           return { result: "stale" };
         }
         if (!(await this.hasSeatCapacity(organizationId, change.plan, change.extraSeats, tx))) {
@@ -936,7 +967,22 @@ export class BillingController {
         plan: change.plan,
         interval: change.interval,
         extraSeats: change.extraSeats,
+        attemptId: attempt.providerTransactionId,
         attributableCustomerIds,
+        onCustomerResolved: async (providerCustomerId) => {
+          const updated = await updateCreatingAttempt(
+            this.prisma,
+            {
+              id: attempt.intentId,
+              organizationId,
+              providerTransactionId: attempt.providerTransactionId,
+            },
+            { providerCustomerId },
+          );
+          if (updated !== "updated") {
+            throw providerError();
+          }
+        },
       });
     } catch (error) {
       if (isCustomerBindingConflict(error)) {
@@ -1001,10 +1047,12 @@ export class BillingController {
         },
       );
     } catch {
+      await this.persistReturnedSession(organizationId, attempt, session);
       await discardProviderCheckout(provider, session.providerTransactionId);
       throw providerError();
     }
     if (outcome.result !== "redirect") {
+      await this.persistReturnedSession(organizationId, attempt, session);
       await discardProviderCheckout(provider, session.providerTransactionId);
     }
     return outcome;
@@ -1147,23 +1195,82 @@ export class BillingController {
     })) !== null;
   }
 
-  private async freshCreatingAttemptExists(
+  private async staleCreatingAttempts(
+    organizationId: string,
+    providerName: string,
+  ): Promise<CreatingAttempt[]> {
+    const cutoff = new Date(this.clock.now().getTime() - CHECKOUT_EXPIRY_MS);
+    const attempts = await this.prisma.billingCheckoutIntent.findMany({
+      where: {
+        organizationId,
+        provider: providerName,
+        status: "creating",
+        createdAt: { lte: cutoff },
+      },
+      select: {
+        id: true,
+        organizationId: true,
+        providerTransactionId: true,
+        providerCustomerId: true,
+      },
+      orderBy: [{ updatedAt: "asc" }, { createdAt: "asc" }],
+    });
+    return attempts.map((attempt) => ({
+      id: attempt.id,
+      organizationId: attempt.organizationId,
+      providerTransactionId: attempt.providerTransactionId,
+      providerCustomerId: attempt.providerCustomerId ?? null,
+    }));
+  }
+
+  private async unresolvedCreatingAttemptExists(
     db: Pick<Prisma.TransactionClient, "billingCheckoutIntent">,
     organizationId: string,
     providerName: string,
   ): Promise<boolean> {
-    const cutoff = new Date(this.clock.now().getTime() - CHECKOUT_EXPIRY_MS);
     const attempts = await db.billingCheckoutIntent.findMany({
       where: {
         organizationId,
         provider: providerName,
         status: "creating",
-        createdAt: { gt: cutoff },
       },
       select: { id: true },
       take: 1,
     });
     return attempts.length > 0;
+  }
+
+  private async persistReturnedSession(
+    organizationId: string,
+    attempt: CheckoutAttemptCreated,
+    session: CheckoutSessionResult,
+  ): Promise<void> {
+    await updateCreatingAttempt(
+      this.prisma,
+      {
+        id: attempt.intentId,
+        organizationId,
+        providerTransactionId: attempt.providerTransactionId,
+      },
+      {
+        providerTransactionId: session.providerTransactionId,
+        ...(session.providerCustomerId === null
+          ? {}
+          : { providerCustomerId: session.providerCustomerId }),
+      },
+    );
+  }
+
+  private async alertCreatingAttemptExpired(
+    intentId: string,
+    organizationId: string,
+  ): Promise<void> {
+    if (this.alerts === undefined) {
+      return;
+    }
+    await this.alerts
+      .send("checkout.creating_expired", intentId, { organizationId })
+      .catch(() => undefined);
   }
 
   private async deleteCreatingAttempt(

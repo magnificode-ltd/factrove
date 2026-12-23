@@ -77,6 +77,14 @@ export interface TransactionDetails {
   origin?: string | null;
 }
 
+export interface CustomerTransaction {
+  providerTransactionId: string;
+  status: string;
+  providerCustomerId: string | null;
+  providerSubscriptionId: string | null;
+  items?: TransactionItem[];
+}
+
 export interface CheckoutSessionResult {
   url: string;
   providerTransactionId: string;
@@ -104,7 +112,9 @@ export interface BillingProvider {
     plan: PlanKey;
     interval: Interval;
     extraSeats: number;
+    attemptId: string;
     attributableCustomerIds?: readonly string[];
+    onCustomerResolved?: (providerCustomerId: string) => Promise<void>;
   }): Promise<CheckoutSessionResult>;
   // Verifies the customer is bound to this organization, backfilling the tag when the
   // caller established that legacy attribution is unique.
@@ -126,6 +136,12 @@ export interface BillingProvider {
   getSubscription(providerSubscriptionId: string, options?: ProviderListOptions): Promise<SubscriptionSnapshot | null>;
   // Null when the checkout transaction does not exist.
   getCheckoutTransaction(providerTransactionId: string, options?: ProviderListOptions): Promise<CheckoutTransaction | null>;
+  // Finds a transaction created for an attempt within the customer's transactions. Null when none matches.
+  findCustomerTransactionByAttemptId?(
+    providerCustomerId: string,
+    attemptId: string,
+    options?: ProviderListOptions,
+  ): Promise<CustomerTransaction | null>;
   // Cancels an open checkout transaction. The caller re-reads it to confirm the final status.
   cancelCheckoutTransaction?(providerTransactionId: string, options?: ProviderListOptions): Promise<void>;
   // Null when the transaction does not exist.

@@ -147,6 +147,8 @@ describe("createCheckoutSession", () => {
           : undefined,
     ]);
     const provider = new PaddleProvider(CONFIG, fetchImpl);
+    let resolvedCustomerId: string | null = null;
+    let resolvedBeforeTransaction = false;
 
     const result = await provider.createCheckoutSession({
       organizationId: "org_123",
@@ -154,6 +156,13 @@ describe("createCheckoutSession", () => {
       plan: "team",
       interval: "year",
       extraSeats: 3,
+      attemptId: "creating_test",
+      onCustomerResolved: async (providerCustomerId) => {
+        resolvedCustomerId = providerCustomerId;
+        resolvedBeforeTransaction =
+          calls.some((call) => call.method === "POST" && call.url.endsWith("/customers")) &&
+          !calls.some((call) => call.method === "POST" && call.url.endsWith("/transactions"));
+      },
     });
 
     expect(result).toEqual({
@@ -177,11 +186,13 @@ describe("createCheckoutSession", () => {
         { price_id: "pri_01hvteam_year_seat", quantity: 3 },
       ],
       customer_id: "ctm_new",
-      custom_data: { organizationId: "org_123" },
+      custom_data: { organizationId: "org_123", attemptId: "creating_test" },
     });
     expect(transaction?.headers.Authorization).toBe("Bearer test-api-key");
     expect(transaction?.headers["Content-Type"]).toBe("application/json");
     expect(transaction?.url).toBe("https://sandbox-api.paddle.com/transactions");
+    expect(resolvedCustomerId).toBe("ctm_new");
+    expect(resolvedBeforeTransaction).toBe(true);
   });
 
   it("omits the seat item for a plan that does not allow extra seats", async () => {
@@ -214,6 +225,7 @@ describe("createCheckoutSession", () => {
       plan: "standard",
       interval: "month",
       extraSeats: 2,
+      attemptId: "creating_test",
     });
 
     const transaction = findCall(calls, "POST", "/transactions");
@@ -251,6 +263,7 @@ describe("createCheckoutSession", () => {
       plan: "team",
       interval: "month",
       extraSeats: 0,
+      attemptId: "creating_test",
     });
 
     expect(calls.filter((call) => call.method === "POST" && call.url.endsWith("/customers"))).toHaveLength(0);
@@ -288,6 +301,7 @@ describe("createCheckoutSession", () => {
       plan: "team",
       interval: "month",
       extraSeats: 0,
+      attemptId: "creating_test",
     });
 
     expect(findCall(calls, "POST", "/customers")).toBeUndefined();
@@ -332,6 +346,7 @@ describe("createCheckoutSession", () => {
       plan: "team",
       interval: "month",
       extraSeats: 0,
+      attemptId: "creating_test",
       attributableCustomerIds: ["ctm_legacy"],
     });
 
@@ -382,6 +397,7 @@ describe("createCheckoutSession", () => {
         plan: "team",
         interval: "month",
         extraSeats: 0,
+        attemptId: "creating_test",
         attributableCustomerIds,
       }),
     ).rejects.toThrow(new PaddleApiError(409, "customer_email_conflict"));
@@ -415,6 +431,7 @@ describe("createCheckoutSession", () => {
         plan: "team",
         interval: "month",
         extraSeats: 0,
+        attemptId: "creating_test",
         attributableCustomerIds: ["ctm_legacy"],
       }),
     ).rejects.toThrow(new PaddleApiError(409, "customer_email_conflict"));
@@ -448,6 +465,7 @@ describe("createCheckoutSession", () => {
         plan: "team",
         interval: "month",
         extraSeats: 0,
+        attemptId: "creating_test",
         attributableCustomerIds: ["ctm_legacy"],
       }),
     ).rejects.toThrow(new PaddleApiError(409, "customer_email_conflict"));
@@ -493,6 +511,7 @@ describe("createCheckoutSession", () => {
       plan: "team",
       interval: "month",
       extraSeats: 0,
+      attemptId: "creating_test",
     });
 
     expect(customerLookups).toBe(2);
@@ -535,6 +554,7 @@ describe("createCheckoutSession", () => {
           plan: "team",
           interval: "month",
           extraSeats: 0,
+          attemptId: "creating_test",
         }),
       ).rejects.toThrow(new PaddleApiError(409, "customer_email_conflict"));
 
@@ -574,6 +594,7 @@ describe("createCheckoutSession", () => {
         plan: "team",
         interval: "month",
         extraSeats: 0,
+        attemptId: "creating_test",
       }),
     ).rejects.toThrow(new PaddleApiError(200, "missing_transaction_id"));
   });
@@ -609,6 +630,7 @@ describe("createCheckoutSession", () => {
         plan: "team",
         interval: "month",
         extraSeats: 0,
+        attemptId: "creating_test",
       }),
     ).rejects.toThrow(PaddleApiError);
   });
@@ -2018,6 +2040,161 @@ describe("getTransactionDetails", () => {
     await expect(provider.getTransactionDetails("txn_1")).rejects.toThrow(
       new PaddleApiError(200, "missing_transaction_status"),
     );
+  });
+});
+
+describe("findCustomerTransactionByAttemptId", () => {
+  it("finds the matching transaction on a later page", async () => {
+    const firstUrl =
+      "https://sandbox-api.paddle.com/transactions?customer_id=ctm_1&per_page=30";
+    const nextUrl = firstUrl + "&after=txn_2";
+    const { fetchImpl, calls } = makeFetch([
+      (call) =>
+        call.url === firstUrl
+          ? {
+              status: 200,
+              body: {
+                data: [
+                  {
+                    id: "txn_1",
+                    customer_id: "ctm_1",
+                    status: "ready",
+                    custom_data: { attemptId: "creating_other" },
+                  },
+                  {
+                    id: "txn_2",
+                    customer_id: "ctm_1",
+                    status: "draft",
+                    custom_data: { attemptId: "creating_other" },
+                  },
+                ],
+                meta: { pagination: { has_more: true, next: nextUrl } },
+              },
+            }
+          : undefined,
+      (call) =>
+        call.url === nextUrl
+          ? {
+              status: 200,
+              body: {
+                data: [
+                  {
+                    id: "txn_3",
+                    customer_id: "ctm_1",
+                    subscription_id: "sub_1",
+                    status: "completed",
+                    custom_data: { attemptId: "creating_attempt" },
+                    items: [{ price: { id: "pri_01hvteam_month_base" }, quantity: 1 }],
+                  },
+                ],
+                meta: { pagination: { has_more: false, next: null } },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(
+      provider.findCustomerTransactionByAttemptId("ctm_1", "creating_attempt"),
+    ).resolves.toEqual({
+      providerTransactionId: "txn_3",
+      providerCustomerId: "ctm_1",
+      providerSubscriptionId: "sub_1",
+      status: "completed",
+      items: [{ priceId: "pri_01hvteam_month_base", quantity: 1 }],
+    });
+    expect(calls.map((call) => call.url)).toEqual([firstUrl, nextUrl]);
+  });
+
+  it("returns null only after a complete list has no matching attempt", async () => {
+    const firstUrl =
+      "https://sandbox-api.paddle.com/transactions?customer_id=ctm_1&per_page=30";
+    const { fetchImpl } = makeFetch([
+      (call) =>
+        call.url === firstUrl
+          ? {
+              status: 200,
+              body: {
+                data: [
+                  {
+                    id: "txn_1",
+                    customer_id: "ctm_1",
+                    status: "ready",
+                    custom_data: { attemptId: "creating_other" },
+                  },
+                ],
+                meta: { pagination: { has_more: false, next: null } },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(
+      provider.findCustomerTransactionByAttemptId("ctm_1", "creating_attempt"),
+    ).resolves.toBeNull();
+  });
+
+  it("refuses empty lookup ids instead of treating them as absent", async () => {
+    const provider = new PaddleProvider(CONFIG, makeFetch([]).fetchImpl);
+
+    await expect(
+      provider.findCustomerTransactionByAttemptId("", "creating_attempt"),
+    ).rejects.toThrow(new PaddleApiError(200, "invalid_attempt_lookup"));
+    await expect(
+      provider.findCustomerTransactionByAttemptId("ctm_1", ""),
+    ).rejects.toThrow(new PaddleApiError(200, "invalid_attempt_lookup"));
+  });
+
+  it("throws when a matching attempt transaction belongs to another customer", async () => {
+    const firstUrl =
+      "https://sandbox-api.paddle.com/transactions?customer_id=ctm_1&per_page=30";
+    const { fetchImpl } = makeFetch([
+      (call) =>
+        call.url === firstUrl
+          ? {
+              status: 200,
+              body: {
+                data: [
+                  {
+                    id: "txn_1",
+                    customer_id: "ctm_foreign",
+                    status: "ready",
+                    custom_data: { attemptId: "creating_attempt" },
+                  },
+                ],
+                meta: { pagination: { has_more: false, next: null } },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(
+      provider.findCustomerTransactionByAttemptId("ctm_1", "creating_attempt"),
+    ).rejects.toThrow(new PaddleApiError(200, "transaction_customer_mismatch"));
+  });
+
+  it("throws when the transaction list cannot be completed", async () => {
+    const firstUrl =
+      "https://sandbox-api.paddle.com/transactions?customer_id=ctm_1&per_page=30";
+    const { fetchImpl } = makeFetch([
+      (call) =>
+        call.url === firstUrl
+          ? {
+              status: 200,
+              body: {
+                data: [],
+                meta: { pagination: { has_more: true, next: null } },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(
+      provider.findCustomerTransactionByAttemptId("ctm_1", "creating_attempt"),
+    ).rejects.toThrow(new PaddleApiError(200, "incomplete_transaction_list"));
   });
 });
 

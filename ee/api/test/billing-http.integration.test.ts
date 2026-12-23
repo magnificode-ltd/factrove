@@ -196,10 +196,12 @@ class FakeProvider implements BillingProvider {
     if (input.plan === "team" && input.extraSeats > 0) {
       items.push({ priceId: `pri_01hv${input.plan}_${input.interval}_seat`, quantity: input.extraSeats });
     }
+    const providerCustomerId = `ctm_${randomUUID()}`;
+    await input.onCustomerResolved?.(providerCustomerId);
     return {
       url: "https://example.com/checkout",
       providerTransactionId: `txn_${randomUUID()}`,
-      providerCustomerId: `ctm_${randomUUID()}`,
+      providerCustomerId,
       items,
     };
   }
