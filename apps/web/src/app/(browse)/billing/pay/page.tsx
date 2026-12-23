@@ -164,62 +164,50 @@ export default function BillingPayPage() {
           return;
         }
 
-        const subscription = await createWebClient().getBillingSubscription();
-
-        if (cancelled) {
-          return;
-        }
-
         let recovery = false;
-        if (
-          subscription.canManage !== true ||
-          subscription.openCheckout !== true ||
-          subscription.openCheckoutTransactionId !== transactionId
-        ) {
-          try {
-            recovery =
-              (await createWebClient().getPayTransaction(transactionId)).kind ===
-              "recovery";
-          } catch (error) {
-            if (cancelled) {
+        try {
+          recovery =
+            (await createWebClient().getPayTransaction(transactionId)).kind ===
+            "recovery";
+        } catch (error) {
+          if (cancelled) {
+            return;
+          }
+
+          if (error instanceof FactroveApiError) {
+            if (error.status === 401) {
+              window.location.assign(
+                authPageHref("login", `/billing/pay?_ptxn=${transactionId}`),
+              );
               return;
             }
 
-            if (error instanceof FactroveApiError) {
-              if (error.status === 401) {
-                window.location.assign(
-                  authPageHref("login", `/billing/pay?_ptxn=${transactionId}`),
-                );
-                return;
-              }
-
-              if (
-                error.status === 403 &&
-                error.code === "ORGANIZATION_SETUP_REQUIRED"
-              ) {
-                window.location.assign("/onboarding");
-                return;
-              }
-
-              if (
-                error.status === 404 ||
-                (error.status === 403 && error.code === "FORBIDDEN")
-              ) {
-                setState({
-                  status: "invalid-transaction",
-                  message:
-                    "This checkout is not available for your organization.",
-                });
-                return;
-              }
+            if (
+              error.status === 403 &&
+              error.code === "ORGANIZATION_SETUP_REQUIRED"
+            ) {
+              window.location.assign("/onboarding");
+              return;
             }
 
-            setState({
-              status: "error",
-              message: getErrorMessage(error),
-            });
-            return;
+            if (
+              error.status === 404 ||
+              (error.status === 403 && error.code === "FORBIDDEN")
+            ) {
+              setState({
+                status: "invalid-transaction",
+                message:
+                  "This checkout is not available for your organization.",
+              });
+              return;
+            }
           }
+
+          setState({
+            status: "error",
+            message: getErrorMessage(error),
+          });
+          return;
         }
 
         const checkoutConfig = await createWebClient()

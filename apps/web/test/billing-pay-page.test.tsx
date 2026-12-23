@@ -8,7 +8,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FactroveApiError } from "@factrove/api-client";
 
 const getEntitlements = vi.fn();
-const getBillingSubscription = vi.fn();
 const getCheckoutConfig = vi.fn();
 const getPayTransaction = vi.fn();
 const cancelCheckoutSession = vi.fn();
@@ -16,7 +15,6 @@ const cancelCheckoutSession = vi.fn();
 vi.mock("@/api/client", () => ({
   createWebClient: () => ({
     getEntitlements,
-    getBillingSubscription,
     getCheckoutConfig,
     getPayTransaction,
     cancelCheckoutSession,
@@ -103,18 +101,7 @@ async function firePaddleOnload() {
 
 beforeEach(() => {
   vi.clearAllMocks();
-  getBillingSubscription.mockResolvedValue({
-    subscription: null,
-    canManage: true,
-    openCheckout: true,
-    openCheckoutTransactionId: VALID_TRANSACTION_ID,
-  });
-  getPayTransaction.mockRejectedValue(
-    new FactroveApiError("No open checkout was found for that transaction.", {
-      status: 404,
-      code: "CHECKOUT_NOT_FOUND",
-    }),
-  );
+  getPayTransaction.mockResolvedValue({ kind: "purchase" });
 });
 
 afterEach(() => {
@@ -400,42 +387,37 @@ describe("BillingPayPage", () => {
   it.each([
     [
       "the caller cannot manage billing",
-      {
-        subscription: null,
-        canManage: false,
-        openCheckout: true,
-        openCheckoutTransactionId: VALID_TRANSACTION_ID,
-      },
+      new FactroveApiError("Only an owner can manage billing.", {
+        status: 403,
+        code: "FORBIDDEN",
+      }),
     ],
     [
       "there is no open checkout",
-      {
-        subscription: null,
-        canManage: true,
-        openCheckout: false,
-      },
+      new FactroveApiError("No open checkout was found for that transaction.", {
+        status: 404,
+        code: "CHECKOUT_NOT_FOUND",
+      }),
     ],
     [
       "the transaction belongs to a different checkout",
-      {
-        subscription: null,
-        canManage: true,
-        openCheckout: true,
-        openCheckoutTransactionId: "txn_abcdefghijklmnopqrstuvwxyz",
-      },
+      new FactroveApiError("No open checkout was found for that transaction.", {
+        status: 404,
+        code: "CHECKOUT_NOT_FOUND",
+      }),
     ],
-  ])("does not load or open Paddle when %s", async (_reason, subscriptionResponse) => {
+  ])("does not load or open Paddle when %s", async (_reason, payError) => {
     getEntitlements.mockResolvedValue({
       status: "active",
       limits: {},
       billing: { enabled: true },
     });
-    getBillingSubscription.mockResolvedValue(subscriptionResponse);
+    getPayTransaction.mockRejectedValue(payError);
     const paddle = mockPaddle();
 
     const container = await renderPage(`?_ptxn=${VALID_TRANSACTION_ID}`);
 
-    expect(getBillingSubscription).toHaveBeenCalledTimes(1);
+    expect(getPayTransaction).toHaveBeenCalledWith(VALID_TRANSACTION_ID);
     expect(getCheckoutConfig).not.toHaveBeenCalled();
     expect(document.querySelector('script[src*="paddle"]')).toBeNull();
     expect(paddle.initialize).not.toHaveBeenCalled();
@@ -446,23 +428,41 @@ describe("BillingPayPage", () => {
     );
   });
 
-  it("renders a recovery checkout without a cancel button", async () => {
+  it("does not load or open Paddle when the pay endpoint rejects an unverified owner", async () => {
     getEntitlements.mockResolvedValue({
       status: "active",
       limits: {},
       billing: { enabled: true },
     });
-    getBillingSubscription.mockResolvedValue({
-      subscription: {
-        plan: "team",
-        interval: "month",
-        status: "active",
-        extraSeats: 0,
-        currentPeriodEnd: null,
-        cancelAtPeriodEnd: false,
-        source: "provider",
-      },
-      canManage: true,
+    getPayTransaction.mockRejectedValue(
+      new FactroveApiError(
+        "Verify your email address before starting checkout.",
+        {
+          status: 403,
+          code: "EMAIL_VERIFICATION_REQUIRED",
+        },
+      ),
+    );
+    const paddle = mockPaddle();
+
+    const container = await renderPage(`?_ptxn=${VALID_TRANSACTION_ID}`);
+
+    expect(getPayTransaction).toHaveBeenCalledWith(VALID_TRANSACTION_ID);
+    expect(getCheckoutConfig).not.toHaveBeenCalled();
+    expect(document.querySelector('script[src*="paddle"]')).toBeNull();
+    expect(paddle.initialize).not.toHaveBeenCalled();
+    expect(paddle.checkoutOpen).not.toHaveBeenCalled();
+    expect(container.textContent).toContain("Checkout unavailable");
+    expect(container.textContent).toContain(
+      "Verify your email address before starting checkout.",
+    );
+  });
+
+  it("renders a recovery checkout without a cancel button", async () => {
+    getEntitlements.mockResolvedValue({
+      status: "active",
+      limits: {},
+      billing: { enabled: true },
     });
     getPayTransaction.mockResolvedValue({ kind: "recovery" });
     getCheckoutConfig.mockResolvedValue({
@@ -501,10 +501,6 @@ describe("BillingPayPage", () => {
       limits: {},
       billing: { enabled: true },
     });
-    getBillingSubscription.mockResolvedValue({
-      subscription: null,
-      canManage: true,
-    });
     getPayTransaction.mockResolvedValue({ kind: "purchase" });
     getCheckoutConfig.mockResolvedValue({
       environment: "production",
@@ -538,10 +534,6 @@ describe("BillingPayPage", () => {
       status: "active",
       limits: {},
       billing: { enabled: true },
-    });
-    getBillingSubscription.mockResolvedValue({
-      subscription: null,
-      canManage: true,
     });
     getPayTransaction.mockRejectedValue(
       new FactroveApiError("No open checkout was found for that transaction.", {

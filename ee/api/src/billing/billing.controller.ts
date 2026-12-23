@@ -275,19 +275,42 @@ export class BillingController {
         currentPeriodEnd: true,
         cancelAtPeriodEnd: true,
         provider: true,
+        providerCustomerId: true,
       },
     });
     const membership = actor.membershipId === null
       ? null
       : await this.prisma.member.findUnique({
           where: { id: actor.membershipId },
-          select: { role: true },
+          select: { role: true, user: { select: { emailVerified: true } } },
         });
     const canManage = membership?.role === "owner";
-    const openCheckoutTransactionId =
-      canManage && !hasLiveSubscription(row)
-        ? await this.openCheckoutTransactionId(actor.organization.id, provider.name)
-        : null;
+    let openCheckoutTransactionId: string | null = null;
+    if (
+      canManage &&
+      membership?.user.emailVerified === true &&
+      !hasLiveSubscription(row)
+    ) {
+      try {
+        const openIntent = await this.openCheckoutIntent(
+          actor.organization.id,
+          provider.name,
+        );
+        if (
+          openIntent !== null &&
+          await this.existingPurchaseIsReopenable(
+            actor.organization.id,
+            provider,
+            openIntent,
+            row?.providerCustomerId ?? null,
+          )
+        ) {
+          openCheckoutTransactionId = openIntent.providerTransactionId;
+        }
+      } catch {
+        openCheckoutTransactionId = null;
+      }
+    }
     return billingSubscriptionResponseSchema.parse({
       subscription: row === null
         ? null
@@ -331,11 +354,28 @@ export class BillingController {
           providerCustomerId: true,
         },
       });
-      if (
-        !hasLiveSubscription(row) &&
-        (await this.openCheckoutTransactionId(organizationId, provider.name)) === transactionId
-      ) {
-        return billingPayTransactionResponseSchema.parse({ kind: "purchase" });
+      if (!hasLiveSubscription(row)) {
+        const openIntent = await this.openCheckoutIntent(
+          organizationId,
+          provider.name,
+          transactionId,
+        );
+        if (openIntent !== null) {
+          if (!owner.emailVerified) {
+            throw billingError(403, "EMAIL_VERIFICATION_REQUIRED", EMAIL_VERIFICATION_REQUIRED_MESSAGE);
+          }
+          if (
+            !(await this.existingPurchaseIsReopenable(
+              organizationId,
+              provider,
+              openIntent,
+              row?.providerCustomerId ?? null,
+            ))
+          ) {
+            throw billingError(404, "CHECKOUT_NOT_FOUND", CHECKOUT_NOT_FOUND_MESSAGE);
+          }
+          return billingPayTransactionResponseSchema.parse({ kind: "purchase" });
+        }
       }
       let transaction: TransactionDetails | null;
       try {
@@ -863,31 +903,16 @@ export class BillingController {
       if (url === null) {
         return settle({ result: "subscription_exists" });
       }
-      const intentCustomerId = intent.providerCustomerId;
-      const transactionCustomerId = transaction.providerCustomerId ?? null;
-      const customerMismatch =
-        intentCustomerId !== null &&
-        transactionCustomerId !== null &&
-        intentCustomerId !== transactionCustomerId;
-      const providerCustomerId = intentCustomerId ?? transactionCustomerId;
-      let bindingStatus: "bound" | "foreign" | "ambiguous" = "ambiguous";
-      if (
-        !customerMismatch &&
-        providerCustomerId !== null &&
-        typeof provider.ensureCustomerBound === "function"
-      ) {
-        try {
-          bindingStatus = (
-            await provider.ensureCustomerBound({
-              organizationId,
-              providerCustomerId,
-              attributableCustomerIds,
-            })
-          ).status;
-        } catch {
-          await this.sendCustomerBindingAlert(organizationId);
-          return settle({ result: "provider_error" });
-        }
+      const bindingStatus = await this.checkoutCustomerBinding(
+        organizationId,
+        provider,
+        intent.providerCustomerId,
+        transaction.providerCustomerId ?? null,
+        attributableCustomerIds,
+      );
+      if (bindingStatus === "provider_error") {
+        await this.sendCustomerBindingAlert(organizationId);
+        return settle({ result: "provider_error" });
       }
       if (bindingStatus !== "bound") {
         await this.sendCustomerBindingAlert(organizationId);
@@ -1080,10 +1105,126 @@ export class BillingController {
     return outcome;
   }
 
+  private async checkoutCustomerBinding(
+    organizationId: string,
+    provider: BillingProvider,
+    intentCustomerId: string | null,
+    transactionCustomerId: string | null,
+    attributableCustomerIds: readonly string[],
+  ): Promise<"bound" | "foreign" | "ambiguous" | "provider_error"> {
+    const customerMismatch =
+      intentCustomerId !== null &&
+      transactionCustomerId !== null &&
+      intentCustomerId !== transactionCustomerId;
+    if (customerMismatch) {
+      return "ambiguous";
+    }
+    const providerCustomerId = intentCustomerId ?? transactionCustomerId;
+    if (
+      providerCustomerId === null ||
+      typeof provider.ensureCustomerBound !== "function"
+    ) {
+      return "ambiguous";
+    }
+    try {
+      return (
+        await provider.ensureCustomerBound({
+          organizationId,
+          providerCustomerId,
+          attributableCustomerIds,
+        })
+      ).status;
+    } catch {
+      return "provider_error";
+    }
+  }
+
+  private async existingPurchaseIsReopenable(
+    organizationId: string,
+    provider: BillingProvider,
+    intent: { providerTransactionId: string; providerCustomerId: string | null },
+    subscriptionCustomerId: string | null,
+  ): Promise<boolean> {
+    if (isCheckoutAttemptTransactionId(intent.providerTransactionId)) {
+      return false;
+    }
+    let transaction: CheckoutTransaction | null;
+    try {
+      transaction = await provider.getCheckoutTransaction(intent.providerTransactionId);
+    } catch {
+      throw providerError();
+    }
+    if (
+      transaction === null ||
+      transaction.url === null ||
+      (transaction.status !== "draft" && transaction.status !== "ready")
+    ) {
+      return false;
+    }
+    const attributableCustomerIds = await this.attributableCustomerIdsForOwnership(
+      organizationId,
+      provider.name,
+      [subscriptionCustomerId],
+    );
+    const bindingStatus = await this.checkoutCustomerBinding(
+      organizationId,
+      provider,
+      intent.providerCustomerId,
+      transaction.providerCustomerId ?? null,
+      attributableCustomerIds,
+    );
+    if (bindingStatus === "provider_error") {
+      await this.sendCustomerBindingAlert(organizationId);
+      throw providerError();
+    }
+    if (bindingStatus !== "bound") {
+      await this.sendCustomerBindingAlert(organizationId);
+      return false;
+    }
+    return true;
+  }
+
+  private async openCheckoutIntent(
+    organizationId: string,
+    providerName: string,
+    transactionId?: string,
+  ): Promise<{ providerTransactionId: string; providerCustomerId: string | null } | null> {
+    const intent = await this.prisma.billingCheckoutIntent.findFirst({
+      where: {
+        organizationId,
+        provider: providerName,
+        status: "open",
+        ...(transactionId === undefined ? {} : { providerTransactionId: transactionId }),
+      },
+      select: { providerTransactionId: true, providerCustomerId: true },
+    });
+    return intent === null
+      ? null
+      : {
+          providerTransactionId: intent.providerTransactionId,
+          providerCustomerId: intent.providerCustomerId ?? null,
+        };
+  }
+
   private async attributableCustomerIds(
     organizationId: string,
     providerName: string,
     seen: CheckoutState,
+  ): Promise<string[]> {
+    return this.attributableCustomerIdsForOwnership(
+      organizationId,
+      providerName,
+      [
+        seen.row?.providerCustomerId,
+        ...seen.intents.map((intent) => intent.providerCustomerId),
+      ],
+    );
+  }
+
+  private async attributableCustomerIdsForOwnership(
+    organizationId: string,
+    providerName: string,
+    ownedCustomerIds: readonly (string | null | undefined)[],
   ): Promise<string[]> {
     const owned = new Set<string>();
     const addOwned = (providerCustomerId: string | null | undefined) => {
@@ -1091,9 +1232,8 @@ export class BillingController {
         owned.add(providerCustomerId);
       }
     };
-    addOwned(seen.row?.providerCustomerId);
-    for (const intent of seen.intents) {
-      addOwned(intent.providerCustomerId);
+    for (const providerCustomerId of ownedCustomerIds) {
+      addOwned(providerCustomerId);
     }
     const organizationIntents = await this.prisma.billingCheckoutIntent.findMany({
       where: { organizationId, provider: providerName },
@@ -1368,17 +1508,6 @@ export class BillingController {
       throw billingError(404, "BILLING_NOT_CONFIGURED", NOT_CONFIGURED_MESSAGE);
     }
     return this.provider;
-  }
-
-  private async openCheckoutTransactionId(
-    organizationId: string,
-    providerName: string,
-  ): Promise<string | null> {
-    const openIntent = await this.prisma.billingCheckoutIntent.findFirst({
-      where: { organizationId, provider: providerName, status: "open" },
-      select: { providerTransactionId: true },
-    });
-    return openIntent?.providerTransactionId ?? null;
   }
 
   private async requireMemberSession(request: JsonRequest): Promise<ActorWithOrganization> {

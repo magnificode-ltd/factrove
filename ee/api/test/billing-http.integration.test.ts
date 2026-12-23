@@ -24,6 +24,7 @@ import {
   BILLING_PROVIDER,
   WebhookRejected,
   type BillingProvider,
+  type CustomerBindingResult,
   type OfferedPrice,
   type PlanChangePreview,
   type SubscriptionSnapshot,
@@ -204,6 +205,18 @@ class FakeProvider implements BillingProvider {
       providerTransactionId: `txn_${randomUUID()}`,
       providerCustomerId,
       items,
+    };
+  }
+
+  async ensureCustomerBound(input: {
+    organizationId: string;
+    providerCustomerId: string;
+    attributableCustomerIds: readonly string[];
+  }): Promise<CustomerBindingResult> {
+    return {
+      status: "bound",
+      providerCustomerId: input.providerCustomerId,
+      taggedOrganizationId: input.organizationId,
     };
   }
 
@@ -1422,6 +1435,345 @@ describe("billing HTTP", () => {
     } finally {
       provider.getTransactionDetails = originalGetTransactionDetails;
       transactions.restore();
+    }
+  });
+
+  it("refuses to reopen a legacy checkout for a foreign customer", async () => {
+    const owner = await createOwnerFromNewAddress("foreign-reopen");
+    const transactionId = `txn_${randomUUID().replace(/-/g, "").slice(0, 26)}`;
+    await seedIntent({
+      organizationId: owner.organizationId,
+      providerTransactionId: transactionId,
+      providerCustomerId: null,
+      plan: "team",
+      interval: "month",
+      status: "open",
+    });
+    const originalGetCheckoutTransaction = provider.getCheckoutTransaction;
+    const originalEnsureCustomerBound = provider.ensureCustomerBound;
+    const bindingRequests: Parameters<BillingProvider["ensureCustomerBound"]>[0][] = [];
+    provider.getCheckoutTransaction = async (id?: string) =>
+      id === transactionId
+        ? {
+            status: "ready",
+            url: `https://example.com/checkout/${transactionId}`,
+            providerSubscriptionId: null,
+            providerCustomerId: "ctm_foreign",
+          }
+        : null;
+    provider.ensureCustomerBound = async (input) => {
+      bindingRequests.push(input);
+      return {
+        status: "foreign",
+        providerCustomerId: input.providerCustomerId,
+        taggedOrganizationId: "org_foreign",
+      };
+    };
+    try {
+      const subscription = await request(baseUrl, SUBSCRIPTION_ROUTE, owner.cookie);
+      expect(subscription.status).toBe(200);
+      expect(await subscription.json()).not.toHaveProperty("openCheckout");
+
+      const pay = await request(
+        baseUrl,
+        `GET /api/v1/billing/pay-transactions/${transactionId}`,
+        owner.cookie,
+      );
+      await expectApiError(pay, 404, "CHECKOUT_NOT_FOUND", "No open checkout was found for that transaction.");
+      expect(bindingRequests).toEqual([
+        {
+          organizationId: owner.organizationId,
+          providerCustomerId: "ctm_foreign",
+          attributableCustomerIds: [],
+        },
+        {
+          organizationId: owner.organizationId,
+          providerCustomerId: "ctm_foreign",
+          attributableCustomerIds: [],
+        },
+      ]);
+    } finally {
+      provider.getCheckoutTransaction = originalGetCheckoutTransaction;
+      provider.ensureCustomerBound = originalEnsureCustomerBound;
+    }
+  });
+
+  it("refuses to reopen a legacy checkout tied to a customer shared with another organization", async () => {
+    const owner = await createOwnerFromNewAddress("shared-reopen-owner");
+    const other = await createOwnerFromNewAddress("shared-reopen-other");
+    const transactionId = `txn_${randomUUID().replace(/-/g, "").slice(0, 26)}`;
+    const customerId = "ctm_shared";
+    await seedSubscription(owner.organizationId, {
+      plan: "team",
+      interval: "month",
+      status: "canceled",
+      providerSubscriptionId: "sub_owner_shared",
+      providerCustomerId: customerId,
+    });
+    await seedSubscription(other.organizationId, {
+      plan: "team",
+      interval: "month",
+      status: "canceled",
+      providerSubscriptionId: "sub_other_shared",
+      providerCustomerId: customerId,
+    });
+    await seedIntent({
+      organizationId: owner.organizationId,
+      providerTransactionId: transactionId,
+      providerCustomerId: null,
+      plan: "team",
+      interval: "month",
+      status: "open",
+    });
+    const originalGetCheckoutTransaction = provider.getCheckoutTransaction;
+    const originalEnsureCustomerBound = provider.ensureCustomerBound;
+    const bindingRequests: Parameters<BillingProvider["ensureCustomerBound"]>[0][] = [];
+    provider.getCheckoutTransaction = async (id?: string) =>
+      id === transactionId
+        ? {
+            status: "ready",
+            url: `https://example.com/checkout/${transactionId}`,
+            providerSubscriptionId: null,
+            providerCustomerId: customerId,
+          }
+        : null;
+    provider.ensureCustomerBound = async (input) => {
+      bindingRequests.push(input);
+      return input.attributableCustomerIds.includes(input.providerCustomerId)
+        ? {
+            status: "bound",
+            providerCustomerId: input.providerCustomerId,
+            taggedOrganizationId: input.organizationId,
+          }
+        : {
+            status: "ambiguous",
+            providerCustomerId: input.providerCustomerId,
+            taggedOrganizationId: null,
+          };
+    };
+    try {
+      const subscription = await request(baseUrl, SUBSCRIPTION_ROUTE, owner.cookie);
+      expect(subscription.status).toBe(200);
+      expect(await subscription.json()).not.toHaveProperty("openCheckout");
+
+      const pay = await request(
+        baseUrl,
+        `GET /api/v1/billing/pay-transactions/${transactionId}`,
+        owner.cookie,
+      );
+      await expectApiError(pay, 404, "CHECKOUT_NOT_FOUND", "No open checkout was found for that transaction.");
+      expect(bindingRequests).toEqual([
+        {
+          organizationId: owner.organizationId,
+          providerCustomerId: customerId,
+          attributableCustomerIds: [],
+        },
+        {
+          organizationId: owner.organizationId,
+          providerCustomerId: customerId,
+          attributableCustomerIds: [],
+        },
+      ]);
+    } finally {
+      provider.getCheckoutTransaction = originalGetCheckoutTransaction;
+      provider.ensureCustomerBound = originalEnsureCustomerBound;
+    }
+  });
+
+  it("reopens a legacy checkout whose customer is uniquely attributable", async () => {
+    const owner = await createOwnerFromNewAddress("legacy-reopen");
+    const transactionId = `txn_${randomUUID().replace(/-/g, "").slice(0, 26)}`;
+    await seedSubscription(owner.organizationId, {
+      plan: "team",
+      interval: "month",
+      status: "canceled",
+      providerSubscriptionId: "sub_legacy_unique",
+      providerCustomerId: "ctm_legacy_unique",
+    });
+    await seedIntent({
+      organizationId: owner.organizationId,
+      providerTransactionId: transactionId,
+      providerCustomerId: null,
+      plan: "team",
+      interval: "month",
+      status: "open",
+    });
+    const originalGetCheckoutTransaction = provider.getCheckoutTransaction;
+    const originalEnsureCustomerBound = provider.ensureCustomerBound;
+    const bindingRequests: Parameters<BillingProvider["ensureCustomerBound"]>[0][] = [];
+    provider.getCheckoutTransaction = async (id?: string) =>
+      id === transactionId
+        ? {
+            status: "ready",
+            url: `https://example.com/checkout/${transactionId}`,
+            providerSubscriptionId: null,
+            providerCustomerId: "ctm_legacy_unique",
+          }
+        : null;
+    provider.ensureCustomerBound = async (input) => {
+      bindingRequests.push(input);
+      return {
+        status: "bound",
+        providerCustomerId: input.providerCustomerId,
+        taggedOrganizationId: input.organizationId,
+      };
+    };
+    try {
+      const subscription = await request(baseUrl, SUBSCRIPTION_ROUTE, owner.cookie);
+      expect(subscription.status).toBe(200);
+      expect(await subscription.json()).toMatchObject({
+        openCheckout: true,
+        openCheckoutTransactionId: transactionId,
+      });
+
+      const pay = await request(
+        baseUrl,
+        `GET /api/v1/billing/pay-transactions/${transactionId}`,
+        owner.cookie,
+      );
+      expect(pay.status).toBe(200);
+      expect(await pay.json()).toEqual({ kind: "purchase" });
+      expect(bindingRequests).toEqual([
+        {
+          organizationId: owner.organizationId,
+          providerCustomerId: "ctm_legacy_unique",
+          attributableCustomerIds: ["ctm_legacy_unique"],
+        },
+        {
+          organizationId: owner.organizationId,
+          providerCustomerId: "ctm_legacy_unique",
+          attributableCustomerIds: ["ctm_legacy_unique"],
+        },
+      ]);
+    } finally {
+      provider.getCheckoutTransaction = originalGetCheckoutTransaction;
+      provider.ensureCustomerBound = originalEnsureCustomerBound;
+    }
+  });
+
+  it("reopens a properly bound checkout", async () => {
+    const owner = await createOwnerFromNewAddress("bound-reopen");
+    const transactionId = `txn_${randomUUID().replace(/-/g, "").slice(0, 26)}`;
+    await seedIntent({
+      organizationId: owner.organizationId,
+      providerTransactionId: transactionId,
+      providerCustomerId: "ctm_bound",
+      plan: "team",
+      interval: "month",
+      status: "open",
+    });
+    const originalGetCheckoutTransaction = provider.getCheckoutTransaction;
+    const originalEnsureCustomerBound = provider.ensureCustomerBound;
+    const bindingRequests: Parameters<BillingProvider["ensureCustomerBound"]>[0][] = [];
+    provider.getCheckoutTransaction = async (id?: string) =>
+      id === transactionId
+        ? {
+            status: "ready",
+            url: `https://example.com/checkout/${transactionId}`,
+            providerSubscriptionId: null,
+            providerCustomerId: "ctm_bound",
+          }
+        : null;
+    provider.ensureCustomerBound = async (input) => {
+      bindingRequests.push(input);
+      return {
+        status: "bound",
+        providerCustomerId: input.providerCustomerId,
+        taggedOrganizationId: input.organizationId,
+      };
+    };
+    try {
+      const subscription = await request(baseUrl, SUBSCRIPTION_ROUTE, owner.cookie);
+      expect(subscription.status).toBe(200);
+      expect(await subscription.json()).toMatchObject({
+        openCheckout: true,
+        openCheckoutTransactionId: transactionId,
+      });
+
+      const pay = await request(
+        baseUrl,
+        `GET /api/v1/billing/pay-transactions/${transactionId}`,
+        owner.cookie,
+      );
+      expect(pay.status).toBe(200);
+      expect(await pay.json()).toEqual({ kind: "purchase" });
+      expect(bindingRequests).toEqual([
+        {
+          organizationId: owner.organizationId,
+          providerCustomerId: "ctm_bound",
+          attributableCustomerIds: ["ctm_bound"],
+        },
+        {
+          organizationId: owner.organizationId,
+          providerCustomerId: "ctm_bound",
+          attributableCustomerIds: ["ctm_bound"],
+        },
+      ]);
+    } finally {
+      provider.getCheckoutTransaction = originalGetCheckoutTransaction;
+      provider.ensureCustomerBound = originalEnsureCustomerBound;
+    }
+  });
+
+  it("refuses to reopen a purchase checkout for an owner whose email is unverified", async () => {
+    const owner = await createOwnerFromNewAddress("unverified-reopen");
+    const transactionId = `txn_${randomUUID().replace(/-/g, "").slice(0, 26)}`;
+    await seedIntent({
+      organizationId: owner.organizationId,
+      providerTransactionId: transactionId,
+      providerCustomerId: "ctm_bound",
+      plan: "team",
+      interval: "month",
+      status: "open",
+    });
+    await prisma.user.update({
+      where: { email: owner.email },
+      data: { emailVerified: false },
+    });
+    const originalGetCheckoutTransaction = provider.getCheckoutTransaction;
+    const originalEnsureCustomerBound = provider.ensureCustomerBound;
+    let transactionLookups = 0;
+    const bindingRequests: Parameters<BillingProvider["ensureCustomerBound"]>[0][] = [];
+    provider.getCheckoutTransaction = async (id?: string) => {
+      transactionLookups += 1;
+      return id === transactionId
+        ? {
+            status: "ready",
+            url: `https://example.com/checkout/${transactionId}`,
+            providerSubscriptionId: null,
+            providerCustomerId: "ctm_bound",
+          }
+        : null;
+    };
+    provider.ensureCustomerBound = async (input) => {
+      bindingRequests.push(input);
+      return {
+        status: "bound",
+        providerCustomerId: input.providerCustomerId,
+        taggedOrganizationId: input.organizationId,
+      };
+    };
+    try {
+      const subscription = await request(baseUrl, SUBSCRIPTION_ROUTE, owner.cookie);
+      expect(subscription.status).toBe(200);
+      expect(await subscription.json()).not.toHaveProperty("openCheckout");
+
+      const pay = await request(
+        baseUrl,
+        `GET /api/v1/billing/pay-transactions/${transactionId}`,
+        owner.cookie,
+      );
+      await expectApiError(
+        pay,
+        403,
+        "EMAIL_VERIFICATION_REQUIRED",
+        "Verify your email address before starting checkout.",
+      );
+      expect(transactionLookups).toBe(0);
+      expect(bindingRequests).toEqual([]);
+    } finally {
+      provider.getCheckoutTransaction = originalGetCheckoutTransaction;
+      provider.ensureCustomerBound = originalEnsureCustomerBound;
     }
   });
 
