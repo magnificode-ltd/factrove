@@ -40,10 +40,10 @@ The `api` target in the root `Dockerfile` copies `ee/api` into the deployed API 
 The subscription routes are unpublished and absent from the public OpenAPI reference. They are enabled by `PADDLE_ENVIRONMENT`, `PADDLE_API_KEY`, `PADDLE_WEBHOOK_SECRET`, and `PADDLE_CLIENT_TOKEN`; when `PADDLE_ENVIRONMENT` is empty, they answer `404 BILLING_NOT_CONFIGURED`.
 
 - `GET /api/v1/billing/subscription`, `GET /api/v1/billing/plans`, and `GET /api/v1/billing/checkout-config`: signed-in session, any member.
-- `POST /api/v1/billing/checkout-sessions`, `POST /api/v1/billing/portal-sessions`, `POST /api/v1/billing/plan-change-previews`, `PUT /api/v1/billing/subscription`, and `DELETE /api/v1/billing/checkout-sessions`: signed-in session, owner only.
+- `GET /api/v1/billing/pay-transactions/:transactionId`, `POST /api/v1/billing/checkout-sessions`, `POST /api/v1/billing/portal-sessions`, `POST /api/v1/billing/plan-change-previews`, `PUT /api/v1/billing/subscription`, and `DELETE /api/v1/billing/checkout-sessions`: signed-in session, owner only.
 - `POST /api/v1/billing/webhooks/paddle`: signature-authenticated, with the raw request body.
 
-`GET /api/v1/billing/subscription` also returns `openCheckout: true` and `openCheckoutTransactionId` to an owner who has an open checkout and no live provider subscription. The billing page then offers Cancel checkout, as does the pay page after the checkout window closes. `DELETE /api/v1/billing/checkout-sessions` accepts an optional `transactionId` query parameter (a Paddle transaction id matching `txn_[a-z0-9]{26}`) and cancels only the open checkout with that id; when no open checkout matches, it returns `404 CHECKOUT_NOT_FOUND`. Without the parameter, it cancels the organization's open checkout as before.
+`GET /api/v1/billing/subscription` reads only the database and makes no provider calls. It returns `openCheckout: true` and `openCheckoutTransactionId` to a verified owner with no live provider subscription when an open checkout intent has a real transaction id and a locally attributable customer, and is not a `creating` placeholder. The billing page then offers Cancel checkout, as does the pay page after the checkout window closes. `GET /api/v1/billing/pay-transactions/:transactionId` performs the provider-backed transaction and customer-binding check before reopening a checkout. `DELETE /api/v1/billing/checkout-sessions` accepts an optional `transactionId` query parameter (a Paddle transaction id matching `txn_[a-z0-9]{26}`) and cancels only the open checkout with that id; when no open checkout matches, it returns `404 CHECKOUT_NOT_FOUND`. Without the parameter, it cancels the organization's open checkout as before.
 
 ### Checkout and the provider
 
@@ -53,7 +53,7 @@ An open intent limits a trial or grant organization to that plan's seats and hol
 
 ### Limits
 
-Each organization has a limit, in each API process, on the routes that call the provider: 20 checkouts, 20 checkout cancels, and 20 portal sessions per 10 minutes; 60 previews and 10 subscription changes per minute. It can also have only 3 checkout, cancel, portal, or preview operations in progress at once. Past either limit the response is `429 RATE_LIMITED` with `Retry-After`; nothing is queued.
+Each organization has a limit, in each API process, on the routes that call the provider: 20 checkouts, 20 checkout cancels, and 20 portal sessions per 10 minutes; 60 previews, 60 pay-transaction lookups, and 10 subscription changes per minute. It can also have only 3 checkout, cancel, portal, preview, or pay-transaction operations in progress at once. Past either limit the response is `429 RATE_LIMITED` with `Retry-After`; nothing is queued.
 
 The daily lifecycle job reconciles subscription rows with the provider and alerts when billing events remain unprocessed for over an hour.
 

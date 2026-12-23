@@ -283,7 +283,7 @@ describe("BillingController.getSubscription canManage", () => {
     });
   });
 
-  it("returns a validated open checkout transaction id for an owner", async () => {
+  it("returns a locally owned open checkout transaction id without provider calls", async () => {
     const transactionId = "txn_0123456789abcdefghjkmnpqrs";
     const {
       provider,
@@ -309,12 +309,8 @@ describe("BillingController.getSubscription canManage", () => {
       where: { organizationId: "org_active", provider: "paddle", status: "open" },
       select: { providerTransactionId: true, providerCustomerId: true },
     });
-    expect(getCheckoutTransaction).toHaveBeenCalledWith(transactionId);
-    expect(ensureCustomerBound).toHaveBeenCalledWith({
-      organizationId: "org_active",
-      providerCustomerId: "ctm_open",
-      attributableCustomerIds: ["ctm_open"],
-    });
+    expect(getCheckoutTransaction).not.toHaveBeenCalled();
+    expect(ensureCustomerBound).not.toHaveBeenCalled();
   });
 
   it("does not advertise an open checkout when the owner's email is unverified", async () => {
@@ -337,7 +333,7 @@ describe("BillingController.getSubscription canManage", () => {
     expect(ensureCustomerBound).not.toHaveBeenCalled();
   });
 
-  it("does not advertise an open checkout bound to another organization", async () => {
+  it("advertises a local open checkout without checking the provider binding", async () => {
     const transactionId = "txn_0123456789abcdefghjkmnpqrs";
     const { provider, getCheckoutTransaction, ensureCustomerBound } = providerWithPurchase({
       binding: {
@@ -355,30 +351,19 @@ describe("BillingController.getSubscription canManage", () => {
 
     const result = await controller.getSubscription(request);
 
-    expect(result).toEqual({ subscription: null, canManage: true });
-    expect(getCheckoutTransaction).toHaveBeenCalledWith(transactionId);
-    expect(ensureCustomerBound).toHaveBeenCalledWith({
-      organizationId: "org_active",
-      providerCustomerId: "ctm_open",
-      attributableCustomerIds: ["ctm_open"],
+    expect(result).toEqual({
+      subscription: null,
+      canManage: true,
+      openCheckout: true,
+      openCheckoutTransactionId: transactionId,
     });
+    expect(getCheckoutTransaction).not.toHaveBeenCalled();
+    expect(ensureCustomerBound).not.toHaveBeenCalled();
   });
 
   it("does not advertise a legacy checkout whose customer is shared with another organization", async () => {
     const transactionId = "txn_0123456789abcdefghjkmnpqrs";
-    const { provider, ensureCustomerBound } = providerWithPurchase({
-      transaction: {
-        status: "ready",
-        url: "https://example.com/checkout",
-        providerSubscriptionId: null,
-        providerCustomerId: "ctm_shared",
-      },
-      binding: {
-        status: "ambiguous",
-        providerCustomerId: "ctm_shared",
-        taggedOrganizationId: null,
-      },
-    });
+    const { provider, getCheckoutTransaction, ensureCustomerBound } = providerWithPurchase();
     const { controller } = createController(
       sessionActor("org_active", "membership_owner"),
       "owner",
@@ -399,23 +384,13 @@ describe("BillingController.getSubscription canManage", () => {
     const result = await controller.getSubscription(request);
 
     expect(result).toEqual({ subscription: null, canManage: true });
-    expect(ensureCustomerBound).toHaveBeenCalledWith({
-      organizationId: "org_active",
-      providerCustomerId: "ctm_shared",
-      attributableCustomerIds: [],
-    });
+    expect(getCheckoutTransaction).not.toHaveBeenCalled();
+    expect(ensureCustomerBound).not.toHaveBeenCalled();
   });
 
   it("advertises a legacy checkout whose customer is uniquely attributable", async () => {
     const transactionId = "txn_0123456789abcdefghjkmnpqrs";
-    const { provider, ensureCustomerBound } = providerWithPurchase({
-      transaction: {
-        status: "ready",
-        url: "https://example.com/checkout",
-        providerSubscriptionId: null,
-        providerCustomerId: "ctm_legacy",
-      },
-    });
+    const { provider, getCheckoutTransaction, ensureCustomerBound } = providerWithPurchase();
     const { controller } = createController(
       sessionActor("org_active", "membership_owner"),
       "owner",
@@ -441,11 +416,25 @@ describe("BillingController.getSubscription canManage", () => {
       openCheckout: true,
       openCheckoutTransactionId: transactionId,
     });
-    expect(ensureCustomerBound).toHaveBeenCalledWith({
-      organizationId: "org_active",
-      providerCustomerId: "ctm_legacy",
-      attributableCustomerIds: ["ctm_legacy"],
-    });
+    expect(getCheckoutTransaction).not.toHaveBeenCalled();
+    expect(ensureCustomerBound).not.toHaveBeenCalled();
+  });
+
+  it("does not advertise a creating placeholder as an open checkout", async () => {
+    const transactionId = "creating_0123456789abcdefghjkmnpqrs";
+    const { provider, getCheckoutTransaction, ensureCustomerBound } = providerWithPurchase();
+    const { controller } = createController(
+      sessionActor("org_active", "membership_owner"),
+      "owner",
+      provider,
+      { providerTransactionId: transactionId, providerCustomerId: null },
+    );
+
+    const result = await controller.getSubscription(request);
+
+    expect(result).toEqual({ subscription: null, canManage: true });
+    expect(getCheckoutTransaction).not.toHaveBeenCalled();
+    expect(ensureCustomerBound).not.toHaveBeenCalled();
   });
 });
 

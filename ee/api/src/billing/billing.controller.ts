@@ -302,32 +302,23 @@ export class BillingController {
           select: { role: true, user: { select: { emailVerified: true } } },
         });
     const canManage = membership?.role === "owner";
-    let openCheckoutTransactionId: string | null = null;
-    if (
+    const openIntent =
       canManage &&
       membership?.user.emailVerified === true &&
       !hasLiveSubscription(row)
-    ) {
-      try {
-        const openIntent = await this.openCheckoutIntent(
-          actor.organization.id,
-          provider.name,
-        );
-        if (
-          openIntent !== null &&
-          await this.existingPurchaseIsReopenable(
-            actor.organization.id,
-            provider,
-            openIntent,
-            row?.providerCustomerId ?? null,
-          )
-        ) {
-          openCheckoutTransactionId = openIntent.providerTransactionId;
-        }
-      } catch {
-        openCheckoutTransactionId = null;
-      }
-    }
+        ? await this.openCheckoutIntent(actor.organization.id, provider.name)
+        : null;
+    const openCheckoutTransactionId =
+      openIntent !== null &&
+      !isCheckoutAttemptTransactionId(openIntent.providerTransactionId) &&
+      await this.checkoutCustomerIsLocallyOwned(
+        actor.organization.id,
+        provider.name,
+        openIntent.providerCustomerId,
+        row?.providerCustomerId ?? null,
+      )
+        ? openIntent.providerTransactionId
+        : null;
     return billingSubscriptionResponseSchema.parse({
       subscription: row === null
         ? null
@@ -1168,6 +1159,24 @@ export class BillingController {
     } catch {
       return "provider_error";
     }
+  }
+
+  private async checkoutCustomerIsLocallyOwned(
+    organizationId: string,
+    providerName: string,
+    intentCustomerId: string | null,
+    subscriptionCustomerId: string | null,
+  ): Promise<boolean> {
+    const customerId = intentCustomerId ?? subscriptionCustomerId;
+    if (customerId === null || customerId.length === 0) {
+      return false;
+    }
+    const attributableCustomerIds = await this.attributableCustomerIdsForOwnership(
+      organizationId,
+      providerName,
+      [intentCustomerId, subscriptionCustomerId],
+    );
+    return attributableCustomerIds.includes(customerId);
   }
 
   private async existingPurchaseIsReopenable(

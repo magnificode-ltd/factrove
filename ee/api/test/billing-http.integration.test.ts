@@ -1339,6 +1339,120 @@ describe("billing HTTP", () => {
     expect((await request(baseUrl, route, owner.cookie, undefined, body)).status).toBe(429);
   });
 
+  it("rate limits provider-backed pay-transaction checks", async () => {
+    const owner = await createOwnerFromNewAddress("pay-transaction-limit");
+    const transactionId = `txn_${randomUUID().replace(/-/g, "").slice(0, 26)}`;
+    await seedIntent({
+      organizationId: owner.organizationId,
+      providerTransactionId: transactionId,
+      providerCustomerId: "ctm_pay_limit",
+      plan: "team",
+      interval: "month",
+      status: "open",
+    });
+    const originalGetCheckoutTransaction = provider.getCheckoutTransaction;
+    const originalEnsureCustomerBound = provider.ensureCustomerBound;
+    let transactionLookups = 0;
+    provider.getCheckoutTransaction = async (id?: string) => {
+      transactionLookups += 1;
+      return id === transactionId
+        ? {
+            status: "ready",
+            url: `https://example.com/checkout/${transactionId}`,
+            providerSubscriptionId: null,
+            providerCustomerId: "ctm_pay_limit",
+          }
+        : null;
+    };
+    provider.ensureCustomerBound = async (input) => ({
+      status: "bound",
+      providerCustomerId: input.providerCustomerId,
+      taggedOrganizationId: input.organizationId,
+    });
+    try {
+      for (let count = 0; count < BILLING_RATE_LIMITS.payTransaction.max; count += 1) {
+        const response = await request(
+          baseUrl,
+          `GET /api/v1/billing/pay-transactions/${transactionId}`,
+          owner.cookie,
+        );
+        expect(response.status).toBe(200);
+        expect(await response.json()).toEqual({ kind: "purchase" });
+      }
+      const limited = await request(
+        baseUrl,
+        `GET /api/v1/billing/pay-transactions/${transactionId}`,
+        owner.cookie,
+      );
+      expect(limited.headers.get("retry-after")).toMatch(/^[1-9]\d*$/);
+      await expectApiError(limited, 429, "RATE_LIMITED", "Too many billing requests. Try again later.");
+      expect(transactionLookups).toBe(BILLING_RATE_LIMITS.payTransaction.max);
+    } finally {
+      provider.getCheckoutTransaction = originalGetCheckoutTransaction;
+      provider.ensureCustomerBound = originalEnsureCustomerBound;
+    }
+  });
+
+  it("refuses provider-backed pay-transaction checks over the in-flight cap", async () => {
+    const owner = await createOwnerFromNewAddress("pay-transaction-in-flight");
+    const transactionId = `txn_${randomUUID().replace(/-/g, "").slice(0, 26)}`;
+    await seedIntent({
+      organizationId: owner.organizationId,
+      providerTransactionId: transactionId,
+      providerCustomerId: "ctm_pay_in_flight",
+      plan: "team",
+      interval: "month",
+      status: "open",
+    });
+    const release = gate();
+    const originalGetCheckoutTransaction = provider.getCheckoutTransaction;
+    const originalEnsureCustomerBound = provider.ensureCustomerBound;
+    let transactionLookups = 0;
+    provider.getCheckoutTransaction = async (id?: string) => {
+      transactionLookups += 1;
+      await release.opened;
+      return id === transactionId
+        ? {
+            status: "ready",
+            url: `https://example.com/checkout/${transactionId}`,
+            providerSubscriptionId: null,
+            providerCustomerId: "ctm_pay_in_flight",
+          }
+        : null;
+    };
+    provider.ensureCustomerBound = async (input) => ({
+      status: "bound",
+      providerCustomerId: input.providerCustomerId,
+      taggedOrganizationId: input.organizationId,
+    });
+    try {
+      const settled: Response[] = [];
+      const calls = Array.from({ length: BILLING_MAX_IN_FLIGHT + 1 }, async () => {
+        const response = await request(
+          baseUrl,
+          `GET /api/v1/billing/pay-transactions/${transactionId}`,
+          owner.cookie,
+        );
+        settled.push(response);
+        return response;
+      });
+      await waitFor(() => transactionLookups === BILLING_MAX_IN_FLIGHT && settled.length === 1);
+      expect(settled[0]!.status).toBe(429);
+      release.open();
+      const responses = await Promise.all(calls);
+      expect(responses.filter((response) => response.status === 200)).toHaveLength(BILLING_MAX_IN_FLIGHT);
+      const limited = responses.filter((response) => response.status === 429);
+      expect(limited).toHaveLength(1);
+      expect(limited[0]!.headers.get("retry-after")).toBe("1");
+      await expectApiError(limited[0]!, 429, "RATE_LIMITED", "Too many billing requests. Try again later.");
+      expect(transactionLookups).toBe(BILLING_MAX_IN_FLIGHT);
+    } finally {
+      release.open();
+      provider.getCheckoutTransaction = originalGetCheckoutTransaction;
+      provider.ensureCustomerBound = originalEnsureCustomerBound;
+    }
+  });
+
   it("expires an abandoned checkout and restores the trial seats", async () => {
     const owner = await createOwnerFromNewAddress("abandoned");
     await prisma.organization.update({ where: { id: owner.organizationId }, data: { createdAt: clock.current } });
@@ -1610,11 +1724,6 @@ describe("billing HTTP", () => {
           providerCustomerId: "ctm_foreign",
           attributableCustomerIds: [],
         },
-        {
-          organizationId: owner.organizationId,
-          providerCustomerId: "ctm_foreign",
-          attributableCustomerIds: [],
-        },
       ]);
     } finally {
       provider.getCheckoutTransaction = originalGetCheckoutTransaction;
@@ -1692,11 +1801,6 @@ describe("billing HTTP", () => {
           providerCustomerId: customerId,
           attributableCustomerIds: [],
         },
-        {
-          organizationId: owner.organizationId,
-          providerCustomerId: customerId,
-          attributableCustomerIds: [],
-        },
       ]);
     } finally {
       provider.getCheckoutTransaction = originalGetCheckoutTransaction;
@@ -1763,11 +1867,6 @@ describe("billing HTTP", () => {
           providerCustomerId: "ctm_legacy_unique",
           attributableCustomerIds: ["ctm_legacy_unique"],
         },
-        {
-          organizationId: owner.organizationId,
-          providerCustomerId: "ctm_legacy_unique",
-          attributableCustomerIds: ["ctm_legacy_unique"],
-        },
       ]);
     } finally {
       provider.getCheckoutTransaction = originalGetCheckoutTransaction;
@@ -1822,11 +1921,6 @@ describe("billing HTTP", () => {
       expect(pay.status).toBe(200);
       expect(await pay.json()).toEqual({ kind: "purchase" });
       expect(bindingRequests).toEqual([
-        {
-          organizationId: owner.organizationId,
-          providerCustomerId: "ctm_bound",
-          attributableCustomerIds: ["ctm_bound"],
-        },
         {
           organizationId: owner.organizationId,
           providerCustomerId: "ctm_bound",
@@ -1895,6 +1989,44 @@ describe("billing HTTP", () => {
       );
       expect(transactionLookups).toBe(0);
       expect(bindingRequests).toEqual([]);
+    } finally {
+      provider.getCheckoutTransaction = originalGetCheckoutTransaction;
+      provider.ensureCustomerBound = originalEnsureCustomerBound;
+    }
+  });
+
+  it("answers subscription summary from database state without provider calls", async () => {
+    const owner = await createOwnerFromNewAddress("summary-db-only");
+    const transactionId = `txn_${randomUUID().replace(/-/g, "").slice(0, 26)}`;
+    await seedIntent({
+      organizationId: owner.organizationId,
+      providerTransactionId: transactionId,
+      providerCustomerId: "ctm_summary",
+      plan: "team",
+      interval: "month",
+      status: "open",
+    });
+    const originalGetCheckoutTransaction = provider.getCheckoutTransaction;
+    const originalEnsureCustomerBound = provider.ensureCustomerBound;
+    let providerCalls = 0;
+    provider.getCheckoutTransaction = async () => {
+      providerCalls += 1;
+      throw new Error("subscription summary must not call the provider");
+    };
+    provider.ensureCustomerBound = async () => {
+      providerCalls += 1;
+      throw new Error("subscription summary must not call the provider");
+    };
+    try {
+      for (let count = 0; count < 3; count += 1) {
+        const subscription = await request(baseUrl, SUBSCRIPTION_ROUTE, owner.cookie);
+        expect(subscription.status).toBe(200);
+        expect(await subscription.json()).toMatchObject({
+          openCheckout: true,
+          openCheckoutTransactionId: transactionId,
+        });
+      }
+      expect(providerCalls).toBe(0);
     } finally {
       provider.getCheckoutTransaction = originalGetCheckoutTransaction;
       provider.ensureCustomerBound = originalEnsureCustomerBound;
