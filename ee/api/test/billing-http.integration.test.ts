@@ -771,6 +771,7 @@ describe("billing HTTP", () => {
     expect(rowAAfter?.pendingDispatchDeadlineAt).toEqual(
       new Date(clock.current.getTime() + 15 * 60_000),
     );
+    expect(rowAAfter?.pendingDispatchMayHaveSent).toBe(true);
     expect(rowAAfter?.pendingSettledAt).toEqual(clock.current);
     const rowABeforeRecord = rowABefore as unknown as Record<string, unknown>;
     const rowAAfterRecord = rowAAfter as unknown as Record<string, unknown>;
@@ -780,6 +781,7 @@ describe("billing HTTP", () => {
     const allowedChangedFields = new Set([
       "pendingOperationId",
       "pendingDispatchDeadlineAt",
+      "pendingDispatchMayHaveSent",
       "pendingSettledAt",
       "pendingSeatLimit",
       "pendingSeatLimitAt",
@@ -2418,26 +2420,83 @@ describe("billing HTTP pending plan changes", () => {
     expect(provider.changePlanRequests.map((sent) => sent.extraSeats)).toEqual([2, 3]);
   });
 
-  it("keeps an ambiguous reservation after the deadline and retries only the identical change", async () => {
+  it("keeps an ambiguous reservation after the deadline, refuses identical retries, and blocks different changes", async () => {
     const org = await setup(5);
     failChangeWith();
     expect(await org.change(0)).toBe(502);
+    const earlier = await org.row();
+    expect(earlier.pendingDispatchMayHaveSent).toBe(true);
     expect(await org.seatLimit()).toBe(seats(0));
 
     provider.changePlan = originalChangePlan;
     advance(16);
     expect(await org.change(3)).toBe(409);
+    expect(await org.change(0)).toBe(409);
     expect(provider.changePlanRequests.map((sent) => sent.extraSeats)).toEqual([0]);
-    expect(await org.change(0)).toBe(202);
-    // failChangeWith recorded the timed-out dispatch; the retry dispatches the identical change once.
-    expect(provider.changePlanRequests.map((sent) => sent.extraSeats)).toEqual([0, 0]);
     expect(await org.row()).toMatchObject({
+      pendingOperationId: earlier.pendingOperationId,
+      pendingDispatchDeadlineAt: earlier.pendingDispatchDeadlineAt,
+      pendingDispatchMayHaveSent: true,
+      pendingSettledAt: null,
       pendingExtraSeats: 0,
       pendingSeatLimit: seats(0),
-      pendingSettledAt: clock.current,
+      pendingSeatLimitAt: earlier.pendingSeatLimitAt,
     });
     advance(2);
     expect(await org.change(3)).toBe(409);
+    expect(provider.changePlanRequests.map((sent) => sent.extraSeats)).toEqual([0]);
+  });
+
+  it("refuses a retry after a timed-out dispatch and keeps a different change blocked until the earlier PATCH is resolved", async () => {
+    const org = await setup(5);
+    provider.changePlan = async (
+      input: ChangePlanInput,
+      options?: { onDispatch?: () => Promise<void> },
+    ) => {
+      provider.changePlanRequests.push(input);
+      advance(5);
+      await options?.onDispatch?.();
+      throw new Error("provider timed out");
+    };
+    expect(await org.change(0)).toBe(502);
+    const first = await org.row();
+    expect(first.pendingDispatchMayHaveSent).toBe(true);
+    expect(first.pendingSettledAt).toBeNull();
+    expect(await org.seatLimit()).toBe(seats(0));
+
+    // An unchanged provider snapshot does not prove the timed-out PATCH will not land: the
+    // identical retry B is refused and no second PATCH is sent.
+    provider.changePlan = originalChangePlan;
+    advance(16);
+    expect(await org.change(0)).toBe(409);
+    expect(provider.changePlanRequests.map((sent) => sent.extraSeats)).toEqual([0]);
+
+    // Different change C stays blocked while the earlier PATCH may still land.
+    expect(await org.change(3)).toBe(409);
+    expect(provider.changePlanRequests.map((sent) => sent.extraSeats)).toEqual([0]);
+    expect(await org.row()).toMatchObject({
+      pendingOperationId: first.pendingOperationId,
+      pendingExtraSeats: 0,
+      pendingSeatLimit: seats(0),
+      pendingDispatchMayHaveSent: true,
+      pendingSettledAt: null,
+    });
+
+    // A lands: a fresh read confirms its terms and clears the reservation.
+    Object.assign(org.live, { extraSeats: 0, occurredAt: clock.current });
+    await org.reconcile();
+    expect(await org.row()).toMatchObject({
+      extraSeats: 0,
+      pendingOperationId: null,
+      pendingDispatchMayHaveSent: false,
+      pendingSettledAt: null,
+      pendingPlan: null,
+    });
+    expect(await org.seatLimit()).toBe(seats(0));
+
+    // C can now run because retry B was never admitted to overwrite it later.
+    expect(await org.change(3)).toBe(202);
+    expect(provider.changePlanRequests.map((sent) => sent.extraSeats)).toEqual([0, 3]);
   });
 
   it("keeps the reservation when reconciliation sees unchanged terms", async () => {
@@ -2471,7 +2530,14 @@ describe("billing HTTP pending plan changes", () => {
 
     org.reads.fail = false;
     expect(await org.change(3)).toBe(409);
-    expect(await org.change(0)).toBe(202);
+    expect(await org.change(0)).toBe(409);
+    expect(provider.changePlanRequests.map((sent) => sent.extraSeats)).toEqual([0]);
+    expect(await org.row()).toMatchObject({
+      pendingExtraSeats: 0,
+      pendingSeatLimit: seats(0),
+      pendingDispatchMayHaveSent: true,
+      pendingSettledAt: null,
+    });
   });
 
   it("clears the marker when the provider's revision time is behind our clock", async () => {
@@ -2502,17 +2568,20 @@ describe("billing HTTP pending plan changes", () => {
     expect((await org.row()).pendingInterval).toBe("year");
   });
 
-  it.each([400, 409, 429])("keeps the earlier ambiguous reservation when an identical retry gets a %i", async (status) => {
+  it.each([400, 409, 429])("refuses an identical retry after the deadline when the provider would answer %i without releasing the earlier reservation", async (status) => {
     const org = await setup(5);
     failChangeWith();
     expect(await org.change(0)).toBe(502);
     const earlier = await org.row();
+    expect(earlier.pendingDispatchMayHaveSent).toBe(true);
     advance(16);
     failChangeWith(status);
-    expect(await org.change(0)).toBe(502);
+    expect(await org.change(0)).toBe(409);
+    expect(provider.changePlanRequests.map((sent) => sent.extraSeats)).toEqual([0]);
     expect(await org.row()).toMatchObject({
       pendingOperationId: earlier.pendingOperationId,
       pendingDispatchDeadlineAt: earlier.pendingDispatchDeadlineAt,
+      pendingDispatchMayHaveSent: true,
       pendingSettledAt: null,
       pendingSeatLimit: seats(0),
       pendingSeatLimitAt: earlier.pendingSeatLimitAt,
@@ -2522,9 +2591,10 @@ describe("billing HTTP pending plan changes", () => {
     });
     expect(await org.seatLimit()).toBe(seats(0));
     expect(await org.change(3)).toBe(409);
+    expect(provider.changePlanRequests.map((sent) => sent.extraSeats)).toEqual([0]);
   });
 
-  it("keeps the earlier ambiguous reservation when its identical retry is rejected, until a fresh read confirms the terms", async () => {
+  it("keeps the earlier ambiguous reservation after an identical retry is refused, until a fresh read confirms the terms", async () => {
     const org = await setup(5);
     provider.changePlan = async (
       input: ChangePlanInput,
@@ -2539,6 +2609,7 @@ describe("billing HTTP pending plan changes", () => {
     const earlier = await org.row();
     expect(earlier).toMatchObject({
       pendingDispatchDeadlineAt: new Date(start.getTime() + 20 * 60_000),
+      pendingDispatchMayHaveSent: true,
       pendingSettledAt: null,
       pendingSeatLimit: seats(0),
       pendingPlan: "team",
@@ -2565,11 +2636,12 @@ describe("billing HTTP pending plan changes", () => {
       await options?.onDispatch?.();
       throw Object.assign(new Error("provider rejected"), { status: 429 });
     };
-    expect(await org.change(0)).toBe(502);
-    expect(provider.changePlanRequests.map((sent) => sent.extraSeats)).toEqual([0, 0]);
+    expect(await org.change(0)).toBe(409);
+    expect(provider.changePlanRequests.map((sent) => sent.extraSeats)).toEqual([0]);
     expect(await org.row()).toMatchObject({
       pendingOperationId: earlier.pendingOperationId,
       pendingDispatchDeadlineAt: earlier.pendingDispatchDeadlineAt,
+      pendingDispatchMayHaveSent: true,
       pendingSettledAt: null,
       pendingSeatLimit: seats(0),
       pendingSeatLimitAt: earlier.pendingSeatLimitAt,
@@ -2585,6 +2657,7 @@ describe("billing HTTP pending plan changes", () => {
     expect(await org.row()).toMatchObject({
       pendingOperationId: null,
       pendingDispatchDeadlineAt: null,
+      pendingDispatchMayHaveSent: false,
       pendingSettledAt: null,
       pendingSeatLimit: null,
       pendingSeatLimitAt: null,
@@ -2755,20 +2828,37 @@ describe("billing HTTP pending plan changes", () => {
     });
   });
 
-  it("retries the identical change when a change sent despite a matching row times out", async () => {
+  it("refuses an identical retry when a change sent despite a matching row times out, until a fresh read confirms the terms", async () => {
     const org = await setup(5);
     org.live.extraSeats = 0;
     failChangeWith();
     expect(await org.change(5)).toBe(502);
+    const earlier = await org.row();
+    expect(earlier.pendingDispatchMayHaveSent).toBe(true);
     provider.changePlan = originalChangePlan;
     advance(16);
     expect(await org.change(3)).toBe(409);
-    expect(await org.change(5)).toBe(202);
+    expect(await org.change(5)).toBe(409);
+    expect(provider.changePlanRequests.map((sent) => sent.extraSeats)).toEqual([5]);
     expect(await org.row()).toMatchObject({
+      pendingOperationId: earlier.pendingOperationId,
       pendingExtraSeats: 5,
       pendingSeatLimit: seats(0),
-      pendingSettledAt: clock.current,
+      pendingDispatchMayHaveSent: true,
+      pendingSettledAt: null,
     });
+
+    Object.assign(org.live, { extraSeats: 5, occurredAt: clock.current });
+    await org.reconcile();
+    expect(await org.row()).toMatchObject({
+      extraSeats: 5,
+      pendingOperationId: null,
+      pendingExtraSeats: null,
+      pendingSeatLimit: null,
+      pendingDispatchMayHaveSent: false,
+      pendingSettledAt: null,
+    });
+    expect(await org.seatLimit()).toBe(seats(5));
   });
 
   it("clears a marker on a canceled row without reviving it from a live read", async () => {
@@ -2818,8 +2908,22 @@ describe("billing HTTP pending plan changes", () => {
 
   it("does not let a reconciliation read that started before a change drop its marker", async () => {
     const org = await setup(5);
-    failChangeWith();
-    expect(await org.change(0)).toBe(502);
+    // Recorded before its dispatch attempt, so no PATCH has been sent and an overdue identical
+    // retry may dispatch while reconciliation is already reading the earlier marker.
+    await prisma.subscription.update({
+      where: { organizationId: org.organizationId },
+      data: {
+        pendingOperationId: randomUUID(),
+        pendingDispatchDeadlineAt: null,
+        pendingDispatchMayHaveSent: false,
+        pendingSettledAt: null,
+        pendingSeatLimit: seats(0),
+        pendingSeatLimitAt: clock.current,
+        pendingPlan: "team",
+        pendingInterval: "month",
+        pendingExtraSeats: 0,
+      },
+    });
     advance(16);
     const read = provider.getSubscription;
     let release: (() => void) | undefined;
@@ -2837,11 +2941,14 @@ describe("billing HTTP pending plan changes", () => {
     provider.changePlan = originalChangePlan;
     expect(await org.change(3)).toBe(409);
     expect(await org.change(0)).toBe(202);
+    expect(provider.changePlanRequests.map((sent) => sent.extraSeats)).toEqual([0]);
     advance(60);
     release?.();
     await reconciling;
     expect(await org.row()).toMatchObject({
       pendingOperationId: expect.any(String),
+      pendingDispatchDeadlineAt: new Date(start.getTime() + 31 * 60_000),
+      pendingDispatchMayHaveSent: true,
       pendingExtraSeats: 0,
       pendingSeatLimit: seats(0),
       pendingSettledAt: new Date(start.getTime() + 16 * 60_000),

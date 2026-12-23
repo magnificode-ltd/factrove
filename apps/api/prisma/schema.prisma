@@ -1,3 +1,4 @@
+
 generator client {
   provider = "prisma-client-js"
 }
@@ -241,32 +242,33 @@ enum SubscriptionStatus {
 }
 
 model Subscription {
-  id                        String             @id @default(cuid())
-  organizationId            String             @unique @map("organization_id")
-  organization              Organization       @relation(fields: [organizationId], references: [id], onDelete: Restrict)
-  plan                      String
-  interval                  BillingInterval
-  status                    SubscriptionStatus
-  extraSeats                Int                @default(0) @map("extra_seats")
-  pendingOperationId        String?            @map("pending_operation_id")
-  pendingSeatLimit          Int?               @map("pending_seat_limit")
-  pendingSeatLimitAt        DateTime?          @map("pending_seat_limit_at") @db.Timestamptz(3)
-  pendingDispatchDeadlineAt DateTime?          @map("pending_dispatch_deadline_at") @db.Timestamptz(3)
-  pendingSettledAt          DateTime?          @map("pending_settled_at") @db.Timestamptz(3)
-  pendingPlan               String?            @map("pending_plan")
-  pendingInterval           String?            @map("pending_interval")
-  pendingExtraSeats         Int?               @map("pending_extra_seats")
-  currentPeriodEnd          DateTime?          @map("current_period_end") @db.Timestamptz(3)
-  verifiedPaidThrough       DateTime?          @map("verified_paid_through") @db.Timestamptz(3)
-  cancelAtPeriodEnd         Boolean            @default(false) @map("cancel_at_period_end")
-  provider                  String
-  providerCustomerId        String?            @map("provider_customer_id")
-  providerSubscriptionId    String?            @map("provider_subscription_id")
-  providerUpdatedAt         DateTime           @map("provider_updated_at") @db.Timestamptz(3)
-  deletesAt                 DateTime?          @map("deletes_at") @db.Timestamptz(3)
-  pausedAt                  DateTime?          @map("paused_at") @db.Timestamptz(3)
-  createdAt                 DateTime           @default(now()) @map("created_at") @db.Timestamptz(3)
-  updatedAt                 DateTime           @updatedAt @map("updated_at") @db.Timestamptz(3)
+  id                         String             @id @default(cuid())
+  organizationId             String             @unique @map("organization_id")
+  organization               Organization       @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  plan                       String
+  interval                   BillingInterval
+  status                     SubscriptionStatus
+  extraSeats                 Int                @default(0) @map("extra_seats")
+  pendingOperationId         String?            @map("pending_operation_id")
+  pendingSeatLimit           Int?               @map("pending_seat_limit")
+  pendingSeatLimitAt         DateTime?          @map("pending_seat_limit_at") @db.Timestamptz(3)
+  pendingDispatchDeadlineAt  DateTime?          @map("pending_dispatch_deadline_at") @db.Timestamptz(3)
+  pendingDispatchMayHaveSent Boolean            @default(false) @map("pending_dispatch_may_have_sent")
+  pendingSettledAt           DateTime?          @map("pending_settled_at") @db.Timestamptz(3)
+  pendingPlan                String?            @map("pending_plan")
+  pendingInterval            String?            @map("pending_interval")
+  pendingExtraSeats          Int?               @map("pending_extra_seats")
+  currentPeriodEnd           DateTime?          @map("current_period_end") @db.Timestamptz(3)
+  verifiedPaidThrough        DateTime?          @map("verified_paid_through") @db.Timestamptz(3)
+  cancelAtPeriodEnd          Boolean            @default(false) @map("cancel_at_period_end")
+  provider                   String
+  providerCustomerId         String?            @map("provider_customer_id")
+  providerSubscriptionId     String?            @map("provider_subscription_id")
+  providerUpdatedAt          DateTime           @map("provider_updated_at") @db.Timestamptz(3)
+  deletesAt                  DateTime?          @map("deletes_at") @db.Timestamptz(3)
+  pausedAt                   DateTime?          @map("paused_at") @db.Timestamptz(3)
+  createdAt                  DateTime           @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt                  DateTime           @updatedAt @map("updated_at") @db.Timestamptz(3)
 
   @@unique([provider, providerSubscriptionId])
   @@map("subscription")

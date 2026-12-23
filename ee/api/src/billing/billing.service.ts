@@ -87,6 +87,7 @@ export const PENDING_CHANGE_SETTLE_MS = 15 * 60 * 1000;
 const NO_PENDING_CHANGE = {
   pendingOperationId: null,
   pendingDispatchDeadlineAt: null,
+  pendingDispatchMayHaveSent: false,
   pendingSettledAt: null,
   pendingSeatLimit: null,
   pendingSeatLimitAt: null,
@@ -98,6 +99,7 @@ const NO_PENDING_CHANGE = {
 type PendingChange = {
   pendingOperationId?: string | null;
   pendingDispatchDeadlineAt?: Date | null;
+  pendingDispatchMayHaveSent?: boolean;
   pendingSettledAt?: Date | null;
   pendingSeatLimitAt?: Date | null;
   pendingPlan?: string | null;
@@ -108,6 +110,8 @@ type PendingChange = {
 export type PendingChangeBinding = {
   pendingOperationId: string | null;
   pendingSeatLimitAt: Date;
+  pendingDispatchDeadlineAt?: Date | null;
+  pendingDispatchMayHaveSent?: boolean;
 };
 
 type Terms = { plan: string; interval: string; status: string; extraSeats: number };
@@ -134,7 +138,8 @@ function resolvesPendingChange(
   // nor a deadline window can release it. Only a fresh read that observes conclusive provider
   // terms (the requested terms or a cancellation) releases it; a definitive rejection clears a
   // first attempt's marker in the controller, while rejecting an identical retry restores the
-  // earlier reservation, and owners may retry the identical change to settle it.
+  // earlier reservation. Owners may retry an identical change only when the earlier dispatch is
+  // known to be unsent, never while it may have reached the provider.
   if (pending.pendingSettledAt == null) {
     if (freshReadAt === null) {
       return false;
@@ -160,20 +165,44 @@ function resolvesPendingChange(
 function pendingMarkerWhere(
   row: PendingChange | null,
   pendingRead: PendingChangeBinding | null | undefined,
-): { pendingOperationId: string | null; pendingSeatLimitAt: Date | null } {
+): {
+  pendingOperationId: string | null;
+  pendingSeatLimitAt: Date | null;
+  pendingDispatchDeadlineAt?: Date | null;
+  pendingDispatchMayHaveSent?: boolean;
+} {
   if (pendingRead === undefined) {
     return {
       pendingOperationId: row?.pendingOperationId ?? null,
       pendingSeatLimitAt: row?.pendingSeatLimitAt ?? null,
+      pendingDispatchDeadlineAt: row?.pendingDispatchDeadlineAt ?? null,
+      pendingDispatchMayHaveSent: row?.pendingDispatchMayHaveSent ?? false,
     };
   }
   if (pendingRead === null) {
-    return { pendingOperationId: null, pendingSeatLimitAt: null };
+    return {
+      pendingOperationId: null,
+      pendingSeatLimitAt: null,
+      pendingDispatchDeadlineAt: null,
+      pendingDispatchMayHaveSent: false,
+    };
   }
-  return {
+  const where = {
     pendingOperationId: pendingRead.pendingOperationId,
     pendingSeatLimitAt: pendingRead.pendingSeatLimitAt,
+  } as {
+    pendingOperationId: string | null;
+    pendingSeatLimitAt: Date | null;
+    pendingDispatchDeadlineAt?: Date | null;
+    pendingDispatchMayHaveSent?: boolean;
   };
+  if (pendingRead.pendingDispatchDeadlineAt !== undefined) {
+    where.pendingDispatchDeadlineAt = pendingRead.pendingDispatchDeadlineAt;
+  }
+  if (pendingRead.pendingDispatchMayHaveSent !== undefined) {
+    where.pendingDispatchMayHaveSent = pendingRead.pendingDispatchMayHaveSent;
+  }
+  return where;
 }
 
 function isUniqueViolation(error: unknown): boolean {
@@ -1405,11 +1434,27 @@ export class BillingService {
         row !== null &&
         (row.pendingOperationId ?? null) === pendingRead.pendingOperationId &&
         row.pendingSeatLimitAt != null &&
-        row.pendingSeatLimitAt.getTime() === pendingRead.pendingSeatLimitAt.getTime());
+        row.pendingSeatLimitAt.getTime() === pendingRead.pendingSeatLimitAt.getTime() &&
+        (pendingRead.pendingDispatchDeadlineAt === undefined ||
+          (row.pendingDispatchDeadlineAt ?? null)?.getTime() ===
+            pendingRead.pendingDispatchDeadlineAt?.getTime()) &&
+        (pendingRead.pendingDispatchMayHaveSent === undefined ||
+          (row.pendingDispatchMayHaveSent ?? false) === pendingRead.pendingDispatchMayHaveSent));
     const pendingMarkerIdentity = pendingMarkerWhere(row, pendingRead);
     const pendingForDecision =
       pendingRead !== undefined && pendingRead !== null && row !== null
-        ? { ...row, pendingSeatLimitAt: pendingRead.pendingSeatLimitAt }
+        ? {
+            ...row,
+            pendingSeatLimitAt: pendingRead.pendingSeatLimitAt,
+            pendingDispatchDeadlineAt:
+              pendingRead.pendingDispatchDeadlineAt !== undefined
+                ? pendingRead.pendingDispatchDeadlineAt
+                : row.pendingDispatchDeadlineAt ?? null,
+            pendingDispatchMayHaveSent:
+              pendingRead.pendingDispatchMayHaveSent !== undefined
+                ? pendingRead.pendingDispatchMayHaveSent
+                : row.pendingDispatchMayHaveSent ?? false,
+          }
         : row;
     // A fresh read can differ from the row at the same revision, if the provider changed the terms
     // without bumping it. The row cannot be trusted to judge a pending change then, so once the read
@@ -1615,6 +1660,7 @@ export class BillingService {
         ? {
             pendingOperationId: row.pendingOperationId ?? null,
             pendingDispatchDeadlineAt: row.pendingDispatchDeadlineAt ?? null,
+            pendingDispatchMayHaveSent: row.pendingDispatchMayHaveSent ?? false,
             pendingSettledAt: row.pendingSettledAt ?? null,
             pendingSeatLimit: row.pendingSeatLimit,
             pendingSeatLimitAt: row.pendingSeatLimitAt,

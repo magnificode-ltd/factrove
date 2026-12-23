@@ -92,6 +92,17 @@ export function readPaddleConfig(env: Record<string, string | undefined>): Paddl
 // Thrown for any non-2xx Paddle response. It carries the status and the error code
 // only: the response body can name customers or echo request contents, and the key
 // must never appear, so neither reaches the message.
+function markRequestNotSent<T>(error: T): T {
+  if (typeof error === "object" && error !== null) {
+    (error as { requestNotSent?: boolean }).requestNotSent = true;
+  }
+  return error;
+}
+
+function deadlineExceededError(): Error {
+  return markRequestNotSent(new Error("Paddle request deadline exceeded"));
+}
+
 export class PaddleApiError extends Error {
   readonly code: string;
 
@@ -331,13 +342,17 @@ export class PaddleProvider implements BillingProvider {
     body?: unknown,
     options?: ProviderListOptions,
   ): Promise<Record<string, unknown>> {
-    this.validateApiUrl(url);
+    try {
+      this.validateApiUrl(url);
+    } catch (error) {
+      throw markRequestNotSent(error);
+    }
     const controller = new AbortController();
     const deadline = options?.deadline;
     const remainingMs = deadline === undefined ? REQUEST_TIMEOUT_MS : deadline - this.clock();
     if (remainingMs <= 0) {
       controller.abort();
-      throw new Error("Paddle request deadline exceeded");
+      throw deadlineExceededError();
     }
     const timer = setTimeout(
       () => controller.abort(),
@@ -452,7 +467,7 @@ export class PaddleProvider implements BillingProvider {
     }
     const deadline = i.deadline;
     if (deadline !== undefined && this.clock() >= deadline) {
-      throw new Error("Paddle request deadline exceeded");
+      throw deadlineExceededError();
     }
     const raw = await this.request(
       "POST",
@@ -733,7 +748,13 @@ export class PaddleProvider implements BillingProvider {
     },
     options?: ChangePlanOptions,
   ): Promise<void> {
-    const items = await this.buildItems(i.plan, i.interval, i.extraSeats);
+    let items: { price_id: string; quantity: number }[];
+    try {
+      items = await this.buildItems(i.plan, i.interval, i.extraSeats);
+    } catch (error) {
+      // Catalog resolution happens before dispatch, so no PATCH was sent.
+      throw markRequestNotSent(error);
+    }
     // Resolve the catalog before committing dispatch, and do not send the PATCH when the dispatch
     // mark fails: the reservation must still belong to this operation when the request is sent.
     if (typeof options?.onDispatch === "function") {
@@ -743,7 +764,7 @@ export class PaddleProvider implements BillingProvider {
     // Enforce the recorded dispatch deadline immediately before sending. A worker paused after
     // committing the dispatch mark may resume after another instance replaced the reservation.
     if (deadline !== undefined && this.clock() >= deadline) {
-      throw new Error("Paddle request deadline exceeded");
+      throw deadlineExceededError();
     }
     await this.request(
       "PATCH",

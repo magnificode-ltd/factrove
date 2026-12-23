@@ -52,6 +52,7 @@ type ChangeRequest = {
 type PendingMarker = {
   pendingOperationId: string;
   pendingDispatchDeadlineAt: Date | null;
+  pendingDispatchMayHaveSent: boolean;
   pendingSettledAt: Date | null;
   pendingSeatLimit: number;
   pendingSeatLimitAt: Date;
@@ -156,6 +157,23 @@ function isDefinitiveProviderRejection(error: unknown): boolean {
   }
   const status = (error as { status?: unknown }).status;
   return typeof status === "number" && status >= 400 && status < 500 && status !== 408;
+}
+
+// A deadline error from the adapter is raised before the request starts, so the PATCH was never
+// sent. Errors from the request itself (timeouts, network failures, 5xx) may have reached the
+// provider and remain unresolved.
+function isKnownUnsentProviderError(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) {
+    return false;
+  }
+  const candidate = error as { requestNotSent?: unknown; message?: unknown };
+  return candidate.requestNotSent === true || candidate.message === "Paddle request deadline exceeded";
+}
+
+function isKnownUnsentMarker(marker: PendingMarker): boolean {
+  return marker.pendingDispatchMayHaveSent === false &&
+    marker.pendingDispatchDeadlineAt === null &&
+    marker.pendingSettledAt === null;
 }
 
 function isCustomerBindingConflict(error: unknown): boolean {
@@ -640,28 +658,25 @@ export class BillingController {
       }
       const held = await this.readHeldPendingChange(organizationId);
       if (held !== null) {
-        // An ambiguous write keeps its reservation until it is conclusive, so a different change
-        // stays blocked. Retrying the identical change after its recorded deadline is safe only
-        // when the provider snapshot has not already settled the requested terms: terms already in
-        // effect must not receive another PATCH. Any paused older dispatch has already lost its
-        // deadline. A successful retry settles the reservation, but rejecting the retry does not
-        // release the earlier unresolved write; only provider evidence can clear it.
-        const dispatchDeadlineAt =
-          held.marker.pendingDispatchDeadlineAt ??
-          new Date(held.marker.pendingSeatLimitAt.getTime() + PENDING_CHANGE_SETTLE_MS);
+        // A marker whose dispatch may have reached the provider keeps its reservation until the
+        // outcome is conclusive, so neither an identical retry nor a different change can be
+        // admitted while that earlier PATCH could still land. Only a marker whose dispatch is
+        // known to have never been sent may be retried automatically; a definitive rejection
+        // clears the marker before this branch.
         const requestedTermsInEffect =
           actual.plan === change.plan &&
           actual.interval === change.interval &&
           actual.extraSeats === change.extraSeats;
         const retryIdentical =
-          held.marker.pendingSettledAt === null &&
+          isKnownUnsentMarker(held.marker) &&
           held.marker.pendingPlan === change.plan &&
           held.marker.pendingInterval === change.interval &&
           held.marker.pendingExtraSeats === change.extraSeats &&
           held.providerSubscriptionId === storedSubscription.providerSubscriptionId &&
           actual.status !== "canceled" &&
           !requestedTermsInEffect &&
-          this.clock.now().getTime() >= dispatchDeadlineAt.getTime();
+          this.clock.now().getTime() >=
+            held.marker.pendingSeatLimitAt.getTime() + PENDING_CHANGE_SETTLE_MS;
         if (!retryIdentical) {
           throw billingError(409, "PLAN_CHANGE_IN_PROGRESS", PREVIOUS_PLAN_CHANGE_MESSAGE);
         }
@@ -721,6 +736,7 @@ export class BillingController {
       const marker = {
         pendingOperationId: (globalThis as { crypto: { randomUUID(): string } }).crypto.randomUUID(),
         pendingDispatchDeadlineAt: null,
+        pendingDispatchMayHaveSent: false,
         pendingSettledAt: null,
         pendingSeatLimit: Math.min(currentSeats, requestedSeats),
         pendingSeatLimitAt: this.clock.now(),
@@ -1585,6 +1601,7 @@ export class BillingController {
         providerSubscriptionId: true,
         pendingOperationId: true,
         pendingDispatchDeadlineAt: true,
+        pendingDispatchMayHaveSent: true,
         pendingSettledAt: true,
         pendingSeatLimit: true,
         pendingSeatLimitAt: true,
@@ -1607,6 +1624,7 @@ export class BillingController {
       marker: {
         pendingOperationId: row.pendingOperationId,
         pendingDispatchDeadlineAt: row.pendingDispatchDeadlineAt ?? null,
+        pendingDispatchMayHaveSent: row.pendingDispatchMayHaveSent ?? false,
         pendingSettledAt: row.pendingSettledAt ?? null,
         pendingSeatLimit: row.pendingSeatLimit,
         pendingSeatLimitAt: row.pendingSeatLimitAt,
@@ -1636,6 +1654,7 @@ export class BillingController {
           status: true,
           pendingOperationId: true,
           pendingDispatchDeadlineAt: true,
+          pendingDispatchMayHaveSent: true,
           pendingSettledAt: true,
           pendingSeatLimit: true,
           pendingSeatLimitAt: true,
@@ -1660,6 +1679,7 @@ export class BillingController {
         subscription.pendingSeatLimitAt.getTime() !== expected.pendingSeatLimitAt.getTime() ||
         subscription.pendingDispatchDeadlineAt?.getTime() !==
           expected.pendingDispatchDeadlineAt?.getTime() ||
+        (subscription.pendingDispatchMayHaveSent ?? false) !== expected.pendingDispatchMayHaveSent ||
         subscription.pendingSettledAt !== null ||
         subscription.pendingPlan !== change.plan ||
         subscription.pendingInterval !== change.interval ||
@@ -1670,6 +1690,7 @@ export class BillingController {
       const marker = {
         pendingOperationId: (globalThis as { crypto: { randomUUID(): string } }).crypto.randomUUID(),
         pendingDispatchDeadlineAt: null,
+        pendingDispatchMayHaveSent: false,
         pendingSettledAt: null,
         pendingSeatLimit: subscription.pendingSeatLimit,
         pendingSeatLimitAt: this.clock.now(),
@@ -1683,6 +1704,7 @@ export class BillingController {
           pendingOperationId: expected.pendingOperationId,
           pendingSeatLimitAt: expected.pendingSeatLimitAt,
           pendingDispatchDeadlineAt: expected.pendingDispatchDeadlineAt ?? null,
+          pendingDispatchMayHaveSent: expected.pendingDispatchMayHaveSent,
           pendingSettledAt: null,
         },
         data: marker,
@@ -1694,11 +1716,12 @@ export class BillingController {
     });
   }
 
-  // Sends one provider PATCH under a held reservation. The dispatch deadline is committed before
-  // the request and also enforced by the adapter immediately before send. A definitive rejection
-  // releases the reservation for a first attempt; when this dispatch retried an earlier unsettled
-  // reservation, its rejection restores that earlier marker so provider evidence must resolve it.
-  // Ambiguous outcomes leave the reservation held until a conclusive provider read.
+  // Sends one provider PATCH under a held reservation. The reservation is marked as a dispatch
+  // attempt before the provider is called, so even a worker that never reaches the adapter's send
+  // check leaves evidence that this PATCH may already be in flight or land later. The adapter
+  // commits the dispatch deadline immediately before send and refuses to send past it. Only a
+  // PATCH known to be unsent or definitively rejected releases the reservation; ambiguous outcomes
+  // leave it held until a conclusive provider read or operator resolution.
   private async dispatchPlanChange(
     provider: BillingProvider,
     organizationId: string,
@@ -1706,6 +1729,35 @@ export class BillingController {
     change: ChangeRequest,
     previousMarker?: PendingMarker,
   ): Promise<void> {
+    try {
+      await this.prisma.$transaction(async (tx) => {
+        await lockOrganization(tx, organizationId);
+        const updated = await tx.subscription.updateMany({
+          where: {
+            organizationId,
+            pendingOperationId: pending.marker.pendingOperationId,
+            pendingSeatLimitAt: pending.marker.pendingSeatLimitAt,
+            pendingDispatchDeadlineAt: pending.marker.pendingDispatchDeadlineAt ?? null,
+            pendingDispatchMayHaveSent: pending.marker.pendingDispatchMayHaveSent,
+            pendingSettledAt: null,
+          },
+          data: { pendingDispatchMayHaveSent: true },
+        });
+        if (updated.count !== 1) {
+          throw billingError(
+            409,
+            "PLAN_CHANGE_IN_PROGRESS",
+            PREVIOUS_PLAN_CHANGE_MESSAGE,
+          );
+        }
+      });
+    } catch (error) {
+      if (error instanceof ApiErrorException) {
+        throw error;
+      }
+      throw providerError();
+    }
+
     const changeOptions: ChangePlanOptions = {
       operationId: pending.marker.pendingOperationId,
       onDispatch: async () => {
@@ -1720,6 +1772,7 @@ export class BillingController {
               pendingOperationId: pending.marker.pendingOperationId,
               pendingSeatLimitAt: pending.marker.pendingSeatLimitAt,
               pendingDispatchDeadlineAt: pending.marker.pendingDispatchDeadlineAt ?? null,
+              pendingDispatchMayHaveSent: true,
               pendingSettledAt: null,
             },
             data: { pendingDispatchDeadlineAt: dispatchDeadlineAt },
@@ -1753,6 +1806,7 @@ export class BillingController {
             organizationId,
             pendingOperationId: pending.marker.pendingOperationId,
             pendingSeatLimitAt: pending.marker.pendingSeatLimitAt,
+            pendingDispatchMayHaveSent: true,
           },
           data: { pendingSettledAt: this.clock.now() },
         });
@@ -1761,47 +1815,70 @@ export class BillingController {
       if (error instanceof ApiErrorException) {
         throw error;
       }
-      if (isDefinitiveProviderRejection(error)) {
+      const clearMarker = async (tx: Prisma.TransactionClient) => {
+        await tx.subscription.updateMany({
+          where: {
+            organizationId,
+            pendingOperationId: pending.marker.pendingOperationId,
+            pendingSeatLimitAt: pending.marker.pendingSeatLimitAt,
+            pendingSettledAt: null,
+          },
+          data: {
+            pendingOperationId: null,
+            pendingDispatchDeadlineAt: null,
+            pendingDispatchMayHaveSent: false,
+            pendingSettledAt: null,
+            pendingSeatLimit: null,
+            pendingSeatLimitAt: null,
+            pendingPlan: null,
+            pendingInterval: null,
+            pendingExtraSeats: null,
+          },
+        });
+      };
+      const restorePreviousMarker = async (tx: Prisma.TransactionClient) => {
+        await tx.subscription.updateMany({
+          where: {
+            organizationId,
+            pendingOperationId: pending.marker.pendingOperationId,
+            pendingSeatLimitAt: pending.marker.pendingSeatLimitAt,
+            pendingSettledAt: null,
+          },
+          data: {
+            pendingOperationId: previousMarker!.pendingOperationId,
+            pendingDispatchDeadlineAt: previousMarker!.pendingDispatchDeadlineAt,
+            pendingDispatchMayHaveSent: previousMarker!.pendingDispatchMayHaveSent,
+            pendingSettledAt: null,
+            pendingSeatLimit: previousMarker!.pendingSeatLimit,
+            pendingSeatLimitAt: previousMarker!.pendingSeatLimitAt,
+            pendingPlan: previousMarker!.pendingPlan,
+            pendingInterval: previousMarker!.pendingInterval,
+            pendingExtraSeats: previousMarker!.pendingExtraSeats,
+          },
+        });
+      };
+      if (isKnownUnsentProviderError(error)) {
         await this.prisma
           .$transaction(async (tx) => {
             await lockOrganization(tx, organizationId);
-            const where = {
-              organizationId,
-              pendingOperationId: pending.marker.pendingOperationId,
-              pendingSeatLimitAt: pending.marker.pendingSeatLimitAt,
-              pendingSettledAt: null,
-            };
+            if (previousMarker !== undefined && !isKnownUnsentMarker(previousMarker)) {
+              await restorePreviousMarker(tx);
+            } else {
+              await clearMarker(tx);
+            }
+          })
+          .catch(() => undefined);
+      } else if (isDefinitiveProviderRejection(error)) {
+        await this.prisma
+          .$transaction(async (tx) => {
+            await lockOrganization(tx, organizationId);
             if (previousMarker === undefined) {
-              await tx.subscription.updateMany({
-                where,
-                data: {
-                  pendingOperationId: null,
-                  pendingDispatchDeadlineAt: null,
-                  pendingSettledAt: null,
-                  pendingSeatLimit: null,
-                  pendingSeatLimitAt: null,
-                  pendingPlan: null,
-                  pendingInterval: null,
-                  pendingExtraSeats: null,
-                },
-              });
+              await clearMarker(tx);
             } else {
               // A rejected retry does not prove the earlier ambiguous write failed. Restore the
               // reservation it replaced so the seat cap stays, different changes stay blocked, and
               // provider evidence can still settle the earlier write.
-              await tx.subscription.updateMany({
-                where,
-                data: {
-                  pendingOperationId: previousMarker.pendingOperationId,
-                  pendingDispatchDeadlineAt: previousMarker.pendingDispatchDeadlineAt,
-                  pendingSettledAt: null,
-                  pendingSeatLimit: previousMarker.pendingSeatLimit,
-                  pendingSeatLimitAt: previousMarker.pendingSeatLimitAt,
-                  pendingPlan: previousMarker.pendingPlan,
-                  pendingInterval: previousMarker.pendingInterval,
-                  pendingExtraSeats: previousMarker.pendingExtraSeats,
-                },
-              });
+              await restorePreviousMarker(tx);
             }
           })
           .catch(() => undefined);
@@ -1820,13 +1897,20 @@ export class BillingController {
     try {
       const pendingSubscription = await this.prisma.subscription.findUnique({
         where: { organizationId },
-        select: { pendingOperationId: true, pendingSeatLimitAt: true },
+        select: {
+          pendingOperationId: true,
+          pendingSeatLimitAt: true,
+          pendingDispatchDeadlineAt: true,
+          pendingDispatchMayHaveSent: true,
+        },
       });
       const pendingRead =
         pendingSubscription !== null && pendingSubscription.pendingSeatLimitAt != null
           ? {
               pendingOperationId: pendingSubscription.pendingOperationId ?? null,
               pendingSeatLimitAt: pendingSubscription.pendingSeatLimitAt,
+              pendingDispatchDeadlineAt: pendingSubscription.pendingDispatchDeadlineAt ?? null,
+              pendingDispatchMayHaveSent: pendingSubscription.pendingDispatchMayHaveSent ?? false,
             }
           : null;
       const readAt = this.clock.now();

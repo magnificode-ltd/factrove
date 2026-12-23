@@ -73,7 +73,12 @@ type ReconciliationResult = {
 type ReconciliationOptions = { deadline?: number };
 
 function pendingChangeBinding(
-  row: { pendingOperationId?: string | null; pendingSeatLimitAt?: Date | null } | null,
+  row: {
+    pendingOperationId?: string | null;
+    pendingSeatLimitAt?: Date | null;
+    pendingDispatchDeadlineAt?: Date | null;
+    pendingDispatchMayHaveSent?: boolean | null;
+  } | null,
 ): PendingChangeBinding | null {
   if (row === null || row.pendingSeatLimitAt == null) {
     return null;
@@ -81,6 +86,8 @@ function pendingChangeBinding(
   return {
     pendingOperationId: row.pendingOperationId ?? null,
     pendingSeatLimitAt: row.pendingSeatLimitAt,
+    pendingDispatchDeadlineAt: row.pendingDispatchDeadlineAt ?? null,
+    pendingDispatchMayHaveSent: row.pendingDispatchMayHaveSent ?? false,
   };
 }
 
@@ -508,6 +515,8 @@ export class BillingReconciliation {
         providerSubscriptionId: true,
         pendingOperationId: true,
         pendingSeatLimitAt: true,
+        pendingDispatchDeadlineAt: true,
+        pendingDispatchMayHaveSent: true,
       },
       orderBy: { organizationId: "asc" },
     });
@@ -729,7 +738,12 @@ export class BillingReconciliation {
             }
             const pendingSubscription = await this.prisma.subscription.findUnique({
               where: { organizationId },
-              select: { pendingOperationId: true, pendingSeatLimitAt: true },
+              select: {
+                pendingOperationId: true,
+                pendingSeatLimitAt: true,
+                pendingDispatchDeadlineAt: true,
+                pendingDispatchMayHaveSent: true,
+              },
             });
             pendingRead = pendingChangeBinding(pendingSubscription);
             const confirmed = await this.confirmLiveCandidate(

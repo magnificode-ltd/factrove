@@ -37,6 +37,7 @@ type SubscriptionRow = {
   extraSeats: number;
   pendingOperationId?: string | null;
   pendingDispatchDeadlineAt?: Date | null;
+  pendingDispatchMayHaveSent?: boolean;
   pendingSettledAt?: Date | null;
   pendingSeatLimit?: number | null;
   pendingSeatLimitAt?: Date | null;
@@ -147,7 +148,10 @@ function matchesSubscriptionWhere(
   where: Record<string, unknown>,
 ): boolean {
   for (const [key, value] of Object.entries(where)) {
-    const actual = row[key];
+    let actual = row[key];
+    if (key === "pendingDispatchMayHaveSent" && actual === undefined) {
+      actual = false;
+    }
     if (value == null) {
       if (actual != null) return false;
     } else if (value instanceof Date) {
@@ -4560,6 +4564,7 @@ describe("BillingController.changeSubscription", () => {
     extraSeats: number;
     pendingOperationId?: string | null;
     pendingDispatchDeadlineAt?: Date | null;
+    pendingDispatchMayHaveSent?: boolean;
     pendingSettledAt?: Date | null;
     pendingSeatLimit: number | null;
     pendingSeatLimitAt: Date | null;
