@@ -2415,7 +2415,7 @@ describe("billing HTTP pending plan changes", () => {
     );
 
     // A matching read releases an unacknowledged change only once its dispatch deadline has passed.
-    advance(15);
+    advance(16);
     await org.reconcile();
     expect(await org.row()).toMatchObject({
       plan: "team",
@@ -3320,7 +3320,8 @@ describe("billing HTTP pending plan changes", () => {
     Object.assign(org.live, { extraSeats: 0, occurredAt: new Date(hoursAgo.getTime() + newer * 1000) });
     expect(await org.change(0)).toBe(202);
     expect(provider.changePlanRequests).toEqual([]);
-    expect(await org.row()).toMatchObject({ ...noMarker, extraSeats: newer === 0 ? 5 : 0 });
+    expect(await org.row()).toMatchObject({ ...noMarker, extraSeats: 0 });
+    expect(await org.seatLimit()).toBe(seats(0));
   });
 
   it("strands nothing when the provider cannot be read before a change", async () => {
@@ -3407,5 +3408,176 @@ describe("billing HTTP pending plan changes", () => {
     await org.reconcile();
     expect(alerts()).toEqual([]);
     expect(await org.row()).toMatchObject(noMarker);
+  });
+
+  it("does not report the current terms as in effect while a marker without an operation id is held", async () => {
+    const org = await setup(5);
+    await seedMarker(org.organizationId, { pendingOperationId: null, pendingDispatchMayHaveSent: false });
+    expect(await org.change(5)).toBe(409);
+    expect(provider.changePlanRequests).toEqual([]);
+    expect(await org.row()).toMatchObject({ pendingSeatLimit: seats(0) });
+  });
+
+  it("releases a marker without an operation id on a matching read only once it is old", async () => {
+    const org = await setup(5);
+    await seedMarker(org.organizationId, { pendingOperationId: null, pendingDispatchMayHaveSent: false });
+    Object.assign(org.live, { extraSeats: 0, occurredAt: new Date(hoursAgo.getTime() + 1000) });
+    await org.reconcile();
+    expect(await org.row()).toMatchObject({ extraSeats: 0, pendingSeatLimit: seats(0) });
+    advance(16);
+    await org.reconcile();
+    expect(await org.row()).toMatchObject(noMarker);
+  });
+
+  it("does not send over another owner's change that landed while a pending one was being read", async () => {
+    const org = await setup(0);
+    expect(await org.change(3)).toBe(202);
+    const read = provider.getSubscription;
+    let release: (() => void) | undefined;
+    provider.getSubscription = async (id?: string) => {
+      if (release === undefined) {
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+      }
+      return read(id);
+    };
+    const late = org.change(7);
+    await vi.waitFor(() => expect(release).toBeDefined());
+    // The held change is confirmed, and another owner then makes one of their own.
+    expect(await org.webhook({ ...org.live, extraSeats: 3, occurredAt: clock.current })).toBe("applied");
+    Object.assign(org.live, { extraSeats: 3, occurredAt: clock.current });
+    advance(1);
+    expect(await org.change(5)).toBe(202);
+    Object.assign(org.live, { extraSeats: 5, occurredAt: clock.current });
+    expect(await org.webhook({ ...org.live })).toBe("applied");
+    release?.();
+    expect(await late).toBe(409);
+    expect(provider.changePlanRequests.map((sent) => sent.extraSeats)).toEqual([3, 5]);
+    expect(await org.row()).toMatchObject(noMarker);
+  });
+
+  it("does not release a change on a read that started before its acknowledgement", async () => {
+    const org = await setup(5);
+    let acknowledge: (() => void) | undefined;
+    provider.changePlan = async (input, options) => {
+      await options.onDispatch();
+      provider.changePlanRequests.push(input);
+      await new Promise<void>((resolve) => {
+        acknowledge = resolve;
+      });
+    };
+    const first = org.change(0);
+    await vi.waitFor(() => expect(acknowledge).toBeDefined());
+    advance(16);
+    const read = provider.getSubscription;
+    let release: (() => void) | undefined;
+    provider.getSubscription = async (id?: string) => {
+      const snapshot = await read(id);
+      if (id === org.live.providerSubscriptionId && release === undefined) {
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+      }
+      return snapshot;
+    };
+    const reconciling = org.reconcile();
+    await vi.waitFor(() => expect(release).toBeDefined());
+    advance(1);
+    acknowledge?.();
+    expect(await first).toBe(202);
+    release?.();
+    await reconciling;
+    expect(await org.row()).toMatchObject({ pendingSeatLimit: seats(0), pendingExtraSeats: 0 });
+    // A read started after the acknowledgement releases it.
+    await org.reconcile();
+    expect(await org.row()).toMatchObject(noMarker);
+  });
+
+  it("tries a failed release a second time", async () => {
+    const org = await setup(5);
+    await prisma.$executeRawUnsafe("CREATE SEQUENCE release_attempts");
+    await prisma.$executeRawUnsafe(`
+      CREATE FUNCTION refuse_first_release() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF nextval('release_attempts') = 1 THEN RAISE EXCEPTION 'release refused'; END IF;
+        RETURN NEW;
+      END $$`);
+    await prisma.$executeRawUnsafe(`
+      CREATE TRIGGER refuse_first_release BEFORE UPDATE ON subscription FOR EACH ROW
+      WHEN (OLD.pending_seat_limit IS NOT NULL AND NEW.pending_seat_limit IS NULL)
+      EXECUTE FUNCTION refuse_first_release()`);
+    try {
+      failChangeWith(400);
+      expect(await org.change(0)).toBe(502);
+    } finally {
+      await prisma.$executeRawUnsafe("DROP TRIGGER refuse_first_release ON subscription");
+      await prisma.$executeRawUnsafe("DROP FUNCTION refuse_first_release()");
+      await prisma.$executeRawUnsafe("DROP SEQUENCE release_attempts");
+    }
+    expect(await org.row()).toMatchObject(noMarker);
+  });
+
+  it.each(["a change request", "reconciliation"])(
+    "does not retire a marker whose dispatch was recorded just before %s retired it",
+    async (path) => {
+      const org = await setup(5);
+      let resume: (() => void) | undefined;
+      let recorded: (() => void) | undefined;
+      let finish: (() => void) | undefined;
+      const dispatched = new Promise<void>((resolve) => {
+        recorded = resolve;
+      });
+      provider.changePlan = async (input, options) => {
+        await new Promise<void>((resolve) => {
+          resume = resolve;
+        });
+        await options.onDispatch();
+        recorded?.();
+        await new Promise<void>((resolve) => {
+          finish = resolve;
+        });
+        provider.changePlanRequests.push(input);
+      };
+      const first = org.change(0);
+      await vi.waitFor(() => expect(resume).toBeDefined());
+      advance(16);
+      const billing = app.get(BillingService);
+      const retire = billing.retireUnsentPendingChange.bind(billing);
+      // The worker records its dispatch after the marker was judged unsent and before the retire.
+      vi.spyOn(billing, "retireUnsentPendingChange").mockImplementation(async (organizationId, marker) => {
+        if (organizationId === org.organizationId) {
+          resume?.();
+          await dispatched;
+        }
+        return retire(organizationId, marker);
+      });
+      if (path === "reconciliation") {
+        await org.reconcile();
+      } else {
+        expect(await org.change(3)).toBe(409);
+      }
+      expect(await org.row()).toMatchObject({
+        pendingDispatchMayHaveSent: true,
+        pendingSeatLimit: seats(0),
+        pendingExtraSeats: 0,
+      });
+      finish?.();
+      expect(await first).toBe(202);
+      expect(provider.changePlanRequests.map((sent) => sent.extraSeats)).toEqual([0]);
+    },
+  );
+
+  it("does not alert when the unresolved subscription reads as canceled", async () => {
+    const org = await setup(5);
+    failChangeWith();
+    expect(await org.change(0)).toBe(502);
+    advance(16);
+    const send = vi.spyOn(app.get(BillingAlerts), "send");
+    // Older than the stored row, so it is not applied and the marker stays.
+    Object.assign(org.live, { status: "canceled", occurredAt: new Date(hoursAgo.getTime() - 1000) });
+    await org.reconcile();
+    expect(await org.row()).toMatchObject({ pendingSeatLimit: seats(0) });
+    expect(send).not.toHaveBeenCalledWith("plan_change.unresolved", org.organizationId, expect.anything());
   });
 });

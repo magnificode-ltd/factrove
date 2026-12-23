@@ -1027,7 +1027,20 @@ describe("BillingService.recordAndApply", () => {
         occurredAt: new Date("2026-01-16T00:17:00Z"),
       }),
       false,
-      dispatchDeadlineAt,
+      new Date(dispatchDeadlineAt.getTime() + 10_000),
+    );
+    expect(prisma.subscriptions.get("org_1")?.pendingOperationId).toBe("op_dispatch");
+
+    await service.applySnapshot(
+      "paddle",
+      snapshot({
+        plan: "team",
+        interval: "month",
+        extraSeats: 5,
+        occurredAt: new Date("2026-01-16T00:17:00Z"),
+      }),
+      false,
+      new Date(dispatchDeadlineAt.getTime() + 30_000),
     );
     const row = prisma.subscriptions.get("org_1");
     expect(row?.pendingOperationId).toBeNull();
@@ -5000,7 +5013,10 @@ describe("BillingController.changeSubscription", () => {
     ]);
   });
 
-  it("re-reads the subscription row under the organization lock", async () => {
+  it.each([
+    ["another subscription", { providerSubscriptionId: "sub_2" }],
+    ["other terms", { plan: "standard", extraSeats: 3 }],
+  ])("re-reads the row under the organization lock and refuses %s", async (_label, moved) => {
     const { controller, requests, subscriptions, lockQueries } = setup({
       row: {
         organizationId: "org_1",
@@ -5015,12 +5031,14 @@ describe("BillingController.changeSubscription", () => {
       lockedRow: {
         organizationId: "org_1",
         provider: "paddle",
-        providerSubscriptionId: "sub_2",
+        providerSubscriptionId: "sub_1",
         providerCustomerId: "ct_1",
-        plan: "standard",
-        extraSeats: 0,
+        plan: "team",
+        extraSeats: 5,
         pendingSeatLimit: null,
         pendingSeatLimitAt: null,
+        providerUpdatedAt: new Date("2026-01-01T00:00:00Z"),
+        ...moved,
       },
     });
     await expect(controller.changeSubscription(request)).rejects.toMatchObject({
@@ -5030,7 +5048,7 @@ describe("BillingController.changeSubscription", () => {
     expect(lockQueries).toHaveLength(2);
     expect(requests).toEqual([]);
     expect(subscriptions.get("org_1")).toMatchObject({
-      providerSubscriptionId: "sub_2",
+      ...moved,
       pendingSeatLimit: null,
     });
   });

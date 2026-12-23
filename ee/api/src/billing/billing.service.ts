@@ -84,6 +84,10 @@ const LIVE_STATUSES: readonly string[] = [...ACTIVE_STATUSES, "paused"];
 // fresh read that does not show the requested terms can release them.
 export const PENDING_CHANGE_SETTLE_MS = 15 * 60 * 1000;
 
+// Allowed past a dispatch deadline before a matching read may release an unacknowledged marker: for
+// clock differences between instances, and a process that froze just before its send.
+const PENDING_RELEASE_MARGIN_MS = 30 * 1000;
+
 const NO_PENDING_CHANGE = {
   pendingOperationId: null,
   pendingDispatchDeadlineAt: null,
@@ -105,6 +109,17 @@ type PendingChange = {
   pendingPlan?: string | null;
   pendingInterval?: string | null;
   pendingExtraSeats?: number | null;
+};
+
+// A stored row as a request saw it. Passing it lets that request's provider read correct the row
+// although the revision time did not move.
+export type UnrevisedRepair = {
+  providerSubscriptionId: string;
+  providerUpdatedAt: Date;
+  plan: string;
+  interval: string;
+  extraSeats: number;
+  status: string;
 };
 
 export type PendingChangeBinding = {
@@ -161,11 +176,17 @@ function resolvesPendingChange(
       return false;
     }
     // Until the dispatch deadline the PATCH may not even have left, so requested terms seen now can
-    // be someone else's and ours could still follow. A cancellation is final either way.
+    // be someone else's and ours could still follow. A cancellation is final either way. A marker
+    // without an operation id recorded no deadline, so its age stands in for one.
+    const deadline =
+      pending.pendingDispatchDeadlineAt?.getTime() ??
+      (pending.pendingOperationId == null
+        ? pending.pendingSeatLimitAt.getTime() + PENDING_CHANGE_SETTLE_MS
+        : null);
     if (
       terms.status !== "canceled" &&
-      pending.pendingDispatchDeadlineAt != null &&
-      freshReadAt.getTime() < pending.pendingDispatchDeadlineAt.getTime()
+      deadline !== null &&
+      freshReadAt.getTime() < deadline + PENDING_RELEASE_MARGIN_MS
     ) {
       return false;
     }
@@ -176,6 +197,10 @@ function resolvesPendingChange(
     return matches;
   }
   if (freshReadAt.getTime() < pending.pendingSeatLimitAt.getTime()) {
+    return false;
+  }
+  // A read that started before the acknowledgement may not show the change yet.
+  if (terms.status !== "canceled" && freshReadAt.getTime() < pending.pendingSettledAt.getTime()) {
     return false;
   }
   return (
@@ -1232,6 +1257,7 @@ export class BillingService {
     freshReadAt: Date | null = null,
     deadlineMs?: number,
     pendingRead?: PendingChangeBinding | null,
+    repair?: UnrevisedRepair,
   ): Promise<ApplyOutcome> {
     const verifiedPaidEnd = await this.verifyCanceledPaidThrough(snapshot, deadlineMs);
     let preAttribution: SnapshotAttribution | undefined;
@@ -1266,6 +1292,7 @@ export class BillingService {
         preAttribution,
         preReplacementConfirmation,
         pendingRead,
+        repair,
       ),
     );
     if (settled.alert) {
@@ -1427,6 +1454,7 @@ export class BillingService {
     preAttribution?: SnapshotAttribution,
     preReplacementConfirmation?: PreReplacementConfirmation,
     pendingRead?: PendingChangeBinding | null,
+    repair?: UnrevisedRepair,
   ): Promise<TransactionResult> {
     let organizationId: string;
     let binding: SnapshotIntentBinding | undefined;
@@ -1520,6 +1548,18 @@ export class BillingService {
       pendingMarkerMatchesRead &&
       pendingForDecision !== null &&
       resolvesPendingChange(pendingForDecision, s, freshReadAt);
+    // Only for the request that read the provider, with no change pending and the row still as that
+    // request saw it. Other reads and webhooks may be older than the row they would overwrite.
+    const unrevisedRepair =
+      repair !== undefined &&
+      unrevisedDifference &&
+      !pendingMarkerExists &&
+      row.providerSubscriptionId === repair.providerSubscriptionId &&
+      row.providerUpdatedAt.getTime() === repair.providerUpdatedAt.getTime() &&
+      row.plan === repair.plan &&
+      row.interval === repair.interval &&
+      row.extraSeats === repair.extraSeats &&
+      row.status === repair.status;
     // A fresh snapshot at the stored revision can independently confirm an unsettled marker, even
     // when a webhook already stored the same requested terms. Only the snapshot's own terms may
     // release an unsettled marker here; stored terms alone cannot.
@@ -1537,7 +1577,8 @@ export class BillingService {
       row.provider === provider &&
       (row.providerSubscriptionId === null || row.providerSubscriptionId === s.providerSubscriptionId) &&
       s.occurredAt <= row.providerUpdatedAt &&
-      !unrevisedChangeLanded
+      !unrevisedChangeLanded &&
+      !unrevisedRepair
     ) {
       // Otherwise the row is at least as new as this read, so its terms are the ones to judge by.
       // An unsettled marker cannot be released from stored terms: those may come from a delayed
