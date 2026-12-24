@@ -114,6 +114,33 @@ describe("sharing audience in a browser", () => {
       }, 45_000);
     }
   }
+
+  it("keeps the options in place when the panel grows for a row halfway down the page", async () => {
+    const page = await openPage("share-audience.html", 1280);
+    try {
+      await page.locator("main").evaluate((element) => {
+        element.style.paddingTop = "380px";
+      });
+      await page.getByRole("button", { name: "Share", exact: true }).first().click();
+      const popover = page.getByRole("region", { name: "Sharing" });
+      const top = page.getByRole("button", { name: "Share", exact: true }).first();
+      const rowTop = (await top.boundingBox())!.y;
+      expect((await popover.boundingBox())!.y).toBeLessThan(rowTop);
+
+      await popover.getByRole("radio", { name: "Public" }).click();
+      await expectFocused(popover.getByRole("button", { name: "Copy link" }));
+      expect((await popover.boundingBox())!.y).toBeLessThan(rowTop);
+      expect(await popover.evaluate((element) => element.scrollTop)).toBe(0);
+
+      // A pointer click at the option's position, without Playwright scrolling it into view first.
+      const box = (await popover.getByRole("radio", { name: "Private" }).boundingBox())!;
+      await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+      await popover.getByTestId("share-url").waitFor({ state: "hidden" });
+      expect(await writes(page)).toEqual(["POST", "DELETE"]);
+    } finally {
+      await page.close();
+    }
+  }, 30_000);
 });
 
 async function writes(page: Page): Promise<string[]> {

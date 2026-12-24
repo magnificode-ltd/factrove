@@ -1027,8 +1027,8 @@ async function checkPublicShare(plainId, fixture, configDir) {
   try {
     await stopPage.goto(`${webOrigin}/artifacts/${plainId}`);
     await openOwnerSharePanel(stopPage);
-    await stopPage.getByRole("button", { name: "Stop sharing" }).click();
-    await stopPage.getByRole("button", { name: "Share" }).waitFor();
+    await stopPage.getByRole("radio", { name: "Private" }).click();
+    await stopPage.getByRole("button", { name: "Share", exact: true }).waitFor();
   } finally {
     await stopPage.close();
   }
@@ -1320,7 +1320,7 @@ function printedShareUrl(stdout) {
 }
 
 async function openOwnerSharePanel(page) {
-  const region = page.getByRole("region", { name: "Public link" });
+  const region = page.getByRole("region", { name: "Sharing" });
   if ((await region.count()) === 0) {
     await page.getByRole("button", { name: /Sharing/ }).click();
   }

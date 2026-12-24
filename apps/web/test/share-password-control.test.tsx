@@ -205,7 +205,7 @@ describe("share password controls", () => {
     expect(section?.textContent).toContain("Password protected");
     expect(document.querySelector('input[name="share-password"]')).toBeNull();
     expect(document.body.textContent).not.toContain("open sesame 42");
-    expect(document.body.textContent).toContain("Anyone with this link and its password");
+    expect(document.body.textContent).toContain("Anyone with the link and its password");
     expect(document.body.textContent).not.toContain("Too many wrong guesses");
   });
 

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { Globe, KeyRound, Link2, LockKeyhole, LockKeyholeOpen, Users } from "lucide-react";
 import { Popover } from "radix-ui";
 import { toast } from "sonner";
@@ -52,6 +52,7 @@ export function ShareControl({
   const focusCopyRef = useRef(false);
   const wasOpenRef = useRef(false);
   const open = opener !== null;
+  const side = useMemo(() => roomierSide(opener), [opener]);
   const panelId = `public-link-${artifactId}`;
   const link = share.shareUrl ?? viewerUrl ?? "";
 
@@ -75,7 +76,8 @@ export function ShareControl({
     focusCopyRef.current = false;
     // Focus moves only if the person is still in the popover.
     if (contentRef.current?.contains(document.activeElement)) {
-      linkRef.current?.querySelector("button")?.focus();
+      // Scrolling here would push the options out of a short popover.
+      linkRef.current?.querySelector("button")?.focus({ preventScroll: true });
     }
   }, [share.shareUrl]);
 
@@ -170,7 +172,7 @@ export function ShareControl({
           id={panelId}
           role="region"
           aria-label="Sharing"
-          side="bottom"
+          side={side}
           align="end"
           sideOffset={8}
           collisionPadding={16}
@@ -193,6 +195,7 @@ export function ShareControl({
             accessType={accessType}
             organizationName={organizationName}
             shared={share.shared}
+            passwordProtected={share.passwordProtected}
             busy={pending !== null}
             onChoose={choose}
           />
@@ -233,16 +236,31 @@ export function ShareControl({
   );
 }
 
+// The popover grows once the link exists. Choosing the side when it opens keeps it from jumping
+// across the row under the pointer.
+const PUBLIC_PANEL_HEIGHT = 500;
+
+function roomierSide(opener: HTMLElement | null): "top" | "bottom" {
+  if (!opener) {
+    return "bottom";
+  }
+  const { top, bottom } = opener.getBoundingClientRect();
+  const below = window.innerHeight - bottom;
+  return below < PUBLIC_PANEL_HEIGHT && top > below ? "top" : "bottom";
+}
+
 function AudienceOptions({
   accessType,
   organizationName,
   shared,
+  passwordProtected,
   busy,
   onChoose
 }: {
   accessType: AccessType;
   organizationName: string | null;
   shared: boolean;
+  passwordProtected: boolean;
   busy: boolean;
   onChoose: (makePublic: boolean) => void;
 }) {
@@ -262,7 +280,12 @@ function AudienceOptions({
             "Members of your organization"
           )
         },
-    { makePublic: true, icon: Globe, title: "Public", detail: "Anyone with the link, no account needed" }
+    {
+      makePublic: true,
+      icon: Globe,
+      title: "Public",
+      detail: passwordProtected ? "Anyone with the link and its password, no account needed" : "Anyone with the link, no account needed"
+    }
   ];
 
   // Arrow keys only move focus. Choosing takes Space, Enter, or a click, so no key press publishes by accident.
@@ -348,9 +371,6 @@ function SharePanelDetails({
     <>
       {shareUrl ? (
         <>
-          {share.passwordProtected ? (
-            <p className="mt-4 text-sm font-medium">Anyone with this link and its password can open the artifact without an account.</p>
-          ) : null}
           <code className="mt-4 block font-mono text-sm break-all" data-testid="share-url">
             {shareUrl}
           </code>
