@@ -3,15 +3,15 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { CodeXml, File, MoreHorizontal, Pilcrow, type LucideIcon } from "lucide-react";
 import { DropdownMenu } from "radix-ui";
-import type { AccessType, ArtifactDto, ArtifactType, ContextEnvelope } from "@factrove/contracts";
+import type { AccessType, ArtifactDto, ArtifactType, ContextEnvelope, ShareState } from "@factrove/contracts";
+import { AccessBadge } from "@/components/access-badge";
 import { ArtifactActions, type ArtifactActionHandle } from "@/components/artifact-actions";
 import { copyToClipboard, CopyButton } from "@/components/copy-button";
 import { FormatBadge } from "@/components/format-badge";
 import { OrgShareControl, type OrgShareHandle } from "@/components/org-share-control";
 import { ShareControl } from "@/components/share-control";
-import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { accessLabel, artifactLabel, artifactTypeLabel, formatBytes, formatRelativeTime, formatUploadedAt } from "@/format";
+import { artifactLabel, artifactTypeLabel, formatBytes, formatRelativeTime, formatUploadedAt } from "@/format";
 import { cn } from "@/lib/utils";
 
 const menuItemClass =
@@ -77,6 +77,13 @@ export function ArtifactCard({
   organization?: ContextEnvelope["organization"];
 }) {
   const [accessType, setAccessType] = useState<AccessType>(artifact.accessType);
+  const [organizationId, setOrganizationId] = useState(artifact.organizationId);
+  const [share, setShare] = useState<ShareState>({
+    shared: artifact.shared,
+    shareUrl: null,
+    passwordProtected: artifact.passwordProtected
+  });
+  const [shareOpener, setShareOpener] = useState<HTMLElement | null>(null);
   const [name, setName] = useState(artifact.name);
   const [artifactType, setArtifactType] = useState<ArtifactType>(artifact.type);
   const [audience, setAudience] = useState(organization);
@@ -110,17 +117,14 @@ export function ArtifactCard({
             <FormatBadge artifact={artifact} />
           </MetaPart>
           <MetaPart>
-            <Badge
-              id={`artifact-access-${artifact.id}`}
-              tabIndex={-1}
-              data-testid="artifact-access"
-              data-access={accessType}
-              aria-live="polite"
-              variant={accessType === "private" ? "secondary" : "default"}
+            <AccessBadge
+              artifactId={artifact.id}
+              accessType={accessType}
+              shared={share.shared}
+              sharing={canShare ? { opener: shareOpener, onOpenerChange: setShareOpener } : undefined}
+              variant={accessType === "private" && !share.shared ? "secondary" : "default"}
               className="ft-access h-6 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-peri-d"
-            >
-              {accessLabel(accessType)}
-            </Badge>
+            />
           </MetaPart>
           <MetaPart>
             <time className="ft-meta-time whitespace-nowrap" dateTime={artifact.uploadedAt} title={uploaded}>
@@ -152,7 +156,12 @@ export function ArtifactCard({
           {canShare ? (
             <ShareControl
               artifactId={artifact.id}
-              initial={{ shared: artifact.shared, shareUrl: null, passwordProtected: artifact.passwordProtected }}
+              share={share}
+              onShareChange={setShare}
+              opener={shareOpener}
+              onOpenerChange={setShareOpener}
+              accessType={accessType}
+              organizationName={audience && audience.id === organizationId ? audience.name : null}
               dense
             />
           ) : null}
@@ -167,7 +176,10 @@ export function ArtifactCard({
             onDeleted={() => {
               window.location.reload();
             }}
-            onShared={(next) => setAccessType(next.accessType)}
+            onShared={(next) => {
+              setAccessType(next.accessType);
+              setOrganizationId(next.organizationId);
+            }}
             onAudienceChange={setAudience}
           />
         </div>

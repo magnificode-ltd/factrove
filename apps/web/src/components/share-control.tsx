@@ -1,11 +1,11 @@
 "use client";
 
-import { useEffect, useId, useRef, useState, type FormEvent } from "react";
-import { KeyRound, Link2, LockKeyhole, LockKeyholeOpen } from "lucide-react";
+import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import { Globe, KeyRound, Link2, LockKeyhole, LockKeyholeOpen, Users } from "lucide-react";
 import { Popover } from "radix-ui";
 import { toast } from "sonner";
-import { FactroveApiError } from "@factrove/api-client";
-import { sharePasswordSchema, type ShareState } from "@factrove/contracts";
+import { FactroveApiError, type FactroveClient } from "@factrove/api-client";
+import { sharePasswordSchema, type AccessType, type ShareEnvelope, type ShareState } from "@factrove/contracts";
 import { createWebClient } from "@/api/client";
 import { authPageHref } from "@/auth/return-path";
 import { CopyButton } from "@/components/copy-button";
@@ -14,142 +14,138 @@ import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { cn } from "@/lib/utils";
 
-type Pending = "share" | "revoke" | "password" | "remove-password" | null;
+type Pending = "load" | "share" | "revoke" | "password" | "remove-password" | null;
 
 export function ShareControl({
   artifactId,
-  initial,
+  share,
+  onShareChange,
+  opener,
+  onOpenerChange,
+  accessType,
+  organizationName = null,
   viewerUrl,
   showCopyLink = false,
-  compact = false,
   dense = false,
   primary = false
 }: {
   artifactId: string;
-  initial: ShareState;
+  share: ShareState;
+  onShareChange: (share: ShareState) => void;
+  /** The element that opened the popover, or null while it is closed. Focus returns to it on Escape. */
+  opener: HTMLElement | null;
+  onOpenerChange: (opener: HTMLElement | null) => void;
+  accessType: AccessType;
+  organizationName?: string | null;
   viewerUrl?: string;
   showCopyLink?: boolean;
-  compact?: boolean;
   dense?: boolean;
   primary?: boolean;
 }) {
-  const [share, setShare] = useState(initial);
-  const [expanded, setExpanded] = useState(compact && Boolean(initial.shareUrl));
   const [pending, setPending] = useState<Pending>(null);
   const [error, setError] = useState<string | null>(null);
+  const [alreadyOff, setAlreadyOff] = useState(false);
   const toggleRef = useRef<HTMLButtonElement>(null);
-  const rootRef = useRef<HTMLDivElement>(null);
-  const returnFocus = useRef(false);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const linkRef = useRef<HTMLDivElement>(null);
+  const busyRef = useRef(false);
+  const focusCopyRef = useRef(false);
+  const wasOpenRef = useRef(false);
+  const open = opener !== null;
   const panelId = `public-link-${artifactId}`;
   const link = share.shareUrl ?? viewerUrl ?? "";
-  const buttonClass = compact || dense ? "h-8" : "h-10";
+
+  // Reads the current link each time the popover opens on a public artifact. Opening never creates one.
+  useEffect(() => {
+    const opened = open && !wasOpenRef.current;
+    wasOpenRef.current = open;
+    if (opened && share.shared) {
+      void run("load", (client) => client.getArtifactShare(artifactId), (next) => setAlreadyOff(!next.shared));
+    }
+    if (!open) {
+      setError(null);
+      setAlreadyOff(false);
+    }
+  }, [open]);
 
   useEffect(() => {
-    if (!returnFocus.current) {
+    if (!focusCopyRef.current || !share.shareUrl) {
       return;
     }
-    returnFocus.current = false;
-    toggleRef.current?.focus();
-  }, [expanded, pending, share.shared]);
+    focusCopyRef.current = false;
+    // Focus moves only if the person is still in the popover.
+    if (contentRef.current?.contains(document.activeElement)) {
+      linkRef.current?.querySelector("button")?.focus();
+    }
+  }, [share.shareUrl]);
 
-  async function onShare() {
-    if (share.shareUrl) {
-      setExpanded((open) => !open);
-      setError(null);
-      try {
-        const envelope = await createWebClient().getArtifactShare(artifactId);
-        setShare(envelope.share);
-      } catch (caught) {
-        setError(shareError(caught, artifactId));
-      }
+  async function run(
+    action: "load" | "share" | "revoke",
+    request: (client: FactroveClient) => Promise<ShareEnvelope>,
+    onSuccess: (share: ShareState) => void
+  ) {
+    if (busyRef.current || pending !== null) {
       return;
     }
-    setPending("share");
+    busyRef.current = true;
+    setPending(action);
     setError(null);
+    setAlreadyOff(false);
     try {
-      const client = createWebClient();
-      const envelope = await client.createArtifactShare(artifactId);
-      setShare(envelope.share);
-      setExpanded(Boolean(envelope.share.shareUrl));
-      if (!share.shared && envelope.share.shared) {
-        toast.success("Public link created");
-      }
+      const envelope = await request(createWebClient());
+      onShareChange(envelope.share);
+      onSuccess(envelope.share);
     } catch (caught) {
       setError(shareError(caught, artifactId));
     } finally {
+      busyRef.current = false;
       setPending(null);
     }
   }
 
-  async function onRevoke() {
-    setPending("revoke");
-    setError(null);
-    try {
-      const envelope = await createWebClient().revokeArtifactShare(artifactId);
-      returnFocus.current = true;
-      setShare(envelope.share);
-      setExpanded(false);
+  function choose(makePublic: boolean) {
+    if (makePublic === share.shared) {
+      return;
+    }
+    if (makePublic) {
+      void run("share", (client) => client.createArtifactShare(artifactId), (next) => {
+        focusCopyRef.current = Boolean(next.shareUrl);
+        if (next.shared) {
+          toast.success("Public link created");
+        }
+      });
+      return;
+    }
+    void run("revoke", (client) => client.revokeArtifactShare(artifactId), () => {
       toast.success("Public link revoked");
-    } catch (caught) {
-      setError(shareError(caught, artifactId));
-    } finally {
-      setPending(null);
-    }
+    });
   }
 
-  const panel = share.shareUrl ? (
-    <SharePanelDetails
-      artifactId={artifactId}
-      shareUrl={share.shareUrl}
-      share={share}
-      pending={pending}
-      setPending={setPending}
-      onRevoke={() => void onRevoke()}
-      onChange={(next) => {
-        setShare(next);
-        setError(null);
-      }}
-      onError={(caught) => setError(shareError(caught, artifactId))}
-    />
-  ) : null;
-  const popoverOpen = !compact && expanded && Boolean(share.shareUrl);
+  function isOwnOpener(target: EventTarget | null): boolean {
+    return target instanceof Element && target.closest(`[data-share-opener="${artifactId}"]`) !== null;
+  }
 
   return (
     <Popover.Root
-      open={popoverOpen}
+      open={open}
       onOpenChange={(next) => {
-        if (next || compact) {
-          return;
+        if (!next) {
+          onOpenerChange(null);
         }
-        setExpanded(false);
       }}
     >
       <Popover.Anchor asChild>
-        <div
-          ref={rootRef}
-          className={cn(
-            "pointer-events-auto relative z-10 flex flex-wrap items-center gap-2",
-            compact ? "flex-col items-stretch" : "",
-            compact && expanded ? "w-full" : "w-auto"
-          )}
-          onKeyDown={(event) => {
-            if (event.key === "Escape" && expanded && !compact && !event.defaultPrevented) {
-              event.preventDefault();
-              returnFocus.current = true;
-              setExpanded(false);
-            }
-          }}
-        >
+        <div className="pointer-events-auto relative z-10 flex w-auto flex-wrap items-center gap-2">
           <div className={cn("flex items-center", dense ? "flex-nowrap gap-1.5" : "flex-wrap gap-2")}>
             <Button
               ref={toggleRef}
               type="button"
               variant={primary || share.shared ? "default" : "outline"}
-              className={cn(buttonClass, primary || share.shared ? "" : "bg-white")}
-              aria-expanded={expanded}
+              className={cn(dense ? "h-8" : "h-10", primary || share.shared ? "" : "bg-white")}
+              aria-expanded={open}
               aria-controls={panelId}
-              disabled={pending !== null}
-              onClick={() => void onShare()}
+              data-share-opener={artifactId}
+              onClick={() => onOpenerChange(open ? null : toggleRef.current)}
             >
               {share.passwordProtected ? <LockKeyhole aria-hidden="true" /> : <Link2 aria-hidden="true" />}
               {shareToggleLabel(pending, share.shared)}
@@ -166,95 +162,216 @@ export function ShareControl({
               />
             ) : null}
           </div>
-          {compact && expanded && panel ? (
-            <div className="basis-full">
-              <div id={panelId} role="region" aria-label="Public link" className="rounded-[14px] border border-line bg-lilac p-4">
-                {panel}
-              </div>
-            </div>
+        </div>
+      </Popover.Anchor>
+      <Popover.Portal>
+        <Popover.Content
+          ref={contentRef}
+          id={panelId}
+          role="region"
+          aria-label="Sharing"
+          side="bottom"
+          align="end"
+          sideOffset={8}
+          collisionPadding={16}
+          className="z-50 max-h-[var(--radix-popover-content-available-height)] w-[min(28rem,calc(100vw-2rem))] overflow-y-auto rounded-[14px] border border-line bg-lilac p-4 shadow-[0_24px_48px_-24px_color-mix(in_srgb,var(--peri-d)_60%,transparent)] outline-none"
+          onEscapeKeyDown={(event) => {
+            if (isSharePasswordField(event.target)) {
+              event.preventDefault();
+              return;
+            }
+            opener?.focus();
+          }}
+          onInteractOutside={(event) => {
+            // The Share button and the access badge toggle the popover themselves.
+            if (isOwnOpener(event.target)) {
+              event.preventDefault();
+            }
+          }}
+        >
+          <AudienceOptions
+            accessType={accessType}
+            organizationName={organizationName}
+            shared={share.shared}
+            busy={pending !== null}
+            onChoose={choose}
+          />
+          {pending === "load" || pending === "share" || pending === "revoke" || alreadyOff ? (
+            <p role="status" className="mt-3 text-sm text-muted-foreground">
+              {pending === "load"
+                ? "Loading the public link…"
+                : pending === "share"
+                  ? "Creating the public link…"
+                  : pending === "revoke"
+                    ? "Turning the public link off…"
+                    : "The public link was already turned off."}
+            </p>
           ) : null}
           {error ? (
-            <p role="alert" className="basis-full text-sm text-destructive">
+            <p role="alert" className="mt-3 text-sm break-words text-destructive">
               {error}
             </p>
           ) : null}
-        </div>
-      </Popover.Anchor>
-      {compact ? null : (
-        <Popover.Portal>
-          <Popover.Content
-            id={panelId}
-            role="region"
-            aria-label="Public link"
-            side="bottom"
-            align="end"
-            sideOffset={8}
-            collisionPadding={16}
-            className="z-50 max-h-[var(--radix-popover-content-available-height)] w-[min(28rem,calc(100vw-2rem))] overflow-y-auto rounded-[14px] border border-line bg-lilac p-4 shadow-[0_24px_48px_-24px_color-mix(in_srgb,var(--peri-d)_60%,transparent)] outline-none"
-            onEscapeKeyDown={(event) => {
-              if (isSharePasswordField(event.target)) {
-                event.preventDefault();
-                return;
-              }
-              returnFocus.current = true;
-            }}
-            onPointerDownOutside={(event) => {
-              if (event.target instanceof Node && rootRef.current?.contains(event.target)) {
-                event.preventDefault();
-              }
-            }}
-          >
-            {panel}
-          </Popover.Content>
-        </Popover.Portal>
-      )}
+          {share.shared ? (
+            <div ref={linkRef}>
+              <SharePanelDetails
+                artifactId={artifactId}
+                share={share}
+                pending={pending}
+                setPending={setPending}
+                onChange={(next) => {
+                  onShareChange(next);
+                  setError(null);
+                }}
+                onError={(caught) => setError(shareError(caught, artifactId))}
+              />
+            </div>
+          ) : null}
+        </Popover.Content>
+      </Popover.Portal>
     </Popover.Root>
+  );
+}
+
+function AudienceOptions({
+  accessType,
+  organizationName,
+  shared,
+  busy,
+  onChoose
+}: {
+  accessType: AccessType;
+  organizationName: string | null;
+  shared: boolean;
+  busy: boolean;
+  onChoose: (makePublic: boolean) => void;
+}) {
+  const labelId = useId();
+  const options = [
+    accessType === "private"
+      ? { makePublic: false, icon: LockKeyhole, title: "Private", detail: "Only you" }
+      : {
+          makePublic: false,
+          icon: Users,
+          title: "Organization",
+          detail: organizationName ? (
+            <>
+              Members of <bdi>{organizationName}</bdi>
+            </>
+          ) : (
+            "Members of your organization"
+          )
+        },
+    { makePublic: true, icon: Globe, title: "Public", detail: "Anyone with the link, no account needed" }
+  ];
+
+  // Arrow keys only move focus. Choosing takes Space, Enter, or a click, so no key press publishes by accident.
+  function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
+    const step = event.key === "ArrowDown" || event.key === "ArrowRight" ? 1 : event.key === "ArrowUp" || event.key === "ArrowLeft" ? -1 : 0;
+    if (step === 0) {
+      return;
+    }
+    event.preventDefault();
+    const radios = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="radio"]')];
+    const index = radios.indexOf(document.activeElement as HTMLButtonElement);
+    radios[(index + step + radios.length) % radios.length]?.focus();
+  }
+
+  return (
+    <>
+      <p id={labelId} className="text-sm font-semibold">
+        Who can open this
+      </p>
+      <div role="radiogroup" aria-labelledby={labelId} aria-busy={busy} className="mt-2 grid gap-2" onKeyDown={onKeyDown}>
+        {options.map(({ makePublic, icon: Icon, title, detail }) => {
+          const checked = makePublic === shared;
+          const titleId = `${labelId}-${title}`;
+          const detailId = `${titleId}-detail`;
+          return (
+            <button
+              key={title}
+              type="button"
+              role="radio"
+              aria-checked={checked}
+              aria-disabled={busy || undefined}
+              aria-labelledby={titleId}
+              aria-describedby={detailId}
+              tabIndex={checked ? 0 : -1}
+              className={cn(
+                "flex w-full min-w-0 items-center gap-3 rounded-[12px] border bg-white p-3 text-left focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-peri-d aria-disabled:cursor-default aria-disabled:opacity-60",
+                checked ? "border-peri-d" : "cursor-pointer border-line hover:border-peri-d"
+              )}
+              onClick={() => {
+                if (!busy) {
+                  onChoose(makePublic);
+                }
+              }}
+            >
+              <Icon aria-hidden="true" className="size-4 shrink-0 text-peri-d" />
+              <span className="min-w-0 flex-1">
+                <span id={titleId} className="block text-sm font-medium">
+                  {title}
+                </span>
+                <span id={detailId} className="block text-sm break-words text-muted-foreground">
+                  {detail}
+                </span>
+              </span>
+              <span
+                aria-hidden="true"
+                className={cn("size-4 shrink-0 rounded-full bg-white", checked ? "border-[5px] border-peri-d" : "border border-line")}
+              />
+            </button>
+          );
+        })}
+      </div>
+    </>
   );
 }
 
 function SharePanelDetails({
   artifactId,
-  shareUrl,
   share,
   pending,
   setPending,
-  onRevoke,
   onChange,
   onError
 }: {
   artifactId: string;
-  shareUrl: string;
   share: ShareState;
   pending: Pending;
   setPending: (pending: Pending) => void;
-  onRevoke: () => void;
   onChange: (share: ShareState) => void;
   onError: (error: unknown) => void;
 }) {
+  const shareUrl = share.shareUrl;
   return (
     <>
-      <p className="text-sm font-medium">
-        {share.passwordProtected
-          ? "Anyone with this link and its password can open the artifact without an account."
-          : "Anyone with this link can open the artifact without an account."}
+      {shareUrl ? (
+        <>
+          {share.passwordProtected ? (
+            <p className="mt-4 text-sm font-medium">Anyone with this link and its password can open the artifact without an account.</p>
+          ) : null}
+          <code className="mt-4 block font-mono text-sm break-all" data-testid="share-url">
+            {shareUrl}
+          </code>
+          <div className="mt-3 flex flex-wrap items-center gap-2">
+            <CopyButton label="Copy link" copiedLabel="Copied" message="Link copied" value={shareUrl} />
+          </div>
+        </>
+      ) : null}
+      <p className="mt-3 text-xs text-muted-foreground">
+        Switching back turns this link off for good. Going public again creates a new link.
       </p>
-      <code className="mt-3 block font-mono text-sm break-all" data-testid="share-url">
-        {shareUrl}
-      </code>
-      <div className="mt-4 flex flex-wrap items-center gap-2">
-        <CopyButton label="Copy link" copiedLabel="Copied" message="Link copied" value={shareUrl} />
-        <Button type="button" variant="destructive" className="h-10" disabled={pending !== null} onClick={onRevoke}>
-          {pending === "revoke" ? "Stopping…" : "Stop sharing"}
-        </Button>
-      </div>
-      <SharePassword
-        artifactId={artifactId}
-        share={share}
-        pending={pending}
-        setPending={setPending}
-        onChange={onChange}
-        onError={onError}
-      />
+      {shareUrl ? (
+        <SharePassword
+          artifactId={artifactId}
+          share={share}
+          pending={pending}
+          setPending={setPending}
+          onChange={onChange}
+          onError={onError}
+        />
+      ) : null}
     </>
   );
 }
@@ -369,7 +486,7 @@ function SharePassword({
         </span>
         <p
           data-testid="share-password-copy"
-          className="min-w-0 flex-1 text-sm"
+          className="min-w-0 flex-1 basis-40 text-sm"
           role={share.guessesLockedOut ? "alert" : "status"}
         >
           <span className="font-semibold">{protectedLink ? "Password protected" : "No password"}</span>

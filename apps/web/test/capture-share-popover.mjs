@@ -39,7 +39,7 @@ try {
     await page.emulateMedia({ reducedMotion: "reduce" });
     await page.goto(`${origin}/share-popover.html`);
     await page.getByRole("button", { name: /Sharing/ }).click();
-    const popover = page.getByRole("region", { name: "Public link" });
+    const popover = page.getByRole("region", { name: "Sharing" });
     await popover.waitFor();
     await page.waitForTimeout(200);
     const path = join(outDir, `${prefix}-${name}.png`);

@@ -1,0 +1,142 @@
+import { mkdir } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+import { createServer as createViteServer, type ViteDevServer } from "vite";
+import { chromium, type Browser, type Locator, type Page } from "playwright";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+
+const screenshotDir = process.env.FACTROVE_SCREENSHOT_DIR;
+
+describe("sharing audience in a browser", () => {
+  let browser: Browser;
+  let vite: ViteDevServer;
+  let pageOrigin: string;
+
+  beforeAll(async () => {
+    vite = await createViteServer({
+      configFile: false,
+      root: fileURLToPath(new URL("./browser", import.meta.url)),
+      server: { host: "127.0.0.1", port: 0, strictPort: false },
+      css: { postcss: fileURLToPath(new URL("../postcss.config.mjs", import.meta.url)) },
+      resolve: { alias: { "@": fileURLToPath(new URL("../src", import.meta.url)) } },
+      esbuild: { jsx: "automatic" },
+      define: {
+        "process.env.NEXT_PUBLIC_API_URL": JSON.stringify("http://localhost:3001"),
+        "process.env.NODE_ENV": JSON.stringify("test")
+      }
+    });
+    await vite.listen();
+    const address = vite.httpServer?.address();
+    if (typeof address !== "object" || address === null) {
+      throw new Error("Sharing audience harness did not start");
+    }
+    pageOrigin = `http://127.0.0.1:${address.port}`;
+    browser = await chromium.launch({ headless: true });
+  }, 60_000);
+
+  afterAll(async () => {
+    await browser?.close();
+    await vite?.close();
+  });
+
+  async function openPage(path: string, width: number): Promise<Page> {
+    const page = await browser.newPage({ viewport: { width, height: 700 } });
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await page.goto(`${pageOrigin}/${path}`);
+    await page.getByTestId("artifact-access").first().waitFor({ timeout: 10_000 });
+    return page;
+  }
+
+  for (const width of [1280, 320]) {
+    for (const view of ["library", "viewer"]) {
+      it(`goes public and back from the keyboard in the ${view} at ${width}px`, async () => {
+        const page = await openPage(`share-audience.html?view=${view}`, width);
+        try {
+          const share = page.getByRole("button", { name: "Share", exact: true }).first();
+          const badge = page.getByTestId("artifact-access").first();
+          const popover = page.getByRole("region", { name: "Sharing" });
+          const privateOption = popover.getByRole("radio", { name: "Private" });
+          const publicOption = popover.getByRole("radio", { name: "Public" });
+
+          await share.focus();
+          await page.keyboard.press("Enter");
+          await popover.waitFor();
+          await expectFocused(privateOption);
+          await page.keyboard.press("ArrowDown");
+          await expectFocused(publicOption);
+          await page.keyboard.press("ArrowUp");
+          await page.keyboard.press("ArrowRight");
+          expect(await writes(page)).toEqual([]);
+          await expectInside(page, popover, width);
+          await saveShot(page, `${view}-${width}-private.png`);
+
+          await page.keyboard.press("Space");
+          await popover.getByTestId("share-url").waitFor();
+          await expectFocused(popover.getByRole("button", { name: "Copy link" }));
+          expect(await writes(page)).toEqual(["POST"]);
+          expect(await badge.innerText()).toBe("Public");
+          await expectInside(page, popover, width);
+          await saveShot(page, `${view}-${width}-public.png`);
+
+          await page.keyboard.press("Escape");
+          await popover.waitFor({ state: "hidden" });
+          await expectFocused(page.getByRole("button", { name: "Sharing", exact: true }));
+
+          await badge.focus();
+          await page.keyboard.press("Enter");
+          await popover.waitFor();
+          await expectFocused(publicOption);
+          await page.keyboard.press("Escape");
+          await popover.waitFor({ state: "hidden" });
+          await expectFocused(badge);
+          await saveShot(page, `${view}-${width}-badge.png`);
+
+          // A second click on the badge closes the popover instead of reopening it.
+          // At 320px the popover covers the badge, so there is nothing to click twice.
+          if (width > 320) {
+            await badge.click();
+            await popover.waitFor();
+            await badge.click();
+            await popover.waitFor({ state: "hidden" });
+          }
+
+          await badge.click();
+          await privateOption.focus();
+          // The options stay disabled until the current link has been read again.
+          await expect.poll(() => privateOption.getAttribute("aria-disabled")).toBeNull();
+          await privateOption.press("Enter");
+          await popover.getByTestId("share-url").waitFor({ state: "hidden" });
+          await expectFocused(privateOption);
+          expect(await writes(page)).toEqual(["POST", "DELETE"]);
+          expect(await badge.innerText()).toBe("Private");
+        } finally {
+          await page.close();
+        }
+      }, 45_000);
+    }
+  }
+});
+
+async function writes(page: Page): Promise<string[]> {
+  return page.evaluate(() => (window as Window & { __shareWrites?: string[] }).__shareWrites ?? []);
+}
+
+async function expectFocused(locator: Locator): Promise<void> {
+  await expect.poll(() => locator.evaluate((element) => element === document.activeElement)).toBe(true);
+}
+
+async function expectInside(page: Page, popover: Locator, width: number): Promise<void> {
+  const box = await popover.boundingBox();
+  expect(box).toBeTruthy();
+  expect(box!.x).toBeGreaterThanOrEqual(0);
+  expect(box!.x + box!.width).toBeLessThanOrEqual(width);
+  expect(await popover.evaluate((element) => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
+}
+
+async function saveShot(page: Page, name: string): Promise<void> {
+  if (!screenshotDir) {
+    return;
+  }
+  await mkdir(screenshotDir, { recursive: true });
+  await page.screenshot({ path: `${screenshotDir}/${name}` });
+}

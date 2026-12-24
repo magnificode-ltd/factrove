@@ -11,7 +11,14 @@ On a server you run, that origin is `PUBLIC_BASE_URL`. A from-source process use
 
 ## Create and revoke a link
 
-In the library or viewer, use Share. The examples use the published `factrove` command. `npx factrove` is the same command with that prefix on every line. From a checkout of this repository, contributors run the same flags as `pnpm factrove`.
+In the library or viewer, the creator selects Share, or the access badge on the artifact. Both open the same panel, headed `Who can open this`, and opening it does not create a link. It offers two choices:
+
+- `Private`, only you, or `Organization`, members of your organization, for an artifact that is already organization-shared
+- `Public`, anyone with the link, no account needed
+
+Choose `Public` to create the link. The panel then shows the link, Copy link, and the password controls. Choosing the other option again revokes the link and clears its password. That link stops working for good, and going public again creates a new one. Going public does not change organization access, so an organization-shared artifact returns to `Organization`. The badge reads `Public` while a link exists, for everyone who can see the artifact in Factrove. With the keyboard, the arrow keys move between the two choices, and Space or Enter selects one.
+
+The examples use the published `factrove` command. `npx factrove` is the same command with that prefix on every line. From a checkout of this repository, contributors run the same flags as `pnpm factrove`.
 
 ```bash
 factrove share "$artifact_id"

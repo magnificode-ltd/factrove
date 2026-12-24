@@ -20,6 +20,10 @@ A correct password returns a grant, `g1.{expiry}.{HMAC-SHA256}`, valid for 15 mi
 
 Public views are limited to 60 requests per 60 seconds per client address, in memory and per process. A page view counts the detail request and up to two content requests in the following 30 seconds. The password budgets are separate: 10 client failures per 10 minutes, refunded after a match or an infrastructure failure, and 30 wrong passwords per 10 minutes for that share token hash. Exhausting the share budget is `429 RATE_LIMITED` with `Retry-After` and no hash verification. Revoking and sharing again mints a fresh share budget. Every verify also spends 20 per minute and 100 per 10 minutes per address. One address may run one verify at a time. A saturated Argon2 gate is `503 UNLOCK_UNAVAILABLE`. IPv6 addresses share a bucket by their /64. `TRUSTED_PROXIES` is what lets the API see the visitor behind a proxy. See [self-host.md](self-host.md).
 
+In the web app, the creator's Share button on a library row and in the viewer opens a panel headed `Who can open this`. Opening it never creates a link. It is a radio group with the current non-public access, `Private` (`Only you`) or `Organization` (`Members of {organization name}`, or `Members of your organization` when the name is not known), and `Public` (`Anyone with the link, no account needed`). Choosing `Public` calls `POST .../share`. Choosing the other option calls `DELETE .../share` and leaves `accessType` as it is. The panel stays open, and while the artifact is public it shows the link, Copy link, a line saying that switching back ends the link for good, and the password controls. A library row has no token, so opening the panel on a public artifact reads it with `GET .../share`. Options are disabled while a request is pending, and an error is shown in the panel with the state unchanged.
+
+The access badge reads `Public` when `shared` is true and the `accessType` label otherwise. For the creator it is a button that opens the same panel. For everyone else it is text.
+
 ## Decisions
 
 The token is 32 random bytes, encoded as unpadded base64url. The row stores AES-256-GCM ciphertext plus the SHA-256 hash of the token as hex. Lookup uses the hash, checks the artifact id, then decrypts. The artifact id is additional authenticated data. The key is `SHARE_TOKEN_KEY` when set (at least 32 characters) and otherwise HKDF over `BETTER_AUTH_SECRET`. Rotating that input makes existing public URLs return 404, and `shared` becomes false until the creator shares again. The ciphertext and the hash are both null or both set. Application logs do not record the token. When the current key cannot read a stored token, `GET` share reports it as not shared, and the next `POST` mints a new token.
@@ -29,6 +33,8 @@ The token is 32 random bytes, encoded as unpadded base64url. The row stores AES-
 The public unlock route ignores a leftover session cookie and does not use the cookie-origin guard. Owner writes still do. `/api/v1/public` allows the configured browser origins without credentials. The unlock route allows POST. Other public methods are GET, HEAD, and OPTIONS.
 
 Someone who has the link and keeps failing can lock that link for up to ten minutes. The creator recovers by revoking and sharing again.
+
+Arrow keys in the `Who can open this` group move focus without selecting. Publishing and revoking take Space, Enter, or a click, because both take effect at once and a revoked link cannot be restored.
 
 ## Open items
 
