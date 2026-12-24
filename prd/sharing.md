@@ -2,7 +2,7 @@
 
 ## Purpose
 
-The creator of an artifact can publish one public link. Anyone with the link can read the HTML. The link can require a password. Organization visibility is `org_shared` on the artifact, specified in [artifacts.md](artifacts.md). A public link is a separate step and is left in place when access changes or content is replaced.
+The creator of an artifact can publish one public link. Anyone with the link can read the HTML. The link can require a password. Organization visibility is `org_shared` on the artifact, specified in [artifacts.md](artifacts.md). A public link is a separate step. It is left in place when content is replaced or the artifact is shared with an organization, and it is turned off when the creator makes an organization-shared artifact private.
 
 ## Current behavior
 
@@ -22,7 +22,9 @@ Public views are limited to 60 requests per 60 seconds per client address, in me
 
 In the web app, the creator's Share button on a library row and in the viewer opens a panel headed `Who can open this`. Opening it never creates a link. It is a radio group with the current non-public access, `Private` (`Only you`) or `Organization` (`Members of {organization name}`, or `Members of your organization` when the name is not known), and `Public` (`Anyone with the link, no account needed`, or `Anyone with the link and its password, no account needed` when a password is set). Choosing `Public` calls `POST .../share`. Choosing the other option calls `DELETE .../share` and leaves `accessType` as it is. The panel stays open, and while the artifact is public it shows the link, Copy link, a line saying that switching back ends the link for good, and the password controls. A library row has no token, so opening the panel on a public artifact reads it with `GET .../share`. Options are disabled while a request is pending, and an error is shown in the panel with the state unchanged.
 
-The access badge reads `Public` when `shared` is true and the `accessType` label otherwise. For the creator it is a button that opens the same panel. For everyone else it is text.
+The access badge reads `Public` when `shared` is true and the `accessType` label otherwise. It is text for everyone, and only the Share button opens the panel.
+
+The panel fits a 1280 by 720 window without scrolling in every state. It opens below the button when there is room for its tallest state, and otherwise beside it, so the options do not move when the link appears. A narrow window opens it above or below. The link is one truncated line with Copy link beside it, the password form takes the place of the link while it is open, and the panel scrolls only in a shorter window. With a password set, the line under the link says that switching back turns off the link and its password, and that a new link has no password.
 
 ## Decisions
 

@@ -26,14 +26,11 @@ window.fetch = async () =>
 
 function Control() {
   const [current, setShare] = useState<ShareState>(share);
-  const [opener, setOpener] = useState<HTMLElement | null>(null);
   return (
     <ShareControl
       artifactId={id}
       share={current}
       onShareChange={setShare}
-      opener={opener}
-      onOpenerChange={setOpener}
       accessType="private"
     />
   );

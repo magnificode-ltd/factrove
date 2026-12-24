@@ -71,14 +71,11 @@ function ownerApi(initial: { passwordProtected?: boolean; guessesLockedOut?: boo
 
 function Control({ initial }: { initial: ShareState }) {
   const [share, setShare] = useState(initial);
-  const [opener, setOpener] = useState<HTMLElement | null>(null);
   return (
     <ShareControl
       artifactId={id}
       share={share}
       onShareChange={setShare}
-      opener={opener}
-      onOpenerChange={setOpener}
       accessType="private"
     />
   );

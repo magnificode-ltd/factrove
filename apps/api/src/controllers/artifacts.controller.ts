@@ -101,10 +101,11 @@ export class ArtifactsController {
     await this.artifacts.deleteArtifact(request, parseArtifactId(id));
   }
 
-  // Owner only. private -> org_shared in the caller's current organization. Share columns stay put.
+  // Owner only. private -> org_shared in the caller's current organization, which leaves the share columns,
+  // or org_shared -> private, which clears them.
   @Patch(":id")
-  async shareWithOrganization(@Req() request: JsonRequest, @Param("id") id: string): Promise<ArtifactEnvelope> {
-    const artifact = await this.artifacts.shareWithOrganization(request, parseArtifactId(id), () => jsonBody(request));
+  async updateAccess(@Req() request: JsonRequest, @Param("id") id: string): Promise<ArtifactEnvelope> {
+    const artifact = await this.artifacts.updateAccess(request, parseArtifactId(id), () => jsonBody(request));
     return { artifact: artifactDtoSchema.parse(artifact) };
   }
 

@@ -47,6 +47,14 @@ const shares = new Map<string, ShareState>();
 const realFetch = window.fetch.bind(window);
 window.fetch = async (input, init) => {
   const url = String(input);
+  if (init?.method === "PATCH") {
+    const changed = url.split("/").pop() ?? "";
+    const current = artifact(Number(changed.at(-1)), "private", "API migration notes");
+    return new Response(JSON.stringify({ artifact: current }), {
+      status: 200,
+      headers: { "content-type": "application/json" }
+    });
+  }
   const id = url.match(/\/artifacts\/([^/]+)\/share$/)?.[1];
   if (!id) {
     return realFetch(input, init);
@@ -57,7 +65,11 @@ window.fetch = async (input, init) => {
     shares.set(
       id,
       method === "POST"
-        ? { shared: true, shareUrl: `http://localhost:3000/share/${id}/${token}`, passwordProtected: false }
+        ? {
+            shared: true,
+            shareUrl: `http://localhost:3000/share/${id}/${token}`,
+            passwordProtected: typeof init?.body === "string"
+          }
         : closed
     );
   }

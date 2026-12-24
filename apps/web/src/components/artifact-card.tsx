@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { CodeXml, File, MoreHorizontal, Pilcrow, type LucideIcon } from "lucide-react";
 import { DropdownMenu } from "radix-ui";
 import type { AccessType, ArtifactDto, ArtifactType, ContextEnvelope, ShareState } from "@factrove/contracts";
@@ -8,8 +8,9 @@ import { AccessBadge } from "@/components/access-badge";
 import { ArtifactActions, type ArtifactActionHandle } from "@/components/artifact-actions";
 import { copyToClipboard, CopyButton } from "@/components/copy-button";
 import { FormatBadge } from "@/components/format-badge";
+import { MakePrivateControl, type MakePrivateHandle } from "@/components/make-private-control";
 import { OrgShareControl, type OrgShareHandle } from "@/components/org-share-control";
-import { ShareControl } from "@/components/share-control";
+import { keepLink, ShareControl } from "@/components/share-control";
 import { Button } from "@/components/ui/button";
 import { artifactLabel, artifactTypeLabel, formatBytes, formatRelativeTime, formatUploadedAt } from "@/format";
 import { cn } from "@/lib/utils";
@@ -69,12 +70,15 @@ export function ArtifactCard({
   artifact,
   now,
   canShare = false,
-  organization = null
+  organization = null,
+  organizationList = false
 }: {
   artifact: ArtifactDto;
   now: number;
   canShare?: boolean;
   organization?: ContextEnvelope["organization"];
+  /** The "Organization artifacts" list, which a private artifact does not belong to. */
+  organizationList?: boolean;
 }) {
   const [accessType, setAccessType] = useState<AccessType>(artifact.accessType);
   const [organizationId, setOrganizationId] = useState(artifact.organizationId);
@@ -83,7 +87,6 @@ export function ArtifactCard({
     shareUrl: null,
     passwordProtected: artifact.passwordProtected
   });
-  const [shareOpener, setShareOpener] = useState<HTMLElement | null>(null);
   const [name, setName] = useState(artifact.name);
   const [artifactType, setArtifactType] = useState<ArtifactType>(artifact.type);
   const [audience, setAudience] = useState(organization);
@@ -93,6 +96,16 @@ export function ArtifactCard({
   const uploaded = formatUploadedAt(artifact.uploadedAt);
   const label = artifactLabel({ ...artifact, name });
   const showOrgShare = canShare && accessType === "private" && audience !== null;
+  const organizationName = audience && audience.id === organizationId ? audience.name : null;
+
+  function onMadePrivate(next: ArtifactDto) {
+    if (organizationList) {
+      window.location.reload();
+      return;
+    }
+    setAccessType(next.accessType);
+    setShare((current) => keepLink(current, next));
+  }
 
   return (
     <li className="ft-card ft-artifact-card relative">
@@ -121,7 +134,6 @@ export function ArtifactCard({
               artifactId={artifact.id}
               accessType={accessType}
               shared={share.shared}
-              sharing={canShare ? { opener: shareOpener, onOpenerChange: setShareOpener } : undefined}
               variant={accessType === "private" && !share.shared ? "secondary" : "default"}
               className="ft-access h-6 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-peri-d"
             />
@@ -158,10 +170,8 @@ export function ArtifactCard({
               artifactId={artifact.id}
               share={share}
               onShareChange={setShare}
-              opener={shareOpener}
-              onOpenerChange={setShareOpener}
               accessType={accessType}
-              organizationName={audience && audience.id === organizationId ? audience.name : null}
+              organizationName={organizationName}
               dense
             />
           ) : null}
@@ -171,6 +181,11 @@ export function ArtifactCard({
             artifactType={artifactType}
             canShare={canShare}
             audience={showOrgShare ? audience : null}
+            makePrivate={
+              canShare && accessType === "org_shared"
+                ? { organizationName, shared: share.shared, passwordProtected: share.passwordProtected, onMadePrivate }
+                : null
+            }
             onRenamed={(next) => setName(next.name)}
             onTypeChanged={(next) => setArtifactType(next.type)}
             onDeleted={() => {
@@ -194,6 +209,7 @@ function RowMenu({
   artifactType,
   canShare,
   audience,
+  makePrivate,
   onRenamed,
   onTypeChanged,
   onDeleted,
@@ -205,6 +221,7 @@ function RowMenu({
   artifactType: ArtifactType;
   canShare: boolean;
   audience: ContextEnvelope["organization"];
+  makePrivate: Omit<ComponentProps<typeof MakePrivateControl>, "artifactId" | "ref"> | null;
   onRenamed: (artifact: ArtifactDto) => void;
   onTypeChanged: (artifact: ArtifactDto) => void;
   onDeleted: () => void;
@@ -214,6 +231,7 @@ function RowMenu({
   const menuRef = useRef<HTMLButtonElement>(null);
   const actionsRef = useRef<ArtifactActionHandle>(null);
   const orgRef = useRef<OrgShareHandle>(null);
+  const privateRef = useRef<MakePrivateHandle>(null);
 
   function openFromMenu(run: (trigger: HTMLButtonElement | null) => void) {
     const trigger = menuRef.current;
@@ -268,6 +286,14 @@ function RowMenu({
                 </span>
               </DropdownMenu.Item>
             ) : null}
+            {makePrivate ? (
+              <DropdownMenu.Item
+                className={menuItemClass}
+                onSelect={() => openFromMenu((trigger) => privateRef.current?.open(trigger))}
+              >
+                Make private
+              </DropdownMenu.Item>
+            ) : null}
             {canShare ? (
               <>
                 <DropdownMenu.Separator className="my-1 h-px bg-border" />
@@ -295,6 +321,7 @@ function RowMenu({
           onTypeChanged={onTypeChanged}
         />
       ) : null}
+      {makePrivate ? <MakePrivateControl ref={privateRef} artifactId={artifactId} {...makePrivate} /> : null}
       {audience ? (
         <OrgShareControl
           ref={orgRef}

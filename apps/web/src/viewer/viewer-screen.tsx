@@ -1,14 +1,14 @@
 "use client";
 
 import { useState } from "react";
-import type { AccessType, ArtifactType, ContextEnvelope, ShareState } from "@factrove/contracts";
+import type { AccessType, ArtifactDto, ArtifactType, ContextEnvelope, ShareState } from "@factrove/contracts";
 import { AccessBadge } from "@/components/access-badge";
 import { ArtifactFrame, artifactAllowsScripts, CONTENT_LOAD_FAILURE } from "@/components/artifact-frame";
 import { ViewerBar } from "@/components/chrome";
 import { CopyButton } from "@/components/copy-button";
 import { FormatBadge } from "@/components/format-badge";
 import { NotFoundNotice, signedInArtifactNotFound } from "@/components/not-found-notice";
-import { ShareControl } from "@/components/share-control";
+import { keepLink, ShareControl } from "@/components/share-control";
 import { SignInGate } from "@/components/sign-in-gate";
 import { artifactLabel, artifactTypeLabel, formatBytes, formatRelativeTime, formatUploadedAt, isEmbeddableContentUrl } from "@/format";
 import type { ViewerModel } from "@/viewer/load-artifact";
@@ -24,7 +24,8 @@ export function ViewerScreen({ state }: { state: ViewerModel }) {
   );
   const [organizationId, setOrganizationId] = useState(state.status === "ready" ? state.artifact.organizationId : null);
   const [share, setShare] = useState<ShareState | null>(state.status === "ready" ? state.share ?? null : null);
-  const [shareOpener, setShareOpener] = useState<HTMLElement | null>(null);
+  // Set once the owner makes it private, for the flags when the share state could not be read.
+  const [madePrivate, setMadePrivate] = useState<ArtifactDto | null>(null);
   if (state.status === "setup-required") {
     return null;
   }
@@ -58,8 +59,7 @@ export function ViewerScreen({ state }: { state: ViewerModel }) {
               state={state}
               accessType={accessType}
               artifactType={artifactType}
-              shared={share ? share.shared : state.artifact.shared}
-              sharing={share ? { opener: shareOpener, onOpenerChange: setShareOpener } : undefined}
+              shared={share ? share.shared : madePrivate?.shared ?? state.artifact.shared}
             />
           ) : null
         }
@@ -73,13 +73,18 @@ export function ViewerScreen({ state }: { state: ViewerModel }) {
               artifactType={artifactType}
               share={share}
               onShareChange={setShare}
-              shareOpener={shareOpener}
-              onShareOpenerChange={setShareOpener}
               organizationName={organization && organization.id === organizationId ? organization.name : null}
               onShared={(next) => {
                 setAccessType(next.accessType);
                 setOrganizationId(next.organizationId);
               }}
+              onMadePrivate={(next) => {
+                setAccessType(next.accessType);
+                setShare((current) => (current ? keepLink(current, next) : current));
+                setMadePrivate(next);
+              }}
+              shared={share ? share.shared : madePrivate?.shared ?? state.artifact.shared}
+              passwordProtected={share ? share.passwordProtected : madePrivate?.passwordProtected ?? state.artifact.passwordProtected}
               onAudienceChange={setOrganization}
               onRenamed={(next) => setName(next.name)}
               onTypeChanged={(next) => setArtifactType(next.type)}
@@ -111,14 +116,12 @@ function ViewerFacts({
   state,
   accessType,
   artifactType,
-  shared,
-  sharing
+  shared
 }: {
   state: Extract<ViewerModel, { status: "ready" }>;
   accessType: AccessType;
   artifactType: ArtifactType;
   shared: boolean;
-  sharing?: { opener: HTMLElement | null; onOpenerChange: (opener: HTMLElement | null) => void };
 }) {
   const { artifact } = state;
   const uploaded = formatUploadedAt(artifact.uploadedAt);
@@ -131,7 +134,6 @@ function ViewerFacts({
         artifactId={artifact.id}
         accessType={accessType}
         shared={shared}
-        sharing={sharing}
         className="inline-flex h-5 shrink-0 items-center rounded-md bg-lilac px-1.5 text-xs font-medium text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-peri-d"
       />
       <time className="min-w-0 shrink truncate" dateTime={artifact.uploadedAt} title={uploaded}>
@@ -164,10 +166,11 @@ function ViewerTools({
   artifactType,
   share,
   onShareChange,
-  shareOpener,
-  onShareOpenerChange,
   organizationName,
   onShared,
+  onMadePrivate,
+  shared,
+  passwordProtected,
   onAudienceChange,
   onRenamed,
   onTypeChanged
@@ -179,10 +182,11 @@ function ViewerTools({
   artifactType: ArtifactType;
   share: ShareState | null;
   onShareChange: (share: ShareState) => void;
-  shareOpener: HTMLElement | null;
-  onShareOpenerChange: (opener: HTMLElement | null) => void;
   organizationName: string | null;
   onShared: (artifact: { accessType: AccessType; organizationId: string | null }) => void;
+  onMadePrivate: (artifact: ArtifactDto) => void;
+  shared: boolean;
+  passwordProtected: boolean;
   onAudienceChange: (organization: ContextEnvelope["organization"]) => void;
   onRenamed: (artifact: { name: string | null }) => void;
   onTypeChanged: (artifact: { type: ArtifactType }) => void;
@@ -196,8 +200,6 @@ function ViewerTools({
           artifactId={artifact.id}
           share={share}
           onShareChange={onShareChange}
-          opener={shareOpener}
-          onOpenerChange={onShareOpenerChange}
           accessType={accessType}
           organizationName={organizationName}
           viewerUrl={artifact.viewerUrl}
@@ -226,6 +228,11 @@ function ViewerTools({
         owner={state.owner === true}
         organization={organization}
         showOrgShare={showOrgShare}
+        makePrivate={
+          state.owner === true && accessType === "org_shared"
+            ? { organizationName, shared, passwordProtected, onMadePrivate }
+            : null
+        }
         onRenamed={onRenamed}
         onTypeChanged={onTypeChanged}
         onDeleted={() => {

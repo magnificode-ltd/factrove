@@ -118,7 +118,7 @@ function one<T extends Element = HTMLElement>(selector: string): T {
 }
 
 const badge = () => one('[data-testid="artifact-access"]');
-const trigger = () => one<HTMLButtonElement>("button[aria-controls]:not([data-testid])");
+const trigger = () => one<HTMLButtonElement>("button[aria-controls]");
 const radios = () => [...document.querySelectorAll<HTMLButtonElement>('[role="radio"]')];
 const radio = (index: 0 | 1) => {
   const found = radios()[index];
@@ -127,6 +127,31 @@ const radio = (index: 0 | 1) => {
 };
 const checked = () => radios().map((item) => item.getAttribute("aria-checked"));
 const popover = () => document.querySelector('[aria-label="Sharing"]');
+
+async function openMenu() {
+  const more = one<HTMLButtonElement>('button[aria-label="More actions"]');
+  await act(async () => {
+    more.focus();
+    more.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+  });
+}
+
+const menuItems = () => [...document.querySelectorAll('[role="menuitem"]')].map((item) => item.textContent?.trim() ?? "");
+
+async function chooseFromMenu(name: string) {
+  await openMenu();
+  const item = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((found) => found.textContent?.trim() === name);
+  if (!item) throw new Error(`${name} missing`);
+  await click(item);
+}
+
+function dialogButton(name: string): HTMLButtonElement {
+  const found = [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find(
+    (button) => button.textContent?.trim() === name
+  );
+  if (!found) throw new Error(`${name} missing`);
+  return found;
+}
 
 describe("who can open an artifact", () => {
   it("opens without publishing, goes public, and comes back", async () => {
@@ -190,22 +215,43 @@ describe("who can open an artifact", () => {
     expect(radio(0).textContent).toBe("OrganizationMembers of your organization");
   });
 
-  it("opens from the badge and reads an already public link with GET", async () => {
+  it("keeps the badge as text", async () => {
     const api = shareApi(open);
     card(artifact({ shared: true }));
-    expect(badge().tagName).toBe("BUTTON");
-    expect(badge().textContent).toBe("Public");
-    expect(badge().getAttribute("aria-expanded")).toBe("false");
-
-    await click(badge());
-    expect(api.methods).toEqual(["GET"]);
-    expect(badge().getAttribute("aria-expanded")).toBe("true");
-    expect(trigger().getAttribute("aria-expanded")).toBe("true");
-    expect(one('[data-testid="share-url"]').textContent).toBe(shareUrl);
-
+    expect(badge().tagName).toBe("SPAN");
+    expect(badge().hasAttribute("aria-expanded")).toBe(false);
+    expect(badge().querySelector("svg")).toBeNull();
     await click(badge());
     expect(popover()).toBeNull();
+    expect(api.methods).toEqual([]);
+  });
+
+  it("reads an already public link with GET", async () => {
+    const api = shareApi(open);
+    card(artifact({ shared: true }));
+    await click(trigger());
     expect(api.methods).toEqual(["GET"]);
+    expect(trigger().getAttribute("aria-expanded")).toBe("true");
+    expect(one('[data-testid="share-url"]').textContent).toBe(shareUrl);
+    expect(one('[data-testid="share-url"]').getAttribute("title")).toBe(shareUrl);
+    await click(trigger());
+    expect(popover()).toBeNull();
+    expect(api.methods).toEqual(["GET"]);
+  });
+
+  it("warns that switching back drops the password, and hides the link while the password is edited", async () => {
+    shareApi({ ...open, passwordProtected: true });
+    card(artifact({ shared: true, passwordProtected: true }));
+    await click(trigger());
+    expect(document.body.textContent).toContain(
+      "Switching back turns this link and its password off for good. Going public again creates a new link without a password."
+    );
+    const change = [...document.querySelectorAll("button")].find((button) => button.textContent === "Change password");
+    if (!change) throw new Error("change password missing");
+    await click(change);
+    expect(document.querySelector('input[name="share-password"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="share-url"]')).toBeNull();
+    expect(document.body.textContent).not.toContain("Switching back");
   });
 
   it("shows the true state when the link was turned off elsewhere", async () => {
@@ -270,6 +316,65 @@ describe("who can open an artifact", () => {
     expect(badge().textContent).toBe("Public");
   });
 
+  it("makes an organization artifact private from the row menu and updates everything", async () => {
+    const methods: string[] = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      methods.push(`${init?.method ?? "GET"} ${String(init?.body ?? "")}`);
+      return new Response(JSON.stringify({ artifact: artifact() }), {
+        status: 200,
+        headers: { "content-type": "application/json" }
+      });
+    });
+    card(artifact({ accessType: "org_shared", shared: true, passwordProtected: true }));
+    await chooseFromMenu("Make private");
+    const dialog = one('[role="dialog"]');
+    expect(dialog.textContent).toContain(
+      "Members of Local Organization will no longer be able to open it. Its public link and password are turned off for good."
+    );
+    await click(dialogButton("Make private"));
+    expect(methods).toEqual(['PATCH {"accessType":"private"}']);
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(badge().textContent).toBe("Private");
+    expect(badge().getAttribute("data-access")).toBe("private");
+    expect(trigger().textContent).toBe("Share");
+    expect(toast.success).toHaveBeenCalledWith("Made private");
+    await openMenu();
+    expect(menuItems()).toContain("Share with Local Organization");
+    expect(menuItems()).not.toContain("Make private");
+  });
+
+  it("keeps the dialog and the true state when making private fails, from the viewer", async () => {
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.method !== "PATCH") return new Response("<p>Hello</p>");
+      return new Response(JSON.stringify({ error: { code: "INTERNAL_ERROR", message: "Try again later." } }), {
+        status: 500,
+        headers: { "content-type": "application/json" }
+      });
+    });
+    render(
+      <ViewerScreen
+        state={{ status: "ready", artifact: artifact({ accessType: "org_shared" }), organization, owner: true, share: closed }}
+      />
+    );
+    await chooseFromMenu("Make private");
+    expect(one('[role="dialog"]').textContent).not.toContain("public link");
+    await click(dialogButton("Make private"));
+    expect(one('[role="dialog"] [role="alert"]').textContent).toBe("Try again later.");
+    expect(badge().textContent).toBe("Organization shared");
+  });
+
+  it("offers no access change to someone who is not the owner", async () => {
+    render(
+      <ViewerScreen
+        state={{ status: "ready", artifact: artifact({ accessType: "org_shared" }), organization, owner: false, share: null }}
+      />
+    );
+    expect(document.querySelector("button[aria-controls]")).toBeNull();
+    await openMenu();
+    expect(menuItems()).not.toContain("Make private");
+    expect(menuItems().join()).not.toContain("Share with");
+  });
+
   it("shows someone who is not the owner that it is public, as text", () => {
     card(artifact({ accessType: "org_shared", shared: true }), false);
     expect(badge().tagName).toBe("SPAN");
@@ -280,14 +385,15 @@ describe("who can open an artifact", () => {
   it("keeps the viewer badge and Share button together", async () => {
     const api = shareApi();
     render(<ViewerScreen state={{ status: "ready", artifact: artifact(), organization, owner: true, share: closed }} />);
-    await click(badge());
+    expect(badge().tagName).toBe("SPAN");
+    await click(trigger());
     expect(api.methods).toEqual([]);
     await click(radio(1));
     expect(badge().textContent).toBe("Public");
-    expect(one('button[data-share-opener][data-slot="button"]').textContent).toBe("Sharing");
+    expect(trigger().textContent).toBe("Sharing");
     await click(radio(0));
     expect(badge().textContent).toBe("Private");
-    expect(one('button[data-share-opener][data-slot="button"]').textContent).toBe("Share");
+    expect(trigger().textContent).toBe("Share");
   });
 
   it("keeps the viewer badge static for a reader", () => {

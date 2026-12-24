@@ -12,11 +12,11 @@ import {
   normalizeArtifactName,
   ORGANIZATION_CHANGED_MESSAGE,
   RENAME_ARTIFACT_REQUEST_MESSAGE,
-  SHARE_WITH_ORGANIZATION_REQUEST_MESSAGE,
+  UPDATE_ARTIFACT_ACCESS_REQUEST_MESSAGE,
   UPDATE_ARTIFACT_TYPE_REQUEST_MESSAGE,
   renameArtifactRequestSchema,
   updateArtifactTypeRequestSchema,
-  shareWithOrganizationRequestSchema,
+  updateArtifactAccessRequestSchema,
   publicArtifactSchema,
   publicUnlockRequestSchema,
   shareStateSchema,
@@ -29,6 +29,7 @@ import {
   type PublicArtifact,
   type PublicUnlockEnvelope,
   type ShareState,
+  type UpdateArtifactAccessRequest,
   type StoredMimeType,
 } from "@factrove/contracts";
 import { Prisma } from "@prisma/client";
@@ -197,19 +198,22 @@ export class ArtifactsService {
     return this.toDto(replaced, null);
   }
 
-  // Owner only. private -> org_shared in the organization the caller confirmed.
-  // Already org_shared is a 200 with no write, before the current organization is compared.
+  // Owner only. private -> org_shared in the organization the caller confirmed, or org_shared -> private.
+  // Sharing: already org_shared is a 200 with no write, before the current organization is compared.
   // A private row re-checks membership and the session in the update statement. A session that
   // was revoked or expired before that write is 401 and does not write.
-  async shareWithOrganization(request: HeaderSource, id: string, readBody: () => unknown): Promise<ArtifactDto> {
+  async updateAccess(request: HeaderSource, id: string, readBody: () => unknown): Promise<ArtifactDto> {
     const actor = await this.actors.requireCurrentOrganization(request);
     const record = await this.artifacts.findById(id);
     if (!record || record.deletionClaim || !this.ownsInKeyOrganization(actor, record)) {
       throw artifactNotFound();
     }
     await this.actors.ensureOrganizationAccessById(record.organizationId);
-    const confirmed = readShareWithOrganizationBody(readBody());
+    const confirmed = readUpdateAccessBody(readBody());
     const issuer = this.grantIssuer(request, actor);
+    if (confirmed.accessType === "private") {
+      return this.makePrivate(actor, record.id, issuer);
+    }
     if (record.accessType === "org_shared") {
       return this.toDto(record, issuer);
     }
@@ -244,6 +248,26 @@ export class ArtifactsService {
         throw new ApiErrorException(409, "ORGANIZATION_CHANGED", ORGANIZATION_CHANGED_MESSAGE);
       }
       return this.toDto(outcome.record, issuer);
+    }
+    return this.toDto(outcome.record, issuer);
+  }
+
+  // The repository reads the row again under lock, so nothing read above decides the write.
+  private async makePrivate(actor: ActorWithOrganization, id: string, issuer: ContentGrantIssuer | null): Promise<ArtifactDto> {
+    const outcome = await this.artifacts.makePrivate({
+      id,
+      creatorUserId: actor.user.id,
+      sessionId: actor.sessionId,
+      apiKeyOrganizationId: actor.via === "api-key" ? actor.organization.id : null,
+    });
+    if (outcome.outcome === "not-found") {
+      throw artifactNotFound();
+    }
+    if (outcome.outcome === "unauthenticated") {
+      throw new ApiErrorException(401, "UNAUTHENTICATED", "Sign in to continue.");
+    }
+    if (outcome.outcome === "conflict") {
+      throw new ApiErrorException(409, "ORGANIZATION_CHANGED", ORGANIZATION_CHANGED_MESSAGE);
     }
     return this.toDto(outcome.record, issuer);
   }
@@ -1370,10 +1394,10 @@ function readUpdateType(body: unknown): ArtifactType {
   return parsed.data.type;
 }
 
-function readShareWithOrganizationBody(body: unknown): { accessType: "org_shared"; organizationId: string } {
-  const parsed = shareWithOrganizationRequestSchema.safeParse(body);
+function readUpdateAccessBody(body: unknown): UpdateArtifactAccessRequest {
+  const parsed = updateArtifactAccessRequestSchema.safeParse(body);
   if (!parsed.success) {
-    throw new ApiErrorException(400, "INVALID_REQUEST", SHARE_WITH_ORGANIZATION_REQUEST_MESSAGE);
+    throw new ApiErrorException(400, "INVALID_REQUEST", UPDATE_ARTIFACT_ACCESS_REQUEST_MESSAGE);
   }
   return parsed.data;
 }

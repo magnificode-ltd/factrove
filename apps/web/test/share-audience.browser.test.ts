@@ -38,8 +38,8 @@ describe("sharing audience in a browser", () => {
     await vite?.close();
   });
 
-  async function openPage(path: string, width: number): Promise<Page> {
-    const page = await browser.newPage({ viewport: { width, height: 700 } });
+  async function openPage(path: string, width: number, height = 700): Promise<Page> {
+    const page = await browser.newPage({ viewport: { width, height } });
     await page.emulateMedia({ reducedMotion: "reduce" });
     await page.goto(`${pageOrigin}/${path}`);
     await page.getByTestId("artifact-access").first().waitFor({ timeout: 10_000 });
@@ -79,30 +79,16 @@ describe("sharing audience in a browser", () => {
 
           await page.keyboard.press("Escape");
           await popover.waitFor({ state: "hidden" });
-          await expectFocused(page.getByRole("button", { name: "Sharing", exact: true }));
+          const sharing = page.getByRole("button", { name: "Sharing", exact: true });
+          await expectFocused(sharing);
+          expect(await badge.evaluate((element) => element.tagName)).toBe("SPAN");
 
-          await badge.focus();
-          await page.keyboard.press("Enter");
+          await sharing.click();
           await popover.waitFor();
-          await expectFocused(publicOption);
-          await page.keyboard.press("Escape");
-          await popover.waitFor({ state: "hidden" });
-          await expectFocused(badge);
-          await saveShot(page, `${view}-${width}-badge.png`);
-
-          // A second click on the badge closes the popover instead of reopening it.
-          // At 320px the popover covers the badge, so there is nothing to click twice.
-          if (width > 320) {
-            await badge.click();
-            await popover.waitFor();
-            await badge.click();
-            await popover.waitFor({ state: "hidden" });
-          }
-
-          await badge.click();
-          await privateOption.focus();
+          await popover.getByTestId("share-url").waitFor();
           // The options stay disabled until the current link has been read again.
           await expect.poll(() => privateOption.getAttribute("aria-disabled")).toBeNull();
+          await privateOption.focus();
           await privateOption.press("Enter");
           await popover.getByTestId("share-url").waitFor({ state: "hidden" });
           await expectFocused(privateOption);
@@ -114,6 +100,82 @@ describe("sharing audience in a browser", () => {
       }, 45_000);
     }
   }
+
+  it("shows the whole panel without scrolling for a row anywhere on the page", async () => {
+    for (const offset of [0, 90, 180, 250, 330, 410, 490, 560]) {
+      const page = await openPage("share-audience.html", 1280, 720);
+      try {
+        await page.locator("main").evaluate((element, padding) => {
+          element.style.paddingTop = `${padding}px`;
+        }, offset);
+        const share = page.getByRole("button", { name: "Share", exact: true }).first();
+        await share.click();
+        const popover = page.getByRole("region", { name: "Sharing" });
+        await popover.waitFor();
+        const option = popover.getByRole("radio", { name: "Private" });
+        await expectWholePanel(popover, `${offset} private`);
+        const start = (await option.boundingBox())!;
+
+        await popover.getByRole("radio", { name: "Public" }).click();
+        await popover.getByTestId("share-url").waitFor();
+        await expectWholePanel(popover, `${offset} public`);
+        await expectUnmoved(option, start, offset);
+        await saveShot(page, `row-${offset}-public.png`);
+
+        await popover.getByRole("button", { name: "Add password" }).click();
+        await popover.locator('input[name="share-password"]').waitFor();
+        await expectWholePanel(popover, `${offset} password form`);
+        await saveShot(page, `row-${offset}-form.png`);
+        await popover.locator('input[name="share-password"]').fill("short");
+        await popover.getByRole("button", { name: "Set password" }).click();
+        await popover.getByRole("alert").waitFor();
+        await expectWholePanel(popover, `${offset} password error`);
+
+        await popover.locator('input[name="share-password"]').fill("correct horse 42");
+        await popover.getByRole("button", { name: "Set password" }).click();
+        await popover.getByRole("button", { name: "Change password" }).waitFor();
+        await expectWholePanel(popover, `${offset} protected`);
+        await saveShot(page, `row-${offset}-protected.png`);
+
+        await popover.getByRole("button", { name: "Change password" }).click();
+        await popover.locator('input[name="share-password"]').waitFor();
+        await expectWholePanel(popover, `${offset} change form`);
+      } finally {
+        await page.close();
+      }
+    }
+  }, 90_000);
+
+  it("makes an organization row private from its menu", async () => {
+    const page = await openPage("share-audience.html", 1280);
+    try {
+      const row = page.locator("li").nth(1);
+      await row.getByRole("button", { name: "More actions" }).click();
+      await page.getByRole("menuitem", { name: "Make private" }).click();
+      const dialog = page.getByRole("dialog", { name: "Make private" });
+      await dialog.waitFor();
+      expect(await dialog.innerText()).toContain("Members of Local Organization will no longer be able to open it.");
+      await expectFocused(dialog.getByRole("button", { name: "Cancel" }));
+      await page.keyboard.press("Escape");
+      await dialog.waitFor({ state: "hidden" });
+      await expectFocused(row.getByRole("button", { name: "More actions" }));
+
+      await page.keyboard.press("Enter");
+      await page.getByRole("menuitem", { name: "Make private" }).click();
+      await dialog.waitFor();
+      await saveShot(page, "make-private-dialog.png");
+      await page.keyboard.press("Tab");
+      await page.keyboard.press("Enter");
+      await dialog.waitFor({ state: "hidden" });
+      await expectFocused(row.getByTestId("artifact-access"));
+      expect(await row.getByTestId("artifact-access").innerText()).toBe("Private");
+      await row.getByRole("button", { name: "More actions" }).click();
+      expect(await page.getByRole("menuitem", { name: "Make private" }).count()).toBe(0);
+      expect(await page.getByRole("menuitem", { name: "Share with Local Organization" }).count()).toBe(1);
+    } finally {
+      await page.close();
+    }
+  }, 30_000);
 
   it("keeps the options in place when the panel grows for a row halfway down the page", async () => {
     const page = await openPage("share-audience.html", 1280);
@@ -158,6 +220,28 @@ async function expectInside(page: Page, popover: Locator, width: number): Promis
   expect(box!.x + box!.width).toBeLessThanOrEqual(width);
   expect(await popover.evaluate((element) => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1);
   expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBeLessThanOrEqual(1);
+}
+
+async function expectWholePanel(popover: Locator, state: string): Promise<void> {
+  await expect
+    .poll(
+      () =>
+        popover.evaluate((element) => {
+          const box = element.getBoundingClientRect();
+          return {
+            scrolls: element.scrollHeight > element.clientHeight,
+            outside: box.top < 0 || box.left < 0 || box.bottom > window.innerHeight || box.right > window.innerWidth
+          };
+        }),
+      { message: state }
+    )
+    .toEqual({ scrolls: false, outside: false });
+}
+
+async function expectUnmoved(option: Locator, start: { x: number; y: number }, offset: number): Promise<void> {
+  const box = (await option.boundingBox())!;
+  expect(Math.abs(box.x - start.x), `${offset} moved sideways`).toBeLessThanOrEqual(1);
+  expect(Math.abs(box.y - start.y), `${offset} moved`).toBeLessThanOrEqual(1);
 }
 
 async function saveShot(page: Page, name: string): Promise<void> {

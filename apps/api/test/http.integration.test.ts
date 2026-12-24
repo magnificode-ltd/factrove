@@ -3052,11 +3052,16 @@ describe("HTTP API", () => {
       message: "Sign in to continue.",
     });
 
-    const privateBody = await patchAccess(baseUrl, artifact.id, { accessType: "private" }, { apiKey: owner.apiKey });
+    const privateBody = await patchAccess(
+      baseUrl,
+      artifact.id,
+      { accessType: "private", organizationId: localOrganizationFixture.id },
+      { apiKey: owner.apiKey },
+    );
     expect(privateBody.status).toBe(400);
     expect(await errorOf(privateBody)).toEqual({
       code: "INVALID_REQUEST",
-      message: 'Send { "accessType": "org_shared", "organizationId": "<current organization id>" }. This shares a private artifact with that organization.',
+      message: 'Send { "accessType": "org_shared", "organizationId": "<current organization id>" } to share a private artifact with that organization, or { "accessType": "private" } to make it private.',
     });
     const extra = await patchAccess(
       baseUrl,
@@ -3093,7 +3098,7 @@ describe("HTTP API", () => {
     expect(nullJson.status).toBe(400);
     expect(await errorOf(nullJson)).toEqual({ code: "INVALID_REQUEST", message: "The request is invalid." });
     const schemaMessage =
-      'Send { "accessType": "org_shared", "organizationId": "<current organization id>" }. This shares a private artifact with that organization.';
+      'Send { "accessType": "org_shared", "organizationId": "<current organization id>" } to share a private artifact with that organization, or { "accessType": "private" } to make it private.';
     for (const body of ["[]", "[1]"]) {
       const arrayJson = await globalThis.fetch(`${baseUrl}/api/v1/artifacts/${artifact.id}`, {
         method: "PATCH",
@@ -3196,8 +3201,8 @@ describe("HTTP API", () => {
     );
     expect(orgList.items.map((item) => item.id)).toContain(artifact.id);
 
-    const back = await patchAccess(baseUrl, artifact.id, { accessType: "private" }, { apiKey: owner.apiKey });
-    expect(back.status).toBe(400);
+    const readerBack = await patchAccess(baseUrl, artifact.id, { accessType: "private" }, { apiKey: reader.apiKey });
+    expect(readerBack.status).toBe(404);
     expect((await prisma.artifact.findUniqueOrThrow({ where: { id: artifact.id } })).accessType).toBe("org_shared");
 
     await prisma.artifact.update({ where: { id: artifact.id }, data: { organizationId: otherOrgId } });
@@ -3491,6 +3496,169 @@ describe("HTTP API", () => {
     const row = await prisma.artifact.findUniqueOrThrow({ where: { id: artifact.id } });
     expect(row.accessType).toBe("org_shared");
     expect(row.organizationId).toBe(localOrganizationFixture.id);
+  });
+
+  it("lets only the creator make an organization artifact private, with the same 404 for everyone else", async () => {
+    const artifact = await upload(baseUrl, "private-rules.html", new TextEncoder().encode("<p>rules</p>"), {
+      accessType: "org_shared",
+    });
+    const stranger = await createUserWithApiKey(prisma, {
+      email: "private-stranger@example.invalid",
+      name: "Stranger",
+      keyName: "private-stranger",
+    });
+    await addOwnedOrganization(prisma, stranger.userId, "private-stranger-org");
+    const reader = await createUserWithApiKey(prisma, {
+      email: "private-reader@example.invalid",
+      name: "Reader",
+      keyName: "private-reader",
+      organizationId: localOrganizationFixture.id,
+    });
+    const body = { accessType: "private" };
+    const missingId = "00000000-0000-4000-8000-000000000089";
+    const envelopes = [];
+    for (const [id, apiKey] of [
+      [artifact.id, reader.apiKey],
+      [artifact.id, stranger.apiKey],
+      [missingId, owner.apiKey],
+    ] as const) {
+      envelopes.push(await errorEnvelope(await patchAccess(baseUrl, id, body, { apiKey })));
+    }
+    expect(envelopes[0]?.status).toBe(404);
+    expect(envelopes[1]).toEqual(envelopes[0]);
+    expect(envelopes[2]).toEqual(envelopes[0]);
+    expect((await patchAccess(baseUrl, artifact.id, body)).status).toBe(401);
+    const noOrigin = await patchAccess(baseUrl, artifact.id, body, { cookie: owner.cookie });
+    expect(noOrigin.status).toBe(403);
+
+    await prisma.artifact.update({ where: { id: artifact.id }, data: { deletionClaim: "claimed" } });
+    expect((await patchAccess(baseUrl, artifact.id, body, { apiKey: owner.apiKey })).status).toBe(404);
+    await prisma.artifact.update({ where: { id: artifact.id }, data: { deletionClaim: null } });
+    expect((await prisma.artifact.findUniqueOrThrow({ where: { id: artifact.id } })).accessType).toBe("org_shared");
+
+    const otherOrgId = "org-private-other";
+    await prisma.organization.create({
+      data: { id: otherOrgId, name: "Other Organization", slug: otherOrgId, createdAt: new Date() },
+    });
+    try {
+      await prisma.artifact.update({ where: { id: artifact.id }, data: { organizationId: otherOrgId } });
+      const otherKey = await patchAccess(baseUrl, artifact.id, body, { apiKey: owner.apiKey });
+      expect(otherKey.status).toBe(404);
+      const session = { cookie: owner.cookie, headers: { origin: "http://localhost:3000" } };
+      // A creator who is no longer a member of the artifact's organization cannot change it.
+      const notMember = await patchAccess(baseUrl, artifact.id, body, session);
+      expect(notMember.status).toBe(404);
+      expect((await prisma.artifact.findUniqueOrThrow({ where: { id: artifact.id } })).accessType).toBe("org_shared");
+      await addMembership(prisma, owner.userId, otherOrgId);
+      await prisma.session.updateMany({
+        where: { userId: owner.userId },
+        data: { activeOrganizationId: localOrganizationFixture.id },
+      });
+      const changed = await patchAccess(baseUrl, artifact.id, body, session);
+      expect(changed.status).toBe(200);
+      const dto = artifactEnvelopeSchema.parse(await changed.json()).artifact;
+      expect(dto.accessType).toBe("private");
+      expect(dto.organizationId).toBe(otherOrgId);
+    } finally {
+      await prisma.session.updateMany({ where: { userId: owner.userId }, data: { activeOrganizationId: null } });
+      await restoreOwnerMembership();
+      await prisma.artifact.deleteMany({ where: { organizationId: otherOrgId } });
+      await prisma.organization.deleteMany({ where: { id: otherOrgId } });
+    }
+  });
+
+  it("does not write, or clear a public link, when the artifact is already private", async () => {
+    const artifact = await upload(baseUrl, "already-private.html", new TextEncoder().encode("<p>kept</p>"));
+    const created = shareEnvelopeSchema.parse(
+      await (await ownerFetch(`${baseUrl}/api/v1/artifacts/${artifact.id}/share`, { method: "POST" })).json(),
+    );
+    const before = await prisma.artifact.findUniqueOrThrow({ where: { id: artifact.id } });
+    const response = await patchAccess(baseUrl, artifact.id, { accessType: "private" }, { apiKey: owner.apiKey });
+    expect(response.status).toBe(200);
+    const dto = artifactEnvelopeSchema.parse(await response.json()).artifact;
+    expect(dto.shared).toBe(true);
+    const after = await prisma.artifact.findUniqueOrThrow({ where: { id: artifact.id } });
+    expect(after).toEqual(before);
+    const token = (created.share.shareUrl ?? "").split("/").pop() ?? "";
+    expect((await globalThis.fetch(publicPath(baseUrl, artifact.id, token))).status).toBe(200);
+  });
+
+  it("clears a link written while the request waits for the artifact", async () => {
+    const artifact = await upload(baseUrl, "private-wait.html", new TextEncoder().encode("<p>wait</p>"), {
+      accessType: "org_shared",
+    });
+    const response = await whileArtifactRowHeld(
+      artifact.id,
+      () => patchAccess(baseUrl, artifact.id, { accessType: "private" }, { apiKey: owner.apiKey }),
+      async (tx) => {
+        await tx.artifact.update({
+          where: { id: artifact.id },
+          data: { shareToken: "written-while-waiting", shareTokenHash: "a".repeat(64) },
+        });
+      },
+    );
+    expect(response.status).toBe(200);
+    const row = await prisma.artifact.findUniqueOrThrow({ where: { id: artifact.id } });
+    expect(row.accessType).toBe("private");
+    expect(row.shareToken).toBeNull();
+    expect(row.shareTokenHash).toBeNull();
+  });
+
+  it("leaves a consistent row when making private races with link creation", async () => {
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const artifact = await upload(baseUrl, `private-race-${attempt}.html`, new TextEncoder().encode("<p>race</p>"), {
+        accessType: "org_shared",
+      });
+      const [changed, shared] = await Promise.all([
+        patchAccess(baseUrl, artifact.id, { accessType: "private" }, { apiKey: owner.apiKey }),
+        ownerFetch(`${baseUrl}/api/v1/artifacts/${artifact.id}/share`, { method: "POST" }),
+      ]);
+      expect(changed.status).toBe(200);
+      expect(shared.status).toBe(200);
+      const link = shareEnvelopeSchema.parse(await shared.json()).share.shareUrl;
+      const now = shareEnvelopeSchema.parse(
+        await (await ownerFetch(`${baseUrl}/api/v1/artifacts/${artifact.id}/share`)).json(),
+      ).share;
+      const reported = artifactEnvelopeSchema.parse(await changed.json()).artifact;
+      expect(reported.accessType).toBe("private");
+      expect(reported.shared).toBe(false);
+      // Ordered before: the link is gone. Ordered after: the only link is the one that request returned.
+      expect(now.shareUrl === null || now.shareUrl === link).toBe(true);
+      expect((await prisma.artifact.findUniqueOrThrow({ where: { id: artifact.id } })).accessType).toBe("private");
+    }
+  });
+
+  it("does not make private with a session revoked, or a membership removed, while it waits", async () => {
+    for (const change of ["session", "member"] as const) {
+      const artifact = await upload(baseUrl, `private-${change}.html`, new TextEncoder().encode("<p>held</p>"), {
+        accessType: "org_shared",
+      });
+      const sessions = await prisma.session.findMany({ where: { userId: owner.userId } });
+      try {
+        const response = await whileArtifactRowHeld(
+          artifact.id,
+          () => patchAccess(baseUrl, artifact.id, { accessType: "private" }, {
+            cookie: owner.cookie,
+            headers: { origin: "http://localhost:3000" },
+          }),
+          async () => {
+            if (change === "session") {
+              await prisma.session.deleteMany({ where: { userId: owner.userId } });
+            } else {
+              await prisma.member.deleteMany({ where: { userId: owner.userId } });
+            }
+          },
+        );
+        expect(response.status).toBe(change === "session" ? 401 : 404);
+        expect((await prisma.artifact.findUniqueOrThrow({ where: { id: artifact.id } })).accessType).toBe("org_shared");
+      } finally {
+        if (change === "session") {
+          await prisma.session.createMany({ data: sessions });
+        } else {
+          await restoreOwnerMembership();
+        }
+      }
+    }
   });
 
   it("does not share when membership is removed while the update is blocked", async () => {
@@ -4404,6 +4572,39 @@ describe("HTTP API", () => {
     }
   }
 
+  // Holds the artifact row lock until the request is waiting on it, then runs mutate and commits.
+  async function whileArtifactRowHeld(
+    artifactId: string,
+    request: () => Promise<Response>,
+    mutate: (tx: Prisma.TransactionClient) => Promise<void>,
+  ): Promise<Response> {
+    let locked = (): void => {};
+    const isLocked = new Promise<void>((resolve) => {
+      locked = resolve;
+    });
+    let release = (): void => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const lock = prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM artifact WHERE id = ${artifactId}::uuid FOR UPDATE`;
+      locked();
+      await held;
+      await mutate(tx);
+    }, { timeout: 20_000 });
+    try {
+      await isLocked;
+      const pending = request();
+      await waitForArtifactRowLockWaiter(prisma);
+      release();
+      await lock;
+      return await pending;
+    } finally {
+      release();
+      await lock;
+    }
+  }
+
   async function snapshotOwnerIdentity(): Promise<{
     user: Awaited<ReturnType<typeof prisma.user.findUniqueOrThrow>>;
     sessions: Awaited<ReturnType<typeof prisma.session.findMany>>;
@@ -4524,6 +4725,71 @@ describe("HTTP API", () => {
       const url = new URL(contentUrl);
       return `${baseUrl}${url.pathname}${url.search}`;
     }
+
+    it("takes access away from members and kills the public link when made private", async () => {
+      const bytes = new TextEncoder().encode("<p>was shared</p>");
+      const artifact = await upload(baseUrl, "was-shared.html", bytes, { accessType: "org_shared" });
+      const member = await createUserWithApiKey(prisma, {
+        email: "private-member@example.invalid",
+        name: "Member",
+        keyName: "private-member",
+        organizationId: localOrganizationFixture.id,
+      });
+      const detailUrl = `${baseUrl}/api/v1/artifacts/${artifact.id}`;
+      const asMember = { headers: { authorization: `Bearer ${member.apiKey}` } };
+      expect((await globalThis.fetch(detailUrl, asMember)).status).toBe(200);
+      // The grant a member's browser session would hold in its content URL.
+      const sessionId = await insertLiveSession(prisma, member.userId);
+      const stored = await prisma.artifact.findUniqueOrThrow({ where: { id: artifact.id } });
+      const access = mintContentGrant({
+        artifactId: artifact.id,
+        userId: member.userId,
+        sessionId,
+        contentRevision: stored.contentRevision,
+      }, TEST_AUTH_SECRET);
+      const granted = `${detailUrl}/content?access=${encodeURIComponent(access)}`;
+      expect((await globalThis.fetch(granted)).status).toBe(200);
+
+      const { token } = await shareWithPassword(artifact.id, "correct horse 42");
+      const ip = visitorIp();
+      const grant = await grantFor(ip, artifact.id, token, "correct horse 42");
+      const opened = publicArtifactEnvelopeSchema.parse(await (await openWithGrant(ip, artifact.id, token, grant)).json());
+      const ticketed = contentPath(opened.artifact.contentUrl);
+
+      const response = await patchAccess(baseUrl, artifact.id, { accessType: "private" }, {
+        cookie: owner.cookie,
+        headers: { origin: "http://localhost:3000" },
+      });
+      expect(response.status).toBe(200);
+      const dto = artifactEnvelopeSchema.parse(await response.json()).artifact;
+      expect(dto).toMatchObject({
+        accessType: "private",
+        organizationId: localOrganizationFixture.id,
+        shared: false,
+        passwordProtected: false,
+      });
+      const row = await prisma.artifact.findUniqueOrThrow({ where: { id: artifact.id } });
+      expect(row.shareToken).toBeNull();
+      expect(row.shareTokenHash).toBeNull();
+      expect(row.sharePasswordHash).toBeNull();
+
+      expect((await globalThis.fetch(detailUrl, asMember)).status).toBe(404);
+      for (const query of ["", "?format=markdown", "?format=html"]) {
+        expect((await globalThis.fetch(`${detailUrl}/content${query}`, asMember)).status).toBe(404);
+      }
+      const list = artifactListEnvelopeSchema.parse(
+        await (await globalThis.fetch(`${baseUrl}/api/v1/artifacts?view=org`, asMember)).json(),
+      );
+      expect(list.items.map((item) => item.id)).not.toContain(artifact.id);
+      expect((await globalThis.fetch(granted)).status).toBe(404);
+      expect((await openWithGrant(ip, artifact.id, token)).status).toBe(404);
+      expect((await openWithGrant(ip, artifact.id, token, grant)).status).toBe(404);
+      expect((await asVisitor(ip, ticketed)).status).toBe(404);
+      expect((await unlock(ip, artifact.id, token, "correct horse 42")).status).toBe(404);
+      const share = shareEnvelopeSchema.parse(await (await ownerFetch(`${detailUrl}/share`)).json());
+      expect(share.share).toEqual({ shared: false, shareUrl: null, passwordProtected: false });
+      expect((await ownerFetch(`${detailUrl}/content`)).status).toBe(200);
+    });
 
     it("hashes the password with Argon2id and shows a password page instead of content until it checks out", async () => {
       const bytes = new TextEncoder().encode("<p>locked secret</p>");

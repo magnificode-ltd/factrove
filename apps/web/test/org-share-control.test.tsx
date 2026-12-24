@@ -119,7 +119,7 @@ describe("organization share control", () => {
     expect(dialog?.getAttribute("aria-modal")).toBe("true");
     expect(dialog?.querySelector("bdi")?.textContent).toBe("Local Organization");
     expect(dialog?.textContent).toContain(
-      "Members of Local Organization will be able to view this artifact. This can't be undone from the UI yet."
+      "Members of Local Organization will be able to view this artifact. You can make it private again later."
     );
     expect(document.activeElement?.textContent).toContain("Cancel");
 

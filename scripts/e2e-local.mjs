@@ -110,7 +110,6 @@ async function main() {
   ownerKey = owner.secret;
   const configDir = await mkdtemp(join(tmpdir(), "factrove-e2e-"));
   await configureProfile(configDir, owner.secret);
-  await addOwnerMembership();
   await expectItems("mine", []);
   await expectItems("org", []);
 
@@ -506,6 +505,9 @@ async function signUpAndCreateKey() {
     await page.getByLabel("Email").fill(email);
     await page.getByLabel("Password").fill(password);
     await page.getByRole("button", { name: "Create account" }).click();
+    await page.waitForURL(`${webOrigin}/onboarding`);
+    await page.getByLabel("Organization name").fill("E2E Organization");
+    await page.getByRole("button", { name: "Create organization" }).click();
     await page.waitForURL(`${webOrigin}/`);
     await page.getByRole("button", { name: "Sign out" }).click();
     await page.getByRole("link", { name: "Sign in" }).waitFor();
@@ -555,31 +557,6 @@ async function configureProfile(configDir, secret) {
   }
 }
 
-async function addOwnerMembership() {
-  const context = await getJson(`${apiOrigin}/api/v1/context`);
-  const userId = context.user?.id;
-  if (context.user?.name !== "E2E Owner" || typeof userId !== "string" || !/^[A-Za-z0-9_-]+$/.test(userId)) {
-    throw new Error("The signed-in context did not match the new account.");
-  }
-  await must(
-    "docker",
-    [
-      ...e2eComposeBase(),
-      "exec",
-      "-T",
-      "postgres",
-      "psql",
-      "-U",
-      "factrove",
-      "-d",
-      "factrove",
-      "-c",
-      `insert into member (id, "organizationId", "userId", role, "createdAt") values ('e2e-owner-member', 'local-org', '${userId}', 'member', now())`,
-    ],
-    e2eInfraEnv(env),
-  );
-}
-
 async function expectOwnerOnly(artifactId) {
   const anonymous = await fetch(`${apiOrigin}/api/v1/artifacts/${artifactId}`);
   const anonymousContent = await fetch(`${apiOrigin}/api/v1/artifacts/${artifactId}/content`);
@@ -611,6 +588,18 @@ async function signUpApiUser(email, name) {
   });
   if (!response.ok) {
     throw new Error(`Second sign-up returned ${response.status}.`);
+  }
+  const organization = await fetch(`${apiOrigin}/api/v1/onboarding/organization`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      cookie: cookieHeader(response),
+      origin: webOrigin,
+    },
+    body: JSON.stringify({ name: `${name} Organization` }),
+  });
+  if (!organization.ok) {
+    throw new Error(`Second organization returned ${organization.status}.`);
   }
   const created = await fetch(`${apiOrigin}/api/auth/api-key/create`, {
     method: "POST",
