@@ -2,7 +2,7 @@
 
 ## Purpose
 
-The creator of an artifact can publish one public link. Anyone with the link can read the HTML. The link can require a password. Organization visibility is `org_shared` on the artifact, specified in [artifacts.md](artifacts.md). A public link is a separate step. It is left in place when content is replaced or the artifact is shared with an organization, and it is turned off when the creator makes an organization-shared artifact private.
+The creator of an artifact can publish one public link. Anyone with the link can read the HTML. The link can require a password. Organization visibility is `org_shared` on the artifact, specified in [artifacts.md](artifacts.md). A public link is a separate step. It is left in place when content is replaced, when the artifact is shared with an organization, and when it is made private again.
 
 ## Current behavior
 

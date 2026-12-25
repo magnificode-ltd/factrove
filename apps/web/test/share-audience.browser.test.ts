@@ -112,6 +112,17 @@ describe("sharing audience in a browser", () => {
           await expectInside(page, popover, width);
           await saveShot(page, `${view}-${width}-organization.png`);
 
+          await publicLink.click();
+          await expect.poll(() => badge.innerText()).toBe("Organization + public link");
+          await expect.poll(() => publicLink.getAttribute("aria-disabled")).toBeNull();
+          await privateOption.click();
+          await expect.poll(() => badge.innerText()).toBe("Private + public link");
+          await expect.poll(() => publicLink.getAttribute("aria-disabled")).toBeNull();
+          expect(await privateOption.innerText()).toContain("plus anyone with the public link");
+          expect(await popover.getByTestId("share-url").count()).toBe(1);
+          await expectInside(page, popover, width);
+          await saveShot(page, `${view}-${width}-private-link.png`);
+
           const help = popover.getByRole("button", { name: "About Organization" });
           await help.click();
           const tip = page.getByRole("tooltip");

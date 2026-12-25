@@ -133,9 +133,14 @@ export function ShareControl({
       } else {
         toastMadePrivate(artifact);
       }
-      // A link made on another page is live too, so show it.
-      if (artifact.shared && !share.shareUrl) {
-        onShareChange((await client.getArtifactShare(artifactId)).share);
+      // The link may have been made or replaced on another page, so read the one that is live now.
+      // The access change is already saved, so a failed read must not look like a failed change.
+      if (artifact.shared) {
+        try {
+          onShareChange((await client.getArtifactShare(artifactId)).share);
+        } catch {
+          setError("Access was changed, but the public link could not be loaded. Close this panel and open it again.");
+        }
       }
     });
   }
@@ -283,7 +288,8 @@ export function keepLink(current: ShareState, next: { shared: boolean; passwordP
   return {
     shared: next.shared,
     shareUrl: next.shared ? current.shareUrl : null,
-    passwordProtected: next.passwordProtected
+    passwordProtected: next.passwordProtected,
+    ...(next.shared && current.guessesLockedOut ? { guessesLockedOut: true } : {})
   };
 }
 

@@ -51,7 +51,9 @@ window.fetch = async (input, init) => {
     const changed = url.split("/").pop() ?? "";
     const { accessType } = JSON.parse(String(init.body)) as { accessType: ArtifactDto["accessType"] };
     const current = artifact(Number(changed.at(-1)), accessType, "API migration notes");
-    return new Response(JSON.stringify({ artifact: current }), {
+    const share = shares.get(current.id) ?? closed;
+    const body = { artifact: { ...current, shared: share.shared, passwordProtected: share.passwordProtected } };
+    return new Response(JSON.stringify(body), {
       status: 200,
       headers: { "content-type": "application/json" }
     });

@@ -12,6 +12,7 @@ vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 import { toast } from "sonner";
 import type { ArtifactDto, ContextEnvelope, ShareState } from "@factrove/contracts";
 import { ArtifactCard } from "../src/components/artifact-card";
+import { keepLink } from "../src/components/share-control";
 import { ViewerScreen } from "../src/viewer/viewer-screen";
 
 const id = "123e4567-e89b-42d3-a456-426614174000";
@@ -60,6 +61,7 @@ function shareApi(initial: ShareState = closed, accessType: ArtifactDto["accessT
     state: initial,
     accessType,
     fail: null as string | null,
+    failOn: null as string | null,
     failCode: "INTERNAL_ERROR",
     context: organization,
     hold: null as Promise<void> | null
@@ -75,7 +77,7 @@ function shareApi(initial: ShareState = closed, accessType: ArtifactDto["accessT
     const method = body ? `PATCH ${[body.accessType, body.organizationId].filter(Boolean).join(" ")}` : init?.method ?? "GET";
     api.methods.push(method);
     await api.hold;
-    if (api.fail) {
+    if (api.fail && (!api.failOn || method === api.failOn)) {
       const message = api.fail;
       api.fail = null;
       return new Response(JSON.stringify({ error: { code: api.failCode, message } }), {
@@ -257,9 +259,9 @@ describe("who can open an artifact", () => {
 
   for (const [from, linked, to, calls, linkAfter] of [
     ["private", false, "org_shared", ["PATCH org_shared local-org"], false],
-    ["private", true, "org_shared", ["GET", "PATCH org_shared local-org"], true],
+    ["private", true, "org_shared", ["GET", "PATCH org_shared local-org", "GET"], true],
     ["org_shared", false, "private", ["PATCH private"], false],
-    ["org_shared", true, "private", ["GET", "PATCH private"], true]
+    ["org_shared", true, "private", ["GET", "PATCH private", "GET"], true]
   ] as const) {
     for (const surface of ["library", "viewer"]) {
       it(`goes from ${from} to ${to} in the ${surface} ${linked ? "with" : "without"} a public link`, async () => {
@@ -306,6 +308,37 @@ describe("who can open an artifact", () => {
     expect(api.methods).toEqual(["PATCH org_shared local-org", "GET"]);
     expect(linkOn()).toBe(true);
     expect(one('[data-testid="share-url"]').textContent).toBe(shareUrl);
+  });
+
+  it("shows the live link when it was replaced on another page before an access change", async () => {
+    const api = shareApi(open, "org_shared");
+    card(artifact({ accessType: "org_shared", shared: true }));
+    await click(trigger());
+    const replaced = shareUrl.replace(/a+$/, "b".repeat(43));
+    api.state = { ...open, shareUrl: replaced };
+    await click(radio(0));
+    expect(one('[data-testid="share-url"]').textContent).toBe(replaced);
+  });
+
+  it("says the access was changed when only reading the link fails", async () => {
+    const api = shareApi(open, "org_shared");
+    card(artifact({ accessType: "org_shared" }));
+    await click(trigger());
+    api.fail = "Unavailable.";
+    api.failOn = "GET";
+    await click(radio(0));
+    expect(api.methods).toEqual(["PATCH private", "GET"]);
+    expect(checked()).toEqual(["true", "false"]);
+    expect(linkOn()).toBe(true);
+    expect(document.querySelector('[role="alert"]')?.textContent).toBe(
+      "Access was changed, but the public link could not be loaded. Close this panel and open it again."
+    );
+  });
+
+  it("keeps the locked-out warning when only the access changes", () => {
+    const locked = { ...open, passwordProtected: true, guessesLockedOut: true };
+    expect(keepLink(locked, { shared: true, passwordProtected: true })).toEqual(locked);
+    expect(keepLink(locked, { shared: false, passwordProtected: false })).toEqual(closed);
   });
 
   it("keeps the access and the link when an access change fails", async () => {
