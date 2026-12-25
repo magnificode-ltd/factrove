@@ -12,6 +12,8 @@
   --lilac: #ecedff;
   --cloud: #f5f6fc;
   --line: #e2e4f3;
+  /* The edge of a button. --line is for dividers and cards, and is too faint to mark a control. */
+  --control-line: color-mix(in srgb, var(--peri), var(--peri-d));
   --term-red: #ff8f8f;
   --term-yellow: #ffd27a;
   --term-green: #8ee0b2;
@@ -61,6 +63,7 @@
   --color-lilac: var(--lilac);
   --color-cloud: var(--cloud);
   --color-line: var(--line);
+  --color-control-line: var(--control-line);
   --color-sidebar-ring: var(--sidebar-ring);
   --color-sidebar-border: var(--sidebar-border);
   --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
@@ -448,7 +451,6 @@
   .ft-vault-card,
   .ft-unveil,
   .ft-file-page,
-  .ft-artifact-actions,
   .animate-spin,
   [data-sonner-toast] {
     animation: none !important;
@@ -626,20 +628,6 @@
 
 .ft-file-line:last-child {
   width: 64%;
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .ft-artifact-actions {
-    opacity: 0.42;
-    transition: opacity 200ms ease;
-  }
-
-  .ft-artifact-card:hover .ft-artifact-actions,
-  .ft-artifact-card:focus-within .ft-artifact-actions,
-  .ft-artifact-actions:has([aria-expanded="true"]),
-  .ft-artifact-actions:has([data-state="open"]) {
-    opacity: 1;
-  }
 }
 
 @media (prefers-reduced-motion: no-preference) {

@@ -59,7 +59,7 @@ export function LibraryScreen({ state, showShared = false }: { state: LibraryMod
                     <a href="/login" className={cn(textControlClass, "bg-primary text-primary-foreground hover:bg-peri-press")}>
                       Sign in
                     </a>
-                    <a href="/signup" className={cn(textControlClass, "border border-border bg-white text-ink hover:bg-lilac")}>
+                    <a href="/signup" className={cn(textControlClass, "border border-control-line bg-white text-ink hover:border-peri-d hover:bg-lilac")}>
                       Create account
                     </a>
                   </>
