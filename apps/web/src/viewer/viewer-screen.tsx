@@ -217,7 +217,7 @@ function ViewerTools({
           copiedLabel="Copied"
           message="Link copied"
           value={artifact.viewerUrl}
-          className="h-8 border-border bg-white px-2.5 max-sm:size-8 max-sm:px-0"
+          className="h-8 border-control-line bg-white px-2.5 max-sm:size-8 max-sm:px-0"
           labelClassName="max-sm:sr-only"
         />
       )}

@@ -205,9 +205,8 @@ describe("artifact row menu", () => {
     expect(reduce).toContain(".ft-file-page");
     expect(reduce).toContain("transform: none");
     expect(reduce).not.toContain("translate3d");
-    const quiet = css.slice(css.indexOf("@media (hover: hover) and (pointer: fine)"));
-    expect(quiet).toContain(".ft-artifact-actions");
-    expect(quiet).toContain("opacity: 1");
+    // Dimmed row buttons read as disabled, so nothing fades them until hover.
+    expect(css).not.toMatch(/\.ft-artifact-actions[^{}]*\{[^}]*opacity/);
   });
 
   it("uses a generic file tile when the format is unknown", () => {

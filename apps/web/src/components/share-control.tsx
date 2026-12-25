@@ -184,7 +184,7 @@ export function ShareControl({
               copiedLabel="Copied"
               message="Link copied"
               value={link}
-              className={dense ? "h-8 border-border bg-white px-2.5 max-sm:size-8 max-sm:px-0" : undefined}
+              className={dense ? "h-8 border-control-line bg-white px-2.5 max-sm:size-8 max-sm:px-0" : undefined}
               labelClassName={dense ? "max-sm:sr-only" : undefined}
             />
           ) : null}
