@@ -71,7 +71,8 @@ export function ArtifactCard({
   now,
   canShare = false,
   organization = null,
-  organizationList = false
+  organizationList = false,
+  onMove
 }: {
   artifact: ArtifactDto;
   now: number;
@@ -79,6 +80,8 @@ export function ArtifactCard({
   organization?: ContextEnvelope["organization"];
   /** The "Organization artifacts" list, which a private artifact does not belong to. */
   organizationList?: boolean;
+  /** For lists split by access: called once the row's access differs from the one it was listed with. */
+  onMove?: (artifact: ArtifactDto) => void;
 }) {
   const [accessType, setAccessType] = useState<AccessType>(artifact.accessType);
   const [organizationId, setOrganizationId] = useState(artifact.organizationId);
@@ -107,6 +110,22 @@ export function ArtifactCard({
       window.location.reload();
     }
   }, [leavesList]);
+
+  // Waits for the sharing panel too. The next list mounts a new row, so it gets everything changed here.
+  const movesList = onMove !== undefined && accessType !== artifact.accessType && !sharingActive;
+  useEffect(() => {
+    if (movesList) {
+      onMove({
+        ...artifact,
+        accessType,
+        organizationId,
+        name,
+        type: artifactType,
+        shared: share.shared,
+        passwordProtected: share.passwordProtected
+      });
+    }
+  }, [movesList]);
 
   function onAccessChange(next: ArtifactDto) {
     setAccessType(next.accessType);

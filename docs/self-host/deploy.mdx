@@ -434,7 +434,7 @@ With the stack up and the origins left on localhost:
     From a checkout, after `pnpm install --frozen-lockfile` and `pnpm --filter @factrove/cli... build`, the same commands are `pnpm factrove`. That command can upload `./fixtures/hello.html`. pnpm writes the script line it runs to stderr, so the id is still the only line on stdout.
   </Step>
   <Step title="Library and viewer">
-    Open `http://localhost:3000`, choose **My artifacts**, and use Refresh if the new row is not listed yet. The viewer is `http://localhost:3000/artifacts/{id}`. An empty My artifacts page shows `npm i -g factrove`, `npx factrove`, the `ftrv` alias, `factrove configure` with the API origin, and `factrove upload`, plus a prompt for a coding agent. Plain upload prints the artifact id. Add `--json` and open `viewerUrl` from that line.
+    Open `http://localhost:3000`, choose **My artifacts**, and use Refresh if the new row is not listed yet. The viewer is `http://localhost:3000/artifacts/{id}`. Before you have created any artifact, My artifacts shows `npm i -g factrove`, `npx factrove`, the `ftrv` alias, `factrove configure` with the API origin, and `factrove upload`, plus a prompt for a coding agent. Plain upload prints the artifact id. Add `--json` and open `viewerUrl` from that line.
   </Step>
   <Step title="Share link">
     ```bash

@@ -76,6 +76,22 @@ describe("library page", () => {
     expect(api.listArtifacts).toHaveBeenNthCalledWith(4, { state: "deletion_pending" });
   });
 
+  it("shows organization-shared artifacts on my artifacts only for shared=1", async () => {
+    api.listArtifacts.mockImplementation(async (query: { view?: string }) => ({
+      items: query.view === "mine" ? [artifact] : []
+    }));
+    const off = renderToStaticMarkup(await HomePage({ searchParams: Promise.resolve({}) }));
+    const ignored = renderToStaticMarkup(await HomePage({ searchParams: Promise.resolve({ shared: "true" }) }));
+    for (const html of [off, ignored]) {
+      expect(html).not.toContain(">Quarterly plan</a>");
+      expect(html).toContain("Show artifacts I shared with the organization");
+    }
+    const on = renderToStaticMarkup(await HomePage({ searchParams: Promise.resolve({ shared: "1" }) }));
+    expect(on).toContain(">Quarterly plan</a>");
+    expect(on).toContain('href="/?shared=1"');
+    expect(api.listArtifacts).not.toHaveBeenCalledWith({ view: "org" });
+  });
+
   it("renders the loading and unexpected-error states", () => {
     expect(renderToStaticMarkup(<Loading />)).toContain("Loading artifacts…");
     expect(renderToStaticMarkup(<LoadingArtifact />)).toContain("Loading artifact…");

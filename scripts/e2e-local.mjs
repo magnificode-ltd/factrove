@@ -824,11 +824,31 @@ async function checkLibrary(plainId, jsonId, sharedId) {
     await page.getByRole("link", { name: "Refresh" }).click();
     await page.waitForURL(`${webOrigin}/`);
     const mineHtml = await page.content();
-    for (const id of [plainId, jsonId, sharedId]) {
-      if (!mineHtml.includes(`/artifacts/${id}`)) {
+    // Rows are counted as links. The page data also names artifacts that are not shown.
+    const rowLink = (id) => page.locator(`a[href="/artifacts/${id}"]`);
+    for (const id of [plainId, jsonId]) {
+      if ((await rowLink(id).count()) !== 1) {
         throw new Error(`My artifacts did not list ${id} after refresh.`);
       }
     }
+    if ((await rowLink(sharedId).count()) !== 0) {
+      throw new Error("My artifacts listed the org_shared upload before it was asked for.");
+    }
+    await turnOnSharedSwitch(page);
+    await rowLink(sharedId).waitFor();
+    await page.waitForURL(`${webOrigin}/?shared=1`);
+    // The router keeps its own history state, so Back still works.
+    if (!(await page.evaluate(() => window.history.state?.__NA))) {
+      throw new Error("Turning the switch on dropped the router's history state.");
+    }
+    await Promise.all([page.waitForEvent("load"), page.getByRole("link", { name: "Refresh" }).click()]);
+    await page.waitForURL(`${webOrigin}/?shared=1`);
+    await rowLink(sharedId).waitFor();
+    await rowLink(sharedId).click();
+    await page.waitForURL(`${webOrigin}/artifacts/${sharedId}`);
+    await page.goBack();
+    await page.waitForURL(`${webOrigin}/?shared=1`);
+    await rowLink(sharedId).waitFor();
     if (mineHtml.includes("Inline JavaScript ran successfully.")) {
       throw new Error("Uploaded HTML was injected into the library page.");
     }
@@ -852,6 +872,17 @@ async function checkLibrary(plainId, jsonId, sharedId) {
   } finally {
     await page.close();
   }
+}
+
+// A click before the page hydrates does nothing, so click until the switch is on.
+async function turnOnSharedSwitch(page) {
+  const control = page.getByRole("switch", { name: /^Show artifacts I shared with the organization/ });
+  for (let attempt = 0; attempt < 20; attempt += 1) {
+    if ((await control.getAttribute("aria-checked")) === "true") return;
+    await control.click();
+    await page.waitForTimeout(500);
+  }
+  throw new Error("The shared artifacts switch did not turn on.");
 }
 
 // The loading skeleton has its own Refresh link to "/". Wait for the list so the click uses the current view.

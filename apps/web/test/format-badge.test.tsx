@@ -110,7 +110,10 @@ describe("format badge", () => {
       type: "general" as const
     };
     const mine = renderToStaticMarkup(
-      <LibraryScreen state={{ status: "ready", view: "mine", context, items: [htmlArtifact, markdownArtifact] }} />
+      <LibraryScreen
+        state={{ status: "ready", view: "mine", context, items: [htmlArtifact, markdownArtifact] }}
+        showShared
+      />
     );
     const org = renderToStaticMarkup(
       <LibraryScreen state={{ status: "ready", view: "org", context, items: [htmlArtifact, markdownArtifact] }} />
