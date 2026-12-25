@@ -274,6 +274,21 @@ describe("paid subscriptions", () => {
     expect(suspended.status).toBe("suspended");
   });
 
+  it("starts the deletion delay at a cancellation that follows the paid-through date", () => {
+    const state = resolveState(
+      { createdAt: created },
+      sub({ status: "canceled", verifiedPaidThrough: at("2027-02-01T00:00:00Z"), providerUpdatedAt: at("2027-03-03T00:00:00Z") }),
+      at("2027-03-04T00:00:00Z"),
+    );
+    expect(state).toEqual({ kind: "expired", endsAt: at("2027-03-03T00:00:00Z"), deletesAt: at("2027-04-02T00:00:00Z") });
+  });
+
+  it("keeps access only to the paid-through date after an immediate cancellation", () => {
+    const row = sub({ status: "canceled", verifiedPaidThrough: at("2027-03-01T00:00:00Z"), providerUpdatedAt: at("2027-02-01T00:00:00Z") });
+    expect(resolveState({ createdAt: created }, row, at("2027-02-28T00:00:00Z")).kind).toBe("paying");
+    expect(resolveState({ createdAt: created }, row, at("2027-03-01T00:00:00Z"))).toEqual({ kind: "expired", endsAt: at("2027-03-01T00:00:00Z"), deletesAt: at("2027-03-31T00:00:00Z") });
+  });
+
   it("a set deletesAt column wins", () => {
     const state = resolveState(
       { createdAt: created },

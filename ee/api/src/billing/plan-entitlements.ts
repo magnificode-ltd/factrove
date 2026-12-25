@@ -10,7 +10,6 @@ import { DELETE_AFTER_DAYS, TRIAL_DAYS, TRIAL_PLAN, isPlanKey, plans, seatCount,
 export const DAY_MS = 86_400_000;
 export const BILLING_PATH = "/billing";
 export const GRANT_BANNER_DAYS = 30;
-export const PENDING_SEAT_LIMIT_TTL_MS = 24 * 60 * 60 * 1000;
 export const SHARE_NOTICE = "This link isn't available because its owner's subscription has ended. If someone sent it to you, ask them to renew.";
 export const ACCESS_CHECK_MESSAGE = "Organization access could not be checked. Try again.";
 export const SUSPENDED_MESSAGE = "Access to this organization is suspended.";
@@ -25,6 +24,13 @@ export type OrganizationState =
 
 export function addDays(date: Date, days: number): Date {
   return new Date(date.getTime() + days * DAY_MS);
+}
+
+// A canceled subscription loses access at the later of its paid-through date and the cancellation: a
+// failed renewal keeps access (past_due) long after the last paid period. The provider's revision time
+// stands in for the cancellation time; a later provider update can only move this forward.
+export function canceledAccessEnd(verifiedPaidThrough: Date, canceledAt: Date): Date {
+  return canceledAt.getTime() > verifiedPaidThrough.getTime() ? canceledAt : verifiedPaidThrough;
 }
 
 export function daysLeft(endsAt: Date, now: Date): number {
@@ -70,10 +76,10 @@ export function resolveState(organization: { createdAt: Date }, subscription: Su
     case "canceled": {
       // Access lasts only to the provider-verified paid-through date. Without verification there is none.
       const verifiedPaidThrough = subscription.verifiedPaidThrough ?? null;
-      const endsAt = verifiedPaidThrough ?? subscription.providerUpdatedAt;
-      if (verifiedPaidThrough !== null && now.getTime() < endsAt.getTime()) {
+      if (verifiedPaidThrough !== null && now.getTime() < verifiedPaidThrough.getTime()) {
         return paying;
       }
+      const endsAt = canceledAccessEnd(verifiedPaidThrough ?? subscription.providerUpdatedAt, subscription.providerUpdatedAt);
       return expired(endsAt, subscription.deletesAt);
     }
     default:

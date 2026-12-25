@@ -2,6 +2,7 @@ import {
   apiErrorSchema,
   artifactEnvelopeSchema,
   artifactListEnvelopeSchema,
+  billingPayTransactionResponseSchema,
   billingRedirectResponseSchema,
   billingSubscriptionResponseSchema,
   changeSubscriptionResponseSchema,
@@ -27,6 +28,7 @@ import {
   type ArtifactEnvelope,
   type ArtifactListEnvelope,
   type BillingChangeRequest,
+  type BillingPayTransactionResponse,
   type BillingRedirectResponse,
   type BillingSubscriptionResponse,
   type ChangeSubscriptionResponse,
@@ -107,8 +109,12 @@ export interface FactroveClient {
   listOfferedPlans(): Promise<OfferedPlansResponse>;
   /** Client-side checkout configuration. Session only. */
   getCheckoutConfig(): Promise<CheckoutConfigResponse>;
+  /** Classifies a pay-page transaction for the caller's current organization. Session owner only. */
+  getPayTransaction(transactionId: string): Promise<BillingPayTransactionResponse>;
   /** Creates a checkout session for the caller's current organization. Session owner only. */
   createCheckoutSession(body: BillingChangeRequest): Promise<BillingRedirectResponse>;
+  /** Cancels the organization's open checkout, optionally only the given transaction. Session owner only. */
+  cancelCheckoutSession(transactionId?: string): Promise<void>;
   /** Creates a billing portal session. Session owner only. */
   createPortalSession(): Promise<BillingRedirectResponse>;
   /** Previews a subscription plan change. Session owner only. Writes nothing. */
@@ -317,6 +323,12 @@ export function createFactroveClient(options: FactroveClientOptions): FactroveCl
     getBillingSubscription: () => request("/billing/subscription", { method: "GET" }, billingSubscriptionResponseSchema),
     listOfferedPlans: () => request("/billing/plans?display=1", { method: "GET" }, offeredPlansResponseSchema),
     getCheckoutConfig: () => request("/billing/checkout-config", { method: "GET" }, checkoutConfigResponseSchema),
+    getPayTransaction: (transactionId: string) =>
+      request(
+        `/billing/pay-transactions/${encodeURIComponent(transactionId)}`,
+        { method: "GET" },
+        billingPayTransactionResponseSchema
+      ),
     createCheckoutSession: (body) =>
       request(
         "/billing/checkout-sessions",
@@ -327,6 +339,12 @@ export function createFactroveClient(options: FactroveClientOptions): FactroveCl
         },
         billingRedirectResponseSchema
       ),
+    cancelCheckoutSession: (transactionId?: string) => {
+      const params = new URLSearchParams();
+      if (transactionId !== undefined) params.set("transactionId", transactionId);
+      const query = params.size > 0 ? `?${params.toString()}` : "";
+      return requestEmpty(`/billing/checkout-sessions${query}`, { method: "DELETE" });
+    },
     createPortalSession: () =>
       request("/billing/portal-sessions", { method: "POST" }, billingRedirectResponseSchema),
     previewPlanChange: (body) =>

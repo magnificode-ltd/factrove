@@ -1,5 +1,6 @@
 // runs daily under a database advisory lock so only one instance works;
 // sends due notices to every owner, purges expired organizations
+// whose owners were warned at least a week earlier
 // (dry run unless BILLING_PURGE_LIVE=true), deletes old processed event
 // rows; logs ids and counts only, never email addresses or payloads.
 
@@ -13,7 +14,7 @@ import { BillingReconciliation, purgeStateFingerprint } from "./reconciliation.j
 import { CLOCK, type Clock } from "./clock.js";
 import { LIFECYCLE_CONFIG, type LifecycleConfig } from "./lifecycle-config.js";
 import { buildNotice, latestDueNotice, scheduledNotices } from "./notices.js";
-import { addDays, resolveState } from "./plan-entitlements.js";
+import { addDays, resolveState, type OrganizationState } from "./plan-entitlements.js";
 import { GRANT_ENDS_AT } from "./grant.js";
 import { DELETE_AFTER_DAYS } from "./plans.js";
 import { ORG_PURGE, type OrgPurge, type Recheck } from "./purge-port.js";
@@ -65,6 +66,19 @@ type OrganizationRow = Prisma.OrganizationGetPayload<{ select: typeof ORGANIZATI
 type PurgeVerdict = "eligible" | "not_due" | "predates_marker" | "inconsistent";
 const DELETION_KINDS = ["access_ended", "deletion_7d", "deletion_1d"];
 const DAY_MS = 24 * 60 * 60 * 1000;
+export const WARNING_LEAD_DAYS = 7;
+// sentAt of a claimed notice that no owner is known to have received. A notice counts as a
+// warning only once deliveredAt is set after the sends, so a run that dies mid-send cannot make an
+// organization purgeable.
+const UNSENT_AT = new Date("9999-01-01T00:00:00Z");
+// No purge this soon after a deletion notice, so a final notice sent late still comes well ahead of it.
+const NOTICE_HOLD_MS = 20 * 60 * 60 * 1000;
+
+// The deletion date to state and to honour: never sooner than a week after the first warning.
+function honouredDeletionAt(deletesAt: Date, warnedAt: Date): Date {
+  const earliest = addDays(warnedAt, WARNING_LEAD_DAYS);
+  return earliest.getTime() > deletesAt.getTime() ? earliest : deletesAt;
+}
 
 @Injectable()
 export class LifecycleJob {
@@ -85,7 +99,24 @@ export class LifecycleJob {
   ) {}
 
   async run(): Promise<LifecycleSummary> {
-    const summary: LifecycleSummary = {
+    return this.runLocked(async (summary, runStartedAt) => {
+      await this.step("expiry", () => this.expireCheckouts(summary, runStartedAt), summary);
+      await this.step("notices", () => this.sendNotices(summary), summary);
+      await this.step("events", () => this.billing.processPendingEvents(this.deadline), summary);
+      await this.step("reconcile", () => this.reconcile(summary, runStartedAt), summary);
+      await this.step("purge", () => this.purgeExpired(summary), summary);
+      await this.step("retention", () => this.deleteOldEvents(summary), summary);
+    });
+  }
+
+  async runExpiry(): Promise<LifecycleSummary> {
+    return this.runLocked(async (summary, runStartedAt) => {
+      await this.step("expiry", () => this.expireCheckouts(summary, runStartedAt), summary);
+    });
+  }
+
+  private emptySummary(): LifecycleSummary {
+    return {
       ran: false,
       budgetExceeded: false,
       noticesSent: 0,
@@ -101,6 +132,12 @@ export class LifecycleJob {
       reconciliationFailed: 0,
       unprocessedEvents: 0,
     };
+  }
+
+  private async runLocked(
+    work: (summary: LifecycleSummary, runStartedAt: number) => Promise<void>,
+  ): Promise<LifecycleSummary> {
+    const summary = this.emptySummary();
     await this.prisma.$transaction(
       async (tx) => {
         const [row] = await tx.$queryRaw<{ locked: boolean }[]>`SELECT pg_try_advisory_xact_lock(${LIFECYCLE_LOCK_KEY}::bigint) AS locked`;
@@ -112,11 +149,7 @@ export class LifecycleJob {
         this.lockPid = session?.pid ?? -1;
         const runStartedAt = Date.now();
         this.deadline = runStartedAt + this.config.runBudgetMs;
-        await this.step("notices", () => this.sendNotices(summary), summary);
-        await this.step("events", () => this.billing.processPendingEvents(this.deadline), summary);
-        await this.step("reconcile", () => this.reconcile(summary, runStartedAt), summary);
-        await this.step("purge", () => this.purgeExpired(summary), summary);
-        await this.step("retention", () => this.deleteOldEvents(summary), summary);
+        await work(summary, runStartedAt);
       },
       { maxWait: 10_000, timeout: 30 * 60 * 1000 },
     );
@@ -233,13 +266,54 @@ export class LifecycleJob {
     return "eligible";
   }
 
+  // When the owners were first sent a delivered deletion warning for this access period, or null.
+  private async firstWarningAt(db: Pick<Prisma.TransactionClient, "billingNotice">, organizationId: string, periodEndsAt: Date): Promise<Date | null> {
+    const notice = await db.billingNotice.findFirst({
+      where: {
+        organizationId,
+        periodEndsAt,
+        kind: { in: DELETION_KINDS },
+        deliveredAt: { not: null },
+        sentAt: { lt: UNSENT_AT },
+      },
+      orderBy: { deliveredAt: "asc" },
+      select: { deliveredAt: true },
+    });
+    return notice?.deliveredAt ?? null;
+  }
+
+  // verdict, plus the requirement that the owners were warned long enough ago.
+  private async purgeVerdict(db: Pick<Prisma.TransactionClient, "billingNotice">, org: OrganizationRow, markerAt: Date, now: Date): Promise<PurgeVerdict> {
+    const verdict = this.verdict(org, markerAt, now);
+    if (verdict !== "eligible") {
+      return verdict;
+    }
+    const { endsAt, deletesAt } = resolveState(org, org.subscription, now) as Extract<OrganizationState, { kind: "expired" }>;
+    const warnedAt = await this.firstWarningAt(db, org.id, endsAt);
+    if (warnedAt === null || honouredDeletionAt(deletesAt, warnedAt).getTime() > now.getTime()) {
+      return "not_due";
+    }
+    const recent = await db.billingNotice.findFirst({
+      where: {
+        organizationId: org.id,
+        periodEndsAt: endsAt,
+        kind: { in: DELETION_KINDS },
+        deliveredAt: { not: null, gt: new Date(now.getTime() - NOTICE_HOLD_MS) },
+        sentAt: { lt: UNSENT_AT },
+      },
+      select: { id: true },
+    });
+    return recent === null ? "eligible" : "not_due";
+  }
+
   private async sendNotices(summary: LifecycleSummary): Promise<void> {
-    const now = this.clock.now();
     const marker = await this.prisma.billingGrantRun.findFirst({ orderBy: { ranAt: "asc" }, select: { ranAt: true } });
     for await (const org of this.organizations()) {
       if (this.overBudget(summary)) {
         return;
       }
+      // One instant per organization: it dates the schedule, the stated deletion and the record.
+      const now = this.clock.now();
       let state;
       try {
         state = resolveState(org, org.subscription, now);
@@ -247,8 +321,14 @@ export class LifecycleJob {
         await this.alerts.send("state.invalid", org.id, {});
         continue;
       }
-      if (state.kind === "expired" && now.getTime() >= state.deletesAt.getTime()) {
-        continue;
+      if (state.kind === "expired" && Number.isFinite(state.deletesAt.getTime())) {
+        const warnedAt = await this.firstWarningAt(this.prisma, org.id, state.endsAt);
+        // Without a warning yet, a near or passed date moves out, and the schedule moves with it.
+        const deletesAt = honouredDeletionAt(state.deletesAt, warnedAt ?? now);
+        if (warnedAt !== null && now.getTime() >= deletesAt.getTime()) {
+          continue;
+        }
+        state = { ...state, deletesAt };
       }
       const due = latestDueNotice(scheduledNotices(state, org.subscription), now);
       if (due === null) {
@@ -261,13 +341,36 @@ export class LifecycleJob {
       ) {
         continue;
       }
+      // With nothing to delete there are no reminders, which includes the late first warning (always a
+      // deletion_7d). Nothing is recorded, so content that turns up later is warned about before any purge.
+      if (
+        (due.kind === "deletion_7d" || due.kind === "deletion_1d") &&
+        (await this.prisma.artifact.findFirst({ where: { organizationId: org.id }, select: { id: true } })) === null
+      ) {
+        continue;
+      }
       if (!(await this.lockHeldSafe())) {
         summary.budgetExceeded = true;
         return;
       }
       const claimId = (globalThis as { crypto: { randomUUID(): string } }).crypto.randomUUID();
+      // Clear a claim that an interrupted run left unsent, so it is tried again.
+      await this.prisma.billingNotice.deleteMany({
+        where: { organizationId: org.id, kind: due.kind, periodEndsAt: due.periodEndsAt, sentAt: UNSENT_AT },
+      });
+      // A legacy row has no delivery confirmation and blocks the unique key. Remove that one
+      // unconfirmed row before claiming the notice so the owners are warned again.
+      await this.prisma.billingNotice.deleteMany({
+        where: {
+          organizationId: org.id,
+          kind: due.kind,
+          periodEndsAt: due.periodEndsAt,
+          deliveredAt: null,
+          sentAt: { not: UNSENT_AT },
+        },
+      });
       const claimed = await this.prisma.billingNotice.createMany({
-        data: [{ id: claimId, organizationId: org.id, kind: due.kind, periodEndsAt: due.periodEndsAt }],
+        data: [{ id: claimId, organizationId: org.id, kind: due.kind, periodEndsAt: due.periodEndsAt, sentAt: UNSENT_AT }],
         skipDuplicates: true,
       });
       if (claimed.count === 0) {
@@ -323,8 +426,20 @@ export class LifecycleJob {
         summary.noticeFailures += 1;
         if (owners.length === 0) {
           await this.alerts.send("notice.no_owner", org.id, { organizationId: org.id });
+        } else {
+          await this.alerts.send("notice.undelivered", org.id, { organizationId: org.id });
         }
         continue;
+      }
+      const deliveredAt = this.clock.now();
+      try {
+        await this.prisma.billingNotice.updateMany({
+          where: { id: claimId, organizationId: org.id },
+          data: { sentAt: deliveredAt, deliveredAt },
+        });
+      } catch {
+        // The claim stays unconfirmed: the next run sends again, and nothing is purged on it.
+        await this.alerts.send("notice.claim_stuck", org.id, { organizationId: org.id });
       }
       summary.noticesSent += sent;
       if (sent < owners.length) {
@@ -338,15 +453,26 @@ export class LifecycleJob {
     }
   }
 
+  private async expireCheckouts(summary: LifecycleSummary, runStartedAt: number): Promise<void> {
+    const expiryDeadline = Math.min(
+      this.deadline,
+      runStartedAt + Math.floor(this.config.runBudgetMs / 2),
+    );
+    const result = await this.reconciliation.expireCheckouts({ deadline: expiryDeadline });
+    summary.reconciliationChecked += result.checked;
+    summary.reconciliationRepaired += result.repaired;
+    summary.reconciliationFailed += result.failed;
+  }
+
   private async reconcile(summary: LifecycleSummary, runStartedAt: number): Promise<void> {
     const reconcileDeadline = Math.min(
       this.deadline,
       runStartedAt + Math.floor(this.config.runBudgetMs / 2),
     );
-    const result = await this.reconciliation.reconcileAll({ deadline: reconcileDeadline });
-    summary.reconciliationChecked = result.checked;
-    summary.reconciliationRepaired = result.repaired;
-    summary.reconciliationFailed = result.failed;
+    const result = await this.reconciliation.reconcileSubscriptions({ deadline: reconcileDeadline });
+    summary.reconciliationChecked += result.checked;
+    summary.reconciliationRepaired += result.repaired;
+    summary.reconciliationFailed += result.failed;
     summary.unprocessedEvents = await this.reconciliation.checkUnprocessed();
   }
 
@@ -366,7 +492,7 @@ export class LifecycleJob {
       if (this.overBudget(summary)) {
         return;
       }
-      const verdict = this.verdict(org, marker.ranAt, now);
+      const verdict = await this.purgeVerdict(this.prisma, org, marker.ranAt, now);
       if (verdict === "inconsistent") {
         await this.alerts.send("purge.inconsistent_row", org.id, { organizationId: org.id });
       } else if (verdict === "predates_marker") {
@@ -414,13 +540,20 @@ export class LifecycleJob {
         if (
           !(await this.lockHeld(db)) ||
           fresh === null ||
-          this.verdict(fresh, marker.ranAt, this.clock.now()) !== "eligible"
+          (await this.purgeVerdict(db, fresh, marker.ranAt, this.clock.now())) !== "eligible"
         ) {
           return false;
         }
         // Checkout and subscription writes take the same organization advisory lock, so once the
         // fingerprint matches under the claim lock no checkout can commit until the claim ends.
         try {
+          const creating = await db.billingCheckoutIntent.findFirst({
+            where: { organizationId: id, status: "creating" },
+            select: { id: true },
+          });
+          if (creating !== null) {
+            return false;
+          }
           return (await purgeStateFingerprint(db, id)) === fingerprint;
         } catch {
           return false;

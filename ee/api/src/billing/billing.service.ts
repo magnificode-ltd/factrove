@@ -6,10 +6,11 @@ import { Inject, Injectable, Logger } from "@nestjs/common";
 import { Prisma } from "@prisma/client";
 import { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
 import { BillingAlerts, type AlertDetails } from "./alerts.js";
-import { attributeSnapshot, bindSnapshotIntent, completeSnapshotIntent, type SnapshotAttribution, type SnapshotIntentBinding } from "./checkout-intents.js";
+import { attributeSnapshot, bindSnapshotIntent, CHECKOUT_INTENT_OPERATOR_STATE, completeSnapshotIntent, isHeldCheckoutIntent, type SnapshotAttribution, type SnapshotIntentBinding } from "./checkout-intents.js";
 import { CLOCK, type Clock } from "./clock.js";
 import { lockOrganization } from "./purge-port.js";
-import { isPlanKey, seatCount } from "./plans.js";
+import { addDays, canceledAccessEnd, countSeatsInUse } from "./plan-entitlements.js";
+import { DELETE_AFTER_DAYS, isPlanKey, seatCount } from "./plans.js";
 import { BILLING_PROVIDER, type BillingProvider, type PaidHistoryScanCursor, type PaidHistoryScanStepResult, type SubscriptionSnapshot, type WebhookResult } from "./provider/billing-provider.js";
 
 export type ApplyOutcome =
@@ -77,6 +78,179 @@ const INITIAL_PAID_HISTORY_SCAN_CURSOR: PaidHistoryScanCursor = {
 };
 const ACTIVE_STATUSES: readonly string[] = ["active", "trialing", "past_due"];
 const LIVE_STATUSES: readonly string[] = [...ACTIVE_STATUSES, "paused"];
+
+// How long after a pending marker is written a change may still be dispatched. The provider adapter
+// refuses to send the PATCH once this deadline passes. Settled markers also wait this long before a
+// fresh read that does not show the requested terms can release them.
+export const PENDING_CHANGE_SETTLE_MS = 15 * 60 * 1000;
+
+// Allowed past a dispatch deadline before a matching read may release an unacknowledged marker: for
+// clock differences between instances, and a process that froze just before its send.
+const PENDING_RELEASE_MARGIN_MS = 30 * 1000;
+
+const NO_PENDING_CHANGE = {
+  pendingOperationId: null,
+  pendingDispatchDeadlineAt: null,
+  pendingDispatchMayHaveSent: false,
+  pendingSettledAt: null,
+  pendingSeatLimit: null,
+  pendingSeatLimitAt: null,
+  pendingPlan: null,
+  pendingInterval: null,
+  pendingExtraSeats: null,
+};
+
+type PendingChange = {
+  pendingOperationId?: string | null;
+  pendingDispatchDeadlineAt?: Date | null;
+  pendingDispatchMayHaveSent?: boolean;
+  pendingSettledAt?: Date | null;
+  pendingSeatLimitAt?: Date | null;
+  pendingPlan?: string | null;
+  pendingInterval?: string | null;
+  pendingExtraSeats?: number | null;
+};
+
+// A stored row as a request saw it. Passing it lets that request's provider read correct the row
+// although the revision time did not move.
+export type UnrevisedRepair = {
+  providerSubscriptionId: string;
+  providerUpdatedAt: Date;
+  plan: string;
+  interval: string;
+  extraSeats: number;
+  status: string;
+};
+
+export type PendingChangeBinding = {
+  pendingOperationId: string | null;
+  pendingSeatLimitAt: Date;
+  pendingDispatchDeadlineAt?: Date | null;
+  pendingDispatchMayHaveSent?: boolean;
+};
+
+// True when nothing was sent for this marker. A dispatch is recorded together with its deadline
+// before the PATCH leaves, so no deadline means no PATCH. Rows without an operation id can come from
+// a release that recorded nothing before sending, and are not known to be unsent.
+export function isKnownUnsentMarker(marker: {
+  pendingOperationId: string | null;
+  pendingDispatchDeadlineAt: Date | null;
+  pendingSettledAt: Date | null;
+}): boolean {
+  return (
+    marker.pendingOperationId !== null &&
+    marker.pendingDispatchDeadlineAt === null &&
+    marker.pendingSettledAt === null
+  );
+}
+
+type Terms = { plan: string; interval: string; status: string; extraSeats: number };
+
+// Whether the provider's terms decide a pending change. freshReadAt is when we asked the provider
+// for them, or null for a webhook, which can be late and so can only confirm the change. Both times
+// compared here come from our own clock, so skew against the provider's clock does not matter.
+function resolvesPendingChange(
+  pending: PendingChange,
+  terms: Terms,
+  freshReadAt: Date | null,
+): boolean {
+  const matches =
+    terms.status === "canceled" ||
+    (terms.plan === pending.pendingPlan &&
+      terms.interval === pending.pendingInterval &&
+      terms.extraSeats === pending.pendingExtraSeats);
+  if (pending.pendingSeatLimitAt == null) {
+    return false;
+  }
+  // A marker is settled only once the provider acknowledged the change. While it is unsettled the
+  // dispatch request or the provider write may still be outstanding: a timeout, network error, or
+  // 5xx followed by an unchanged read does not prove the write will never land. Neither a webhook
+  // nor a deadline window can release it. Only a fresh read that observes conclusive provider
+  // terms (the requested terms or a cancellation) releases it. A definitive rejection clears the
+  // marker in the controller, and an old marker that recorded no dispatch is retired.
+  if (pending.pendingSettledAt == null) {
+    if (freshReadAt === null) {
+      return false;
+    }
+    if (freshReadAt.getTime() < pending.pendingSeatLimitAt.getTime()) {
+      return false;
+    }
+    // Until the dispatch deadline the PATCH may not even have left, so requested terms seen now can
+    // be someone else's and ours could still follow. A cancellation is final either way. A marker
+    // without an operation id recorded no deadline, so its age stands in for one.
+    const deadline =
+      pending.pendingDispatchDeadlineAt?.getTime() ??
+      (pending.pendingOperationId == null
+        ? pending.pendingSeatLimitAt.getTime() + PENDING_CHANGE_SETTLE_MS
+        : null);
+    if (
+      terms.status !== "canceled" &&
+      deadline !== null &&
+      freshReadAt.getTime() < deadline + PENDING_RELEASE_MARGIN_MS
+    ) {
+      return false;
+    }
+    return matches;
+  }
+  // Once the provider has acknowledged the change, keep the existing settlement rules.
+  if (freshReadAt === null) {
+    return matches;
+  }
+  if (freshReadAt.getTime() < pending.pendingSeatLimitAt.getTime()) {
+    return false;
+  }
+  // A read that started before the acknowledgement may not show the change yet.
+  if (terms.status !== "canceled" && freshReadAt.getTime() < pending.pendingSettledAt.getTime()) {
+    return false;
+  }
+  return (
+    matches ||
+    freshReadAt.getTime() - pending.pendingSeatLimitAt.getTime() >= PENDING_CHANGE_SETTLE_MS
+  );
+}
+
+function pendingMarkerWhere(
+  row: PendingChange | null,
+  pendingRead: PendingChangeBinding | null | undefined,
+): {
+  pendingOperationId: string | null;
+  pendingSeatLimitAt: Date | null;
+  pendingDispatchDeadlineAt?: Date | null;
+  pendingDispatchMayHaveSent?: boolean;
+} {
+  if (pendingRead === undefined) {
+    return {
+      pendingOperationId: row?.pendingOperationId ?? null,
+      pendingSeatLimitAt: row?.pendingSeatLimitAt ?? null,
+      pendingDispatchDeadlineAt: row?.pendingDispatchDeadlineAt ?? null,
+      pendingDispatchMayHaveSent: row?.pendingDispatchMayHaveSent ?? false,
+    };
+  }
+  if (pendingRead === null) {
+    return {
+      pendingOperationId: null,
+      pendingSeatLimitAt: null,
+      pendingDispatchDeadlineAt: null,
+      pendingDispatchMayHaveSent: false,
+    };
+  }
+  const where = {
+    pendingOperationId: pendingRead.pendingOperationId,
+    pendingSeatLimitAt: pendingRead.pendingSeatLimitAt,
+  } as {
+    pendingOperationId: string | null;
+    pendingSeatLimitAt: Date | null;
+    pendingDispatchDeadlineAt?: Date | null;
+    pendingDispatchMayHaveSent?: boolean;
+  };
+  if (pendingRead.pendingDispatchDeadlineAt !== undefined) {
+    where.pendingDispatchDeadlineAt = pendingRead.pendingDispatchDeadlineAt;
+  }
+  if (pendingRead.pendingDispatchMayHaveSent !== undefined) {
+    where.pendingDispatchMayHaveSent = pendingRead.pendingDispatchMayHaveSent;
+  }
+  return where;
+}
 
 function isUniqueViolation(error: unknown): boolean {
   return error instanceof Error && (error as { code?: unknown }).code === "P2002";
@@ -216,6 +390,7 @@ export class BillingService {
           undefined,
           { allowStoredMappingShortcut: result.snapshot.status === "canceled" },
         );
+        await this.alertHeldAttribution(preAttribution);
       }
       const replacementOrganizationId =
         result.snapshot.organizationId ?? preAttribution?.organizationId ?? null;
@@ -440,6 +615,7 @@ export class BillingService {
           ) {
             throw new Error("Billing event claim lease is at risk.");
           }
+          await this.alertHeldAttribution(preAttribution);
           if (preAttribution.organizationId === null && preAttribution.retry) {
             throw new AttributionRetryError();
           }
@@ -1018,7 +1194,7 @@ export class BillingService {
       provider,
       result.snapshot,
       false,
-      false,
+      null,
       verifiedPaidEnd,
       deadlineMs,
       preAttribution,
@@ -1044,6 +1220,31 @@ export class BillingService {
     return { ...settled, processed };
   }
 
+  // A held (retried) attribution never reaches the settled alert, so it is sent here.
+  private async alertHeldAttribution(attribution: SnapshotAttribution): Promise<void> {
+    if (attribution.organizationId === null && attribution.retry && attribution.alert) {
+      await this.alerts.send(attribution.alert.condition, attribution.alert.subjectId, attribution.alert.details);
+    }
+  }
+
+  // A binding refused because the intent was quarantined after it was resolved must keep the event.
+  private async retryIfQuarantined(
+    tx: Prisma.TransactionClient,
+    binding: SnapshotIntentBinding,
+    currentSnapshot: boolean,
+  ): Promise<void> {
+    if (currentSnapshot) {
+      return;
+    }
+    const intent = await tx.billingCheckoutIntent.findUnique({
+      where: { id: binding.intentId },
+      select: { status: true },
+    });
+    if (intent?.status === CHECKOUT_INTENT_OPERATOR_STATE) {
+      throw new AttributionRetryError();
+    }
+  }
+
   private async settleAndAlert(settled: TransactionResult): Promise<ApplyOutcome> {
     if (settled.alert) {
       await this.alerts.send(settled.alert.condition, settled.alert.subjectId, settled.alert.details);
@@ -1051,13 +1252,39 @@ export class BillingService {
     return settled.outcome;
   }
 
-  // Same rules as recordAndApply without the billing_event insert; used by reconciliation.
+  // Drops a marker that sent nothing. It applies only while the same operation still has no recorded
+  // dispatch, so its worker, if it resumes, fails to record one and sends nothing.
+  async retireUnsentPendingChange(
+    organizationId: string,
+    marker: { pendingOperationId: string | null; pendingSeatLimitAt: Date },
+  ): Promise<boolean> {
+    return this.prisma.$transaction(async (tx) => {
+      await lockOrganization(tx, organizationId);
+      const updated = await tx.subscription.updateMany({
+        where: {
+          organizationId,
+          pendingOperationId: marker.pendingOperationId,
+          pendingSeatLimitAt: marker.pendingSeatLimitAt,
+          pendingDispatchDeadlineAt: null,
+          pendingSettledAt: null,
+        },
+        data: NO_PENDING_CHANGE,
+      });
+      return updated.count === 1;
+    });
+  }
+
+  // Same rules as recordAndApply without the billing_event insert; used by reconciliation and plan
+  // changes. freshReadAt is when the snapshot was requested from the provider, when the caller did
+  // so just now: only such a read can show that a pending change did not happen.
   async applySnapshot(
     provider: string,
     snapshot: SubscriptionSnapshot,
     currentSnapshot = true,
-    resolvePendingSeatLimit = false,
+    freshReadAt: Date | null = null,
     deadlineMs?: number,
+    pendingRead?: PendingChangeBinding | null,
+    repair?: UnrevisedRepair,
   ): Promise<ApplyOutcome> {
     const verifiedPaidEnd = await this.verifyCanceledPaidThrough(snapshot, deadlineMs);
     let preAttribution: SnapshotAttribution | undefined;
@@ -1070,6 +1297,7 @@ export class BillingService {
         deadlineMs,
         { allowStoredMappingShortcut: snapshot.status === "canceled" && !currentSnapshot },
       );
+      await this.alertHeldAttribution(preAttribution);
     }
     const replacementOrganizationId =
       snapshot.organizationId ?? preAttribution?.organizationId ?? null;
@@ -1086,11 +1314,13 @@ export class BillingService {
         provider,
         snapshot,
         currentSnapshot,
-        resolvePendingSeatLimit,
+        freshReadAt,
         verifiedPaidEnd,
         deadlineMs,
         preAttribution,
         preReplacementConfirmation,
+        pendingRead,
+        repair,
       ),
     );
     if (settled.alert) {
@@ -1246,11 +1476,13 @@ export class BillingService {
     provider: string,
     s: SubscriptionSnapshot,
     currentSnapshot: boolean,
-    resolvePendingSeatLimit = false,
+    freshReadAt: Date | null = null,
     verifiedPaidEnd: Date | null = null,
     deadlineMs?: number,
     preAttribution?: SnapshotAttribution,
     preReplacementConfirmation?: PreReplacementConfirmation,
+    pendingRead?: PendingChangeBinding | null,
+    repair?: UnrevisedRepair,
   ): Promise<TransactionResult> {
     let organizationId: string;
     let binding: SnapshotIntentBinding | undefined;
@@ -1280,6 +1512,7 @@ export class BillingService {
     await lockOrganization(tx, organizationId);
     await tx.$queryRaw`SELECT id FROM organization WHERE id = ${organizationId} FOR UPDATE`;
     if (binding !== undefined && !(await bindSnapshotIntent(tx, binding))) {
+      await this.retryIfQuarantined(tx, binding, currentSnapshot);
       return { outcome: "ignored_no_organization" };
     }
     const organization = await tx.organization.findUnique({ where: { id: organizationId }, select: { id: true } });
@@ -1294,69 +1527,130 @@ export class BillingService {
       };
     }
     const row = await tx.subscription.findUnique({ where: { organizationId } });
+    // Callers that already hold an organization id skip attribution, so check the quarantine here
+    // too. A subscription already stored for this organization keeps updating.
+    if (row === null || row.provider !== provider || row.providerSubscriptionId !== s.providerSubscriptionId) {
+      const linked = await tx.billingCheckoutIntent.findUnique({
+        where: {
+          provider_providerSubscriptionId: { provider, providerSubscriptionId: s.providerSubscriptionId },
+        },
+        select: { status: true },
+      });
+      if (linked !== null && isHeldCheckoutIntent(linked.status)) {
+        if (linked.status === CHECKOUT_INTENT_OPERATOR_STATE && !currentSnapshot) {
+          throw new AttributionRetryError();
+        }
+        return { outcome: "ignored_no_organization" };
+      }
+    }
+    const pendingMarkerExists = row !== null && (row.pendingSeatLimit ?? null) !== null;
+    const pendingMarkerMatchesRead =
+      pendingRead === undefined ||
+      (pendingRead !== null &&
+        pendingMarkerExists &&
+        row !== null &&
+        (row.pendingOperationId ?? null) === pendingRead.pendingOperationId &&
+        row.pendingSeatLimitAt != null &&
+        row.pendingSeatLimitAt.getTime() === pendingRead.pendingSeatLimitAt.getTime() &&
+        (pendingRead.pendingDispatchDeadlineAt === undefined ||
+          (row.pendingDispatchDeadlineAt ?? null)?.getTime() ===
+            pendingRead.pendingDispatchDeadlineAt?.getTime()) &&
+        (pendingRead.pendingDispatchMayHaveSent === undefined ||
+          (row.pendingDispatchMayHaveSent ?? false) === pendingRead.pendingDispatchMayHaveSent));
+    const pendingMarkerIdentity = pendingMarkerWhere(row, pendingRead);
+    const pendingForDecision =
+      pendingRead !== undefined && pendingRead !== null && row !== null
+        ? {
+            ...row,
+            pendingSeatLimitAt: pendingRead.pendingSeatLimitAt,
+            pendingDispatchDeadlineAt:
+              pendingRead.pendingDispatchDeadlineAt !== undefined
+                ? pendingRead.pendingDispatchDeadlineAt
+                : row.pendingDispatchDeadlineAt ?? null,
+            pendingDispatchMayHaveSent:
+              pendingRead.pendingDispatchMayHaveSent !== undefined
+                ? pendingRead.pendingDispatchMayHaveSent
+                : row.pendingDispatchMayHaveSent ?? false,
+          }
+        : row;
+    // A fresh read can differ from the row at the same revision, if the provider changed the terms
+    // without bumping it. The row cannot be trusted to judge a pending change then, so once the read
+    // can decide it (requested terms, a cancellation, or the window has passed) the read is applied
+    // below. A canceled row is not revived this way.
+    const unrevisedDifference =
+      freshReadAt !== null &&
+      row !== null &&
+      row.status !== "canceled" &&
+      row.providerSubscriptionId === s.providerSubscriptionId &&
+      s.occurredAt.getTime() === row.providerUpdatedAt.getTime() &&
+      (s.plan !== row.plan ||
+        s.interval !== row.interval ||
+        s.extraSeats !== row.extraSeats ||
+        s.status !== row.status);
+    const unrevisedChangeLanded =
+      unrevisedDifference &&
+      pendingMarkerExists &&
+      pendingMarkerMatchesRead &&
+      pendingForDecision !== null &&
+      resolvesPendingChange(pendingForDecision, s, freshReadAt);
+    // Only for the request that read the provider, with no change pending and the row still as that
+    // request saw it. Other reads and webhooks may be older than the row they would overwrite.
+    const unrevisedRepair =
+      repair !== undefined &&
+      unrevisedDifference &&
+      !pendingMarkerExists &&
+      row.providerSubscriptionId === repair.providerSubscriptionId &&
+      row.providerUpdatedAt.getTime() === repair.providerUpdatedAt.getTime() &&
+      row.plan === repair.plan &&
+      row.interval === repair.interval &&
+      row.extraSeats === repair.extraSeats &&
+      row.status === repair.status;
+    // A fresh snapshot at the stored revision can independently confirm an unsettled marker, even
+    // when a webhook already stored the same requested terms. Only the snapshot's own terms may
+    // release an unsettled marker here; stored terms alone cannot.
+    const freshSnapshotConfirmsPending =
+      freshReadAt !== null &&
+      row !== null &&
+      pendingMarkerExists &&
+      pendingMarkerMatchesRead &&
+      pendingForDecision !== null &&
+      row.providerSubscriptionId === s.providerSubscriptionId &&
+      s.occurredAt.getTime() === row.providerUpdatedAt.getTime() &&
+      resolvesPendingChange(pendingForDecision, s, freshReadAt);
     if (
       row &&
       row.provider === provider &&
       (row.providerSubscriptionId === null || row.providerSubscriptionId === s.providerSubscriptionId) &&
-      s.occurredAt <= row.providerUpdatedAt
+      s.occurredAt <= row.providerUpdatedAt &&
+      !unrevisedChangeLanded &&
+      !unrevisedRepair
     ) {
-      if (resolvePendingSeatLimit && row.pendingSeatLimit !== null) {
-        const pendingPlan = row.pendingPlan ?? null;
-        const pendingInterval = row.pendingInterval ?? null;
-        const pendingExtraSeats = row.pendingExtraSeats ?? null;
-        const hasPendingTarget =
-          pendingPlan !== null || pendingInterval !== null || pendingExtraSeats !== null;
-        const storedMatchesPendingTarget =
-          pendingPlan !== null &&
-          pendingInterval !== null &&
-          pendingExtraSeats !== null &&
-          row.plan === pendingPlan &&
-          row.interval === pendingInterval &&
-          row.extraSeats === pendingExtraSeats;
-        const storedSeats =
-          isPlanKey(row.plan) ? seatCount(row.plan, row.extraSeats) : row.pendingSeatLimit;
-        const storedGuardsLowerLimit = row.pendingSeatLimit < storedSeats;
-        const storedSeatRule =
-          storedGuardsLowerLimit
-            ? storedSeats <= row.pendingSeatLimit
-            : row.pendingSeatLimitAt !== null &&
-              row.providerUpdatedAt > row.pendingSeatLimitAt &&
-              storedSeats >= row.pendingSeatLimit;
-        const storedSettled =
-          row.status === "canceled" ||
-          (hasPendingTarget ? storedMatchesPendingTarget && storedSeatRule : storedSeatRule);
-        if (storedSettled) {
-          await tx.subscription.upsert({
-            where: { organizationId },
-            create: {
-              organizationId,
-              plan: s.plan,
-              interval: s.interval,
-              status: s.status,
-              extraSeats: s.extraSeats,
-              currentPeriodEnd: s.currentPeriodEnd,
-              cancelAtPeriodEnd: s.cancelAtPeriodEnd,
-              provider,
-              providerCustomerId: s.providerCustomerId,
-              providerSubscriptionId: s.providerSubscriptionId,
-              providerUpdatedAt: s.occurredAt,
-              pausedAt: s.status !== "paused" ? null : s.occurredAt,
-              deletesAt: null,
-              pendingSeatLimit: null,
-              pendingSeatLimitAt: null,
-              pendingPlan: null,
-              pendingInterval: null,
-              pendingExtraSeats: null,
-            },
-            update: {
-              pendingSeatLimit: null,
-              pendingSeatLimitAt: null,
-              pendingPlan: null,
-              pendingInterval: null,
-              pendingExtraSeats: null,
-            },
-          });
-        }
+      // Otherwise the row is at least as new as this read, so its terms are the ones to judge by.
+      // An unsettled marker cannot be released from stored terms: those may come from a delayed
+      // webhook or snapshot, not from an observed provider write outcome. A fresh snapshot at the
+      // stored revision that itself confirms the requested terms is conclusive and clears it.
+      if (
+        freshSnapshotConfirmsPending ||
+        (freshReadAt !== null &&
+          !unrevisedDifference &&
+          pendingMarkerExists &&
+          pendingMarkerMatchesRead &&
+          pendingForDecision !== null &&
+          (pendingForDecision.pendingSettledAt != null || row.status === "canceled") &&
+          resolvesPendingChange(pendingForDecision, row, freshReadAt))
+      ) {
+        await tx.subscription.updateMany({
+          where: {
+            organizationId,
+            provider,
+            providerSubscriptionId: row.providerSubscriptionId,
+            status: row.status,
+            providerUpdatedAt: row.providerUpdatedAt,
+            pendingOperationId: pendingMarkerIdentity.pendingOperationId,
+            pendingSeatLimitAt: pendingMarkerIdentity.pendingSeatLimitAt,
+          },
+          data: NO_PENDING_CHANGE,
+        });
       }
       if (
         s.status === "canceled" &&
@@ -1433,6 +1727,7 @@ export class BillingService {
           confirmedBinding !== undefined &&
           !(await bindSnapshotIntent(tx, confirmedBinding))
         ) {
+          await this.retryIfQuarantined(tx, confirmedBinding, currentSnapshot);
           return { outcome: "ignored_other_subscription" };
         }
         s = preReplacementConfirmation.confirmed;
@@ -1471,50 +1766,40 @@ export class BillingService {
             row.pausedAt !== null
             ? row.pausedAt
             : s.occurredAt;
-    const pendingSeatLimit = row?.pendingSeatLimit ?? null;
-    const pendingSeatLimitAt = row?.pendingSeatLimitAt ?? null;
-    const pendingPlan = row?.pendingPlan ?? null;
-    const pendingInterval = row?.pendingInterval ?? null;
-    const pendingExtraSeats = row?.pendingExtraSeats ?? null;
-    const hasPendingTarget =
-      pendingPlan !== null || pendingInterval !== null || pendingExtraSeats !== null;
-    const matchesPendingTarget =
-      pendingPlan !== null &&
-      pendingInterval !== null &&
-      pendingExtraSeats !== null &&
-      s.plan === pendingPlan &&
-      s.interval === pendingInterval &&
-      s.extraSeats === pendingExtraSeats;
-    const seats = seatCount(s.plan, s.extraSeats);
-    const rowSeats =
-      row !== null && isPlanKey(row.plan)
-        ? seatCount(row.plan, row.extraSeats)
-        : pendingSeatLimit ?? seats;
-    const guardsLowerLimit = pendingSeatLimit !== null && pendingSeatLimit < rowSeats;
-    const reflectsChange =
-      row !== null &&
-      (
-        seats !== rowSeats ||
-        s.plan !== row.plan ||
-        s.interval !== row.interval ||
-        s.extraSeats !== row.extraSeats
-      );
-    const pendingSeatRule =
-      pendingSeatLimit !== null &&
-      (
-        pendingSeatLimitAt === null
-          ? seats <= pendingSeatLimit
-          : (resolvePendingSeatLimit ? this.clock.now() : s.occurredAt) > pendingSeatLimitAt &&
-            (guardsLowerLimit
-              ? seats <= pendingSeatLimit
-              : seats >= pendingSeatLimit && reflectsChange)
-      );
-    const pendingSettled =
-      pendingSeatLimit !== null &&
-      (hasPendingTarget ? matchesPendingTarget : true) &&
-      pendingSeatRule;
-    const clearPending =
-      pendingSeatLimit !== null && (s.status === "canceled" || pendingSettled);
+    // An extended deletion date, which owners may have been told, survives a subscription that stays
+    // paused or canceled. One inside the new grace period is dropped, or the row would read as inconsistent.
+    const lapsed = ["paused", "canceled"];
+    const deletesAt =
+      row?.provider === provider &&
+      row.providerSubscriptionId === s.providerSubscriptionId &&
+      lapsed.includes(row.status) &&
+      lapsed.includes(s.status) &&
+      row.deletesAt &&
+      row.deletesAt > addDays(pausedAt ?? canceledAccessEnd(verifiedPaidThrough ?? s.occurredAt, s.occurredAt), DELETE_AFTER_DAYS)
+        ? row.deletesAt
+        : null;
+    // A marker belongs to one subscription and must not cap its replacement.
+    const markerBelongsToSnapshot =
+      pendingMarkerExists && row.providerSubscriptionId === s.providerSubscriptionId;
+    const resolvedPending =
+      markerBelongsToSnapshot &&
+      pendingMarkerMatchesRead &&
+      pendingForDecision !== null &&
+      resolvesPendingChange(pendingForDecision, s, freshReadAt);
+    const pending =
+      markerBelongsToSnapshot && !resolvedPending
+        ? {
+            pendingOperationId: row.pendingOperationId ?? null,
+            pendingDispatchDeadlineAt: row.pendingDispatchDeadlineAt ?? null,
+            pendingDispatchMayHaveSent: row.pendingDispatchMayHaveSent ?? false,
+            pendingSettledAt: row.pendingSettledAt ?? null,
+            pendingSeatLimit: row.pendingSeatLimit,
+            pendingSeatLimitAt: row.pendingSeatLimitAt,
+            pendingPlan: row.pendingPlan,
+            pendingInterval: row.pendingInterval,
+            pendingExtraSeats: row.pendingExtraSeats,
+          }
+        : NO_PENDING_CHANGE;
     const data = {
       plan: s.plan,
       interval: s.interval,
@@ -1528,19 +1813,50 @@ export class BillingService {
       providerSubscriptionId: s.providerSubscriptionId,
       providerUpdatedAt: s.occurredAt,
       pausedAt,
-      deletesAt: null,
-      pendingSeatLimit: clearPending ? null : pendingSeatLimit,
-      pendingSeatLimitAt: clearPending ? null : pendingSeatLimitAt,
-      pendingPlan: pendingSeatLimit !== null && !clearPending ? pendingPlan : null,
-      pendingInterval: pendingSeatLimit !== null && !clearPending ? pendingInterval : null,
-      pendingExtraSeats: pendingSeatLimit !== null && !clearPending ? pendingExtraSeats : null,
+      deletesAt,
+      ...pending,
     };
-    await tx.subscription.upsert({
-      where: { organizationId },
-      create: { organizationId, ...data },
-      update: data,
-    });
+    if (row === null) {
+      await tx.subscription.upsert({
+        where: { organizationId },
+        create: { organizationId, ...data },
+        update: data,
+      });
+    } else {
+      const updated = await tx.subscription.updateMany({
+        where: {
+          organizationId,
+          provider: row.provider,
+          providerSubscriptionId: row.providerSubscriptionId,
+          status: row.status,
+          providerUpdatedAt: row.providerUpdatedAt,
+          pendingOperationId: pendingMarkerIdentity.pendingOperationId,
+          pendingSeatLimitAt: pendingMarkerIdentity.pendingSeatLimitAt,
+        },
+        data,
+      });
+      if (updated.count !== 1) {
+        return { outcome: "stale" };
+      }
+    }
     await completeSnapshotIntent(tx, provider, organizationId, s.providerSubscriptionId);
+    // Seats can drop below the people using them, for example if a plan change lands after it was
+    // given up on. Nobody is removed, so tell the operator.
+    if (
+      s.status !== "canceled" &&
+      row !== null &&
+      row.providerSubscriptionId === s.providerSubscriptionId &&
+      isPlanKey(row.plan) &&
+      seatCount(s.plan, s.extraSeats) < seatCount(row.plan, row.extraSeats)
+    ) {
+      const used = await countSeatsInUse(tx, organizationId);
+      if (used.members + used.pending > seatCount(s.plan, s.extraSeats)) {
+        return {
+          outcome: "applied",
+          alert: { condition: "subscription.seats_exceeded", subjectId: organizationId, details: { organizationId } },
+        };
+      }
+    }
     return { outcome: "applied" };
   }
 

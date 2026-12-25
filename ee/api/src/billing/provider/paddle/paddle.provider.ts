@@ -6,7 +6,9 @@ import type { PlanKey } from "../../plans.js";
 import { OFFERED, plans } from "../../plans.js";
 import type {
   BillingProvider,
+  ChangePlanOptions,
   CheckoutSessionResult,
+  CustomerBindingResult,
   CustomerSubscriptionState,
   Interval,
   OfferedPrice,
@@ -15,8 +17,11 @@ import type {
   PlanChangePreview,
   ProviderListOptions,
   SubscriptionSnapshot,
+  SubscriptionLifecycle,
   TransactionDetails,
   TransactionItem,
+  CheckoutTransaction,
+  CustomerTransaction,
   WebhookEnvelope,
   WebhookResult,
 } from "../billing-provider.js";
@@ -25,6 +30,7 @@ import {
   buildPriceCatalog,
   CatalogMismatch,
   parseEvent,
+  subscriptionLifecycle,
   subscriptionRevisionTime,
   toSnapshot,
   type PaddleEvent,
@@ -88,12 +94,29 @@ export function readPaddleConfig(env: Record<string, string | undefined>): Paddl
 // Thrown for any non-2xx Paddle response. It carries the status and the error code
 // only: the response body can name customers or echo request contents, and the key
 // must never appear, so neither reaches the message.
+function markRequestNotSent<T>(error: T): T {
+  if (typeof error === "object" && error !== null) {
+    (error as { requestNotSent?: boolean }).requestNotSent = true;
+  }
+  return error;
+}
+
+function deadlineExceededError(): Error {
+  return markRequestNotSent(new Error("Paddle request deadline exceeded"));
+}
+
 export class PaddleApiError extends Error {
   readonly code: string;
 
   constructor(
     readonly status: number,
     code: string,
+    readonly attemptTransaction?: {
+      providerTransactionId: string;
+      providerCustomerId: string | null;
+      status: string;
+      providerSubscriptionId: string | null;
+    },
   ) {
     const sanitizedCode = /^[A-Za-z0-9_.-]{1,64}$/.test(code) ? code : "unknown";
     super(`Paddle API request failed (status ${status}, code ${sanitizedCode})`);
@@ -111,6 +134,38 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 function stringField(record: Record<string, unknown> | null, name: string): string | null {
   const value = record?.[name];
   return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+type CustomerOrganizationTag = {
+  tagged: boolean;
+  organizationId: string | null;
+};
+
+type PaddleCustomer = {
+  id: string;
+  customData: Record<string, unknown> | null;
+  tagged: boolean;
+  organizationId: string | null;
+};
+
+function customerOrganizationTag(customer: Record<string, unknown>): CustomerOrganizationTag {
+  const rawCustomData = customer.custom_data;
+  if (rawCustomData === undefined || rawCustomData === null) {
+    return { tagged: false, organizationId: null };
+  }
+  const customData = asRecord(rawCustomData);
+  if (customData === null) {
+    return { tagged: true, organizationId: null };
+  }
+  if (!Object.prototype.hasOwnProperty.call(customData, "organization_id")) {
+    return { tagged: false, organizationId: null };
+  }
+  const organizationId = customData.organization_id;
+  return {
+    tagged: true,
+    organizationId:
+      typeof organizationId === "string" && organizationId.length > 0 ? organizationId : null,
+  };
 }
 
 function requirePagination(raw: Record<string, unknown>, code: string): Record<string, unknown> {
@@ -188,6 +243,30 @@ function portalSessionUrl(url: string): string {
 // defensively, so a bare payload also works.
 function unwrapData(raw: Record<string, unknown>): Record<string, unknown> {
   return asRecord(raw.data) ?? raw;
+}
+
+function transactionItems(rawItems: unknown): TransactionItem[] {
+  if (!Array.isArray(rawItems)) {
+    throw new PaddleApiError(200, "missing_transaction_items");
+  }
+  return rawItems.map((entry) => {
+    const item = asRecord(entry);
+    const price = asRecord(item?.price);
+    const priceId =
+      stringField(price, "id") ?? stringField(price, "price_id") ?? stringField(item, "price_id");
+    const quantity = item?.quantity;
+    if (priceId === null || typeof quantity !== "number" || !Number.isInteger(quantity) || quantity < 0) {
+      throw new PaddleApiError(200, "invalid_transaction_item");
+    }
+    return { priceId, quantity };
+  });
+}
+
+function optionalTransactionItems(record: Record<string, unknown>): TransactionItem[] | undefined {
+  if (record.items === undefined) {
+    return undefined;
+  }
+  return transactionItems(record.items);
 }
 
 // Plain class, not a Nest provider: the billing module builds it in a useFactory with
@@ -271,13 +350,17 @@ export class PaddleProvider implements BillingProvider {
     body?: unknown,
     options?: ProviderListOptions,
   ): Promise<Record<string, unknown>> {
-    this.validateApiUrl(url);
+    try {
+      this.validateApiUrl(url);
+    } catch (error) {
+      throw markRequestNotSent(error);
+    }
     const controller = new AbortController();
     const deadline = options?.deadline;
     const remainingMs = deadline === undefined ? REQUEST_TIMEOUT_MS : deadline - this.clock();
     if (remainingMs <= 0) {
       controller.abort();
-      throw new Error("Paddle request deadline exceeded");
+      throw deadlineExceededError();
     }
     const timer = setTimeout(
       () => controller.abort(),
@@ -369,15 +452,42 @@ export class PaddleProvider implements BillingProvider {
     plan: PlanKey;
     interval: Interval;
     extraSeats: number;
+    attemptId: string;
+    attributableCustomerIds?: readonly string[];
+    onCustomerResolved?: (providerCustomerId: string) => Promise<void>;
+    onBeforeTransactionCreate?: () => Promise<void>;
+    deadline?: number;
   }): Promise<CheckoutSessionResult> {
     const items = await this.buildItems(i.plan, i.interval, i.extraSeats);
-    const customerId = await this.findOrCreateCustomer(i.email);
-    const raw = await this.request("POST", this.baseUrl + "/transactions", {
-      items,
-      customer_id: customerId,
-      // Reference only: stored checkout intents decide attribution, never custom_data.
-      custom_data: { organizationId: i.organizationId },
-    });
+    const customerId = await this.findOrCreateCustomer(
+      i.email,
+      i.organizationId,
+      i.attributableCustomerIds ?? [],
+    );
+    // Persisting the customer before creating the transaction lets a lost transaction response be reconciled.
+    if (typeof i.onCustomerResolved === "function") {
+      await i.onCustomerResolved(customerId);
+    }
+    // Committing the dispatch mark before the POST distinguishes attempts that may have reached
+    // Paddle from attempts that can be retired safely. A failed mark prevents sending the POST.
+    if (typeof i.onBeforeTransactionCreate === "function") {
+      await i.onBeforeTransactionCreate();
+    }
+    const deadline = i.deadline;
+    if (deadline !== undefined && this.clock() >= deadline) {
+      throw deadlineExceededError();
+    }
+    const raw = await this.request(
+      "POST",
+      this.baseUrl + "/transactions",
+      {
+        items,
+        customer_id: customerId,
+        // Custom data is only a correlation hint for reconciliation, never organization attribution.
+        custom_data: { organizationId: i.organizationId, attemptId: i.attemptId },
+      },
+      deadline === undefined ? undefined : { deadline },
+    );
     const data = asRecord(raw.data);
     const providerTransactionId = stringField(data, "id");
     if (providerTransactionId === null) {
@@ -395,13 +505,22 @@ export class PaddleProvider implements BillingProvider {
     };
   }
 
-  private async findOrCreateCustomer(email: string): Promise<string> {
-    const existing = await this.customerIdByEmail(email);
-    if (existing !== null) {
-      return existing;
+  private async findOrCreateCustomer(
+    email: string,
+    organizationId: string,
+    attributableCustomerIds: readonly string[],
+  ): Promise<string> {
+    const attributable = new Set(attributableCustomerIds);
+    const existing = await this.customersByEmail(email);
+    const resolved = await this.resolveEmailCustomer(existing, organizationId, attributable);
+    if (resolved !== null) {
+      return resolved;
     }
     try {
-      const created = await this.request("POST", this.baseUrl + "/customers", { email });
+      const created = await this.request("POST", this.baseUrl + "/customers", {
+        email,
+        custom_data: { organization_id: organizationId },
+      });
       const id = stringField(asRecord(created.data), "id");
       if (id === null) {
         throw new PaddleApiError(200, "missing_customer_id");
@@ -413,21 +532,175 @@ export class PaddleProvider implements BillingProvider {
         error.status === 409 &&
         error.code === "customer_already_exists"
       ) {
-        const raced = await this.customerIdByEmail(email);
-        if (raced !== null) {
-          return raced;
+        const raced = await this.customersByEmail(email);
+        const resolvedRace = await this.resolveEmailCustomer(raced, organizationId, attributable);
+        if (resolvedRace !== null) {
+          return resolvedRace;
         }
+        throw this.customerConflict();
       }
       throw error;
     }
   }
 
-  private async customerIdByEmail(email: string): Promise<string | null> {
+  private async resolveEmailCustomer(
+    customers: readonly PaddleCustomer[],
+    organizationId: string,
+    attributableCustomerIds: ReadonlySet<string>,
+  ): Promise<string | null> {
+    const taggedForOrganization = customers.find(
+      (customer) =>
+        customer.tagged && customer.organizationId === organizationId,
+    );
+    if (taggedForOrganization !== undefined) {
+      return taggedForOrganization.id;
+    }
+    const taggedForOtherOrganization = customers.filter(
+      (customer) => customer.tagged && customer.organizationId !== organizationId,
+    );
+    if (taggedForOtherOrganization.length > 0) {
+      throw this.customerConflict();
+    }
+    const untagged = customers.filter((customer) => !customer.tagged);
+    if (untagged.length === 0) {
+      return null;
+    }
+    if (untagged.length === 1 && attributableCustomerIds.has(untagged[0].id)) {
+      await this.bindLegacyCustomer(untagged[0].id, organizationId, untagged[0].customData);
+      return untagged[0].id;
+    }
+    throw this.customerConflict();
+  }
+
+  private async customersByEmail(email: string): Promise<PaddleCustomer[]> {
     const page = asRecord(
       await this.request("GET", this.baseUrl + "/customers?email=" + encodeURIComponent(email)),
     );
-    const first = Array.isArray(page?.data) ? asRecord(page.data[0]) : null;
-    return stringField(first, "id");
+    if (!Array.isArray(page?.data)) {
+      return [];
+    }
+    const customers: PaddleCustomer[] = [];
+    for (const value of page.data) {
+      const customer = asRecord(value);
+      if (customer === null) {
+        continue;
+      }
+      const id = stringField(customer, "id");
+      if (id === null) {
+        continue;
+      }
+      const tag = customerOrganizationTag(customer);
+      customers.push({
+        id,
+        customData: asRecord(customer.custom_data),
+        tagged: tag.tagged,
+        organizationId: tag.organizationId,
+      });
+    }
+    return customers;
+  }
+
+  private customerConflict(): PaddleApiError {
+    return new PaddleApiError(409, "customer_email_conflict");
+  }
+
+  private async bindLegacyCustomer(
+    providerCustomerId: string,
+    organizationId: string,
+    existingCustomData: Record<string, unknown> | null,
+  ): Promise<void> {
+    const customData = existingCustomData === null ? {} : { ...existingCustomData };
+    customData.organization_id = organizationId;
+    await this.request(
+      "PATCH",
+      `${this.baseUrl}/customers/${encodeURIComponent(providerCustomerId)}`,
+      { custom_data: customData },
+    );
+  }
+
+  private async customerBinding(
+    organizationId: string,
+    providerCustomerId: string,
+    attributableCustomerIds: readonly string[],
+    bindLegacy: boolean,
+  ): Promise<CustomerBindingResult> {
+    let raw: Record<string, unknown>;
+    try {
+      raw = await this.request(
+        "GET",
+        `${this.baseUrl}/customers/${encodeURIComponent(providerCustomerId)}`,
+      );
+    } catch (error) {
+      if (error instanceof PaddleApiError && error.status === 404) {
+        return {
+          status: "ambiguous",
+          providerCustomerId,
+          taggedOrganizationId: null,
+        };
+      }
+      throw error;
+    }
+    const customer = unwrapData(raw);
+    const tag = customerOrganizationTag(customer);
+    if (tag.tagged && tag.organizationId === organizationId) {
+      return {
+        status: "bound",
+        providerCustomerId,
+        taggedOrganizationId: tag.organizationId,
+      };
+    }
+    if (tag.tagged) {
+      return {
+        status: "foreign",
+        providerCustomerId,
+        taggedOrganizationId: tag.organizationId,
+      };
+    }
+    if (attributableCustomerIds.includes(providerCustomerId)) {
+      if (bindLegacy) {
+        await this.bindLegacyCustomer(
+          providerCustomerId,
+          organizationId,
+          asRecord(customer.custom_data),
+        );
+      }
+      return {
+        status: "bound",
+        providerCustomerId,
+        taggedOrganizationId: bindLegacy ? organizationId : tag.organizationId,
+      };
+    }
+    return {
+      status: "ambiguous",
+      providerCustomerId,
+      taggedOrganizationId: null,
+    };
+  }
+
+  async checkCustomerBound(i: {
+    organizationId: string;
+    providerCustomerId: string;
+    attributableCustomerIds: readonly string[];
+  }): Promise<CustomerBindingResult> {
+    return this.customerBinding(
+      i.organizationId,
+      i.providerCustomerId,
+      i.attributableCustomerIds,
+      false,
+    );
+  }
+
+  async ensureCustomerBound(i: {
+    organizationId: string;
+    providerCustomerId: string;
+    attributableCustomerIds: readonly string[];
+  }): Promise<CustomerBindingResult> {
+    return this.customerBinding(
+      i.organizationId,
+      i.providerCustomerId,
+      i.attributableCustomerIds,
+      true,
+    );
   }
 
   async previewPlanChange(i: {
@@ -447,8 +720,16 @@ export class PaddleProvider implements BillingProvider {
     const next = asRecord(data.next_transaction);
     const immediateTotals = asRecord(asRecord(immediate?.details)?.totals);
     const grandTotal = stringField(immediateTotals, "grand_total");
-    const amountDueNow =
-      grandTotal !== null && /^\d+$/.test(grandTotal) ? Number.parseInt(grandTotal, 10) : 0;
+    if (data.immediate_transaction === undefined) {
+      throw new PaddleApiError(200, "invalid_preview_total");
+    }
+    let amountDueNow = 0;
+    if (data.immediate_transaction !== null) {
+      if (immediate === null || grandTotal === null || !/^\d+$/.test(grandTotal)) {
+        throw new PaddleApiError(200, "invalid_preview_total");
+      }
+      amountDueNow = Number.parseInt(grandTotal, 10);
+    }
     const currency =
       stringField(immediateTotals, "currency_code") ??
       stringField(asRecord(asRecord(next?.details)?.totals), "currency_code") ??
@@ -466,17 +747,36 @@ export class PaddleProvider implements BillingProvider {
     };
   }
 
-  async changePlan(i: {
-    providerSubscriptionId: string;
-    plan: PlanKey;
-    interval: Interval;
-    extraSeats: number;
-  }): Promise<void> {
-    const items = await this.buildItems(i.plan, i.interval, i.extraSeats);
+  async changePlan(
+    i: {
+      providerSubscriptionId: string;
+      plan: PlanKey;
+      interval: Interval;
+      extraSeats: number;
+    },
+    options: ChangePlanOptions,
+  ): Promise<void> {
+    let items: { price_id: string; quantity: number }[];
+    try {
+      items = await this.buildItems(i.plan, i.interval, i.extraSeats);
+    } catch (error) {
+      // Catalog resolution happens before dispatch, so no PATCH was sent.
+      throw markRequestNotSent(error);
+    }
+    // Resolve the catalog before committing dispatch, and do not send the PATCH when the dispatch
+    // mark fails: the reservation must still belong to this operation when the request is sent.
+    await options.onDispatch();
+    const deadline = options.deadline;
+    // Enforce the recorded dispatch deadline immediately before sending. A worker paused after
+    // committing the dispatch mark may resume after another instance replaced the reservation.
+    if (deadline !== undefined && this.clock() >= deadline) {
+      throw deadlineExceededError();
+    }
     await this.request(
       "PATCH",
       `${this.baseUrl}/subscriptions/${encodeURIComponent(i.providerSubscriptionId)}`,
       { items, proration_billing_mode: "prorated_immediately" },
+      deadline === undefined ? undefined : { deadline },
     );
   }
 
@@ -539,18 +839,50 @@ export class PaddleProvider implements BillingProvider {
     return result.ok ? result.snapshot : null;
   }
 
-  async cancelCheckoutTransaction(providerTransactionId: string): Promise<void> {
+  async getSubscriptionLifecycle(
+    providerSubscriptionId: string,
+    options?: ProviderListOptions,
+  ): Promise<SubscriptionLifecycle | null> {
+    let raw: Record<string, unknown>;
+    try {
+      raw = await this.request(
+        "GET",
+        `${this.baseUrl}/subscriptions/${encodeURIComponent(providerSubscriptionId)}`,
+        undefined,
+        options,
+      );
+    } catch (error) {
+      if (error instanceof PaddleApiError && error.status === 404) {
+        return null;
+      }
+      throw error;
+    }
+    const data = unwrapData(raw);
+    const lifecycle = subscriptionLifecycle(data);
+    if (lifecycle === null || lifecycle.id !== providerSubscriptionId) {
+      const revised = !Number.isNaN(Date.parse(stringField(data, "updated_at") ?? ""));
+      throw new PaddleApiError(200, revised ? "invalid_subscription_lifecycle" : "missing_revision");
+    }
+    return {
+      providerSubscriptionId,
+      status: lifecycle.status,
+      occurredAt: lifecycle.occurredAt,
+    };
+  }
+
+  async cancelCheckoutTransaction(providerTransactionId: string, options?: ProviderListOptions): Promise<void> {
     await this.request(
       "PATCH",
       `${this.baseUrl}/transactions/${encodeURIComponent(providerTransactionId)}`,
       { status: "canceled" },
+      options,
     );
   }
 
   async getCheckoutTransaction(
     providerTransactionId: string,
     options?: ProviderListOptions,
-  ): Promise<{ status: string; url: string | null; providerSubscriptionId: string | null } | null> {
+  ): Promise<CheckoutTransaction | null> {
     let raw: Record<string, unknown>;
     try {
       raw = await this.request(
@@ -574,6 +906,7 @@ export class PaddleProvider implements BillingProvider {
       status,
       url: stringField(asRecord(transaction.checkout), "url"),
       providerSubscriptionId: stringField(transaction, "subscription_id"),
+      providerCustomerId: stringField(transaction, "customer_id"),
     };
   }
 
@@ -609,27 +942,102 @@ export class PaddleProvider implements BillingProvider {
     if (status === null) {
       throw new PaddleApiError(200, "missing_transaction_status");
     }
-    const rawItems = transaction.items;
-    if (!Array.isArray(rawItems)) {
-      throw new PaddleApiError(200, "missing_transaction_items");
-    }
-    const items: TransactionItem[] = rawItems.map((entry) => {
-      const item = asRecord(entry);
-      const price = asRecord(item?.price);
-      const priceId =
-        stringField(price, "id") ?? stringField(price, "price_id") ?? stringField(item, "price_id");
-      const quantity = item?.quantity;
-      if (priceId === null || typeof quantity !== "number" || !Number.isInteger(quantity) || quantity < 0) {
-        throw new PaddleApiError(200, "invalid_transaction_item");
-      }
-      return { priceId, quantity };
-    });
+    const items = transactionItems(transaction.items);
+    const origin = stringField(transaction, "origin");
+    const collectionMode = stringField(transaction, "collection_mode");
     return {
       status,
       providerCustomerId: stringField(transaction, "customer_id"),
       providerSubscriptionId: stringField(transaction, "subscription_id"),
       items,
+      ...(origin === null ? {} : { origin }),
+      ...(collectionMode === null ? {} : { collectionMode }),
     };
+  }
+
+  async findCustomerTransactionByAttemptId(
+    providerCustomerId: string,
+    attemptId: string,
+    options?: ProviderListOptions,
+  ): Promise<CustomerTransaction | null> {
+    if (providerCustomerId.length === 0 || attemptId.length === 0) {
+      throw new PaddleApiError(200, "invalid_attempt_lookup");
+    }
+    let url =
+      this.baseUrl +
+      "/transactions?customer_id=" + encodeURIComponent(providerCustomerId) + "&per_page=30";
+    const matches: CustomerTransaction[] = [];
+    for (let page = 0; page < MAX_TRANSACTION_LIST_PAGES; page += 1) {
+      if (options?.deadline !== undefined && this.clock() >= options.deadline) {
+        throw new PaddleApiError(200, "incomplete_transaction_list");
+      }
+      const raw = await this.request("GET", url, undefined, options);
+      const entities = raw.data;
+      if (!Array.isArray(entities)) {
+        throw new PaddleApiError(200, "invalid_transaction_list");
+      }
+      for (const entity of entities) {
+        const record = asRecord(entity);
+        if (record === null) {
+          throw new PaddleApiError(200, "invalid_transaction_list");
+        }
+        const id = stringField(record, "id");
+        if (id === null) {
+          throw new PaddleApiError(200, "missing_transaction_id");
+        }
+        const customData = asRecord(record.custom_data);
+        const correlatedAttemptId = stringField(customData, "attemptId");
+        if (correlatedAttemptId !== attemptId) {
+          continue;
+        }
+        // Only the API checkout transaction is the original purchase. Renewals can inherit
+        // custom_data, including attemptId, and must never be adopted as the checkout transaction.
+        const origin = stringField(record, "origin");
+        if (origin !== "api") {
+          continue;
+        }
+        const customerId = stringField(record, "customer_id");
+        const status = stringField(record, "status");
+        if (status === null) {
+          throw new PaddleApiError(200, "missing_transaction_status");
+        }
+        // custom_data is only a correlation hint; the transaction must belong to the bound customer.
+        if (customerId !== providerCustomerId) {
+          throw new PaddleApiError(200, "transaction_customer_mismatch", {
+            providerTransactionId: id,
+            providerCustomerId: customerId,
+            status,
+            providerSubscriptionId: stringField(record, "subscription_id"),
+          });
+        }
+        matches.push({
+          providerTransactionId: id,
+          status,
+          providerCustomerId: providerCustomerId,
+          providerSubscriptionId: stringField(record, "subscription_id"),
+          origin: "api",
+          items: optionalTransactionItems(record),
+        });
+        if (matches.length > 1) {
+          throw new PaddleApiError(200, "ambiguous_attempt_transaction");
+        }
+      }
+      const pagination = requirePagination(raw, "incomplete_transaction_list");
+      if (!pagination.has_more) {
+        return matches.length === 0 ? null : matches[0];
+      }
+      const next = stringField(pagination, "next");
+      if (next === null) {
+        throw new PaddleApiError(200, "incomplete_transaction_list");
+      }
+      this.validateApiUrl(next);
+      const nextCursor = cursorAfter(next);
+      if (nextCursor === null || nextCursor === cursorAfter(url)) {
+        throw new PaddleApiError(200, "incomplete_transaction_list");
+      }
+      url = next;
+    }
+    throw new PaddleApiError(200, "incomplete_transaction_list");
   }
 
   async listSubscriptionTransactionIds(
@@ -964,7 +1372,12 @@ export class PaddleProvider implements BillingProvider {
         if (providerSubscriptionId === null || status === null) {
           throw new PaddleApiError(200, "invalid_subscription_list");
         }
-        states.push({ providerSubscriptionId, status });
+        const updatedAt = new Date(stringField(record, "updated_at") ?? "");
+        states.push({
+          providerSubscriptionId,
+          status,
+          ...(Number.isNaN(updatedAt.getTime()) ? {} : { occurredAt: updatedAt }),
+        });
       }
       const pagination = requirePagination(raw, "incomplete_subscription_list");
       if (!pagination.has_more) {

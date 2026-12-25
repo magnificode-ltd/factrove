@@ -19,6 +19,7 @@ const createCheckoutSession = vi.fn();
 const createPortalSession = vi.fn();
 const previewPlanChange = vi.fn();
 const changeSubscription = vi.fn();
+const cancelCheckoutSession = vi.fn();
 
 vi.mock("@/api/client", () => ({
   createWebClient: () => ({
@@ -29,6 +30,7 @@ vi.mock("@/api/client", () => ({
     createPortalSession,
     previewPlanChange,
     changeSubscription,
+    cancelCheckoutSession,
   }),
 }));
 
@@ -178,6 +180,7 @@ const offeredPlansWithoutDisplay: OfferedPlansResponse = {
 
 const checkoutUrl = "https://checkout.example.com/pay?_ptxn=txn_01abc";
 const portalUrl = "https://portal.example.com/session";
+const openCheckoutTransactionId = "txn_0123456789abcdefghjkmnpqrs";
 
 const activeProviderSubscription: BillingSubscription = {
   plan: "cobalt_starter",
@@ -1110,4 +1113,122 @@ it("restores focus to the dialog opener when the change dialog closes", async ()
   await clickButton("Cancel");
   expect(document.querySelector('[role="dialog"]')).toBeNull();
   expect(document.activeElement).toBe(opener);
+});
+
+function hasButton(label: string) {
+  return buttonLabels().includes(label);
+}
+
+it("lets an owner cancel an open checkout and then reloads", async () => {
+  mockEnabledBilling({ subscription: null });
+  vi.mocked(getBillingSubscription)
+    .mockResolvedValueOnce({
+      subscription: null,
+      canManage: true,
+      openCheckout: true,
+      openCheckoutTransactionId,
+    })
+    .mockResolvedValue({ subscription: null, canManage: true });
+  cancelCheckoutSession.mockResolvedValue(undefined);
+  await renderBillingPage(billingProps("owner"));
+  expect(container.textContent).toContain("A checkout is still open.");
+
+  await act(async () => {
+    await clickButton("Cancel checkout");
+  });
+  await flush();
+
+  expect(cancelCheckoutSession).toHaveBeenCalledTimes(1);
+  expect(cancelCheckoutSession).toHaveBeenCalledWith(openCheckoutTransactionId);
+  expect(getBillingSubscription).toHaveBeenCalledTimes(2);
+  expect(hasButton("Cancel checkout")).toBe(false);
+  const status = container.querySelector('[role="status"]');
+  expect(status?.textContent).toBe("No checkout is open now.");
+  expect(document.activeElement).toBe(status);
+});
+
+it("reloads and shows the reason when the checkout was already paid", async () => {
+  mockEnabledBilling({ subscription: null });
+  vi.mocked(getBillingSubscription)
+    .mockResolvedValueOnce({
+      subscription: null,
+      canManage: true,
+      openCheckout: true,
+      openCheckoutTransactionId,
+    })
+    .mockResolvedValue({ subscription: activeProviderSubscription, canManage: true });
+  cancelCheckoutSession.mockRejectedValue(
+    new FactroveApiError("The organization already has an active subscription.", {
+      status: 409,
+      code: "SUBSCRIPTION_EXISTS",
+    }),
+  );
+  await renderBillingPage(billingProps("owner"));
+
+  await act(async () => {
+    await clickButton("Cancel checkout");
+  });
+  await flush();
+
+  expect(cancelCheckoutSession).toHaveBeenCalledWith(openCheckoutTransactionId);
+  expect(container.textContent).toContain("The organization already has an active subscription.");
+  expect(hasButton("Cancel checkout")).toBe(false);
+  expect(hasButton("Manage billing")).toBe(true);
+});
+
+it("reloads without canceling when the displayed checkout has no transaction id", async () => {
+  mockEnabledBilling({ subscription: null });
+  vi.mocked(getBillingSubscription)
+    .mockResolvedValueOnce({
+      subscription: null,
+      canManage: true,
+      openCheckout: true,
+    })
+    .mockResolvedValue({
+      subscription: null,
+      canManage: true,
+      openCheckout: true,
+      openCheckoutTransactionId,
+    });
+  await renderBillingPage(billingProps("owner"));
+  expect(container.textContent).toContain("A checkout is still open.");
+
+  await act(async () => {
+    await clickButton("Cancel checkout");
+  });
+  await flush();
+
+  expect(cancelCheckoutSession).not.toHaveBeenCalled();
+  expect(getBillingSubscription).toHaveBeenCalledTimes(2);
+  expect(container.textContent).toContain("A checkout is still open.");
+});
+
+it("offers no checkout cancellation without an open checkout, or to members", async () => {
+  mockEnabledBilling({ subscription: null });
+  await renderBillingPage(billingProps("owner"));
+  expect(hasButton("Cancel checkout")).toBe(false);
+
+  act(() => {
+    root.unmount();
+  });
+  root = createRoot(container);
+  mockEnabledBilling({ subscription: null, callerRole: "member" });
+  await renderBillingPage(billingProps("member"));
+  expect(hasButton("Cancel checkout")).toBe(false);
+});
+
+it("does not offer to cancel right after a completed checkout", async () => {
+  setCheckoutCompleted();
+  mockEnabledBilling({ subscription: null });
+  vi.mocked(getBillingSubscription).mockResolvedValue({
+    subscription: null,
+    canManage: true,
+    openCheckout: true,
+    openCheckoutTransactionId,
+  });
+  await renderBillingPage(billingProps("owner"));
+
+  expect(container.textContent).toContain("Checkout completed.");
+  expect(container.textContent).not.toContain("A checkout is still open.");
+  expect(hasButton("Cancel checkout")).toBe(false);
 });

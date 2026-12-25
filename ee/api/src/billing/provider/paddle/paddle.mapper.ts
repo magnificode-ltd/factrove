@@ -211,6 +211,22 @@ export function subscriptionRevisionTime(subscription: unknown): Date | null {
   return parseDate(parsed.data.updated_at);
 }
 
+const lifecycleSchema = subscriptionSchema
+  .pick({ id: true, status: true })
+  .extend({ updated_at: z.string() });
+
+// Identity, status and revision only, so unrelated plan or item data cannot hide a cancellation.
+export function subscriptionLifecycle(
+  subscription: unknown,
+): { id: string; status: string; occurredAt: Date } | null {
+  const parsed = lifecycleSchema.safeParse(subscription);
+  if (!parsed.success) {
+    return null;
+  }
+  const occurredAt = parseDate(parsed.data.updated_at);
+  return occurredAt === null ? null : { id: parsed.data.id, status: parsed.data.status, occurredAt };
+}
+
 export async function toSnapshot(
   subscription: unknown,
   occurredAt: Date,

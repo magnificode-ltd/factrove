@@ -567,7 +567,42 @@ describe("Factrove API client", () => {
     expect(JSON.parse(String(captured?.init?.body))).toEqual({ artifacts: "delete", version: "a".repeat(64) });
   });
 
+  it("cancels the open checkout with an empty success response", async () => {
+    let captured: { url: string; method?: string } | undefined;
+    const client = createFactroveClient({
+      baseUrl: "http://localhost:3001",
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        captured = { url: String(input), method: init?.method };
+        return new Response(null, { status: 204 });
+      }) as typeof fetch
+    });
+
+    await expect(client.cancelCheckoutSession()).resolves.toBeUndefined();
+
+    expect(captured).toEqual({ url: "http://localhost:3001/api/v1/billing/checkout-sessions", method: "DELETE" });
+  });
+
+  it("cancels one checkout transaction through the transaction query parameter", async () => {
+    let captured: { url: string; method?: string } | undefined;
+    const transactionId = "txn_0123456789abcdefghjkmnpqrs";
+    const client = createFactroveClient({
+      baseUrl: "http://localhost:3001",
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        captured = { url: String(input), method: init?.method };
+        return new Response(null, { status: 204 });
+      }) as typeof fetch
+    });
+
+    await expect(client.cancelCheckoutSession(transactionId)).resolves.toBeUndefined();
+
+    expect(captured).toEqual({
+      url: `http://localhost:3001/api/v1/billing/checkout-sessions?transactionId=${transactionId}`,
+      method: "DELETE"
+    });
+  });
+
   it("reads the billing subscription and offered plans", async () => {
+    const transactionId = "txn_0123456789abcdefghjkmnpqrs";
     const calls: Array<{ url: string; init?: RequestInit }> = [];
     const fetchStub = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       calls.push({ url: String(input), init });
@@ -587,11 +622,21 @@ describe("Factrove API client", () => {
           ]
         });
       }
-      return jsonResponse({ subscription: null, canManage: true });
+      return jsonResponse({
+        subscription: null,
+        canManage: true,
+        openCheckout: true,
+        openCheckoutTransactionId: transactionId
+      });
     });
     const client = createFactroveClient({ baseUrl: "http://localhost:3001", cookie: "session=1", fetch: fetchStub as typeof fetch });
 
-    await expect(client.getBillingSubscription()).resolves.toEqual({ subscription: null, canManage: true });
+    await expect(client.getBillingSubscription()).resolves.toEqual({
+      subscription: null,
+      canManage: true,
+      openCheckout: true,
+      openCheckoutTransactionId: transactionId
+    });
     await expect(client.listOfferedPlans()).resolves.toEqual({
       plans: [
         {
@@ -684,6 +729,20 @@ describe("Factrove API client", () => {
 
     await expect(client.getCheckoutConfig()).resolves.toEqual({ environment: "sandbox", clientToken: "pk_test_1" });
     expect(captured?.url).toBe("http://localhost:3001/api/v1/billing/checkout-config");
+    expect(captured?.init?.method).toBe("GET");
+  });
+
+  it("classifies a pay transaction through its transaction route", async () => {
+    let captured: { url: string; init?: RequestInit } | undefined;
+    const transactionId = "txn_0123456789abcdefghjkmnpqrs";
+    const fetchStub = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      captured = { url: String(input), init };
+      return jsonResponse({ kind: "recovery" });
+    });
+    const client = createFactroveClient({ baseUrl: "http://localhost:3001", cookie: "session=1", fetch: fetchStub as typeof fetch });
+
+    await expect(client.getPayTransaction(transactionId)).resolves.toEqual({ kind: "recovery" });
+    expect(captured?.url).toBe(`http://localhost:3001/api/v1/billing/pay-transactions/${transactionId}`);
     expect(captured?.init?.method).toBe("GET");
   });
 

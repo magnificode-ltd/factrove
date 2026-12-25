@@ -74,7 +74,10 @@ export const billingSubscriptionSchema = z
 export const billingSubscriptionResponseSchema = z
   .object({
     subscription: billingSubscriptionSchema.nullable(),
-    canManage: z.boolean()
+    canManage: z.boolean(),
+    // Present, and true, only for an owner while an unpaid checkout can be canceled.
+    openCheckout: z.boolean().optional(),
+    openCheckoutTransactionId: z.string().optional()
   })
   .strict();
 
@@ -121,9 +124,17 @@ export const checkoutConfigResponseSchema = z
   })
   .strict();
 
+// Classifies a pay-page transaction for the caller's current organization.
+export const billingPayTransactionResponseSchema = z
+  .object({
+    kind: z.enum(["purchase", "recovery"])
+  })
+  .strict();
+
 export type BillingPlanKey = z.infer<typeof billingPlanKeySchema>;
 export type BillingInterval = z.infer<typeof billingIntervalSchema>;
 export type BillingSubscriptionStatus = z.infer<typeof billingSubscriptionStatusSchema>;
+export type BillingPayTransactionResponse = z.infer<typeof billingPayTransactionResponseSchema>;
 export type BillingChangeRequest = z.infer<typeof billingChangeRequestSchema>;
 export type BillingRedirectResponse = z.infer<typeof billingRedirectResponseSchema>;
 export type PlanChangePreviewResponse = z.infer<typeof planChangePreviewResponseSchema>;

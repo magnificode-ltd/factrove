@@ -5,6 +5,10 @@ export const NOTICE_KINDS = ["trial_ending", "grant_ending_30d", "grant_ending_7
 export type NoticeKind = (typeof NOTICE_KINDS)[number];
 export type ScheduledNotice = { kind: NoticeKind; periodEndsAt: Date; dueAt: Date };
 
+// The job runs about once a day, not at a fixed instant. Without this slack a run a few minutes early
+// would put the final notice off until just before the purge, or past it.
+const FINAL_NOTICE_SLACK_MS = 6 * 60 * 60 * 1000;
+
 export function scheduledNotices(state: OrganizationState, subscription: Pick<SubscriptionRow, "provider"> | null): ScheduledNotice[] {
   const source = subscription === null ? "trial" : subscription.provider === "grant" ? "grant" : "paid";
   const endsAt = state.kind === "trial" ? state.endsAt : state.kind === "expired" ? state.endsAt : state.grantEndsAt;
@@ -26,7 +30,7 @@ export function scheduledNotices(state: OrganizationState, subscription: Pick<Su
     grant_ending_7d: addDays(endsAt, -7),
     access_ended: endsAt,
     deletion_7d: addDays(deletesAt, -7),
-    deletion_1d: addDays(deletesAt, -1),
+    deletion_1d: new Date(addDays(deletesAt, -1).getTime() - FINAL_NOTICE_SLACK_MS),
   };
 
   return kinds.map((kind) => ({ kind, periodEndsAt: endsAt, dueAt: dueAt[kind] }));

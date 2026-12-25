@@ -3,10 +3,34 @@ import { describe, expect, it, vi } from "vitest";
 import type { ActorService, ActorWithOrganization } from "@factrove/api/dist/auth/actor.service.js";
 import type { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
 import { BillingController } from "../src/billing/billing.controller.js";
+import { CHECKOUT_INTENT_OPERATOR_STATE, CHECKOUT_INTENT_REFUSED_STATE } from "../src/billing/checkout-intents.js";
 import type { Clock } from "../src/billing/clock.js";
-import type { BillingProvider, OfferedPrice } from "../src/billing/provider/billing-provider.js";
+import type {
+  BillingProvider,
+  CheckoutTransaction,
+  CustomerBindingResult,
+  OfferedPrice,
+  TransactionDetails,
+} from "../src/billing/provider/billing-provider.js";
 
 const request = { headers: {} };
+
+type SubscriptionRecord = {
+  provider: string;
+  status: string;
+  providerSubscriptionId: string | null;
+  providerCustomerId: string | null;
+  plan?: string;
+  interval?: string;
+  extraSeats?: number;
+  currentPeriodEnd?: Date | null;
+  cancelAtPeriodEnd?: boolean;
+};
+
+type ControllerOptions = {
+  emailVerified?: boolean;
+  otherSubscriptions?: Array<SubscriptionRecord & { organizationId: string }>;
+};
 
 function sessionActor(organizationId: string, membershipId: string | null): ActorWithOrganization {
   return {
@@ -23,16 +47,122 @@ function createController(
   actor: ActorWithOrganization,
   memberRole: "owner" | "member" | null,
   provider: BillingProvider = {} as unknown as BillingProvider,
+  openCheckoutIntent: { providerTransactionId: string; providerCustomerId?: string | null } | null = null,
+  subscription: SubscriptionRecord | null = null,
+  options: ControllerOptions = {},
 ) {
-  const memberFindUnique = vi.fn(async () => (memberRole === null ? null : { role: memberRole }));
-  const subscriptionFindUnique = vi.fn(async () => null);
+  const emailVerified = options.emailVerified ?? true;
+  const memberFindUnique = vi.fn(async () =>
+    memberRole === null
+      ? null
+      : {
+          role: memberRole,
+          user: { email: "owner@example.com", emailVerified },
+        },
+  );
+  const subscriptionFindUnique = vi.fn(async () => subscription);
+  const billingCheckoutIntentFindFirst = vi.fn(async ({ where }: {
+    where: {
+      organizationId: string;
+      provider: string;
+      status: string;
+      providerTransactionId?: string;
+    };
+  }) => {
+    if (openCheckoutIntent === null) {
+      return null;
+    }
+    if (
+      where.providerTransactionId !== undefined &&
+      openCheckoutIntent.providerTransactionId !== where.providerTransactionId
+    ) {
+      return null;
+    }
+    return {
+      providerTransactionId: openCheckoutIntent.providerTransactionId,
+      providerCustomerId: openCheckoutIntent.providerCustomerId ?? null,
+    };
+  });
+  const openIntentRows = openCheckoutIntent === null
+    ? []
+    : [{
+        organizationId: actor.organization.id,
+        provider: provider.name ?? "paddle",
+        providerTransactionId: openCheckoutIntent.providerTransactionId,
+        providerCustomerId: openCheckoutIntent.providerCustomerId ?? null,
+        status: "open",
+      }];
+  const subscriptionRows = [
+    ...(subscription === null
+      ? []
+      : [{ ...subscription, organizationId: actor.organization.id }]),
+    ...(options.otherSubscriptions ?? []),
+  ];
+  type Filter = {
+    organizationId?: string | { not: string };
+    provider?: string;
+    providerCustomerId?: { in: string[] };
+    status?: string | string[] | { in: string[] };
+  };
+  const matchesOrganizationAndProvider = (
+    row: { organizationId: string; provider?: string | null },
+    where: Filter,
+  ) => {
+    if (typeof where.organizationId === "string" && row.organizationId !== where.organizationId) {
+      return false;
+    }
+    if (
+      typeof where.organizationId === "object" &&
+      row.organizationId === where.organizationId.not
+    ) {
+      return false;
+    }
+    return where.provider === undefined || row.provider === where.provider;
+  };
+  const matchesCustomerIds = (
+    customerId: string | null,
+    where: Filter,
+  ) => where.providerCustomerId === undefined ||
+    where.providerCustomerId.in.includes(customerId ?? "");
+  const subscriptionFindMany = vi.fn(async ({ where }: { where: Filter }) =>
+    subscriptionRows.filter((subscriptionRow) =>
+      matchesOrganizationAndProvider(subscriptionRow, where) &&
+      matchesCustomerIds(subscriptionRow.providerCustomerId, where),
+    ),
+  );
+  const billingCheckoutIntentFindMany = vi.fn(async ({ where }: { where: Filter }) =>
+    openIntentRows.filter((intent) => {
+      if (!matchesOrganizationAndProvider(intent, where)) {
+        return false;
+      }
+      if (where.status !== undefined) {
+        const statuses =
+          typeof where.status === "string"
+            ? [where.status]
+            : Array.isArray(where.status)
+              ? where.status
+              : where.status.in;
+        if (!statuses.includes(intent.status)) {
+          return false;
+        }
+      }
+      return matchesCustomerIds(intent.providerCustomerId, where);
+    }),
+  );
   const actors = {
     hasCredentialHeader: () => false,
     requireOrganizationActor: async () => actor,
   } as unknown as ActorService;
   const prisma = {
-    subscription: { findUnique: subscriptionFindUnique },
+    subscription: {
+      findUnique: subscriptionFindUnique,
+      findMany: subscriptionFindMany,
+    },
     member: { findUnique: memberFindUnique },
+    billingCheckoutIntent: {
+      findFirst: billingCheckoutIntentFindFirst,
+      findMany: billingCheckoutIntentFindMany,
+    },
   } as unknown as PrismaService;
   const controller = new BillingController(
     actors,
@@ -41,7 +171,72 @@ function createController(
     {} as unknown as Clock,
   );
 
-  return { controller, memberFindUnique };
+  return {
+    controller,
+    memberFindUnique,
+    subscriptionFindUnique,
+    subscriptionFindMany,
+    billingCheckoutIntentFindFirst,
+    billingCheckoutIntentFindMany,
+  };
+}
+
+function providerWithPurchase(options: {
+  transaction?: CheckoutTransaction | null;
+  transactionError?: Error;
+  binding?: CustomerBindingResult;
+  bindingError?: Error;
+} = {}) {
+  const transaction = options.transaction ?? {
+    status: "ready",
+    url: "https://example.com/checkout",
+    providerSubscriptionId: null,
+    providerCustomerId: "ctm_open",
+  };
+  const getTransactionDetails = vi.fn(async () => null);
+  const getCheckoutTransaction = vi.fn(async () => {
+    if (options.transactionError !== undefined) {
+      throw options.transactionError;
+    }
+    return transaction;
+  });
+  const bindingResult = (input: {
+    organizationId: string;
+    providerCustomerId: string;
+    attributableCustomerIds: readonly string[];
+  }) => {
+    if (options.bindingError !== undefined) {
+      throw options.bindingError;
+    }
+    return options.binding ?? {
+      status: "bound",
+      providerCustomerId: input.providerCustomerId,
+      taggedOrganizationId: input.organizationId,
+    };
+  };
+  const checkCustomerBound = vi.fn(async (input: {
+    organizationId: string;
+    providerCustomerId: string;
+    attributableCustomerIds: readonly string[];
+  }) => bindingResult(input));
+  const ensureCustomerBound = vi.fn(async (input: {
+    organizationId: string;
+    providerCustomerId: string;
+    attributableCustomerIds: readonly string[];
+  }) => bindingResult(input));
+  return {
+    provider: {
+      name: "paddle",
+      getTransactionDetails,
+      getCheckoutTransaction,
+      checkCustomerBound,
+      ensureCustomerBound,
+    } as unknown as BillingProvider,
+    getTransactionDetails,
+    getCheckoutTransaction,
+    checkCustomerBound,
+    ensureCustomerBound,
+  };
 }
 
 describe("BillingController.getSubscription canManage", () => {
@@ -99,6 +294,836 @@ describe("BillingController.getSubscription canManage", () => {
       where: { id: "membership_missing" },
       select: { role: true },
     });
+  });
+
+  it("returns a locally owned open checkout transaction id without provider calls", async () => {
+    const transactionId = "txn_0123456789abcdefghjkmnpqrs";
+    const {
+      provider,
+      getCheckoutTransaction,
+      checkCustomerBound,
+      ensureCustomerBound,
+    } = providerWithPurchase();
+    const { controller, billingCheckoutIntentFindFirst } = createController(
+      sessionActor("org_active", "membership_owner"),
+      "owner",
+      provider,
+      { providerTransactionId: transactionId, providerCustomerId: "ctm_open" },
+    );
+
+    const result = await controller.getSubscription(request);
+
+    expect(result).toEqual({
+      subscription: null,
+      canManage: true,
+      openCheckout: true,
+      openCheckoutTransactionId: transactionId,
+    });
+    expect(billingCheckoutIntentFindFirst).toHaveBeenCalledWith({
+      where: { organizationId: "org_active", provider: "paddle", status: "open" },
+      select: { providerTransactionId: true, providerCustomerId: true },
+    });
+    expect(getCheckoutTransaction).not.toHaveBeenCalled();
+    expect(checkCustomerBound).not.toHaveBeenCalled();
+    expect(ensureCustomerBound).not.toHaveBeenCalled();
+  });
+
+  it("advertises an open checkout to an unverified owner", async () => {
+    const transactionId = "txn_0123456789abcdefghjkmnpqrs";
+    const { provider, checkCustomerBound, getCheckoutTransaction, ensureCustomerBound } = providerWithPurchase();
+    const { controller, billingCheckoutIntentFindFirst } = createController(
+      sessionActor("org_active", "membership_owner"),
+      "owner",
+      provider,
+      { providerTransactionId: transactionId, providerCustomerId: "ctm_open" },
+      null,
+      { emailVerified: false },
+    );
+
+    const result = await controller.getSubscription(request);
+
+    expect(result).toEqual({
+      subscription: null,
+      canManage: true,
+      openCheckout: true,
+      openCheckoutTransactionId: transactionId,
+    });
+    expect(billingCheckoutIntentFindFirst).toHaveBeenCalledWith({
+      where: { organizationId: "org_active", provider: "paddle", status: "open" },
+      select: { providerTransactionId: true, providerCustomerId: true },
+    });
+    expect(getCheckoutTransaction).not.toHaveBeenCalled();
+    expect(checkCustomerBound).not.toHaveBeenCalled();
+    expect(ensureCustomerBound).not.toHaveBeenCalled();
+  });
+
+  it("advertises a local open checkout without checking the provider binding", async () => {
+    const transactionId = "txn_0123456789abcdefghjkmnpqrs";
+    const { provider, checkCustomerBound, getCheckoutTransaction, ensureCustomerBound } = providerWithPurchase({
+      binding: {
+        status: "foreign",
+        providerCustomerId: "ctm_open",
+        taggedOrganizationId: "org_other",
+      },
+    });
+    const { controller } = createController(
+      sessionActor("org_active", "membership_owner"),
+      "owner",
+      provider,
+      { providerTransactionId: transactionId, providerCustomerId: "ctm_open" },
+    );
+
+    const result = await controller.getSubscription(request);
+
+    expect(result).toEqual({
+      subscription: null,
+      canManage: true,
+      openCheckout: true,
+      openCheckoutTransactionId: transactionId,
+    });
+    expect(getCheckoutTransaction).not.toHaveBeenCalled();
+    expect(checkCustomerBound).not.toHaveBeenCalled();
+    expect(ensureCustomerBound).not.toHaveBeenCalled();
+  });
+
+  it("advertises a legacy checkout whose customer is shared with another organization", async () => {
+    const transactionId = "txn_0123456789abcdefghjkmnpqrs";
+    const { provider, checkCustomerBound, getCheckoutTransaction, ensureCustomerBound } = providerWithPurchase();
+    const { controller } = createController(
+      sessionActor("org_active", "membership_owner"),
+      "owner",
+      provider,
+      { providerTransactionId: transactionId, providerCustomerId: null },
+      null,
+      {
+        otherSubscriptions: [{
+          organizationId: "org_other",
+          provider: "paddle",
+          providerSubscriptionId: "sub_other",
+          providerCustomerId: "ctm_shared",
+          status: "canceled",
+        }],
+      },
+    );
+
+    const result = await controller.getSubscription(request);
+
+    expect(result).toEqual({
+      subscription: null,
+      canManage: true,
+      openCheckout: true,
+      openCheckoutTransactionId: transactionId,
+    });
+    expect(getCheckoutTransaction).not.toHaveBeenCalled();
+    expect(checkCustomerBound).not.toHaveBeenCalled();
+    expect(ensureCustomerBound).not.toHaveBeenCalled();
+  });
+
+  it("advertises a legacy checkout whose customer is uniquely attributable", async () => {
+    const transactionId = "txn_0123456789abcdefghjkmnpqrs";
+    const { provider, checkCustomerBound, getCheckoutTransaction, ensureCustomerBound } = providerWithPurchase();
+    const { controller } = createController(
+      sessionActor("org_active", "membership_owner"),
+      "owner",
+      provider,
+      { providerTransactionId: transactionId, providerCustomerId: null },
+      {
+        provider: "paddle",
+        status: "canceled",
+        providerSubscriptionId: "sub_old",
+        providerCustomerId: "ctm_legacy",
+        plan: "team",
+        interval: "month",
+        extraSeats: 0,
+        currentPeriodEnd: null,
+        cancelAtPeriodEnd: false,
+      },
+    );
+
+    const result = await controller.getSubscription(request);
+
+    expect(result).toMatchObject({
+      canManage: true,
+      openCheckout: true,
+      openCheckoutTransactionId: transactionId,
+    });
+    expect(getCheckoutTransaction).not.toHaveBeenCalled();
+    expect(checkCustomerBound).not.toHaveBeenCalled();
+    expect(ensureCustomerBound).not.toHaveBeenCalled();
+  });
+
+  it("does not advertise a creating placeholder as an open checkout", async () => {
+    const transactionId = "creating_0123456789abcdefghjkmnpqrs";
+    const { provider, checkCustomerBound, getCheckoutTransaction, ensureCustomerBound } = providerWithPurchase();
+    const { controller } = createController(
+      sessionActor("org_active", "membership_owner"),
+      "owner",
+      provider,
+      { providerTransactionId: transactionId, providerCustomerId: null },
+    );
+
+    const result = await controller.getSubscription(request);
+
+    expect(result).toEqual({ subscription: null, canManage: true });
+    expect(getCheckoutTransaction).not.toHaveBeenCalled();
+    expect(checkCustomerBound).not.toHaveBeenCalled();
+    expect(ensureCustomerBound).not.toHaveBeenCalled();
+  });
+});
+
+describe("BillingController.getPayTransaction", () => {
+  const transactionId = "txn_0123456789abcdefghjkmnpqrs";
+  const storedSubscription: SubscriptionRecord = {
+    provider: "paddle",
+    status: "active",
+    providerSubscriptionId: "sub_stored",
+    providerCustomerId: "ctm_stored",
+  };
+
+  function providerWithTransaction(transaction: TransactionDetails | null | Error) {
+    const getTransactionDetails = vi.fn(async () => {
+      if (transaction instanceof Error) {
+        throw transaction;
+      }
+      return transaction;
+    });
+    return {
+      provider: { name: "paddle", getTransactionDetails } as unknown as BillingProvider,
+      getTransactionDetails,
+    };
+  }
+
+  function transactionDetails(overrides: Partial<TransactionDetails> = {}): TransactionDetails {
+    return {
+      status: "ready",
+      providerCustomerId: "ctm_stored",
+      providerSubscriptionId: "sub_stored",
+      items: [],
+      origin: "subscription_payment_method_change",
+      ...overrides,
+    };
+  }
+
+  it("classifies a validated open checkout intent as purchase", async () => {
+    const {
+      provider,
+      getTransactionDetails,
+      getCheckoutTransaction,
+      checkCustomerBound,
+      ensureCustomerBound,
+    } = providerWithPurchase();
+    const { controller, billingCheckoutIntentFindFirst } = createController(
+      sessionActor("org_active", "membership_owner"),
+      "owner",
+      provider,
+      { providerTransactionId: transactionId, providerCustomerId: "ctm_open" },
+      null,
+    );
+
+    await expect(controller.getPayTransaction(request, transactionId)).resolves.toEqual({
+      kind: "purchase",
+    });
+    expect(billingCheckoutIntentFindFirst).toHaveBeenCalledWith({
+      where: {
+        organizationId: "org_active",
+        provider: "paddle",
+        status: "open",
+        providerTransactionId: transactionId,
+      },
+      select: { providerTransactionId: true, providerCustomerId: true },
+    });
+    expect(getCheckoutTransaction).toHaveBeenCalledWith(transactionId);
+    expect(checkCustomerBound).toHaveBeenCalledWith({
+      organizationId: "org_active",
+      providerCustomerId: "ctm_open",
+      attributableCustomerIds: ["ctm_open"],
+    });
+    expect(ensureCustomerBound).not.toHaveBeenCalled();
+    expect(getTransactionDetails).not.toHaveBeenCalled();
+  });
+
+  it("rejects a purchase reclassify when the owner's email is unverified", async () => {
+    const {
+      provider,
+      getTransactionDetails,
+      getCheckoutTransaction,
+      checkCustomerBound,
+      ensureCustomerBound,
+    } = providerWithPurchase();
+    const { controller } = createController(
+      sessionActor("org_active", "membership_owner"),
+      "owner",
+      provider,
+      { providerTransactionId: transactionId, providerCustomerId: "ctm_open" },
+      null,
+      { emailVerified: false },
+    );
+
+    await expect(controller.getPayTransaction(request, transactionId)).rejects.toMatchObject({
+      status: 403,
+      code: "EMAIL_VERIFICATION_REQUIRED",
+      message: "Verify your email address before starting checkout.",
+    });
+    expect(getCheckoutTransaction).not.toHaveBeenCalled();
+    expect(checkCustomerBound).not.toHaveBeenCalled();
+    expect(ensureCustomerBound).not.toHaveBeenCalled();
+    expect(getTransactionDetails).not.toHaveBeenCalled();
+  });
+
+  it("does not expose a purchase checkout bound to another organization", async () => {
+    const {
+      provider,
+      getTransactionDetails,
+      getCheckoutTransaction,
+      checkCustomerBound,
+      ensureCustomerBound,
+    } = providerWithPurchase({
+      binding: {
+        status: "foreign",
+        providerCustomerId: "ctm_open",
+        taggedOrganizationId: "org_other",
+      },
+    });
+    const { controller } = createController(
+      sessionActor("org_active", "membership_owner"),
+      "owner",
+      provider,
+      { providerTransactionId: transactionId, providerCustomerId: "ctm_open" },
+      null,
+    );
+
+    await expect(controller.getPayTransaction(request, transactionId)).rejects.toMatchObject({
+      status: 404,
+      code: "CHECKOUT_NOT_FOUND",
+      message: "No open checkout was found for that transaction.",
+    });
+    expect(getCheckoutTransaction).toHaveBeenCalledWith(transactionId);
+    expect(checkCustomerBound).toHaveBeenCalledWith({
+      organizationId: "org_active",
+      providerCustomerId: "ctm_open",
+      attributableCustomerIds: ["ctm_open"],
+    });
+    expect(ensureCustomerBound).not.toHaveBeenCalled();
+    expect(getTransactionDetails).not.toHaveBeenCalled();
+  });
+
+  it("does not expose a legacy checkout whose customer is shared with another organization", async () => {
+    const { provider, checkCustomerBound, ensureCustomerBound } = providerWithPurchase({
+      transaction: {
+        status: "ready",
+        url: "https://example.com/checkout",
+        providerSubscriptionId: null,
+        providerCustomerId: "ctm_shared",
+      },
+      binding: {
+        status: "ambiguous",
+        providerCustomerId: "ctm_shared",
+        taggedOrganizationId: null,
+      },
+    });
+    const { controller } = createController(
+      sessionActor("org_active", "membership_owner"),
+      "owner",
+      provider,
+      { providerTransactionId: transactionId, providerCustomerId: null },
+      null,
+      {
+        otherSubscriptions: [{
+          organizationId: "org_other",
+          provider: "paddle",
+          providerSubscriptionId: "sub_other",
+          providerCustomerId: "ctm_shared",
+          status: "canceled",
+        }],
+      },
+    );
+
+    await expect(controller.getPayTransaction(request, transactionId)).rejects.toMatchObject({
+      status: 404,
+      code: "CHECKOUT_NOT_FOUND",
+    });
+    expect(checkCustomerBound).toHaveBeenCalledWith({
+      organizationId: "org_active",
+      providerCustomerId: "ctm_shared",
+      attributableCustomerIds: [],
+    });
+    expect(ensureCustomerBound).not.toHaveBeenCalled();
+  });
+
+  it("reopens a legacy checkout whose customer is uniquely attributable", async () => {
+    const {
+      provider,
+      getTransactionDetails,
+      checkCustomerBound,
+      ensureCustomerBound,
+    } = providerWithPurchase({
+      transaction: {
+        status: "ready",
+        url: "https://example.com/checkout",
+        providerSubscriptionId: null,
+        providerCustomerId: "ctm_legacy",
+      },
+    });
+    const { controller } = createController(
+      sessionActor("org_active", "membership_owner"),
+      "owner",
+      provider,
+      { providerTransactionId: transactionId, providerCustomerId: null },
+      {
+        provider: "paddle",
+        status: "canceled",
+        providerSubscriptionId: "sub_old",
+        providerCustomerId: "ctm_legacy",
+        plan: "team",
+        interval: "month",
+        extraSeats: 0,
+        currentPeriodEnd: null,
+        cancelAtPeriodEnd: false,
+      },
+    );
+
+    await expect(controller.getPayTransaction(request, transactionId)).resolves.toEqual({
+      kind: "purchase",
+    });
+    expect(checkCustomerBound).toHaveBeenCalledWith({
+      organizationId: "org_active",
+      providerCustomerId: "ctm_legacy",
+      attributableCustomerIds: ["ctm_legacy"],
+    });
+    expect(ensureCustomerBound).not.toHaveBeenCalled();
+    expect(getTransactionDetails).not.toHaveBeenCalled();
+  });
+
+  it("does not expose a checkout whose intent and transaction customers differ", async () => {
+    const {
+      provider,
+      getTransactionDetails,
+      checkCustomerBound,
+      ensureCustomerBound,
+    } = providerWithPurchase({
+      transaction: {
+        status: "ready",
+        url: "https://example.com/checkout",
+        providerSubscriptionId: null,
+        providerCustomerId: "ctm_transaction",
+      },
+    });
+    const { controller } = createController(
+      sessionActor("org_active", "membership_owner"),
+      "owner",
+      provider,
+      { providerTransactionId: transactionId, providerCustomerId: "ctm_intent" },
+      null,
+    );
+
+    await expect(controller.getPayTransaction(request, transactionId)).rejects.toMatchObject({
+      status: 404,
+      code: "CHECKOUT_NOT_FOUND",
+    });
+    expect(checkCustomerBound).not.toHaveBeenCalled();
+    expect(ensureCustomerBound).not.toHaveBeenCalled();
+    expect(getTransactionDetails).not.toHaveBeenCalled();
+  });
+
+  it("does not expose a checkout transaction that is no longer payable", async () => {
+    const { provider, checkCustomerBound, ensureCustomerBound } = providerWithPurchase({
+      transaction: {
+        status: "canceled",
+        url: null,
+        providerSubscriptionId: null,
+        providerCustomerId: "ctm_open",
+      },
+    });
+    const { controller } = createController(
+      sessionActor("org_active", "membership_owner"),
+      "owner",
+      provider,
+      { providerTransactionId: transactionId, providerCustomerId: "ctm_open" },
+      null,
+    );
+
+    await expect(controller.getPayTransaction(request, transactionId)).rejects.toMatchObject({
+      status: 404,
+      code: "CHECKOUT_NOT_FOUND",
+    });
+    expect(checkCustomerBound).not.toHaveBeenCalled();
+    expect(ensureCustomerBound).not.toHaveBeenCalled();
+  });
+
+  it("maps a binding lookup failure to 502", async () => {
+    const {
+      provider,
+      getTransactionDetails,
+      checkCustomerBound,
+      ensureCustomerBound,
+    } = providerWithPurchase({
+      bindingError: new Error("binding lookup failed"),
+    });
+    const { controller } = createController(
+      sessionActor("org_active", "membership_owner"),
+      "owner",
+      provider,
+      { providerTransactionId: transactionId, providerCustomerId: "ctm_open" },
+      null,
+    );
+
+    await expect(controller.getPayTransaction(request, transactionId)).rejects.toMatchObject({
+      status: 502,
+      code: "PROVIDER_ERROR",
+      message: "Billing provider request failed. Try again.",
+    });
+    expect(checkCustomerBound).toHaveBeenCalledWith({
+      organizationId: "org_active",
+      providerCustomerId: "ctm_open",
+      attributableCustomerIds: ["ctm_open"],
+    });
+    expect(ensureCustomerBound).not.toHaveBeenCalled();
+    expect(getTransactionDetails).not.toHaveBeenCalled();
+  });
+
+  it("still classifies recovery for an owner whose email is unverified", async () => {
+    const { provider, getTransactionDetails } = providerWithTransaction(
+      transactionDetails({
+        status: "past_due",
+        origin: "subscription_recurring",
+        collectionMode: "automatic",
+      }),
+    );
+    const { controller } = createController(
+      sessionActor("org_active", "membership_owner"),
+      "owner",
+      provider,
+      null,
+      { ...storedSubscription, status: "past_due" },
+      { emailVerified: false },
+    );
+
+    await expect(controller.getPayTransaction(request, transactionId)).resolves.toEqual({
+      kind: "recovery",
+    });
+    expect(getTransactionDetails).toHaveBeenCalledWith(transactionId);
+  });
+
+  it("classifies a transaction attached to the stored subscription as recovery", async () => {
+    const { provider, getTransactionDetails } = providerWithTransaction(transactionDetails());
+    const { controller, subscriptionFindUnique } = createController(
+      sessionActor("org_active", "membership_owner"),
+      "owner",
+      provider,
+      null,
+      storedSubscription,
+    );
+
+    await expect(controller.getPayTransaction(request, transactionId)).resolves.toEqual({
+      kind: "recovery",
+    });
+    expect(subscriptionFindUnique).toHaveBeenCalledWith({
+      where: { organizationId: "org_active" },
+      select: {
+        provider: true,
+        status: true,
+        providerSubscriptionId: true,
+        providerCustomerId: true,
+      },
+    });
+    expect(getTransactionDetails).toHaveBeenCalledWith(transactionId);
+  });
+
+  it("returns 404 for a transaction attached to another organization's subscription", async () => {
+    const { provider } = providerWithTransaction(
+      transactionDetails({ providerSubscriptionId: "sub_other" }),
+    );
+    const { controller } = createController(
+      sessionActor("org_active", "membership_owner"),
+      "owner",
+      provider,
+      null,
+      storedSubscription,
+    );
+
+    await expect(controller.getPayTransaction(request, transactionId)).rejects.toMatchObject({
+      status: 404,
+      code: "CHECKOUT_NOT_FOUND",
+      message: "No open checkout was found for that transaction.",
+    });
+  });
+
+  it("returns 404 when a transaction customer does not match the stored customer", async () => {
+    const { provider } = providerWithTransaction(
+      transactionDetails({ providerCustomerId: "ctm_other" }),
+    );
+    const { controller } = createController(
+      sessionActor("org_active", "membership_owner"),
+      "owner",
+      provider,
+      null,
+      storedSubscription,
+    );
+
+    await expect(controller.getPayTransaction(request, transactionId)).rejects.toMatchObject({
+      status: 404,
+      code: "CHECKOUT_NOT_FOUND",
+    });
+  });
+
+  it("returns 404 when the transaction has an unrelated origin", async () => {
+    const { provider } = providerWithTransaction(
+      transactionDetails({ origin: "subscription_renewal" }),
+    );
+    const { controller } = createController(
+      sessionActor("org_active", "membership_owner"),
+      "owner",
+      provider,
+      null,
+      storedSubscription,
+    );
+
+    await expect(controller.getPayTransaction(request, transactionId)).rejects.toMatchObject({
+      status: 404,
+      code: "CHECKOUT_NOT_FOUND",
+    });
+  });
+
+  it.each(["past_due", "billed"])(
+    "classifies an overdue automatically collected recurring renewal with status %s as recovery",
+    async (status) => {
+      const { provider } = providerWithTransaction(
+        transactionDetails({
+          status,
+          origin: "subscription_recurring",
+          collectionMode: "automatic",
+        }),
+      );
+      const { controller } = createController(
+        sessionActor("org_active", "membership_owner"),
+        "owner",
+        provider,
+        null,
+        { ...storedSubscription, status: "past_due" },
+      );
+
+      await expect(controller.getPayTransaction(request, transactionId)).resolves.toEqual({
+        kind: "recovery",
+      });
+    },
+  );
+
+  it("classifies a past_due recurring renewal as recovery while the local subscription is still active", async () => {
+    const { provider, getTransactionDetails } = providerWithTransaction(
+      transactionDetails({
+        status: "past_due",
+        origin: "subscription_recurring",
+        collectionMode: "automatic",
+      }),
+    );
+    const { controller } = createController(
+      sessionActor("org_active", "membership_owner"),
+      "owner",
+      provider,
+      null,
+      storedSubscription,
+    );
+
+    await expect(controller.getPayTransaction(request, transactionId)).resolves.toEqual({
+      kind: "recovery",
+    });
+    expect(getTransactionDetails).toHaveBeenCalledWith(transactionId);
+  });
+
+  it.each([
+    {
+      label: "a paid recurring renewal",
+      transaction: transactionDetails({ status: "paid", origin: "subscription_recurring", collectionMode: "automatic" }),
+      subscriptionStatus: "past_due",
+    },
+    {
+      label: "a ready recurring renewal",
+      transaction: transactionDetails({ status: "ready", origin: "subscription_recurring", collectionMode: "automatic" }),
+      subscriptionStatus: "past_due",
+    },
+    {
+      label: "a manually collected recurring renewal",
+      transaction: transactionDetails({ status: "billed", origin: "subscription_recurring", collectionMode: "manual" }),
+      subscriptionStatus: "past_due",
+    },
+    {
+      label: "a recurring renewal without a collection mode",
+      transaction: transactionDetails({ status: "billed", origin: "subscription_recurring" }),
+      subscriptionStatus: "past_due",
+    },
+    {
+      label: "an overdue recurring renewal on a subscription that is not past_due",
+      transaction: transactionDetails({ status: "billed", origin: "subscription_recurring", collectionMode: "automatic" }),
+      subscriptionStatus: "active",
+    },
+    {
+      label: "a manually collected past_due renewal",
+      transaction: transactionDetails({ status: "past_due", origin: "subscription_recurring", collectionMode: "manual" }),
+      subscriptionStatus: "active",
+    },
+    {
+      label: "a past_due renewal attached to another organization's subscription",
+      transaction: transactionDetails({
+        status: "past_due",
+        origin: "subscription_recurring",
+        collectionMode: "automatic",
+        providerSubscriptionId: "sub_other",
+      }),
+      subscriptionStatus: "active",
+    },
+    {
+      label: "a past_due renewal attached to another customer",
+      transaction: transactionDetails({
+        status: "past_due",
+        origin: "subscription_recurring",
+        collectionMode: "automatic",
+        providerCustomerId: "ctm_other",
+      }),
+      subscriptionStatus: "active",
+    },
+    {
+      label: "a past_due renewal with an unrelated origin",
+      transaction: transactionDetails({
+        status: "past_due",
+        origin: "subscription_renewal",
+        collectionMode: "automatic",
+      }),
+      subscriptionStatus: "active",
+    },
+  ])("returns 404 for $label", async ({ transaction, subscriptionStatus }) => {
+    const { provider } = providerWithTransaction(transaction);
+    const { controller } = createController(
+      sessionActor("org_active", "membership_owner"),
+      "owner",
+      provider,
+      null,
+      { ...storedSubscription, status: subscriptionStatus },
+    );
+
+    await expect(controller.getPayTransaction(request, transactionId)).rejects.toMatchObject({
+      status: 404,
+      code: "CHECKOUT_NOT_FOUND",
+    });
+  });
+
+  it("returns 404 for an unknown transaction", async () => {
+    const { provider } = providerWithTransaction(null);
+    const { controller } = createController(
+      sessionActor("org_active", "membership_owner"),
+      "owner",
+      provider,
+      null,
+      storedSubscription,
+    );
+
+    await expect(controller.getPayTransaction(request, transactionId)).rejects.toMatchObject({
+      status: 404,
+      code: "CHECKOUT_NOT_FOUND",
+    });
+  });
+
+  it("rejects a member before looking up the transaction", async () => {
+    const { provider, getTransactionDetails } = providerWithTransaction(transactionDetails());
+    const { controller } = createController(
+      sessionActor("org_active", "membership_member"),
+      "member",
+      provider,
+      null,
+      storedSubscription,
+    );
+
+    await expect(controller.getPayTransaction(request, transactionId)).rejects.toMatchObject({
+      status: 403,
+      code: "FORBIDDEN",
+      message: "Only an owner can manage billing.",
+    });
+    expect(getTransactionDetails).not.toHaveBeenCalled();
+  });
+
+  it("rejects an invalid transaction id", async () => {
+    const { provider, getTransactionDetails } = providerWithTransaction(null);
+    const { controller } = createController(
+      sessionActor("org_active", "membership_owner"),
+      "owner",
+      provider,
+      null,
+      storedSubscription,
+    );
+
+    await expect(controller.getPayTransaction(request, "txn_bad")).rejects.toMatchObject({
+      status: 400,
+      code: "INVALID_REQUEST",
+      message: "The checkout transaction id is invalid.",
+    });
+    expect(getTransactionDetails).not.toHaveBeenCalled();
+  });
+
+  it("maps provider lookup failures to 502", async () => {
+    const { provider } = providerWithTransaction(new Error("provider unavailable"));
+    const { controller } = createController(
+      sessionActor("org_active", "membership_owner"),
+      "owner",
+      provider,
+      null,
+      storedSubscription,
+    );
+
+    await expect(controller.getPayTransaction(request, transactionId)).rejects.toMatchObject({
+      status: 502,
+      code: "PROVIDER_ERROR",
+      message: "Billing provider request failed. Try again.",
+    });
+  });
+});
+
+describe("BillingController.cancelCheckoutSession", () => {
+  const transactionId = "txn_0123456789abcdefghjkmnpqrs";
+  const recoverySubscription: SubscriptionRecord = {
+    provider: "paddle",
+    status: "past_due",
+    providerSubscriptionId: "sub_stored",
+    providerCustomerId: "ctm_stored",
+  };
+
+  it("does not treat a recovery transaction as a cancelable purchase checkout", async () => {
+    const cancelCheckoutTransaction = vi.fn(async () => {});
+    const provider = {
+      name: "paddle",
+      cancelCheckoutTransaction,
+    } as unknown as BillingProvider;
+    const { controller, billingCheckoutIntentFindMany } = createController(
+      sessionActor("org_active", "membership_owner"),
+      "owner",
+      provider,
+      null,
+      recoverySubscription,
+    );
+
+    await expect(controller.cancelCheckoutSession(request, transactionId)).rejects.toMatchObject({
+      status: 404,
+      code: "CHECKOUT_NOT_FOUND",
+      message: "No open checkout was found for that transaction.",
+    });
+    expect(billingCheckoutIntentFindMany).toHaveBeenCalledWith({
+      where: {
+        organizationId: "org_active",
+        provider: "paddle",
+        status: { in: ["open", "completed", CHECKOUT_INTENT_OPERATOR_STATE, CHECKOUT_INTENT_REFUSED_STATE] },
+      },
+      orderBy: { createdAt: "desc" },
+      select: {
+        id: true,
+        providerTransactionId: true,
+        providerSubscriptionId: true,
+        providerCustomerId: true,
+        plan: true,
+        interval: true,
+        extraSeats: true,
+        status: true,
+        createdAt: true,
+      },
+    });
+    expect(cancelCheckoutTransaction).not.toHaveBeenCalled();
   });
 });
 

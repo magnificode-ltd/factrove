@@ -97,6 +97,7 @@ export {
 export {
   billingChangeRequestSchema,
   billingIntervalSchema,
+  billingPayTransactionResponseSchema,
   billingPlanKeySchema,
   billingPriceSchema,
   billingRedirectResponseSchema,
@@ -113,6 +114,7 @@ export {
   planChangePreviewResponseSchema,
   type BillingChangeRequest,
   type BillingInterval,
+  type BillingPayTransactionResponse,
   type BillingPlanKey,
   type BillingPrice,
   type BillingRedirectResponse,

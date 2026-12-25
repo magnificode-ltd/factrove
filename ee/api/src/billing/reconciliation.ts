@@ -6,24 +6,44 @@ import { Inject, Injectable } from "@nestjs/common";
 import type { Prisma } from "@prisma/client";
 import { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
 import { BillingAlerts } from "./alerts.js";
-import { attributeSnapshot, bindSnapshotIntent, type SnapshotAttribution } from "./checkout-intents.js";
-import { BillingService } from "./billing.service.js";
+import {
+  attributeSnapshot,
+  bindSnapshotIntent,
+  isHeldCheckoutIntent,
+  CHECKOUT_INTENT_MISMATCH_CONDITION,
+  checkoutSubscriptionLifecycle,
+  commitCreatingAttemptResolution,
+  isCheckoutAttemptTransactionId,
+  resolveCreatingAttempt,
+  touchCreatingAttempt,
+  type SnapshotAttribution,
+} from "./checkout-intents.js";
+import {
+  BillingService,
+  type PendingChangeBinding,
+  isKnownUnsentMarker,
+  PENDING_CHANGE_SETTLE_MS,
+} from "./billing.service.js";
 import { CLOCK, type Clock } from "./clock.js";
 import { lockOrganization } from "./purge-port.js";
-import { addDays } from "./plan-entitlements.js";
+import { addDays, canceledAccessEnd } from "./plan-entitlements.js";
 import { DELETE_AFTER_DAYS } from "./plans.js";
 import {
   BILLING_PROVIDER,
   type BillingProvider,
   type CheckoutTransaction,
   type SubscriptionSnapshot,
+  type SubscriptionLifecycle,
 } from "./provider/billing-provider.js";
 
 const UNPROCESSED_EVENT_AGE_MS = 60 * 60 * 1000;
 export const RECONCILIATION_TRACKED_ROW_BATCH_SIZE = 100;
 const DAY_MS = 24 * 60 * 60 * 1000;
+export const CHECKOUT_EXPIRY_MS = DAY_MS;
+const OPEN_INTENT_BATCH_LIMIT = 50;
 const LIVE_STATUSES: readonly string[] = ["active", "trialing", "past_due", "paused"];
 const LIVE_ACCESS_STATUSES: readonly string[] = ["active", "trialing", "past_due"];
+const UNPAID_TRANSACTION_STATUSES: readonly string[] = ["draft", "ready"];
 const ACTIVE_TRANSACTION_STATUSES: readonly string[] = [
   "draft",
   "ready",
@@ -37,6 +57,7 @@ type PurgeIntent = {
   providerTransactionId: string;
   providerSubscriptionId: string | null;
   providerCustomerId: string | null;
+  status: string;
 };
 
 type PurgeSubscriptionRow = {
@@ -58,6 +79,25 @@ type ReconciliationResult = {
 };
 
 type ReconciliationOptions = { deadline?: number };
+
+function pendingChangeBinding(
+  row: {
+    pendingOperationId?: string | null;
+    pendingSeatLimitAt?: Date | null;
+    pendingDispatchDeadlineAt?: Date | null;
+    pendingDispatchMayHaveSent?: boolean | null;
+  } | null,
+): PendingChangeBinding | null {
+  if (row === null || row.pendingSeatLimitAt == null) {
+    return null;
+  }
+  return {
+    pendingOperationId: row.pendingOperationId ?? null,
+    pendingSeatLimitAt: row.pendingSeatLimitAt,
+    pendingDispatchDeadlineAt: row.pendingDispatchDeadlineAt ?? null,
+    pendingDispatchMayHaveSent: row.pendingDispatchMayHaveSent ?? false,
+  };
+}
 
 export type PurgeConfirmation = { ok: boolean; fingerprint?: string };
 
@@ -89,7 +129,7 @@ async function verifyPaidThrough(
 function canceledPurgeDeferred(
   providerName: string,
   verifiedEnd: Date | null,
-  snapshot: SubscriptionSnapshot,
+  snapshot: SubscriptionSnapshot | SubscriptionLifecycle,
   storedRow: PurgeSubscriptionRow | null,
   now: Date,
 ): boolean {
@@ -99,12 +139,23 @@ function canceledPurgeDeferred(
   if (verifiedEnd === null) {
     return true;
   }
-  const graceEndsAt = addDays(verifiedEnd, DELETE_AFTER_DAYS);
   const storedMatches =
     storedRow !== null &&
     storedRow.provider === providerName &&
     storedRow.providerSubscriptionId === snapshot.providerSubscriptionId &&
     storedRow.status === snapshot.status;
+  const cancellationAt =
+    snapshot.occurredAt ??
+    (storedMatches && storedRow !== null ? storedRow.providerUpdatedAt : null);
+  if (cancellationAt === null) {
+    return true;
+  }
+  // The same access end as resolveState, taking the newest cancellation time either side knows.
+  let accessEndedAt = canceledAccessEnd(verifiedEnd, cancellationAt);
+  if (storedRow !== null && storedMatches) {
+    accessEndedAt = canceledAccessEnd(accessEndedAt, storedRow.providerUpdatedAt);
+  }
+  const graceEndsAt = addDays(accessEndedAt, DELETE_AFTER_DAYS);
   const storedDeletesAt =
     storedRow !== null && storedMatches && storedRow.deletesAt instanceof Date
       ? storedRow.deletesAt
@@ -118,8 +169,9 @@ function canceledPurgeDeferred(
   return now.getTime() < deletionAt.getTime();
 }
 
-// Everything a purge confirmation relied on: a checkout intent created or changed, or a subscription
-// row changed, after confirmation produces a different fingerprint and fails the locked recheck.
+// Everything a purge confirmation relied on: a checkout intent created or changed (including a
+// creating attempt), or a subscription row changed, after confirmation produces a different
+// fingerprint and fails the locked recheck.
 export async function purgeStateFingerprint(
   db: Pick<Prisma.TransactionClient, "subscription" | "billingCheckoutIntent">,
   organizationId: string,
@@ -141,6 +193,9 @@ export async function purgeStateFingerprint(
       id: true,
       status: true,
       providerSubscriptionId: true,
+      transactionDispatched: true,
+      transactionSendRefused: true,
+      sendDeadlineAt: true,
       updatedAt: true,
     },
   });
@@ -159,6 +214,9 @@ export async function purgeStateFingerprint(
       id: intent.id,
       status: intent.status,
       providerSubscriptionId: intent.providerSubscriptionId,
+      transactionDispatched: intent.transactionDispatched,
+      transactionSendRefused: intent.transactionSendRefused,
+      sendDeadlineAt: intent.sendDeadlineAt?.toISOString() ?? null,
       updatedAt: intent.updatedAt.toISOString(),
     }))
     .sort((left, right) => left.id.localeCompare(right.id));
@@ -176,6 +234,46 @@ export class BillingReconciliation {
   ) {}
 
   async reconcileAll(options: ReconciliationOptions = {}): Promise<ReconciliationResult> {
+    return this.runReconciliation(options, true, true);
+  }
+
+  async expireCheckouts(options: ReconciliationOptions = {}): Promise<ReconciliationResult> {
+    return this.runReconciliation(options, true, false);
+  }
+
+  async reconcileSubscriptions(options: ReconciliationOptions = {}): Promise<ReconciliationResult> {
+    return this.runReconciliation(options, false, true);
+  }
+
+  private async touchCheckoutIntent(result: ReconciliationResult, intentId: string, status: string): Promise<void> {
+    try {
+      await this.prisma.billingCheckoutIntent.updateMany({
+        where: { id: intentId, status },
+        data: { updatedAt: this.clock.now() },
+      });
+    } catch {
+      result.failed += 1;
+    }
+  }
+
+  private async closeExpiredIntent(result: ReconciliationResult, intentId: string): Promise<void> {
+    try {
+      await this.prisma.billingCheckoutIntent.update({
+        where: { id: intentId },
+        data: { status: "closed" },
+      });
+      result.repaired += 1;
+    } catch {
+      result.failed += 1;
+      await this.touchCheckoutIntent(result, intentId, "open");
+    }
+  }
+
+  private async runReconciliation(
+    options: ReconciliationOptions,
+    expireCheckouts: boolean,
+    reconcileSubscriptions: boolean,
+  ): Promise<ReconciliationResult> {
     const result: ReconciliationResult = {
       checked: 0,
       repaired: 0,
@@ -187,6 +285,8 @@ export class BillingReconciliation {
     }
     const deadlinePassed = () =>
       options.deadline !== undefined && Date.now() > options.deadline;
+    const queueDeadlinePassed = (deadline: number | undefined) =>
+      deadline !== undefined && Date.now() > deadline;
     const finish = async (): Promise<ReconciliationResult> => {
       if (result.failed > 0) {
         await this.alerts.send("reconcile.failed", "job", { count: result.failed });
@@ -197,12 +297,252 @@ export class BillingReconciliation {
       result.truncated = true;
       return finish();
     };
+    if (expireCheckouts) {
+      const expiryCutoff = new Date(this.clock.now().getTime() - CHECKOUT_EXPIRY_MS);
+      const expiryStartedAt = Date.now();
+      const creatingDeadline =
+        options.deadline === undefined
+          ? undefined
+          : Math.min(
+              options.deadline,
+              expiryStartedAt + Math.floor((options.deadline - expiryStartedAt) / 2),
+            );
+      // A creating attempt can lose its transaction response. Reconcile it against the provider
+      // before closing: adopt a matching transaction, close only confirmed absence, and leave an
+      // unresolved attempt in place with a fresh updatedAt so later runs back off and retry.
+      let staleCreatingIntents: Array<{
+        id: string;
+        organizationId: string;
+        providerTransactionId: string;
+        providerCustomerId: string | null;
+        transactionDispatched: boolean;
+        transactionSendRefused: boolean;
+        sendDeadlineAt: Date | null;
+        plan: string;
+        interval: string;
+        extraSeats: number;
+        expectedItems: Prisma.JsonValue | null;
+        createdAt: Date;
+      }>;
+      try {
+        staleCreatingIntents = await this.prisma.billingCheckoutIntent.findMany({
+          where: {
+            provider: this.provider.name,
+            status: "creating",
+            createdAt: { lte: expiryCutoff },
+          },
+          select: {
+            id: true,
+            organizationId: true,
+            providerTransactionId: true,
+            providerCustomerId: true,
+            transactionDispatched: true,
+            transactionSendRefused: true,
+            sendDeadlineAt: true,
+            plan: true,
+            interval: true,
+            extraSeats: true,
+            expectedItems: true,
+            createdAt: true,
+          },
+          orderBy: [{ updatedAt: "asc" }, { createdAt: "asc" }],
+          take: OPEN_INTENT_BATCH_LIMIT,
+        });
+      } catch {
+        result.failed += 1;
+        staleCreatingIntents = [];
+      }
+      for (const intent of staleCreatingIntents) {
+        if (queueDeadlinePassed(creatingDeadline)) {
+          result.truncated = true;
+          break;
+        }
+        const attempt = {
+          id: intent.id,
+          organizationId: intent.organizationId,
+          providerTransactionId: intent.providerTransactionId,
+          providerCustomerId: intent.providerCustomerId ?? null,
+          transactionDispatched: intent.transactionDispatched ?? false,
+          transactionSendRefused: intent.transactionSendRefused ?? false,
+          sendDeadlineAt: intent.sendDeadlineAt ?? null,
+          plan: intent.plan,
+          interval: intent.interval,
+          extraSeats: intent.extraSeats,
+          expectedItems: intent.expectedItems ?? null,
+        };
+        const resolution = await resolveCreatingAttempt(
+          this.provider,
+          attempt,
+          creatingDeadline === undefined ? undefined : { deadline: creatingDeadline },
+          this.clock.now().getTime(),
+        );
+        if (resolution.kind === "unresolved") {
+          result.failed += 1;
+          const touched = await touchCreatingAttempt(this.prisma, attempt, this.clock.now());
+          if (touched === "failed") {
+            result.failed += 1;
+          }
+          await this.alerts.send("checkout.creating_expired", intent.id, {
+            organizationId: intent.organizationId,
+          });
+          if (queueDeadlinePassed(creatingDeadline)) {
+            result.truncated = true;
+            break;
+          }
+          continue;
+        }
+        if (queueDeadlinePassed(creatingDeadline)) {
+          await touchCreatingAttempt(this.prisma, attempt, this.clock.now());
+          result.truncated = true;
+          break;
+        }
+        const committed = await commitCreatingAttemptResolution(this.prisma, attempt, resolution, this.provider);
+        if (committed === "updated" || committed === "operator_review") {
+          result.repaired += 1;
+        } else if (committed === "failed") {
+          result.failed += 1;
+          await touchCreatingAttempt(this.prisma, attempt, this.clock.now());
+        }
+        if (committed === "operator_review") {
+          await this.alerts.send(CHECKOUT_INTENT_MISMATCH_CONDITION, intent.id, {
+            organizationId: intent.organizationId,
+          });
+        }
+        await this.alerts.send("checkout.creating_expired", intent.id, {
+          organizationId: intent.organizationId,
+        });
+        if (queueDeadlinePassed(creatingDeadline)) {
+          result.truncated = true;
+          break;
+        }
+      }
+      if (deadlinePassed()) {
+        return stop();
+      }
+      let openIntents: Array<{ id: string; providerTransactionId: string; createdAt: Date }>;
+      try {
+        openIntents = await this.prisma.billingCheckoutIntent.findMany({
+          where: {
+            provider: this.provider.name,
+            status: "open",
+            createdAt: { lte: expiryCutoff },
+          },
+          select: { id: true, providerTransactionId: true, createdAt: true },
+          orderBy: [{ updatedAt: "asc" }, { createdAt: "asc" }],
+          take: OPEN_INTENT_BATCH_LIMIT,
+        });
+      } catch {
+        result.failed += 1;
+        openIntents = [];
+      }
+      for (const intent of openIntents) {
+        if (deadlinePassed()) {
+          return stop();
+        }
+        let transaction: CheckoutTransaction | null;
+        try {
+          transaction = await this.provider.getCheckoutTransaction(
+            intent.providerTransactionId,
+            options.deadline === undefined ? undefined : { deadline: options.deadline },
+          );
+        } catch {
+          result.failed += 1;
+          await this.touchCheckoutIntent(result, intent.id, "open");
+          if (deadlinePassed()) {
+            return stop();
+          }
+          continue;
+        }
+        if (deadlinePassed()) {
+          await this.touchCheckoutIntent(result, intent.id, "open");
+          return stop();
+        }
+        if (transaction === null) {
+          await this.closeExpiredIntent(result, intent.id);
+          if (deadlinePassed()) {
+            return stop();
+          }
+          continue;
+        }
+        // An abandoned checkout expires. It is canceled at the provider and read again,
+        // and the intent closes below only if that read says canceled.
+        if (
+          UNPAID_TRANSACTION_STATUSES.includes(transaction.status) &&
+          intent.createdAt instanceof Date &&
+          this.clock.now().getTime() - intent.createdAt.getTime() >= CHECKOUT_EXPIRY_MS &&
+          this.provider.cancelCheckoutTransaction !== undefined
+        ) {
+          const requestOptions = options.deadline === undefined ? undefined : { deadline: options.deadline };
+          try {
+            await this.provider.cancelCheckoutTransaction(intent.providerTransactionId, requestOptions);
+          } catch {
+            // The read below decides: the cancel can have applied, or the buyer can have just paid.
+          }
+          if (deadlinePassed()) {
+            await this.touchCheckoutIntent(result, intent.id, "open");
+            return stop();
+          }
+          try {
+            transaction = await this.provider.getCheckoutTransaction(intent.providerTransactionId, requestOptions);
+          } catch {
+            result.failed += 1;
+            await this.touchCheckoutIntent(result, intent.id, "open");
+            if (deadlinePassed()) {
+              return stop();
+            }
+            continue;
+          }
+          if (deadlinePassed()) {
+            await this.touchCheckoutIntent(result, intent.id, "open");
+            return stop();
+          }
+          if (transaction !== null && UNPAID_TRANSACTION_STATUSES.includes(transaction.status)) {
+            result.failed += 1;
+          }
+        }
+        if (transaction === null) {
+          await this.closeExpiredIntent(result, intent.id);
+          if (deadlinePassed()) {
+            return stop();
+          }
+          continue;
+        }
+        if (transaction.status !== "canceled") {
+          await this.touchCheckoutIntent(result, intent.id, "open");
+          if (deadlinePassed()) {
+            return stop();
+          }
+          continue;
+        }
+        await this.closeExpiredIntent(result, intent.id);
+        if (deadlinePassed()) {
+          return stop();
+        }
+      }
+      if (deadlinePassed()) {
+        return stop();
+      }
+    }
+    if (!reconcileSubscriptions) {
+      return finish();
+    }
     const handledProviderSubscriptionIds = new Set<string>();
     const rows = await this.prisma.subscription.findMany({
       where: { provider: { not: "grant" }, providerSubscriptionId: { not: null } },
-      select: { organizationId: true, providerSubscriptionId: true },
+      select: {
+        organizationId: true,
+        providerSubscriptionId: true,
+        pendingOperationId: true,
+        pendingSeatLimitAt: true,
+        pendingDispatchDeadlineAt: true,
+        pendingDispatchMayHaveSent: true,
+      },
       orderBy: { organizationId: "asc" },
     });
+    const pendingReads = new Map<string, PendingChangeBinding | null>();
+    for (const row of rows) {
+      pendingReads.set(row.organizationId, pendingChangeBinding(row));
+    }
     rows.sort((left, right) =>
       left.organizationId < right.organizationId ? -1 : left.organizationId > right.organizationId ? 1 : 0,
     );
@@ -227,6 +567,7 @@ export class BillingReconciliation {
       }
       handledProviderSubscriptionIds.add(providerSubscriptionId);
       let snapshot: SubscriptionSnapshot | null;
+      const readAt = this.clock.now();
       try {
         snapshot = await this.provider.getSubscription(
           providerSubscriptionId,
@@ -281,12 +622,17 @@ export class BillingReconciliation {
           this.provider.name,
           resolved,
           false,
-          true,
+          readAt,
           options.deadline,
+          pendingReads.get(row.organizationId) ?? null,
         );
         if (outcome === "applied") {
           result.repaired += 1;
         }
+        if (deadlinePassed()) {
+          return stop();
+        }
+        await this.reviewPendingChange(row.organizationId, resolved, readAt);
         if (deadlinePassed()) {
           return stop();
         }
@@ -380,6 +726,7 @@ export class BillingReconciliation {
             where: { organizationId },
             select: { provider: true, status: true, providerSubscriptionId: true },
           });
+          let pendingRead = pendingReads.get(organizationId) ?? null;
           if (row === null) {
             const organization = await this.prisma.organization.findUnique({
               where: { id: organizationId },
@@ -412,6 +759,16 @@ export class BillingReconciliation {
             if (deadlinePassed()) {
               return stop();
             }
+            const pendingSubscription = await this.prisma.subscription.findUnique({
+              where: { organizationId },
+              select: {
+                pendingOperationId: true,
+                pendingSeatLimitAt: true,
+                pendingDispatchDeadlineAt: true,
+                pendingDispatchMayHaveSent: true,
+              },
+            });
+            pendingRead = pendingChangeBinding(pendingSubscription);
             const confirmed = await this.confirmLiveCandidate(
               chosen.providerSubscriptionId,
               organizationId,
@@ -432,8 +789,9 @@ export class BillingReconciliation {
             this.provider.name,
             chosen,
             confirmCandidate,
-            false,
+            null,
             options.deadline,
+            pendingRead,
           );
           if (outcome === "applied") {
             result.repaired += 1;
@@ -452,50 +810,56 @@ export class BillingReconciliation {
     if (deadlinePassed()) {
       return stop();
     }
-    let openIntents: Array<{ id: string; providerTransactionId: string }>;
-    try {
-      openIntents = await this.prisma.billingCheckoutIntent.findMany({
-        where: { provider: this.provider.name, status: "open" },
-        select: { id: true, providerTransactionId: true },
-      });
-    } catch {
-      result.failed += 1;
-      openIntents = [];
-    }
-    for (const intent of openIntents) {
-      if (deadlinePassed()) {
-        return stop();
-      }
-      let transaction: CheckoutTransaction | null;
-      try {
-        transaction = await this.provider.getCheckoutTransaction(
-          intent.providerTransactionId,
-          options.deadline === undefined ? undefined : { deadline: options.deadline },
-        );
-      } catch {
-        result.failed += 1;
-        continue;
-      }
-      if (deadlinePassed()) {
-        return stop();
-      }
-      if (transaction === null || transaction.status !== "canceled") {
-        continue;
-      }
-      try {
-        await this.prisma.billingCheckoutIntent.update({
-          where: { id: intent.id },
-          data: { status: "closed" },
-        });
-        result.repaired += 1;
-      } catch {
-        result.failed += 1;
-      }
-      if (deadlinePassed()) {
-        return stop();
-      }
-    }
     return finish();
+  }
+
+  // What a fresh read left pending. An old change that recorded no dispatch is retired. One that
+  // may have been sent stays held, and the operator is told once its dispatch deadline has passed.
+  private async reviewPendingChange(
+    organizationId: string,
+    snapshot: SubscriptionSnapshot,
+    readAt: Date,
+  ): Promise<void> {
+    const row = await this.prisma.subscription.findUnique({
+      where: { organizationId },
+      select: {
+        pendingOperationId: true,
+        pendingSeatLimit: true,
+        pendingSeatLimitAt: true,
+        pendingDispatchDeadlineAt: true,
+        pendingSettledAt: true,
+        pendingPlan: true,
+        pendingInterval: true,
+        pendingExtraSeats: true,
+      },
+    });
+    if (
+      row === null ||
+      row.pendingSeatLimit === null ||
+      row.pendingSeatLimitAt === null ||
+      row.pendingSettledAt !== null
+    ) {
+      return;
+    }
+    const settleBy = row.pendingSeatLimitAt.getTime() + PENDING_CHANGE_SETTLE_MS;
+    if (isKnownUnsentMarker(row)) {
+      if (this.clock.now().getTime() >= settleBy) {
+        await this.billing.retireUnsentPendingChange(organizationId, {
+          pendingOperationId: row.pendingOperationId,
+          pendingSeatLimitAt: row.pendingSeatLimitAt,
+        });
+      }
+      return;
+    }
+    if (
+      readAt.getTime() >= (row.pendingDispatchDeadlineAt?.getTime() ?? settleBy) &&
+      snapshot.status !== "canceled" &&
+      (snapshot.plan !== row.pendingPlan ||
+        snapshot.interval !== row.pendingInterval ||
+        snapshot.extraSeats !== row.pendingExtraSeats)
+    ) {
+      await this.alerts.send("plan_change.unresolved", organizationId, { organizationId });
+    }
   }
 
   async confirmForPurge(organizationId: string, deadline?: number): Promise<boolean> {
@@ -551,6 +915,7 @@ export class BillingReconciliation {
           providerTransactionId: true,
           providerSubscriptionId: true,
           providerCustomerId: true,
+          status: true,
         },
       });
     } catch {
@@ -561,7 +926,7 @@ export class BillingReconciliation {
         return { ok: false };
       }
       if (!(
-        await this.intentsHarmless(this.provider, organizationId, intents, null, null, row, deadline)
+        await this.intentsHarmless(this.provider, organizationId, intents, null, row, deadline)
       )) {
         return { ok: false };
       }
@@ -573,7 +938,6 @@ export class BillingReconciliation {
         organizationId,
         intents,
         row.providerSubscriptionId,
-        row.status,
         row,
         deadline,
       ))
@@ -609,9 +973,7 @@ export class BillingReconciliation {
     }
     const now = this.clock.now();
     let snapshotDeferred =
-      LIVE_ACCESS_STATUSES.includes(snapshot.status) ||
-      (snapshot.status === "paused" &&
-        now.getTime() < addDays(snapshot.pausedAt ?? snapshot.occurredAt, DELETE_AFTER_DAYS).getTime());
+      LIVE_ACCESS_STATUSES.includes(snapshot.status) || snapshot.status === "paused";
     if (snapshot.status === "canceled") {
       const verifiedEnd = await verifyPaidThrough(this.provider, snapshot.providerSubscriptionId, deadline);
       if (verifiedEnd === null) {
@@ -717,7 +1079,6 @@ export class BillingReconciliation {
     organizationId: string,
     intents: readonly PurgeIntent[],
     confirmedSubscriptionId: string | null,
-    confirmedSubscriptionStatus: string | null,
     storedSubscriptionRow: PurgeSubscriptionRow | null,
     deadline?: number,
   ): Promise<boolean> {
@@ -729,6 +1090,19 @@ export class BillingReconciliation {
       customerIds.add(storedCustomerId);
     }
     for (const intent of intents) {
+      if (intent.status === "creating") {
+        return false;
+      }
+      if (isCheckoutAttemptTransactionId(intent.providerTransactionId)) {
+        if (intent.status !== "closed") {
+          return false;
+        }
+        // A stale attempt is closed after expiry and reported; never send its placeholder id.
+        if (intent.providerCustomerId !== null) {
+          customerIds.add(intent.providerCustomerId);
+        }
+        continue;
+      }
       attributedTransactionIds.add(intent.providerTransactionId);
       if (intent.providerSubscriptionId !== null) {
         attributedSubscriptionIds.add(intent.providerSubscriptionId);
@@ -740,28 +1114,26 @@ export class BillingReconciliation {
       const matchesConfirmed =
         confirmedSubscriptionId !== null &&
         intent.providerSubscriptionId === confirmedSubscriptionId;
-      let boundSnapshot: SubscriptionSnapshot | null = null;
+      let boundLifecycle: SubscriptionLifecycle | null = null;
       if (intent.providerSubscriptionId !== null && !matchesConfirmed) {
         if (deadline !== undefined && Date.now() >= deadline) {
           return false;
         }
-        try {
-          boundSnapshot = await provider.getSubscription(
-            intent.providerSubscriptionId,
-            deadline === undefined ? undefined : { deadline },
-          );
-        } catch {
+        boundLifecycle = await checkoutSubscriptionLifecycle(
+          provider,
+          intent.providerSubscriptionId,
+          intent.providerCustomerId ?? storedCustomerId,
+          deadline === undefined ? undefined : { deadline },
+        );
+        if (boundLifecycle === null || boundLifecycle.status !== "canceled") {
           return false;
         }
-        if (boundSnapshot === null || boundSnapshot.status !== "canceled") {
-          return false;
-        }
-        const verifiedEnd = await verifyPaidThrough(provider, boundSnapshot.providerSubscriptionId, deadline);
+        const verifiedEnd = await verifyPaidThrough(provider, boundLifecycle.providerSubscriptionId, deadline);
         if (
           canceledPurgeDeferred(
             provider.name,
             verifiedEnd,
-            boundSnapshot,
+            boundLifecycle,
             storedSubscriptionRow,
             this.clock.now(),
           )
@@ -784,7 +1156,15 @@ export class BillingReconciliation {
           return false;
         }
         if (transaction === null) {
-          return false;
+          // A 404 proves nothing about a payment already seen. Only the linked subscription,
+          // confirmed canceled above, releases it.
+          if (
+            (isHeldCheckoutIntent(intent.status) || intent.status === "completed") &&
+            boundLifecycle === null
+          ) {
+            return false;
+          }
+          continue;
         }
 
         if (transaction.providerSubscriptionId !== null) {
@@ -795,38 +1175,38 @@ export class BillingReconciliation {
             return false;
           }
           attributedSubscriptionIds.add(transaction.providerSubscriptionId);
-          let transactionSnapshot: SubscriptionSnapshot | null;
+          let transactionLifecycle: SubscriptionLifecycle | null;
           if (
-            boundSnapshot !== null &&
+            boundLifecycle !== null &&
             intent.providerSubscriptionId === transaction.providerSubscriptionId
           ) {
-            transactionSnapshot = boundSnapshot;
+            transactionLifecycle = boundLifecycle;
           } else {
             if (deadline !== undefined && Date.now() >= deadline) {
               return false;
             }
-            try {
-              transactionSnapshot = await provider.getSubscription(
-                transaction.providerSubscriptionId,
-                deadline === undefined ? undefined : { deadline },
-              );
-            } catch {
-              return false;
-            }
+            transactionLifecycle = await checkoutSubscriptionLifecycle(
+              provider,
+              transaction.providerSubscriptionId,
+              transaction.providerCustomerId ??
+                intent.providerCustomerId ??
+                storedCustomerId,
+              deadline === undefined ? undefined : { deadline },
+            );
           }
-          if (transactionSnapshot === null || transactionSnapshot.status !== "canceled") {
+          if (transactionLifecycle === null || transactionLifecycle.status !== "canceled") {
             return false;
           }
           const verifiedEnd = await verifyPaidThrough(
             provider,
-            transactionSnapshot.providerSubscriptionId,
+            transactionLifecycle.providerSubscriptionId,
             deadline,
           );
           if (
             canceledPurgeDeferred(
               provider.name,
               verifiedEnd,
-              transactionSnapshot,
+              transactionLifecycle,
               storedSubscriptionRow,
               this.clock.now(),
             )
@@ -840,7 +1220,7 @@ export class BillingReconciliation {
             return false;
           }
           if (transaction.providerSubscriptionId === null) {
-            if (boundSnapshot === null || boundSnapshot.status !== "canceled") {
+            if (boundLifecycle === null || boundLifecycle.status !== "canceled") {
               return false;
             }
           }
@@ -879,13 +1259,7 @@ export class BillingReconciliation {
             confirmedSubscriptionId !== null &&
             state.providerSubscriptionId === confirmedSubscriptionId;
           if (trackedSubscription) {
-            if (LIVE_ACCESS_STATUSES.includes(state.status)) {
-              return false;
-            }
-            if (state.status === "paused") {
-              if (confirmedSubscriptionStatus === "paused") {
-                continue;
-              }
+            if (LIVE_ACCESS_STATUSES.includes(state.status) || state.status === "paused") {
               return false;
             }
           }

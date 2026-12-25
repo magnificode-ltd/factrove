@@ -9,6 +9,16 @@ export const BILLING_PROVIDER = Symbol("BILLING_PROVIDER");
 export type Interval = "month" | "year";
 export type SubStatus = "trialing" | "active" | "past_due" | "paused" | "canceled";
 export type ProviderListOptions = { deadline?: number };
+export type ChangePlanOptions = {
+  // Called immediately before the PATCH. An adapter must not send unless it has resolved: the
+  // caller treats a change whose onDispatch never completed as not sent.
+  onDispatch: () => Promise<void>;
+  // Milliseconds since epoch. The caller fills this from onDispatch (or sets it for a direct
+  // call); the adapter refuses to send the PATCH once this deadline passes, so a worker paused
+  // after committing the dispatch mark cannot apply a stale change late.
+  deadline?: number;
+  operationId?: string;
+};
 
 export interface SubscriptionSnapshot {
   providerSubscriptionId: string;
@@ -47,12 +57,28 @@ export interface OfferedPrice {
 export interface CustomerSubscriptionState {
   providerSubscriptionId: string;
   status: string;
+  occurredAt?: Date | null;
+}
+
+export interface SubscriptionLifecycle {
+  providerSubscriptionId: string;
+  status: string;
+  occurredAt: Date | null;
 }
 
 export interface CheckoutTransaction {
   status: string;
   url: string | null;
   providerSubscriptionId: string | null;
+  providerCustomerId?: string | null;
+}
+
+export type CustomerBindingStatus = "bound" | "foreign" | "ambiguous";
+
+export interface CustomerBindingResult {
+  status: CustomerBindingStatus;
+  providerCustomerId: string;
+  taggedOrganizationId: string | null;
 }
 
 export interface TransactionItem {
@@ -65,6 +91,17 @@ export interface TransactionDetails {
   providerCustomerId: string | null;
   providerSubscriptionId: string | null;
   items: TransactionItem[];
+  origin?: string | null;
+  collectionMode?: string | null;
+}
+
+export interface CustomerTransaction {
+  providerTransactionId: string;
+  status: string;
+  providerCustomerId: string | null;
+  providerSubscriptionId: string | null;
+  origin?: string | null;
+  items?: TransactionItem[];
 }
 
 export interface CheckoutSessionResult {
@@ -88,9 +125,41 @@ export type PaidHistoryScanStepResult =
 
 export interface BillingProvider {
   readonly name: string; // 'paddle'
-  createCheckoutSession(i: { organizationId: string; email: string; plan: PlanKey; interval: Interval; extraSeats: number }): Promise<CheckoutSessionResult>;
+  createCheckoutSession(i: {
+    organizationId: string;
+    email: string;
+    plan: PlanKey;
+    interval: Interval;
+    extraSeats: number;
+    attemptId: string;
+    attributableCustomerIds?: readonly string[];
+    onCustomerResolved?: (providerCustomerId: string) => Promise<void>;
+    // Must commit before POST /transactions; if it rejects, the transaction POST must not be sent.
+    onBeforeTransactionCreate?: () => Promise<void>;
+    // Milliseconds since epoch. The caller fills this from onBeforeTransactionCreate; the adapter
+    // refuses to send the transaction POST once this deadline passes, so a paused worker cannot
+    // send a stale checkout transaction late.
+    deadline?: number;
+  }): Promise<CheckoutSessionResult>;
+  // Checks whether the customer belongs to this organization without writing provider state.
+  // An untagged customer is accepted only when attributableCustomerIds establishes unique ownership.
+  checkCustomerBound(i: {
+    organizationId: string;
+    providerCustomerId: string;
+    attributableCustomerIds: readonly string[];
+  }): Promise<CustomerBindingResult>;
+  // Verifies the customer is bound to this organization, backfilling the tag when the
+  // caller established that legacy attribution is unique.
+  ensureCustomerBound(i: {
+    organizationId: string;
+    providerCustomerId: string;
+    attributableCustomerIds: readonly string[];
+  }): Promise<CustomerBindingResult>;
   previewPlanChange(i: { providerSubscriptionId: string; plan: PlanKey; interval: Interval; extraSeats: number }): Promise<PlanChangePreview>;
-  changePlan(i: { providerSubscriptionId: string; plan: PlanKey; interval: Interval; extraSeats: number }): Promise<void>;
+  changePlan(
+    i: { providerSubscriptionId: string; plan: PlanKey; interval: Interval; extraSeats: number },
+    options: ChangePlanOptions,
+  ): Promise<void>;
   createPortalSession(i: { providerCustomerId: string; providerSubscriptionId: string }): Promise<{ url: string }>;
   verifyWebhookEnvelope(
     rawBody: Uint8Array,
@@ -100,10 +169,18 @@ export interface BillingProvider {
   parseStoredEvent(payload: unknown): Promise<WebhookResult>;
   // Null when the subscription does not exist; reconciliation treats null as a failed check.
   getSubscription(providerSubscriptionId: string, options?: ProviderListOptions): Promise<SubscriptionSnapshot | null>;
+  // Null when the subscription does not exist. Reads status and revision without catalog mapping.
+  getSubscriptionLifecycle?(providerSubscriptionId: string, options?: ProviderListOptions): Promise<SubscriptionLifecycle | null>;
   // Null when the checkout transaction does not exist.
   getCheckoutTransaction(providerTransactionId: string, options?: ProviderListOptions): Promise<CheckoutTransaction | null>;
+  // Finds a transaction created for an attempt within the customer's transactions. Null when none matches.
+  findCustomerTransactionByAttemptId?(
+    providerCustomerId: string,
+    attemptId: string,
+    options?: ProviderListOptions,
+  ): Promise<CustomerTransaction | null>;
   // Cancels an open checkout transaction. The caller re-reads it to confirm the final status.
-  cancelCheckoutTransaction?(providerTransactionId: string): Promise<void>;
+  cancelCheckoutTransaction?(providerTransactionId: string, options?: ProviderListOptions): Promise<void>;
   // Null when the transaction does not exist.
   getTransactionDetails(providerTransactionId: string, options?: ProviderListOptions): Promise<TransactionDetails | null>;
   // Null when the catalog cannot resolve the checkout items.
