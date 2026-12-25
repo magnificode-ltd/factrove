@@ -1,7 +1,7 @@
 /**
  * @vitest-environment happy-dom
  */
-import { act } from "react";
+import { act, useState } from "react";
 
 Reflect.set(globalThis, "IS_REACT_ACT_ENVIRONMENT", true);
 import { createRoot, type Root } from "react-dom/client";
@@ -15,6 +15,7 @@ vi.mock("sonner", () => ({
 }));
 
 import { toast } from "sonner";
+import type { ShareState } from "@factrove/contracts";
 import { ShareControl } from "../src/components/share-control";
 
 const id = "123e4567-e89b-42d3-a456-426614174000";
@@ -68,12 +69,24 @@ function ownerApi(initial: { passwordProtected?: boolean; guessesLockedOut?: boo
   return calls;
 }
 
+function Control({ initial }: { initial: ShareState }) {
+  const [share, setShare] = useState(initial);
+  return (
+    <ShareControl
+      artifactId={id}
+      share={share}
+      onShareChange={setShare}
+      accessType="private"
+    />
+  );
+}
+
 async function renderControl(passwordProtected: boolean) {
   const container = document.createElement("div");
   document.body.append(container);
   root = createRoot(container);
   await act(async () => {
-    root?.render(<ShareControl artifactId={id} initial={{ shared: true, shareUrl, passwordProtected }} />);
+    root?.render(<Control initial={{ shared: true, shareUrl, passwordProtected }} />);
   });
   return container;
 }
@@ -189,7 +202,7 @@ describe("share password controls", () => {
     expect(section?.textContent).toContain("Password protected");
     expect(document.querySelector('input[name="share-password"]')).toBeNull();
     expect(document.body.textContent).not.toContain("open sesame 42");
-    expect(document.body.textContent).toContain("Anyone with this link and its password");
+    expect(document.body.textContent).toContain("Anyone with the link and its password");
     expect(document.body.textContent).not.toContain("Too many wrong guesses");
   });
 

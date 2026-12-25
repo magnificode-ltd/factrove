@@ -270,6 +270,29 @@ export class ArtifactsRepository {
     });
   }
 
+  // Switches org_shared -> private. The public link and its password are a separate setting and stay.
+  // Lock order matches sharing: the artifact's organization, then the artifact. Member removal and
+  // organization purge take the organization first, and share, password, revoke, and delete writes
+  // take the artifact row, so each of them is ordered entirely before or after this transaction.
+  // The session, membership, and access checks are in a later statement than the locks, so they see
+  // whatever committed while this request waited, and the returned row has the current share columns.
+  // An artifact that is already private is returned with no write.
+  async makePrivate(input: MakePrivateInput): Promise<MakePrivateOutcome> {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        return await this.prisma.$transaction((tx) => makePrivateInTransaction(tx, input), {
+          isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
+          timeout: SHARE_TRANSACTION_TIMEOUT_MS,
+        });
+      } catch (error) {
+        if (!isShareLockConflict(error)) {
+          throw error;
+        }
+      }
+    }
+    return { outcome: "conflict" };
+  }
+
   // Sets the library name only while the creator is still that member of the organization.
   // Content, access, organization, and share columns stay as they are.
   async rename(id: string, name: string, owner?: ArtifactOwner): Promise<ArtifactRecord | null> {
@@ -676,6 +699,19 @@ export type ShareWithOrganizationOutcome =
   | { outcome: "organization-required" }
   | { outcome: "organization-changed" };
 
+export type MakePrivateOutcome =
+  | { outcome: "private" | "already"; record: ArtifactRecord }
+  | { outcome: "not-found" }
+  | { outcome: "unauthenticated" }
+  | { outcome: "conflict" };
+
+type MakePrivateInput = {
+  id: string;
+  creatorUserId: string;
+  sessionId: string | null;
+  apiKeyOrganizationId: string | null;
+};
+
 type ShareAuthorizationInput = {
   id: string;
   creatorUserId: string;
@@ -766,6 +802,76 @@ async function shareWithOrganizationInTransaction(
     return { outcome: "shared", record: toArtifactRecord(saved) };
   }
   return classifyShareRefusal(tx, input);
+}
+
+async function makePrivateInTransaction(
+  tx: Prisma.TransactionClient,
+  input: MakePrivateInput,
+): Promise<MakePrivateOutcome> {
+  await applyShareTimeouts(tx);
+  const peeked = await tx.artifact.findUnique({ where: { id: input.id }, select: { organizationId: true } });
+  if (!peeked) {
+    return { outcome: "not-found" };
+  }
+  await tx.$queryRaw`SELECT id FROM organization WHERE id = ${peeked.organizationId} FOR UPDATE`;
+  await tx.$queryRaw`SELECT id FROM artifact WHERE id = ${input.id}::uuid FOR UPDATE`;
+  const locked = await tx.artifact.findUnique({ where: { id: input.id } });
+  if (
+    !locked
+    || locked.creatorUserId !== input.creatorUserId
+    || locked.deletionClaim != null
+    || (input.apiKeyOrganizationId !== null && locked.organizationId !== input.apiKeyOrganizationId)
+  ) {
+    return { outcome: "not-found" };
+  }
+  // A share moved the row to another organization while this request waited.
+  if (locked.organizationId !== peeked.organizationId) {
+    return { outcome: "conflict" };
+  }
+  if (locked.accessType === "private") {
+    return { outcome: "already", record: toArtifactRecord(locked) };
+  }
+  const liveSession = input.sessionId === null
+    ? Prisma.sql`TRUE`
+    : Prisma.sql`
+      EXISTS (
+        SELECT 1
+        FROM "session"
+        WHERE "session".id = ${input.sessionId}
+          AND "session"."userId" = artifact.creator_user_id
+          AND "session"."expiresAt" > clock_timestamp()
+      )
+    `;
+  const rows = await tx.$queryRaw<ArtifactRecord[]>`
+    UPDATE artifact
+    SET access_type = 'private'::"access_type",
+        updated_at = CURRENT_TIMESTAMP
+    WHERE id = ${input.id}::uuid
+      AND creator_user_id = ${input.creatorUserId}
+      AND access_type = 'org_shared'::"access_type"
+      AND deletion_claim IS NULL
+      AND ${memberStillInOrganization(input.creatorUserId, locked.organizationId)}
+      AND ${liveSession}
+    ${ARTIFACT_RETURNING}
+  `;
+  const saved = rows[0];
+  if (saved) {
+    return { outcome: "private", record: saved };
+  }
+  if (input.sessionId !== null) {
+    const sessions = await tx.$queryRaw<Array<{ id: string }>>`
+      SELECT id
+      FROM "session"
+      WHERE id = ${input.sessionId}
+        AND "userId" = ${input.creatorUserId}
+        AND "expiresAt" > clock_timestamp()
+    `;
+    if (sessions.length === 0) {
+      return { outcome: "unauthenticated" };
+    }
+  }
+  // The creator is no longer a member of the artifact's organization.
+  return { outcome: "not-found" };
 }
 
 // Same rule as ActorService, evaluated in the UPDATE so the check and the write

@@ -1,12 +1,13 @@
 "use client";
 
-import { useRef } from "react";
+import { useRef, type ComponentProps } from "react";
 import { MoreHorizontal } from "lucide-react";
 import { DropdownMenu } from "radix-ui";
 import type { ArtifactDto, ArtifactType, ContextEnvelope, StoredFormat } from "@factrove/contracts";
 import { ArtifactActions, type ArtifactActionHandle } from "@/components/artifact-actions";
 import { copyToClipboard } from "@/components/copy-button";
 import { DocsLink } from "@/components/docs-link";
+import { MakePrivateControl, type MakePrivateHandle } from "@/components/make-private-control";
 import { OrgShareControl, type OrgShareHandle } from "@/components/org-share-control";
 import { SourceCodeLink } from "@/components/source-code-link";
 import { Button } from "@/components/ui/button";
@@ -28,6 +29,7 @@ export function ViewerMenu({
   owner = false,
   organization = null,
   showOrgShare = false,
+  makePrivate = null,
   onRenamed,
   onTypeChanged,
   onDeleted,
@@ -44,6 +46,8 @@ export function ViewerMenu({
   owner?: boolean;
   organization?: ContextEnvelope["organization"] | null;
   showOrgShare?: boolean;
+  /** Set for the owner of an organization-shared artifact. */
+  makePrivate?: Omit<ComponentProps<typeof MakePrivateControl>, "artifactId" | "ref"> | null;
   onRenamed?: (artifact: ArtifactDto) => void;
   onTypeChanged?: (artifact: ArtifactDto) => void;
   onDeleted?: () => void;
@@ -53,6 +57,7 @@ export function ViewerMenu({
   const menuRef = useRef<HTMLButtonElement>(null);
   const actionsRef = useRef<ArtifactActionHandle>(null);
   const orgRef = useRef<OrgShareHandle>(null);
+  const privateRef = useRef<MakePrivateHandle>(null);
   const canManage = owner && Boolean(artifactId) && onRenamed !== undefined && onDeleted !== undefined;
   const canShareOrg = showOrgShare && organization !== null && Boolean(artifactId) && onShared !== undefined;
   const canOpenStored = Boolean(artifactId && contentUrl && isEmbeddableContentUrl(contentUrl));
@@ -140,6 +145,14 @@ export function ViewerMenu({
                 </span>
               </DropdownMenu.Item>
             ) : null}
+            {makePrivate ? (
+              <DropdownMenu.Item
+                className={menuItemClass}
+                onSelect={() => openFromMenu((trigger) => privateRef.current?.open(trigger))}
+              >
+                Make private
+              </DropdownMenu.Item>
+            ) : null}
             <DropdownMenu.Item asChild className={menuItemClass}>
               <DocsLink />
             </DropdownMenu.Item>
@@ -172,6 +185,7 @@ export function ViewerMenu({
           onTypeChanged={onTypeChanged}
         />
       ) : null}
+      {makePrivate && artifactId ? <MakePrivateControl ref={privateRef} artifactId={artifactId} {...makePrivate} /> : null}
       {canShareOrg && organization && artifactId ? (
         <OrgShareControl
           ref={orgRef}

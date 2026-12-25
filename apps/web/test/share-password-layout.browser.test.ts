@@ -87,18 +87,18 @@ describe("share password layout", () => {
   }, 15_000);
 
   it("paints the library share popover above later row actions", async () => {
-    const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+    const page = await browser.newPage({ viewport: { width: 1280, height: 960 } });
     await page.emulateMedia({ reducedMotion: "reduce" });
     try {
       await page.goto(`${pageOrigin}/share-stack.html`);
       await page.getByRole("button", { name: "Sharing", exact: true }).first().click();
-      const region = page.getByRole("region", { name: "Public link" });
+      const region = page.getByRole("region", { name: "Sharing" });
       await region.waitFor();
       const regionBox = await region.boundingBox();
       if (!regionBox) {
         throw new Error("share popover missing");
       }
-      expect(await focusIsInside(page, "Public link")).toBe(true);
+      expect(await focusIsInside(page, "Sharing")).toBe(true);
 
       const covered = await coveredByPopover(page, regionBox, page.getByRole("button", { name: "Share", exact: true }));
       await coveredByPopover(page, regionBox, page.getByRole("button", { name: "More actions" }));
@@ -118,7 +118,8 @@ describe("share password layout", () => {
 
       await page.keyboard.press("Escape");
       await region.waitFor({ state: "hidden" });
-      expect(await isFocused(page, page.getByRole("button", { name: "Sharing", exact: true }).first())).toBe(true);
+      // Radix returns focus just after the panel is removed.
+      await expect.poll(() => isFocused(page, page.getByRole("button", { name: "Sharing", exact: true }).first())).toBe(true);
 
       await page.getByRole("button", { name: "Sharing", exact: true }).first().click();
       await region.waitFor();
@@ -149,7 +150,7 @@ describe("share password layout", () => {
       const last = page.getByRole("button", { name: "Sharing", exact: true }).last();
       await last.evaluate((element) => element.scrollIntoView({ block: "end" }));
       await last.click();
-      const region = page.getByRole("region", { name: "Public link" });
+      const region = page.getByRole("region", { name: "Sharing" });
       await region.waitFor();
       const box = await region.boundingBox();
       if (!box) {
@@ -175,7 +176,7 @@ async function openPopover(
   const query = passwordProtected ? "" : "?password=off";
   await page.goto(`${pageOrigin}/share-popover.html${query}`);
   await page.getByRole("button", { name: /Sharing/ }).click();
-  await page.getByRole("region", { name: "Public link" }).waitFor();
+  await page.getByRole("region", { name: "Sharing" }).waitFor();
   return page;
 }
 
@@ -204,7 +205,7 @@ async function coveredByPopover(
     overlapped += 1;
     const inPopover = await page.evaluate(({ x, y }) => {
       const element = document.elementFromPoint(x, y);
-      return Boolean(element?.closest('[aria-label="Public link"], [role="menu"]'));
+      return Boolean(element?.closest('[aria-label="Sharing"], [role="menu"]'));
     }, point);
     expect(inPopover).toBe(true);
   }

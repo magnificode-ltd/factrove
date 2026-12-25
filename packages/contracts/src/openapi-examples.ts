@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { ARTIFACT_NAME_MESSAGE, ORGANIZATION_CHANGED_MESSAGE, SHARE_WITH_ORGANIZATION_REQUEST_MESSAGE } from "./index.js";
+import { ARTIFACT_NAME_MESSAGE, ORGANIZATION_CHANGED_MESSAGE, UPDATE_ARTIFACT_ACCESS_REQUEST_MESSAGE } from "./index.js";
 
 const ARTIFACT_ID = "11111111-1111-4111-8111-111111111111";
 const SHARE_TOKEN = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -115,7 +115,7 @@ const REQUEST_EXAMPLES: Record<string, unknown> = {
     password: "replace-this-password",
   },
   CreateShareRequest: { password: "example-link-password" },
-  ShareWithOrganizationRequest: { accessType: "org_shared", organizationId: "org_example" },
+  UpdateArtifactAccessRequest: { accessType: "org_shared", organizationId: "org_example" },
   RenameArtifactRequest: { name: "Launch notes" },
   PublicUnlockRequest: { password: "example-link-password" },
   RemoveMemberRequest: {
@@ -177,7 +177,7 @@ export function responseExampleFor(
 
 function successExample(operationId: string, schemaName: string | undefined): unknown | undefined {
   if (schemaName === "ArtifactEnvelope") {
-    if (operationId === "shareArtifactWithOrganization") {
+    if (operationId === "updateArtifactAccess") {
       return {
         artifact: {
           ...artifact,
@@ -288,7 +288,7 @@ function invalidRequestMessage(description: string): string {
     return ARTIFACT_NAME_MESSAGE;
   }
   if (/shares a private artifact/i.test(description)) {
-    return SHARE_WITH_ORGANIZATION_REQUEST_MESSAGE;
+    return UPDATE_ARTIFACT_ACCESS_REQUEST_MESSAGE;
   }
   if (/not a UUID/i.test(description)) {
     return "Artifact id must be a UUID.";

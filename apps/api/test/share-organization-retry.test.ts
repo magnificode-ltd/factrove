@@ -32,6 +32,37 @@ const savedRecord = {
   sharePasswordHash: null,
 };
 
+describe("makePrivate retry", () => {
+  const privateInput = {
+    id: input.id,
+    creatorUserId: input.creatorUserId,
+    sessionId: input.sessionId,
+    apiKeyOrganizationId: input.apiKeyOrganizationId,
+  };
+
+  it("retries a lock conflict once and then reports a conflict", async () => {
+    let attempts = 0;
+    const repository = repositoryFrom(async () => {
+      attempts += 1;
+      throw structuredSqlState("40P01");
+    });
+
+    await expect(repository.makePrivate(privateInput)).resolves.toEqual({ outcome: "conflict" });
+    expect(attempts).toBe(2);
+  });
+
+  it("does not retry an unrelated failure", async () => {
+    let attempts = 0;
+    const repository = repositoryFrom(async () => {
+      attempts += 1;
+      throw new Error("connection reset");
+    });
+
+    await expect(repository.makePrivate(privateInput)).rejects.toThrow("connection reset");
+    expect(attempts).toBe(1);
+  });
+});
+
 describe("shareWithOrganization retry", () => {
   const sqlStates = ["40P01", "40001", "55P03", "57014"] as const;
 

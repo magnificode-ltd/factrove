@@ -242,10 +242,11 @@ export const createShareRequestSchema = z
   })
   .strict();
 
-// The only accepted change is private -> org_shared. org_shared -> private is not this request.
-// organizationId is the organization the caller confirmed, and it must be the current membership.
-export const SHARE_WITH_ORGANIZATION_REQUEST_MESSAGE =
-  'Send { "accessType": "org_shared", "organizationId": "<current organization id>" }. This shares a private artifact with that organization.';
+// Two access changes: share a private artifact with an organization, or make an organization-shared one private.
+// For sharing, organizationId is the organization the caller confirmed, and it must be the current membership.
+// Making private takes no organizationId.
+export const UPDATE_ARTIFACT_ACCESS_REQUEST_MESSAGE =
+  'Send { "accessType": "org_shared", "organizationId": "<current organization id>" } to share a private artifact with that organization, or { "accessType": "private" } to make it private.';
 
 export const ORGANIZATION_CHANGED_MESSAGE =
   "The current organization changed. Confirm the organization and try again.";
@@ -256,6 +257,14 @@ export const shareWithOrganizationRequestSchema = z
     organizationId: z.string().min(1)
   })
   .strict();
+
+export const makePrivateRequestSchema = z
+  .object({
+    accessType: z.literal("private")
+  })
+  .strict();
+
+export const updateArtifactAccessRequestSchema = z.union([shareWithOrganizationRequestSchema, makePrivateRequestSchema]);
 
 // Name only. This is not the organization-share body, and it cannot clear a name.
 export const RENAME_ARTIFACT_REQUEST_MESSAGE =
@@ -343,6 +352,7 @@ export type ShareState = z.infer<typeof shareStateSchema>;
 export type ShareEnvelope = z.infer<typeof shareEnvelopeSchema>;
 export type CreateShareRequest = z.infer<typeof createShareRequestSchema>;
 export type ShareWithOrganizationRequest = z.infer<typeof shareWithOrganizationRequestSchema>;
+export type UpdateArtifactAccessRequest = z.infer<typeof updateArtifactAccessRequestSchema>;
 export type RenameArtifactRequest = z.infer<typeof renameArtifactRequestSchema>;
 export type UpdateArtifactTypeRequest = z.infer<typeof updateArtifactTypeRequestSchema>;
 export type PublicArtifact = z.infer<typeof publicArtifactSchema>;

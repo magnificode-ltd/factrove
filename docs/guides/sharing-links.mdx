@@ -3,7 +3,7 @@ title: Sharing links
 description: Create public artifact links, optionally protect them with a password, and understand unlock, lockout, and Retry-After.
 ---
 
-Artifacts use private or organization-shared access. The owner of a private artifact can share it with the current organization from the viewer. That switch does not create, change, or remove a public link. The owner can separately enable a public link, optionally protected by a password. Organization members can read an `org_shared` artifact without that link. A share URL is the public base origin plus `/share/{id}/{token}`. Anyone with that URL can ask the API for the public detail.
+Artifacts use private or organization-shared access. The owner of a private artifact can share it with the current organization from the library or viewer. `PATCH /api/v1/artifacts/{id}` with `org_shared`, and **Share with** in the artifact menu, do not create, change, or remove a public link. The owner can later make it private again, which takes organization access away and leaves a public link as it is. The owner can separately enable a public link, optionally protected by a password. Organization members can read an `org_shared` artifact without that link. A share URL is the public base origin plus `/share/{id}/{token}`. Anyone with that URL can ask the API for the public detail.
 
 <Info>
 On a server you run, that origin is `PUBLIC_BASE_URL`. A from-source process uses `WEB_ORIGIN` when `PUBLIC_BASE_URL` is unset. On Factrove Cloud the origin is `https://app.factrove.app`. The share command is the same on both. See [Self-host](/self-host/quickstart) and [Factrove Cloud](/cloud/quickstart).
@@ -11,7 +11,18 @@ On a server you run, that origin is `PUBLIC_BASE_URL`. A from-source process use
 
 ## Create and revoke a link
 
-In the library or viewer, use Share. The examples use the published `factrove` command. `npx factrove` is the same command with that prefix on every line. From a checkout of this repository, contributors run the same flags as `pnpm factrove`.
+In the library or viewer, the creator selects Share. Opening the panel does not create a link. It has two separate settings:
+
+- **Who can open this on Factrove**: `Private`, only you, or `Organization`, members of your organization who are logged in
+- **Public link**: anyone with the link can open the artifact, no account needed
+
+Turn on **Public link** to create the link. The panel then shows the link, Copy link, and the password controls. Turning it off revokes the link and clears its password. That link stops working for good, and turning it on again creates a new one. The switch does not change organization access, so members still see an organization-shared artifact in their library.
+
+Choosing `Private` or `Organization` keeps an existing link and its password. A private artifact with a public link is still open to anyone who has that link, and the panel says so under `Private`. Turn off **Public link** as well to keep it to yourself. Each change takes effect at once, without a confirmation. The artifact menu has the same access changes as **Share with** the organization name and **Make private**, which ask for confirmation first.
+
+The access label shows both settings, for example `Organization + public link`, to everyone who can see the artifact in Factrove. With the keyboard, the arrow keys move between `Private` and `Organization`, and Space or Enter selects one.
+
+The examples use the published `factrove` command. `npx factrove` is the same command with that prefix on every line. From a checkout of this repository, contributors run the same flags as `pnpm factrove`.
 
 ```bash
 factrove share "$artifact_id"

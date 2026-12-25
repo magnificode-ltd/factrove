@@ -72,6 +72,7 @@ function lazyClient(config: CliConfigService): FactroveClient {
     uploadArtifact: (input) => resolve().uploadArtifact(input),
     replaceArtifactContent: (id, input) => resolve().replaceArtifactContent(id, input),
     shareArtifactWithOrganization: (id, organizationId) => resolve().shareArtifactWithOrganization(id, organizationId),
+    makeArtifactPrivate: (id) => resolve().makeArtifactPrivate(id),
     renameArtifact: (id, name) => resolve().renameArtifact(id, name),
     updateArtifactType: (id, type) => resolve().updateArtifactType(id, type),
     deleteArtifact: (id) => resolve().deleteArtifact(id),

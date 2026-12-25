@@ -202,9 +202,8 @@ describe("share controls", () => {
     expect(shared).toContain("Sharing");
     expect(shared).toContain('aria-expanded="false"');
     expect(shared).toContain("aria-controls");
-    expect(shared).not.toContain("Anyone with this link can open the artifact without an account.");
     expect(shared).not.toContain(shareUrl);
-    expect(shared).not.toContain("Stop sharing");
+    expect(shared).not.toContain("Who can open this on Factrove");
     expect(shared).not.toContain("ft-pop");
     expect(shareToggleLabel("revoke", true)).toBe("Stopping…");
     expect(shareToggleLabel("share", false)).toBe("Sharing…");
@@ -214,7 +213,7 @@ describe("share controls", () => {
       <ViewerScreen state={{ status: "ready", artifact, share: { shared: false, shareUrl: null, passwordProtected: false } }} />
     );
     expect(privateView).toContain("Share");
-    expect(privateView).not.toContain("Stop sharing");
+    expect(privateView).not.toContain("Sharing");
 
     const missing = renderToStaticMarkup(
       <PublicShareScreen state={{ status: "missing", message: "This artifact does not exist." }} />
