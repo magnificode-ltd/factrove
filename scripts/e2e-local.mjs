@@ -182,9 +182,9 @@ async function main() {
   if (missing.code === 0 || !missing.stderr.includes("FILE_NOT_FOUND")) {
     throw new Error(`Missing file did not fail usefully.\n${missing.stderr}`);
   }
-  const unsupported = await run("pnpm", ["factrove", "upload", "./README.md", "--json", "--profile", "e2e"], cliChildEnv(configDir));
+  const unsupported = await run("pnpm", ["factrove", "upload", "./package.json", "--json", "--profile", "e2e"], cliChildEnv(configDir));
   if (unsupported.code === 0 || !unsupported.stderr.includes("INVALID_INPUT")) {
-    throw new Error(`Non-HTML upload did not fail usefully.\n${unsupported.stderr}`);
+    throw new Error(`Unsupported file type upload did not fail usefully.\n${unsupported.stderr}`);
   }
   const unknown = await fetch(`${apiOrigin}/api/v1/artifacts/00000000-0000-4000-8000-000000000000`);
   if (unknown.status !== 404) {
@@ -509,7 +509,8 @@ async function signUpAndCreateKey() {
     await page.getByLabel("Organization name").fill("E2E Organization");
     await page.getByRole("button", { name: "Create organization" }).click();
     await page.waitForURL(`${webOrigin}/`);
-    await page.getByRole("button", { name: "Sign out" }).click();
+    await page.getByRole("button", { name: "Account menu for E2E Owner" }).click();
+    await page.getByRole("menuitem", { name: "Sign out" }).click();
     await page.getByRole("link", { name: "Sign in" }).waitFor();
     await page.goto(`${webOrigin}/login`);
     await page.getByLabel("Email").fill(email);
@@ -759,10 +760,7 @@ async function checkNamedArtifact(configDir) {
     if (label !== "X launch calendar") {
       throw new Error(`Library label was ${label}.`);
     }
-    const cardText = await link.locator("xpath=ancestor::li").innerText();
-    if (!cardText.includes(artifact.id)) {
-      throw new Error("Library card hid the artifact id.");
-    }
+    await expectShownId(page, link.locator("xpath=ancestor::li"), artifact.id);
     if (shotDir) {
       await page.screenshot({ path: join(shotDir, "library_named_artifact.png"), fullPage: true });
     }
@@ -770,9 +768,10 @@ async function checkNamedArtifact(configDir) {
     await page.waitForURL(`${webOrigin}/artifacts/${artifact.id}`);
     await page.locator("h1", { hasText: "X launch calendar" }).waitFor();
     const header = await page.locator("header").innerText();
-    if (!header.includes("Back to library") || !header.includes(artifact.id)) {
+    if (!header.includes("Back to library")) {
       throw new Error(`Viewer header was ${header}.`);
     }
+    await expectShownId(page, page.locator("header"), artifact.id);
     if (shotDir) {
       await page.screenshot({ path: join(shotDir, "viewer_named_header.png"), fullPage: true });
     }
@@ -796,6 +795,22 @@ async function checkNamedArtifact(configDir) {
   } finally {
     await publicPage.close();
     await anonymous.close();
+  }
+}
+
+// The page shows the start of the id. The full id is its label and what Copy ID writes.
+async function expectShownId(page, scope, id) {
+  const shown = (await scope.getByLabel(id, { exact: true }).innerText()).trim();
+  if (shown !== id.slice(0, 8)) {
+    throw new Error(`The id was shown as ${shown}.`);
+  }
+  await ownerContext.grantPermissions(["clipboard-read", "clipboard-write"], { origin: webOrigin });
+  await page.evaluate(() => navigator.clipboard.writeText(""));
+  await scope.getByRole("button", { name: "Copy ID" }).click();
+  await scope.getByRole("button", { name: "Copied" }).waitFor();
+  const copied = await page.evaluate(() => navigator.clipboard.readText());
+  if (copied !== id) {
+    throw new Error(`Copy ID wrote ${copied}.`);
   }
 }
 
@@ -1088,7 +1103,7 @@ async function checkPasswordShare(id, fixture, configDir) {
     if ((await page.locator("iframe").count()) !== 0 || (await page.content()).includes("Inline JavaScript")) {
       throw new Error("The locked page rendered artifact content.");
     }
-    if ((await page.getByText("This artifact does not exist.").count()) !== 0) {
+    if ((await page.getByRole("heading", { name: "This link isn't available" }).count()) !== 0) {
       throw new Error("The locked page showed the missing notice.");
     }
     await waitForRestingPaint(page);
@@ -1350,7 +1365,7 @@ async function expectPublicMissing(shareUrl, token) {
     if (detail.headers().cookie || detailResponse?.status() !== 404) {
       throw new Error(`The visitor's public request returned ${detailResponse?.status() ?? "no response"}.`);
     }
-    await page.getByText("This artifact does not exist.").waitFor();
+    await page.getByRole("heading", { name: "This link isn't available" }).waitFor();
     if ((await page.getByRole("link", { name: "Back to library" }).count()) !== 0) {
       throw new Error("Anonymous visitors were offered the library.");
     }
