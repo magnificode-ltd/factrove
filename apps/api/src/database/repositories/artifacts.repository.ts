@@ -270,14 +270,13 @@ export class ArtifactsRepository {
     });
   }
 
-  // Switches org_shared -> private and clears the public link and its password in the same UPDATE.
+  // Switches org_shared -> private. The public link and its password are a separate setting and stay.
   // Lock order matches sharing: the artifact's organization, then the artifact. Member removal and
   // organization purge take the organization first, and share, password, revoke, and delete writes
   // take the artifact row, so each of them is ordered entirely before or after this transaction.
   // The session, membership, and access checks are in a later statement than the locks, so they see
-  // whatever committed while this request waited. A link written before this commits is cleared here.
-  // A share request ordered after it is a new request from the creator and makes a new link on a
-  // private artifact. An artifact that is already private is returned with no write, so its link stays.
+  // whatever committed while this request waited, and the returned row has the current share columns.
+  // An artifact that is already private is returned with no write.
   async makePrivate(input: MakePrivateInput): Promise<MakePrivateOutcome> {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       try {
@@ -846,9 +845,6 @@ async function makePrivateInTransaction(
   const rows = await tx.$queryRaw<ArtifactRecord[]>`
     UPDATE artifact
     SET access_type = 'private'::"access_type",
-        share_token = NULL,
-        share_token_hash = NULL,
-        share_password_hash = NULL,
         updated_at = CURRENT_TIMESTAMP
     WHERE id = ${input.id}::uuid
       AND creator_user_id = ${input.creatorUserId}

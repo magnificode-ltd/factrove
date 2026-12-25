@@ -30,7 +30,7 @@ export function AccessBadge({
       aria-live="polite"
       className={variant ? undefined : className}
     >
-      {shared ? "Public" : accessLabel(accessType)}
+      {shared ? `${accessType === "private" ? "Private" : "Organization"} + public link` : accessLabel(accessType)}
     </span>
   );
   return variant ? (

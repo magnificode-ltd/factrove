@@ -1016,7 +1016,7 @@ async function checkPublicShare(plainId, fixture, configDir) {
   try {
     await stopPage.goto(`${webOrigin}/artifacts/${plainId}`);
     await openOwnerSharePanel(stopPage);
-    await stopPage.getByRole("radio", { name: "Private" }).click();
+    await stopPage.getByRole("switch", { name: "Public link" }).click();
     await stopPage.getByRole("button", { name: "Share", exact: true }).waitFor();
   } finally {
     await stopPage.close();

@@ -11,7 +11,7 @@ import { ConfirmDialog, focusEnabled } from "@/components/confirm-dialog";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
-type Audience = NonNullable<ContextEnvelope["organization"]>;
+export type Audience = NonNullable<ContextEnvelope["organization"]>;
 
 export type OrgShareHandle = {
   open: (returnFocus?: HTMLButtonElement | null) => void;
@@ -208,7 +208,7 @@ function isolate(value: string): string {
   return `\u2068${value}\u2069`;
 }
 
-async function shareResultMessage(
+export async function shareResultMessage(
   client: FactroveClient,
   organizationId: string | null,
   confirmed: Audience
@@ -238,7 +238,7 @@ async function knownOrganizationName(client: FactroveClient, organizationId: str
   return null;
 }
 
-async function audienceAfterChange(
+export async function audienceAfterChange(
   client: FactroveClient,
   error: unknown
 ): Promise<ContextEnvelope["organization"] | undefined> {

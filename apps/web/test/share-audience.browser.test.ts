@@ -55,25 +55,33 @@ describe("sharing audience in a browser", () => {
           const badge = page.getByTestId("artifact-access").first();
           const popover = page.getByRole("region", { name: "Sharing" });
           const privateOption = popover.getByRole("radio", { name: "Private" });
-          const publicOption = popover.getByRole("radio", { name: "Public" });
+          const organizationOption = popover.getByRole("radio", { name: "Organization" });
+          const publicLink = popover.getByRole("switch", { name: "Public link" });
 
           await share.focus();
           await page.keyboard.press("Enter");
           await popover.waitFor();
           await expectFocused(privateOption);
           await page.keyboard.press("ArrowDown");
-          await expectFocused(publicOption);
+          await expectFocused(organizationOption);
           await page.keyboard.press("ArrowUp");
-          await page.keyboard.press("ArrowRight");
+          await expectFocused(privateOption);
+          await page.keyboard.press("Tab");
+          await expectFocused(popover.getByRole("button", { name: "About Private" }));
+          await expect.poll(() => page.getByRole("tooltip").textContent()).toContain("Only you can open this");
+          await page.keyboard.press("Tab");
+          await expectFocused(popover.getByRole("button", { name: "About Organization" }));
+          await page.keyboard.press("Tab");
+          await expectFocused(publicLink);
           expect(await writes(page)).toEqual([]);
           await expectInside(page, popover, width);
           await saveShot(page, `${view}-${width}-private.png`);
 
           await page.keyboard.press("Space");
           await popover.getByTestId("share-url").waitFor();
-          await expectFocused(popover.getByRole("button", { name: "Copy link" }));
+          await expectFocused(publicLink);
           expect(await writes(page)).toEqual(["POST"]);
-          expect(await badge.innerText()).toBe("Public");
+          expect(await badge.innerText()).toBe("Private + public link");
           await expectInside(page, popover, width);
           await saveShot(page, `${view}-${width}-public.png`);
 
@@ -86,14 +94,32 @@ describe("sharing audience in a browser", () => {
           await sharing.click();
           await popover.waitFor();
           await popover.getByTestId("share-url").waitFor();
-          // The options stay disabled until the current link has been read again.
-          await expect.poll(() => privateOption.getAttribute("aria-disabled")).toBeNull();
-          await privateOption.focus();
-          await privateOption.press("Enter");
+          // The controls ignore input until the current link has been read again.
+          await expect.poll(() => publicLink.getAttribute("aria-disabled")).toBeNull();
+          await publicLink.focus();
+          await publicLink.press("Enter");
           await popover.getByTestId("share-url").waitFor({ state: "hidden" });
-          await expectFocused(privateOption);
+          await expectFocused(publicLink);
           expect(await writes(page)).toEqual(["POST", "DELETE"]);
           expect(await badge.innerText()).toBe("Private");
+
+          await privateOption.focus();
+          await page.keyboard.press("ArrowDown");
+          await page.keyboard.press("Space");
+          await expect.poll(() => badge.innerText()).toBe("Organization shared");
+          await expect.poll(() => organizationOption.getAttribute("aria-checked")).toBe("true");
+          await expectFocused(organizationOption);
+          await expectInside(page, popover, width);
+          await saveShot(page, `${view}-${width}-organization.png`);
+
+          const help = popover.getByRole("button", { name: "About Organization" });
+          await help.click();
+          const tip = page.getByRole("tooltip");
+          await expect.poll(() => tip.textContent()).toContain("members of Local Organization");
+          await saveShot(page, `${view}-${width}-help.png`);
+          await page.keyboard.press("Escape");
+          await expect.poll(() => tip.count()).toBe(0);
+          expect(await popover.isVisible()).toBe(true);
         } finally {
           await page.close();
         }
@@ -116,7 +142,7 @@ describe("sharing audience in a browser", () => {
         await expectWholePanel(popover, `${offset} private`);
         const start = (await option.boundingBox())!;
 
-        await popover.getByRole("radio", { name: "Public" }).click();
+        await popover.getByRole("switch", { name: "Public link" }).click();
         await popover.getByTestId("share-url").waitFor();
         await expectWholePanel(popover, `${offset} public`);
         await expectUnmoved(option, start, offset);
@@ -189,13 +215,13 @@ describe("sharing audience in a browser", () => {
       const rowTop = (await top.boundingBox())!.y;
       expect((await popover.boundingBox())!.y).toBeLessThan(rowTop);
 
-      await popover.getByRole("radio", { name: "Public" }).click();
-      await expectFocused(popover.getByRole("button", { name: "Copy link" }));
+      await popover.getByRole("switch", { name: "Public link" }).click();
+      await popover.getByTestId("share-url").waitFor();
       expect((await popover.boundingBox())!.y).toBeLessThan(rowTop);
       expect(await popover.evaluate((element) => element.scrollTop)).toBe(0);
 
-      // A pointer click at the option's position, without Playwright scrolling it into view first.
-      const box = (await popover.getByRole("radio", { name: "Private" }).boundingBox())!;
+      // A pointer click at the switch's position, without Playwright scrolling it into view first.
+      const box = (await popover.getByRole("switch", { name: "Public link" }).boundingBox())!;
       await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
       await popover.getByTestId("share-url").waitFor({ state: "hidden" });
       expect(await writes(page)).toEqual(["POST", "DELETE"]);

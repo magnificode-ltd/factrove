@@ -1,20 +1,30 @@
 "use client";
 
-import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
-import { Globe, KeyRound, Link2, LockKeyhole, LockKeyholeOpen, Users } from "lucide-react";
-import { Popover } from "radix-ui";
+import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
+import { CircleHelp, Globe, KeyRound, Link2, LockKeyhole, LockKeyholeOpen, Users } from "lucide-react";
+import { Popover, Switch, Tooltip } from "radix-ui";
 import { toast } from "sonner";
 import { FactroveApiError, type FactroveClient } from "@factrove/api-client";
-import { sharePasswordSchema, type AccessType, type ShareEnvelope, type ShareState } from "@factrove/contracts";
+import { sharePasswordSchema, type AccessType, type ArtifactDto, type ShareState } from "@factrove/contracts";
 import { createWebClient } from "@/api/client";
 import { authPageHref } from "@/auth/return-path";
 import { CopyButton } from "@/components/copy-button";
+import { audienceAfterChange, shareResultMessage, type Audience } from "@/components/org-share-control";
+import { toastMadePrivate } from "@/components/make-private-control";
 import { PasswordInput } from "@/components/password-input";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { cn } from "@/lib/utils";
 
-type Pending = "load" | "share" | "revoke" | "password" | "remove-password" | null;
+type Pending = "load" | "share" | "revoke" | "private" | "organization" | "password" | "remove-password" | null;
+
+const statusText: Partial<Record<NonNullable<Pending>, string>> = {
+  load: "Loading the public link…",
+  share: "Creating the public link…",
+  revoke: "Turning the public link off…",
+  private: "Making it private…",
+  organization: "Sharing with the organization…"
+};
 
 export function ShareControl({
   artifactId,
@@ -22,6 +32,10 @@ export function ShareControl({
   onShareChange,
   accessType,
   organizationName = null,
+  organization = null,
+  onAccessChange,
+  onAudienceChange,
+  onActiveChange,
   viewerUrl,
   showCopyLink = false,
   dense = false,
@@ -31,7 +45,14 @@ export function ShareControl({
   share: ShareState;
   onShareChange: (share: ShareState) => void;
   accessType: AccessType;
+  /** The artifact's organization, when its name is known. */
   organizationName?: string | null;
+  /** The current organization, which a private artifact would be shared with. */
+  organization?: Audience | null;
+  onAccessChange?: (artifact: ArtifactDto) => void;
+  onAudienceChange?: (organization: Audience | null) => void;
+  /** True while the panel is open or a change it started is still running. */
+  onActiveChange?: (active: boolean) => void;
   viewerUrl?: string;
   showCopyLink?: boolean;
   dense?: boolean;
@@ -42,21 +63,28 @@ export function ShareControl({
   const [alreadyOff, setAlreadyOff] = useState(false);
   const toggleRef = useRef<HTMLButtonElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
-  const linkRef = useRef<HTMLDivElement>(null);
   const busyRef = useRef(false);
-  const focusCopyRef = useRef(false);
   const wasOpenRef = useRef(false);
   const [placement, setPlacement] = useState<Placement | null>(null);
   const open = placement !== null;
   const panelId = `public-link-${artifactId}`;
   const link = share.shareUrl ?? viewerUrl ?? "";
+  const active = open || pending !== null;
+
+  useEffect(() => {
+    onActiveChange?.(active);
+  }, [active]);
 
   // Reads the current link each time the popover opens on a public artifact. Opening never creates one.
   useEffect(() => {
     const opened = open && !wasOpenRef.current;
     wasOpenRef.current = open;
     if (opened && share.shared) {
-      void run("load", (client) => client.getArtifactShare(artifactId), (next) => setAlreadyOff(!next.shared));
+      void run("load", async (client) => {
+        const next = (await client.getArtifactShare(artifactId)).share;
+        onShareChange(next);
+        setAlreadyOff(!next.shared);
+      });
     }
     if (!open) {
       setError(null);
@@ -64,22 +92,9 @@ export function ShareControl({
     }
   }, [open]);
 
-  useEffect(() => {
-    if (!focusCopyRef.current || !share.shareUrl) {
-      return;
-    }
-    focusCopyRef.current = false;
-    // Focus moves only if the person is still in the popover.
-    if (contentRef.current?.contains(document.activeElement)) {
-      // Scrolling here would push the options out of a short popover.
-      linkRef.current?.querySelector("button")?.focus({ preventScroll: true });
-    }
-  }, [share.shareUrl]);
-
   async function run(
-    action: "load" | "share" | "revoke",
-    request: (client: FactroveClient) => Promise<ShareEnvelope>,
-    onSuccess: (share: ShareState) => void
+    action: "load" | "share" | "revoke" | "private" | "organization",
+    task: (client: FactroveClient) => Promise<void>
   ) {
     if (busyRef.current || pending !== null) {
       return;
@@ -88,35 +103,54 @@ export function ShareControl({
     setPending(action);
     setError(null);
     setAlreadyOff(false);
+    const client = createWebClient();
     try {
-      const envelope = await request(createWebClient());
-      onShareChange(envelope.share);
-      onSuccess(envelope.share);
+      await task(client);
     } catch (caught) {
-      setError(shareError(caught, artifactId));
+      setError(shareError(caught, artifactId, action));
+      const nextAudience = action === "organization" ? await audienceAfterChange(client, caught) : undefined;
+      if (nextAudience !== undefined) {
+        onAudienceChange?.(nextAudience);
+      }
     } finally {
       busyRef.current = false;
       setPending(null);
     }
   }
 
-  function choose(makePublic: boolean) {
-    if (makePublic === share.shared) {
+  function chooseAccess(next: AccessType) {
+    if (next === accessType || (next === "org_shared" && !organization)) {
       return;
     }
-    if (makePublic) {
-      void run("share", (client) => client.createArtifactShare(artifactId), (next) => {
-        focusCopyRef.current = Boolean(next.shareUrl);
-        if (next.shared) {
-          toast.success("Public link created");
-        }
-      });
-      return;
-    }
-    void run("revoke", (client) => client.revokeArtifactShare(artifactId), () => {
-      toast.success("Public link revoked");
+    void run(next === "private" ? "private" : "organization", async (client) => {
+      const { artifact } =
+        next === "org_shared" && organization
+          ? await client.shareArtifactWithOrganization(artifactId, organization.id)
+          : await client.makeArtifactPrivate(artifactId);
+      onAccessChange?.(artifact);
+      if (next === "org_shared" && organization) {
+        void shareResultMessage(client, artifact.organizationId, organization).then((message) => toast.success(message));
+      } else {
+        toastMadePrivate(artifact);
+      }
+      // A link made on another page is live too, so show it.
+      if (artifact.shared && !share.shareUrl) {
+        onShareChange((await client.getArtifactShare(artifactId)).share);
+      }
     });
   }
+
+  function setPublicLink(on: boolean) {
+    void run(on ? "share" : "revoke", async (client) => {
+      const next = (await (on ? client.createArtifactShare(artifactId) : client.revokeArtifactShare(artifactId))).share;
+      onShareChange(next);
+      if (next.shared === on) {
+        toast.success(on ? "Public link created" : "Public link revoked");
+      }
+    });
+  }
+
+  const status = (pending && statusText[pending]) ?? (alreadyOff ? "The public link was already turned off." : null);
 
   return (
     <Popover.Root
@@ -165,50 +199,51 @@ export function ShareControl({
           // The default keeps the panel touching the button, which would shift it once it grows.
           sticky="always"
           className="z-50 max-h-[var(--radix-popover-content-available-height)] w-[min(26rem,calc(100vw-1rem))] overflow-y-auto rounded-[14px] border border-line bg-lilac p-3 shadow-[0_24px_48px_-24px_color-mix(in_srgb,var(--peri-d)_60%,transparent)] outline-none"
+          onOpenAutoFocus={(event) => {
+            // The current choice, not the first option's help button.
+            const current = contentRef.current?.querySelector<HTMLElement>('[role="radio"][aria-checked="true"]');
+            if (current) {
+              event.preventDefault();
+              current.focus({ preventScroll: true });
+            }
+          }}
           onEscapeKeyDown={(event) => {
             if (isSharePasswordField(event.target)) {
               event.preventDefault();
             }
           }}
         >
-          <AudienceOptions
+          <AccessOptions
             accessType={accessType}
-            organizationName={organizationName}
-            shared={share.shared}
-            passwordProtected={share.passwordProtected}
+            organizationName={accessType === "private" ? organization?.name ?? null : organizationName}
+            organizationAvailable={accessType === "org_shared" || organization !== null}
+            publicLink={share.shared}
             busy={pending !== null}
-            onChoose={choose}
+            onChoose={chooseAccess}
           />
-          {pending === "load" || pending === "share" || pending === "revoke" || alreadyOff ? (
-            <p role="status" className="mt-3 text-sm text-muted-foreground">
-              {pending === "load"
-                ? "Loading the public link…"
-                : pending === "share"
-                  ? "Creating the public link…"
-                  : pending === "revoke"
-                    ? "Turning the public link off…"
-                    : "The public link was already turned off."}
+          <PublicLinkSwitch share={share} busy={pending !== null} onChange={setPublicLink} />
+          {share.shared ? (
+            <SharePanelDetails
+              artifactId={artifactId}
+              share={share}
+              pending={pending}
+              setPending={setPending}
+              onChange={(next) => {
+                onShareChange(next);
+                setError(null);
+              }}
+              onError={(caught) => setError(shareError(caught, artifactId, "password"))}
+            />
+          ) : null}
+          {status ? (
+            <p role="status" className="mt-2 text-sm text-muted-foreground">
+              {status}
             </p>
           ) : null}
           {error ? (
-            <p role="alert" className="mt-3 text-sm break-words text-destructive">
+            <p role="alert" className="mt-2 text-sm break-words text-destructive">
               {error}
             </p>
-          ) : null}
-          {share.shared ? (
-            <div ref={linkRef}>
-              <SharePanelDetails
-                artifactId={artifactId}
-                share={share}
-                pending={pending}
-                setPending={setPending}
-                onChange={(next) => {
-                  onShareChange(next);
-                  setError(null);
-                }}
-                onError={(caught) => setError(shareError(caught, artifactId))}
-              />
-            </div>
           ) : null}
         </Popover.Content>
       </Popover.Portal>
@@ -217,7 +252,7 @@ export function ShareControl({
 }
 
 // The panel at its tallest, with a public link or the password form, and its distance from the edges.
-const PANEL_HEIGHT = 400;
+const PANEL_HEIGHT = 500;
 const PANEL_WIDTH = 416;
 const PANEL_MARGIN = 8;
 
@@ -252,46 +287,45 @@ export function keepLink(current: ShareState, next: { shared: boolean; passwordP
   };
 }
 
-function AudienceOptions({
+function AccessOptions({
   accessType,
   organizationName,
-  shared,
-  passwordProtected,
+  organizationAvailable,
+  publicLink,
   busy,
   onChoose
 }: {
   accessType: AccessType;
   organizationName: string | null;
-  shared: boolean;
-  passwordProtected: boolean;
+  organizationAvailable: boolean;
+  publicLink: boolean;
   busy: boolean;
-  onChoose: (makePublic: boolean) => void;
+  onChoose: (accessType: AccessType) => void;
 }) {
   const labelId = useId();
+  // One tooltip at a time.
+  const [helpFor, setHelpFor] = useState<AccessType | null>(null);
+  const members = organizationName ? <bdi>{organizationName}</bdi> : "your organization";
   const options = [
-    accessType === "private"
-      ? { makePublic: false, icon: LockKeyhole, title: "Private", detail: "Only you" }
-      : {
-          makePublic: false,
-          icon: Users,
-          title: "Organization",
-          detail: organizationName ? (
-            <>
-              Members of <bdi>{organizationName}</bdi>
-            </>
-          ) : (
-            "Members of your organization"
-          )
-        },
     {
-      makePublic: true,
-      icon: Globe,
-      title: "Public",
-      detail: passwordProtected ? "Anyone with the link and its password, no account needed" : "Anyone with the link, no account needed"
+      value: "private",
+      icon: LockKeyhole,
+      title: "Private",
+      detail: publicLink ? "Only you, plus anyone with the public link" : "Only you",
+      help: `Only you can open this when you are logged in to Factrove.${
+        publicLink ? " Anyone with the public link can still open it. Turn the link off to stop that." : ""
+      }`
+    },
+    {
+      value: "org_shared",
+      icon: Users,
+      title: "Organization",
+      detail: organizationAvailable ? <>Members of {members}</> : "You are not in an organization",
+      help: <>People logged in to Factrove can open this if they are members of {members}.</>
     }
-  ];
+  ] as const;
 
-  // Arrow keys only move focus. Choosing takes Space, Enter, or a click, so no key press publishes by accident.
+  // Arrow keys only move focus. Choosing takes Space, Enter, or a click, so no key press shares by accident.
   function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
     const step = event.key === "ArrowDown" || event.key === "ArrowRight" ? 1 : event.key === "ArrowUp" || event.key === "ArrowLeft" ? -1 : 0;
     if (step === 0) {
@@ -306,51 +340,145 @@ function AudienceOptions({
   return (
     <>
       <p id={labelId} className="text-sm font-semibold">
-        Who can open this
+        Who can open this on Factrove
       </p>
       <div role="radiogroup" aria-labelledby={labelId} aria-busy={busy} className="mt-1.5 grid gap-1.5" onKeyDown={onKeyDown}>
-        {options.map(({ makePublic, icon: Icon, title, detail }) => {
-          const checked = makePublic === shared;
+        {options.map(({ value, icon: Icon, title, detail, help }) => {
+          const checked = value === accessType;
+          const disabled = busy || (value === "org_shared" && !organizationAvailable);
           const titleId = `${labelId}-${title}`;
           const detailId = `${titleId}-detail`;
           return (
-            <button
-              key={title}
-              type="button"
-              role="radio"
-              aria-checked={checked}
-              aria-disabled={busy || undefined}
-              aria-labelledby={titleId}
-              aria-describedby={detailId}
-              tabIndex={checked ? 0 : -1}
-              className={cn(
-                "flex w-full min-w-0 items-center gap-2.5 rounded-[10px] border bg-white px-2.5 py-1.5 text-left focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-peri-d aria-disabled:cursor-default aria-disabled:opacity-60",
-                checked ? "border-peri-d" : "cursor-pointer border-line hover:border-peri-d"
-              )}
-              onClick={() => {
-                if (!busy) {
-                  onChoose(makePublic);
-                }
-              }}
-            >
-              <Icon aria-hidden="true" className="size-4 shrink-0 text-peri-d" />
-              <span className="min-w-0 flex-1">
-                <span id={titleId} className="block text-sm font-medium">
-                  {title}
+            <div key={title} className="relative">
+              <button
+                type="button"
+                role="radio"
+                aria-checked={checked}
+                aria-disabled={disabled || undefined}
+                aria-labelledby={titleId}
+                aria-describedby={detailId}
+                tabIndex={checked ? 0 : -1}
+                className={cn(
+                  "flex w-full min-w-0 items-center gap-2.5 rounded-[10px] border bg-white px-2.5 py-1.5 text-left focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-peri-d aria-disabled:cursor-default aria-disabled:opacity-60",
+                  checked ? "border-peri-d" : "cursor-pointer border-line hover:border-peri-d"
+                )}
+                onClick={() => {
+                  if (!disabled) {
+                    onChoose(value);
+                  }
+                }}
+              >
+                <Icon aria-hidden="true" className="size-4 shrink-0 text-peri-d" />
+                <span className="min-w-0 flex-1 pr-8">
+                  <span id={titleId} className="block text-sm font-medium">
+                    {title}
+                  </span>
+                  <span id={detailId} className="block text-xs break-words text-muted-foreground">
+                    {detail}
+                  </span>
                 </span>
-                <span id={detailId} className="block text-xs break-words text-muted-foreground">
-                  {detail}
-                </span>
-              </span>
-              <span
-                aria-hidden="true"
-                className={cn("size-4 shrink-0 rounded-full bg-white", checked ? "border-[5px] border-peri-d" : "border border-line")}
-              />
-            </button>
+                <span
+                  aria-hidden="true"
+                  className={cn("size-4 shrink-0 rounded-full bg-white", checked ? "border-[5px] border-peri-d" : "border border-line")}
+                />
+              </button>
+              {/* Beside the radio, not in it, because a button cannot hold another one. */}
+              <HelpTip
+                label={`About ${title}`}
+                open={helpFor === value}
+                setOpen={(next) => setHelpFor((current) => (next ? value : current === value ? null : current))}
+                className="absolute top-1/2 right-9 -translate-y-1/2"
+              >
+                {help}
+              </HelpTip>
+            </div>
           );
         })}
       </div>
     </>
+  );
+}
+
+function HelpTip({
+  label,
+  open,
+  setOpen,
+  className,
+  children
+}: {
+  label: string;
+  open: boolean;
+  setOpen: (open: boolean) => void;
+  className?: string;
+  children: ReactNode;
+}) {
+  return (
+    <Tooltip.Provider delayDuration={150}>
+      <Tooltip.Root open={open} onOpenChange={setOpen}>
+        <Tooltip.Trigger asChild>
+          <button
+            type="button"
+            aria-label={label}
+            className={cn(
+              "grid size-6 cursor-help place-items-center rounded-full text-muted-foreground hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-peri-d",
+              className
+            )}
+            // Radix closes a tooltip on press. A tap has no hover, so a press opens it here.
+            onPointerDown={(event) => event.preventDefault()}
+            onClick={(event) => {
+              event.preventDefault();
+              setOpen(true);
+            }}
+          >
+            <CircleHelp aria-hidden="true" className="size-4" />
+          </button>
+        </Tooltip.Trigger>
+        <Tooltip.Portal>
+          <Tooltip.Content
+            side="top"
+            sideOffset={4}
+            collisionPadding={PANEL_MARGIN}
+            className="z-[60] max-w-64 rounded-lg bg-ink px-3 py-2 text-xs leading-4 text-white"
+          >
+            {children}
+          </Tooltip.Content>
+        </Tooltip.Portal>
+      </Tooltip.Root>
+    </Tooltip.Provider>
+  );
+}
+
+function PublicLinkSwitch({ share, busy, onChange }: { share: ShareState; busy: boolean; onChange: (on: boolean) => void }) {
+  const id = useId();
+  return (
+    <div className="mt-3 flex items-center gap-2.5 border-t border-line pt-3">
+      <Globe aria-hidden="true" className="ml-2.5 size-4 shrink-0 text-peri-d" />
+      <div className="min-w-0 flex-1">
+        <label htmlFor={id} className="block cursor-pointer text-sm font-semibold">
+          Public link
+        </label>
+        <p id={`${id}-detail`} className="text-xs text-muted-foreground">
+          {share.passwordProtected
+            ? "Anyone with the link and its password can open this, no account needed"
+            : "Anyone with the link can open this, no account needed"}
+        </p>
+      </div>
+      <Switch.Root
+        id={id}
+        checked={share.shared}
+        aria-describedby={`${id}-detail`}
+        // Not "disabled", which would drop keyboard focus while the change is saved.
+        aria-disabled={busy || undefined}
+        className="mr-2.5 inline-flex h-6 w-10 shrink-0 cursor-pointer items-center rounded-full border border-muted-foreground bg-white px-0.5 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-peri-d aria-disabled:cursor-default aria-disabled:opacity-60 data-[state=checked]:border-peri-d data-[state=checked]:bg-peri-d"
+        onCheckedChange={(on) => {
+          if (!busy) {
+            onChange(on);
+          }
+        }}
+      >
+        <Switch.Thumb className="block size-4 rounded-full bg-muted-foreground data-[state=checked]:translate-x-[18px] data-[state=checked]:bg-white" />
+      </Switch.Root>
+    </div>
   );
 }
 
@@ -396,8 +524,8 @@ function SharePanelDetails({
           ) : null}
           <p className="mt-1.5 text-xs text-muted-foreground">
             {share.passwordProtected
-              ? "Switching back turns this link and its password off for good. Going public again creates a new link without a password."
-              : "Switching back turns this link off for good. Going public again creates a new link."}
+              ? "Turning this off ends this link and its password for good."
+              : "Turning this off ends this link for good."}
           </p>
         </>
       )}
@@ -627,7 +755,7 @@ export function shareToggleLabel(pending: Pending, shared: boolean): string {
   return shared ? "Sharing" : "Share";
 }
 
-function shareError(error: unknown, artifactId: string): string {
+function shareError(error: unknown, artifactId: string, action: NonNullable<Pending>): string {
   if (error instanceof FactroveApiError && error.status === 401) {
     window.location.assign(authPageHref("login", `/artifacts/${artifactId}`));
     return "Sign in to continue.";
@@ -635,5 +763,7 @@ function shareError(error: unknown, artifactId: string): string {
   if (error instanceof FactroveApiError && error.message.trim().length > 0) {
     return error.message;
   }
-  return "The public link could not be updated.";
+  return action === "private" || action === "organization"
+    ? "Access could not be changed."
+    : "The public link could not be updated.";
 }

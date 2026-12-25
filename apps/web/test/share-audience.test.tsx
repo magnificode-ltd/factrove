@@ -53,21 +53,40 @@ function artifact(overrides: Partial<ArtifactDto> = {}): ArtifactDto {
   };
 }
 
-/** A share endpoint that keeps state. `fail` answers the next request with an error. */
-function shareApi(initial: ShareState = closed) {
-  const api = { methods: [] as string[], state: initial, fail: null as string | null, hold: null as Promise<void> | null };
+/** Share and access endpoints that keep state. `fail` answers the next request with an error. */
+function shareApi(initial: ShareState = closed, accessType: ArtifactDto["accessType"] = "private") {
+  const api = {
+    methods: [] as string[],
+    state: initial,
+    accessType,
+    fail: null as string | null,
+    failCode: "INTERNAL_ERROR",
+    context: organization,
+    hold: null as Promise<void> | null
+  };
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     // The viewer also loads its artifact frame through fetch.
-    if (!String(input).endsWith("/share")) return new Response("<p>Hello</p>");
-    const method = init?.method ?? "GET";
+    const json = (body: unknown) => new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
+    if (String(input).endsWith("/context")) {
+      return json({ user: { id: "local-user", name: "Local User" }, organization: api.context });
+    }
+    const body = init?.method === "PATCH" ? JSON.parse(String(init.body)) : null;
+    if (!body && !String(input).endsWith("/share")) return new Response("<p>Hello</p>");
+    const method = body ? `PATCH ${[body.accessType, body.organizationId].filter(Boolean).join(" ")}` : init?.method ?? "GET";
     api.methods.push(method);
     await api.hold;
     if (api.fail) {
       const message = api.fail;
       api.fail = null;
-      return new Response(JSON.stringify({ error: { code: "INTERNAL_ERROR", message } }), {
-        status: 500,
+      return new Response(JSON.stringify({ error: { code: api.failCode, message } }), {
+        status: api.failCode === "ORGANIZATION_CHANGED" ? 409 : 500,
         headers: { "content-type": "application/json" }
+      });
+    }
+    if (body) {
+      api.accessType = body.accessType;
+      return json({
+        artifact: artifact({ accessType: api.accessType, shared: api.state.shared, passwordProtected: api.state.passwordProtected })
       });
     }
     if (method === "POST") api.state = open;
@@ -90,10 +109,10 @@ function render(node: ReactNode) {
   return container;
 }
 
-function card(item: ArtifactDto, canShare = true) {
+function card(item: ArtifactDto, canShare = true, props: Partial<Parameters<typeof ArtifactCard>[0]> = {}) {
   return render(
     <ul>
-      <ArtifactCard artifact={item} now={Date.parse("2026-11-22T12:02:00.000Z")} canShare={canShare} organization={organization} />
+      <ArtifactCard artifact={item} now={Date.parse("2026-11-22T12:02:00.000Z")} canShare={canShare} organization={organization} {...props} />
     </ul>
   );
 }
@@ -126,6 +145,8 @@ const radio = (index: 0 | 1) => {
   return found;
 };
 const checked = () => radios().map((item) => item.getAttribute("aria-checked"));
+const publicLink = () => one<HTMLButtonElement>('[role="switch"]');
+const linkOn = () => publicLink().getAttribute("aria-checked") === "true";
 const popover = () => document.querySelector('[aria-label="Sharing"]');
 
 async function openMenu() {
@@ -154,65 +175,192 @@ function dialogButton(name: string): HTMLButtonElement {
 }
 
 describe("who can open an artifact", () => {
-  it("opens without publishing, goes public, and comes back", async () => {
+  it("opens without publishing, and turns the public link on and off", async () => {
     const api = shareApi();
     card(artifact());
     expect(badge().textContent).toBe("Private");
 
     await click(trigger());
     expect(api.methods).toEqual([]);
-    expect(document.querySelector('[role="radiogroup"]')?.getAttribute("aria-labelledby")).toBeTruthy();
-    expect(radios().map((item) => item.textContent)).toEqual(["PrivateOnly you", "PublicAnyone with the link, no account needed"]);
+    const group = one('[role="radiogroup"]');
+    expect(document.getElementById(group.getAttribute("aria-labelledby") ?? "")?.textContent).toBe("Who can open this on Factrove");
+    expect(radios().map((item) => item.textContent)).toEqual(["PrivateOnly you", "OrganizationMembers of Local Organization"]);
     expect(checked()).toEqual(["true", "false"]);
+    expect(document.activeElement).toBe(radio(0));
+    expect(linkOn()).toBe(false);
+    expect(document.querySelector(`label[for="${publicLink().id}"]`)?.textContent).toBe("Public link");
     expect(document.querySelector('[data-testid="share-url"]')).toBeNull();
 
     await click(radio(0));
     expect(api.methods).toEqual([]);
 
-    radio(1).focus();
-    await click(radio(1));
+    await click(publicLink());
     expect(api.methods).toEqual(["POST"]);
-    expect(checked()).toEqual(["false", "true"]);
-    expect(badge().textContent).toBe("Public");
+    expect(linkOn()).toBe(true);
+    expect(checked()).toEqual(["true", "false"]);
+    expect(badge().textContent).toBe("Private + public link");
     expect(badge().getAttribute("data-access")).toBe("private");
     expect(badge().getAttribute("data-public")).toBe("true");
     expect(trigger().textContent).toBe("Sharing");
     expect(one('[data-testid="share-url"]').textContent).toBe(shareUrl);
-    expect(document.body.textContent).toContain("Switching back turns this link off for good. Going public again creates a new link.");
-    expect(document.body.textContent).not.toContain("Stop sharing");
-    expect(document.activeElement?.textContent).toBe("Copy link");
+    expect(document.body.textContent).toContain("Turning this off ends this link for good.");
     expect(toast.success).toHaveBeenCalledWith("Public link created");
 
-    await click(radio(0));
+    await click(publicLink());
     expect(api.methods).toEqual(["POST", "DELETE"]);
     expect(popover()).not.toBeNull();
-    expect(checked()).toEqual(["true", "false"]);
+    expect(linkOn()).toBe(false);
     expect(badge().textContent).toBe("Private");
-    expect(badge().getAttribute("data-public")).toBe("false");
     expect(trigger().textContent).toBe("Share");
     expect(document.querySelector('[data-testid="share-url"]')).toBeNull();
     expect(toast.success).toHaveBeenCalledWith("Public link revoked");
   });
 
-  it("returns an organization artifact to the organization", async () => {
-    const api = shareApi();
+  it("keeps an organization artifact shared with the organization while its link is on", async () => {
+    const api = shareApi(closed, "org_shared");
     card(artifact({ accessType: "org_shared" }));
     await click(trigger());
-    expect(radio(0).textContent).toBe("OrganizationMembers of Local Organization");
-    await click(radio(1));
-    expect(badge().textContent).toBe("Public");
-    expect(badge().getAttribute("data-access")).toBe("org_shared");
-    await click(radio(0));
+    await click(publicLink());
+    expect(checked()).toEqual(["false", "true"]);
+    expect(linkOn()).toBe(true);
+    expect(badge().textContent).toBe("Organization + public link");
+    expect(document.body.textContent).toContain("Turning this off ends this link for good.");
+    await click(publicLink());
     expect(api.methods).toEqual(["POST", "DELETE"]);
+    expect(checked()).toEqual(["false", "true"]);
     expect(badge().textContent).toBe("Organization shared");
-    expect(radio(0).textContent).toBe("OrganizationMembers of Local Organization");
+  });
+
+  it("explains each option in its own help tooltip without choosing it", async () => {
+    const api = shareApi();
+    card(artifact());
+    await click(trigger());
+    for (const [name, text] of [
+      ["Private", "Only you can open this when you are logged in to Factrove."],
+      ["Organization", "People logged in to Factrove can open this if they are members of Local Organization."]
+    ]) {
+      const help = one<HTMLButtonElement>(`button[aria-label="About ${name}"]`);
+      expect(help.closest('[role="radio"]')).toBeNull();
+      await click(help);
+      expect([...document.querySelectorAll('[role="tooltip"]')].map((tip) => tip.textContent)).toEqual([text]);
+    }
+    expect(api.methods).toEqual([]);
+    expect(checked()).toEqual(["true", "false"]);
   });
 
   it("does not name an organization that is not the artifact's", async () => {
     shareApi();
     card(artifact({ accessType: "org_shared", organizationId: "other-org" }));
     await click(trigger());
-    expect(radio(0).textContent).toBe("OrganizationMembers of your organization");
+    expect(radio(1).textContent).toBe("OrganizationMembers of your organization");
+  });
+
+  for (const [from, linked, to, calls, linkAfter] of [
+    ["private", false, "org_shared", ["PATCH org_shared local-org"], false],
+    ["private", true, "org_shared", ["GET", "PATCH org_shared local-org"], true],
+    ["org_shared", false, "private", ["PATCH private"], false],
+    ["org_shared", true, "private", ["GET", "PATCH private"], true]
+  ] as const) {
+    for (const surface of ["library", "viewer"]) {
+      it(`goes from ${from} to ${to} in the ${surface} ${linked ? "with" : "without"} a public link`, async () => {
+        const share = linked ? open : closed;
+        const api = shareApi(share, from);
+        const item = artifact({ accessType: from, shared: linked });
+        if (surface === "library") card(item);
+        else render(<ViewerScreen state={{ status: "ready", artifact: item, organization, owner: true, share }} />);
+        await click(trigger());
+        await click(radio(to === "private" ? 0 : 1));
+        expect(api.methods).toEqual(calls);
+        expect(api.accessType).toBe(to);
+        expect(api.state.shared).toBe(linkAfter);
+        expect(checked()).toEqual([String(to === "private"), String(to === "org_shared")]);
+        expect(linkOn()).toBe(linkAfter);
+        expect(document.querySelector('[data-testid="share-url"]')?.textContent).toBe(linkAfter ? shareUrl : undefined);
+        expect(badge().textContent).toBe(
+          linkAfter
+            ? to === "private" ? "Private + public link" : "Organization + public link"
+            : to === "private" ? "Private" : "Organization shared"
+        );
+        expect(radio(0).textContent).toBe(linkAfter ? "PrivateOnly you, plus anyone with the public link" : "PrivateOnly you");
+        if (to === "private") {
+          expect(vi.mocked(toast.success).mock.calls[0]).toEqual(
+            linkAfter ? ["Made private", { description: "The public link still works." }] : ["Made private"]
+          );
+          await click(one('button[aria-label="About Private"]'));
+          expect(one('[role="tooltip"]').textContent?.includes("Anyone with the public link can still open it.")).toBe(linkAfter);
+        }
+        expect(trigger().textContent).toBe(linkAfter ? "Sharing" : "Share");
+        expect(document.querySelector('[role="dialog"][data-testid]')).toBeNull();
+        expect(popover()).not.toBeNull();
+        expect(toast.success).toHaveBeenCalledTimes(1);
+      });
+    }
+  }
+
+  it("shows a link made on another page once an access change reports it", async () => {
+    const api = shareApi(open);
+    card(artifact());
+    await click(trigger());
+    expect(linkOn()).toBe(false);
+    await click(radio(1));
+    expect(api.methods).toEqual(["PATCH org_shared local-org", "GET"]);
+    expect(linkOn()).toBe(true);
+    expect(one('[data-testid="share-url"]').textContent).toBe(shareUrl);
+  });
+
+  it("keeps the access and the link when an access change fails", async () => {
+    const api = shareApi(open);
+    card(artifact({ shared: true }));
+    await click(trigger());
+    api.fail = "Try again later.";
+    await click(radio(1));
+    expect(document.querySelector('[role="alert"]')?.textContent).toBe("Try again later.");
+    expect(checked()).toEqual(["true", "false"]);
+    expect(linkOn()).toBe(true);
+    expect(one('[data-testid="share-url"]').textContent).toBe(shareUrl);
+    expect(toast.success).not.toHaveBeenCalled();
+  });
+
+  it("names the new organization and asks again when it changed", async () => {
+    const api = shareApi();
+    card(artifact());
+    await click(trigger());
+    api.fail = "Your organization changed.";
+    api.failCode = "ORGANIZATION_CHANGED";
+    api.context = { id: "next-org", name: "Next Organization" };
+    await click(radio(1));
+    expect(checked()).toEqual(["true", "false"]);
+    expect(document.querySelector('[role="alert"]')?.textContent).toBe("Your organization changed.");
+    expect(radio(1).textContent).toBe("OrganizationMembers of Next Organization");
+    await click(radio(1));
+    expect(api.methods).toEqual(["PATCH org_shared local-org", "PATCH org_shared next-org"]);
+  });
+
+  it("shows Organization but disables it without a current organization", async () => {
+    const api = shareApi();
+    card(artifact(), true, { organization: null });
+    await click(trigger());
+    expect(radio(1).textContent).toBe("OrganizationYou are not in an organization");
+    expect(radio(1).getAttribute("aria-disabled")).toBe("true");
+    await click(radio(1));
+    expect(api.methods).toEqual([]);
+  });
+
+  it("keeps a row made private in the organization list until the panel closes", async () => {
+    const reload = vi.spyOn(window.location, "reload").mockImplementation(() => {});
+    shareApi(closed, "org_shared");
+    card(artifact({ accessType: "org_shared" }), true, { organizationList: true });
+    await click(trigger());
+    await click(radio(0));
+    expect(reload).not.toHaveBeenCalled();
+    await click(radio(1));
+    await click(trigger());
+    expect(reload).not.toHaveBeenCalled();
+    await click(trigger());
+    await click(radio(0));
+    await click(trigger());
+    expect(reload).toHaveBeenCalledTimes(1);
+    reload.mockRestore();
   });
 
   it("keeps the badge as text", async () => {
@@ -239,19 +387,19 @@ describe("who can open an artifact", () => {
     expect(api.methods).toEqual(["GET"]);
   });
 
-  it("warns that switching back drops the password, and hides the link while the password is edited", async () => {
+  it("says the password ends with the link, and hides the link while the password is edited", async () => {
     shareApi({ ...open, passwordProtected: true });
     card(artifact({ shared: true, passwordProtected: true }));
     await click(trigger());
     expect(document.body.textContent).toContain(
-      "Switching back turns this link and its password off for good. Going public again creates a new link without a password."
+      "Turning this off ends this link and its password for good."
     );
     const change = [...document.querySelectorAll("button")].find((button) => button.textContent === "Change password");
     if (!change) throw new Error("change password missing");
     await click(change);
     expect(document.querySelector('input[name="share-password"]')).not.toBeNull();
     expect(document.querySelector('[data-testid="share-url"]')).toBeNull();
-    expect(document.body.textContent).not.toContain("Switching back");
+    expect(document.body.textContent).not.toContain("Turning this off");
   });
 
   it("shows the true state when the link was turned off elsewhere", async () => {
@@ -261,6 +409,7 @@ describe("who can open an artifact", () => {
     expect(api.methods).toEqual(["GET"]);
     expect(checked()).toEqual(["true", "false"]);
     expect(badge().textContent).toBe("Private");
+    expect(linkOn()).toBe(false);
     expect(document.body.textContent).toContain("The public link was already turned off.");
   });
 
@@ -291,16 +440,18 @@ describe("who can open an artifact", () => {
       release = resolve;
     });
     api.fail = "Sharing is unavailable right now.";
-    await click(radio(1));
+    await click(publicLink());
     expect(radios().map((item) => item.getAttribute("aria-disabled"))).toEqual(["true", "true"]);
+    expect(publicLink().getAttribute("aria-disabled")).toBe("true");
     await click(radio(1));
+    await click(publicLink());
     expect(api.methods).toEqual(["POST"]);
 
     release();
     await settle();
     expect(document.querySelector('[role="alert"]')?.textContent).toBe("Sharing is unavailable right now.");
     expect(radios().map((item) => item.getAttribute("aria-disabled"))).toEqual([null, null]);
-    expect(checked()).toEqual(["true", "false"]);
+    expect(linkOn()).toBe(false);
     expect(badge().textContent).toBe("Private");
     expect(toast.success).not.toHaveBeenCalled();
   });
@@ -310,17 +461,17 @@ describe("who can open an artifact", () => {
     card(artifact({ shared: true }));
     await click(trigger());
     api.fail = "Try again later.";
-    await click(radio(0));
+    await click(publicLink());
     expect(document.querySelector('[role="alert"]')?.textContent).toBe("Try again later.");
-    expect(checked()).toEqual(["false", "true"]);
-    expect(badge().textContent).toBe("Public");
+    expect(linkOn()).toBe(true);
+    expect(badge().textContent).toBe("Private + public link");
   });
 
   it("makes an organization artifact private from the row menu and updates everything", async () => {
     const methods: string[] = [];
     vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
       methods.push(`${init?.method ?? "GET"} ${String(init?.body ?? "")}`);
-      return new Response(JSON.stringify({ artifact: artifact() }), {
+      return new Response(JSON.stringify({ artifact: artifact({ shared: true, passwordProtected: true }) }), {
         status: 200,
         headers: { "content-type": "application/json" }
       });
@@ -329,15 +480,15 @@ describe("who can open an artifact", () => {
     await chooseFromMenu("Make private");
     const dialog = one('[role="dialog"]');
     expect(dialog.textContent).toContain(
-      "Members of Local Organization will no longer be able to open it. Its public link and password are turned off for good."
+      "Members of Local Organization will no longer be able to open it. Its public link stays on, so anyone with the link and its password can still open it. You can turn the link off in Share."
     );
     await click(dialogButton("Make private"));
     expect(methods).toEqual(['PATCH {"accessType":"private"}']);
     expect(document.querySelector('[role="dialog"]')).toBeNull();
-    expect(badge().textContent).toBe("Private");
+    expect(badge().textContent).toBe("Private + public link");
     expect(badge().getAttribute("data-access")).toBe("private");
-    expect(trigger().textContent).toBe("Share");
-    expect(toast.success).toHaveBeenCalledWith("Made private");
+    expect(trigger().textContent).toContain("Sharing");
+    expect(toast.success).toHaveBeenCalledWith("Made private", { description: "The public link still works." });
     await openMenu();
     expect(menuItems()).toContain("Share with Local Organization");
     expect(menuItems()).not.toContain("Make private");
@@ -378,7 +529,7 @@ describe("who can open an artifact", () => {
   it("shows someone who is not the owner that it is public, as text", () => {
     card(artifact({ accessType: "org_shared", shared: true }), false);
     expect(badge().tagName).toBe("SPAN");
-    expect(badge().textContent).toBe("Public");
+    expect(badge().textContent).toBe("Organization + public link");
     expect(badge().getAttribute("data-access")).toBe("org_shared");
   });
 
@@ -388,10 +539,10 @@ describe("who can open an artifact", () => {
     expect(badge().tagName).toBe("SPAN");
     await click(trigger());
     expect(api.methods).toEqual([]);
-    await click(radio(1));
-    expect(badge().textContent).toBe("Public");
+    await click(publicLink());
+    expect(badge().textContent).toBe("Private + public link");
     expect(trigger().textContent).toBe("Sharing");
-    await click(radio(0));
+    await click(publicLink());
     expect(badge().textContent).toBe("Private");
     expect(trigger().textContent).toBe("Share");
   });
@@ -399,6 +550,6 @@ describe("who can open an artifact", () => {
   it("keeps the viewer badge static for a reader", () => {
     render(<ViewerScreen state={{ status: "ready", artifact: artifact({ shared: true }), organization, owner: false, share: null }} />);
     expect(badge().tagName).toBe("SPAN");
-    expect(badge().textContent).toBe("Public");
+    expect(badge().textContent).toBe("Private + public link");
   });
 });

@@ -13,6 +13,15 @@ export type MakePrivateHandle = {
   open: (returnFocus?: HTMLButtonElement | null) => void;
 };
 
+/** Says so when a public link still opens the artifact. */
+export function toastMadePrivate(artifact: Pick<ArtifactDto, "shared">) {
+  if (artifact.shared) {
+    toast.success("Made private", { description: "The public link still works." });
+  } else {
+    toast.success("Made private");
+  }
+}
+
 /** The confirmation behind the "Make private" menu item. */
 export function MakePrivateControl({
   artifactId,
@@ -74,7 +83,7 @@ export function MakePrivateControl({
     try {
       const envelope = await createWebClient().makeArtifactPrivate(artifactId);
       focusAccessOnCloseRef.current = true;
-      toast.success("Made private");
+      toastMadePrivate(envelope.artifact);
       setOpen(false);
       onMadePrivate(envelope.artifact);
     } catch (caught) {
@@ -99,8 +108,8 @@ export function MakePrivateControl({
           Members of {members} will no longer be able to open it.
           {shared
             ? passwordProtected
-              ? " Its public link and password are turned off for good."
-              : " Its public link is turned off for good."
+              ? " Its public link stays on, so anyone with the link and its password can still open it. You can turn the link off in Share."
+              : " Its public link stays on, so anyone with the link can still open it. You can turn the link off in Share."
             : null}
         </>
       }

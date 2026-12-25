@@ -3567,7 +3567,7 @@ describe("HTTP API", () => {
     }
   });
 
-  it("does not write, or clear a public link, when the artifact is already private", async () => {
+  it("does not write when the artifact is already private", async () => {
     const artifact = await upload(baseUrl, "already-private.html", new TextEncoder().encode("<p>kept</p>"));
     const created = shareEnvelopeSchema.parse(
       await (await ownerFetch(`${baseUrl}/api/v1/artifacts/${artifact.id}/share`, { method: "POST" })).json(),
@@ -3583,7 +3583,7 @@ describe("HTTP API", () => {
     expect((await globalThis.fetch(publicPath(baseUrl, artifact.id, token))).status).toBe(200);
   });
 
-  it("clears a link written while the request waits for the artifact", async () => {
+  it("keeps a link written while the request waits for the artifact", async () => {
     const artifact = await upload(baseUrl, "private-wait.html", new TextEncoder().encode("<p>wait</p>"), {
       accessType: "org_shared",
     });
@@ -3600,8 +3600,8 @@ describe("HTTP API", () => {
     expect(response.status).toBe(200);
     const row = await prisma.artifact.findUniqueOrThrow({ where: { id: artifact.id } });
     expect(row.accessType).toBe("private");
-    expect(row.shareToken).toBeNull();
-    expect(row.shareTokenHash).toBeNull();
+    expect(row.shareToken).toBe("written-while-waiting");
+    expect(row.shareTokenHash).toBe("a".repeat(64));
   });
 
   it("leaves a consistent row when making private races with link creation", async () => {
@@ -3621,9 +3621,9 @@ describe("HTTP API", () => {
       ).share;
       const reported = artifactEnvelopeSchema.parse(await changed.json()).artifact;
       expect(reported.accessType).toBe("private");
-      expect(reported.shared).toBe(false);
-      // Ordered before: the link is gone. Ordered after: the only link is the one that request returned.
-      expect(now.shareUrl === null || now.shareUrl === link).toBe(true);
+      // Either order keeps the one link that the share request returned.
+      expect(link).toBeTruthy();
+      expect(now.shareUrl).toBe(link);
       expect((await prisma.artifact.findUniqueOrThrow({ where: { id: artifact.id } })).accessType).toBe("private");
     }
   });
@@ -4726,7 +4726,7 @@ describe("HTTP API", () => {
       return `${baseUrl}${url.pathname}${url.search}`;
     }
 
-    it("takes access away from members and kills the public link when made private", async () => {
+    it("takes access away from members and keeps the public link when made private", async () => {
       const bytes = new TextEncoder().encode("<p>was shared</p>");
       const artifact = await upload(baseUrl, "was-shared.html", bytes, { accessType: "org_shared" });
       const member = await createUserWithApiKey(prisma, {
@@ -4756,6 +4756,9 @@ describe("HTTP API", () => {
       const opened = publicArtifactEnvelopeSchema.parse(await (await openWithGrant(ip, artifact.id, token, grant)).json());
       const ticketed = contentPath(opened.artifact.contentUrl);
 
+      const before = await prisma.artifact.findUniqueOrThrow({ where: { id: artifact.id } });
+      expect(before.shareTokenHash).not.toBeNull();
+
       const response = await patchAccess(baseUrl, artifact.id, { accessType: "private" }, {
         cookie: owner.cookie,
         headers: { origin: "http://localhost:3000" },
@@ -4765,13 +4768,13 @@ describe("HTTP API", () => {
       expect(dto).toMatchObject({
         accessType: "private",
         organizationId: localOrganizationFixture.id,
-        shared: false,
-        passwordProtected: false,
+        shared: true,
+        passwordProtected: true,
       });
       const row = await prisma.artifact.findUniqueOrThrow({ where: { id: artifact.id } });
-      expect(row.shareToken).toBeNull();
-      expect(row.shareTokenHash).toBeNull();
-      expect(row.sharePasswordHash).toBeNull();
+      expect(row.shareToken).toBe(before.shareToken);
+      expect(row.shareTokenHash).toBe(before.shareTokenHash);
+      expect(row.sharePasswordHash).toBe(before.sharePasswordHash);
 
       expect((await globalThis.fetch(detailUrl, asMember)).status).toBe(404);
       for (const query of ["", "?format=markdown", "?format=html"]) {
@@ -4782,12 +4785,15 @@ describe("HTTP API", () => {
       );
       expect(list.items.map((item) => item.id)).not.toContain(artifact.id);
       expect((await globalThis.fetch(granted)).status).toBe(404);
-      expect((await openWithGrant(ip, artifact.id, token)).status).toBe(404);
-      expect((await openWithGrant(ip, artifact.id, token, grant)).status).toBe(404);
-      expect((await asVisitor(ip, ticketed)).status).toBe(404);
-      expect((await unlock(ip, artifact.id, token, "correct horse 42")).status).toBe(404);
+      // The public link and its password are a separate setting. They work until the creator revokes them.
+      expect((await openWithGrant(ip, artifact.id, token)).status).toBe(401);
+      expect((await openWithGrant(ip, artifact.id, token, grant)).status).toBe(200);
+      expect((await asVisitor(ip, ticketed)).status).toBe(200);
       const share = shareEnvelopeSchema.parse(await (await ownerFetch(`${detailUrl}/share`)).json());
-      expect(share.share).toEqual({ shared: false, shareUrl: null, passwordProtected: false });
+      expect(share.share).toMatchObject({ shared: true, passwordProtected: true });
+      expect(share.share.shareUrl?.endsWith(`/${token}`)).toBe(true);
+      expect((await ownerFetch(`${detailUrl}/share`, { method: "DELETE" })).status).toBe(200);
+      expect((await openWithGrant(ip, artifact.id, token, grant)).status).toBe(404);
       expect((await ownerFetch(`${detailUrl}/content`)).status).toBe(200);
     });
 

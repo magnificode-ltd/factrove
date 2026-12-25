@@ -24,8 +24,8 @@ export function ViewerScreen({ state }: { state: ViewerModel }) {
   );
   const [organizationId, setOrganizationId] = useState(state.status === "ready" ? state.artifact.organizationId : null);
   const [share, setShare] = useState<ShareState | null>(state.status === "ready" ? state.share ?? null : null);
-  // Set once the owner makes it private, for the flags when the share state could not be read.
-  const [madePrivate, setMadePrivate] = useState<ArtifactDto | null>(null);
+  // Set once the owner changes access, for the flags when the share state could not be read.
+  const [changed, setChanged] = useState<ArtifactDto | null>(null);
   if (state.status === "setup-required") {
     return null;
   }
@@ -59,7 +59,7 @@ export function ViewerScreen({ state }: { state: ViewerModel }) {
               state={state}
               accessType={accessType}
               artifactType={artifactType}
-              shared={share ? share.shared : madePrivate?.shared ?? state.artifact.shared}
+              shared={share ? share.shared : changed?.shared ?? state.artifact.shared}
             />
           ) : null
         }
@@ -78,13 +78,14 @@ export function ViewerScreen({ state }: { state: ViewerModel }) {
                 setAccessType(next.accessType);
                 setOrganizationId(next.organizationId);
               }}
-              onMadePrivate={(next) => {
+              onAccessChange={(next) => {
                 setAccessType(next.accessType);
+                setOrganizationId(next.organizationId);
                 setShare((current) => (current ? keepLink(current, next) : current));
-                setMadePrivate(next);
+                setChanged(next);
               }}
-              shared={share ? share.shared : madePrivate?.shared ?? state.artifact.shared}
-              passwordProtected={share ? share.passwordProtected : madePrivate?.passwordProtected ?? state.artifact.passwordProtected}
+              shared={share ? share.shared : changed?.shared ?? state.artifact.shared}
+              passwordProtected={share ? share.passwordProtected : changed?.passwordProtected ?? state.artifact.passwordProtected}
               onAudienceChange={setOrganization}
               onRenamed={(next) => setName(next.name)}
               onTypeChanged={(next) => setArtifactType(next.type)}
@@ -168,7 +169,7 @@ function ViewerTools({
   onShareChange,
   organizationName,
   onShared,
-  onMadePrivate,
+  onAccessChange,
   shared,
   passwordProtected,
   onAudienceChange,
@@ -184,7 +185,7 @@ function ViewerTools({
   onShareChange: (share: ShareState) => void;
   organizationName: string | null;
   onShared: (artifact: { accessType: AccessType; organizationId: string | null }) => void;
-  onMadePrivate: (artifact: ArtifactDto) => void;
+  onAccessChange: (artifact: ArtifactDto) => void;
   shared: boolean;
   passwordProtected: boolean;
   onAudienceChange: (organization: ContextEnvelope["organization"]) => void;
@@ -202,6 +203,9 @@ function ViewerTools({
           onShareChange={onShareChange}
           accessType={accessType}
           organizationName={organizationName}
+          organization={organization}
+          onAccessChange={onAccessChange}
+          onAudienceChange={onAudienceChange}
           viewerUrl={artifact.viewerUrl}
           showCopyLink
           dense
@@ -230,7 +234,7 @@ function ViewerTools({
         showOrgShare={showOrgShare}
         makePrivate={
           state.owner === true && accessType === "org_shared"
-            ? { organizationName, shared, passwordProtected, onMadePrivate }
+            ? { organizationName, shared, passwordProtected, onMadePrivate: onAccessChange }
             : null
         }
         onRenamed={onRenamed}

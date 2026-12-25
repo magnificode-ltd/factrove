@@ -98,12 +98,19 @@ export function ArtifactCard({
   const showOrgShare = canShare && accessType === "private" && audience !== null;
   const organizationName = audience && audience.id === organizationId ? audience.name : null;
 
-  function onMadePrivate(next: ArtifactDto) {
-    if (organizationList) {
+  // A private artifact is not in the organization list. The row stays until the sharing panel is
+  // closed, so the owner can still choose something else there.
+  const [sharingActive, setSharingActive] = useState(false);
+  const leavesList = organizationList && accessType === "private" && !sharingActive;
+  useEffect(() => {
+    if (leavesList) {
       window.location.reload();
-      return;
     }
+  }, [leavesList]);
+
+  function onAccessChange(next: ArtifactDto) {
     setAccessType(next.accessType);
+    setOrganizationId(next.organizationId);
     setShare((current) => keepLink(current, next));
   }
 
@@ -172,6 +179,10 @@ export function ArtifactCard({
               onShareChange={setShare}
               accessType={accessType}
               organizationName={organizationName}
+              organization={audience}
+              onAccessChange={onAccessChange}
+              onAudienceChange={setAudience}
+              onActiveChange={setSharingActive}
               dense
             />
           ) : null}
@@ -183,7 +194,7 @@ export function ArtifactCard({
             audience={showOrgShare ? audience : null}
             makePrivate={
               canShare && accessType === "org_shared"
-                ? { organizationName, shared: share.shared, passwordProtected: share.passwordProtected, onMadePrivate }
+                ? { organizationName, shared: share.shared, passwordProtected: share.passwordProtected, onMadePrivate: onAccessChange }
                 : null
             }
             onRenamed={(next) => setName(next.name)}

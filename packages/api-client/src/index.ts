@@ -140,7 +140,7 @@ export interface FactroveClient {
   replaceArtifactContent(id: string, input: ReplaceArtifactContentInput): Promise<ArtifactEnvelope>;
   /** Shares a private artifact with the confirmed current organization. Does not change a public share. */
   shareArtifactWithOrganization(id: string, organizationId: string): Promise<ArtifactEnvelope>;
-  /** Makes an organization-shared artifact private and turns off its public link. */
+  /** Makes an organization-shared artifact private. A public link stays until it is revoked. */
   makeArtifactPrivate(id: string): Promise<ArtifactEnvelope>;
   /** Sets the library name. Does not change content, access, or the share. */
   renameArtifact(id: string, name: string): Promise<ArtifactEnvelope>;

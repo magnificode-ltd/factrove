@@ -49,7 +49,8 @@ window.fetch = async (input, init) => {
   const url = String(input);
   if (init?.method === "PATCH") {
     const changed = url.split("/").pop() ?? "";
-    const current = artifact(Number(changed.at(-1)), "private", "API migration notes");
+    const { accessType } = JSON.parse(String(init.body)) as { accessType: ArtifactDto["accessType"] };
+    const current = artifact(Number(changed.at(-1)), accessType, "API migration notes");
     return new Response(JSON.stringify({ artifact: current }), {
       status: 200,
       headers: { "content-type": "application/json" }

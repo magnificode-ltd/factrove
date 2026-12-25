@@ -87,7 +87,7 @@ describe("share password layout", () => {
   }, 15_000);
 
   it("paints the library share popover above later row actions", async () => {
-    const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+    const page = await browser.newPage({ viewport: { width: 1280, height: 960 } });
     await page.emulateMedia({ reducedMotion: "reduce" });
     try {
       await page.goto(`${pageOrigin}/share-stack.html`);
@@ -118,7 +118,8 @@ describe("share password layout", () => {
 
       await page.keyboard.press("Escape");
       await region.waitFor({ state: "hidden" });
-      expect(await isFocused(page, page.getByRole("button", { name: "Sharing", exact: true }).first())).toBe(true);
+      // Radix returns focus just after the panel is removed.
+      await expect.poll(() => isFocused(page, page.getByRole("button", { name: "Sharing", exact: true }).first())).toBe(true);
 
       await page.getByRole("button", { name: "Sharing", exact: true }).first().click();
       await region.waitFor();
