@@ -123,7 +123,7 @@ describe("artifact row menu", () => {
       document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     });
     await openMenu(rows[1] ?? container);
-    expect(itemNames()).toEqual(["Rename", "Change type", "Copy ID", "Delete"]);
+    expect(itemNames()).toEqual(["Rename", "Change type", "Copy ID", "Make private", "Delete"]);
   });
 
   it("keeps type, format, access, time, and size together on the meta line", () => {

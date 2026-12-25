@@ -34,11 +34,11 @@ import {
   healthEnvelopeSchema,
   ARTIFACT_TYPE_MESSAGE,
   RENAME_ARTIFACT_REQUEST_MESSAGE,
-  SHARE_WITH_ORGANIZATION_REQUEST_MESSAGE,
+  UPDATE_ARTIFACT_ACCESS_REQUEST_MESSAGE,
   UPDATE_ARTIFACT_TYPE_REQUEST_MESSAGE,
   renameArtifactRequestSchema,
   updateArtifactTypeRequestSchema,
-  shareWithOrganizationRequestSchema,
+  updateArtifactAccessRequestSchema,
   publicArtifactEnvelopeSchema,
   publicUnlockEnvelopeSchema,
   publicUnlockRequestSchema,
@@ -275,7 +275,7 @@ export const namedSchemas: Record<string, z.ZodType> = {
   HealthEnvelope: healthEnvelopeSchema,
   ShareEnvelope: shareEnvelopeSchema,
   CreateShareRequest: createShareRequestSchema,
-  ShareWithOrganizationRequest: shareWithOrganizationRequestSchema,
+  UpdateArtifactAccessRequest: updateArtifactAccessRequestSchema,
   RenameArtifactRequest: renameArtifactRequestSchema,
   UpdateArtifactTypeRequest: updateArtifactTypeRequestSchema,
   PublicArtifactEnvelope: publicArtifactEnvelopeSchema,
@@ -649,30 +649,30 @@ export const httpOperations: HttpOperation[] = [
     }
   },
   {
-    operationId: "shareArtifactWithOrganization",
+    operationId: "updateArtifactAccess",
     method: "patch",
     path: "/api/v1/artifacts/{id}",
     tags: ["Artifacts"],
-    summary: "Share a private artifact with the confirmed organization",
+    summary: "Share an artifact with the organization, or make it private",
     description:
-      "Owner only. JSON body `{ \"accessType\": \"org_shared\", \"organizationId\": \"<current organization id>\" }` switches a private artifact to `org_shared` and sets `organizationId` to that id. The id must be the caller's current membership. The only explicit row lock is the artifact. The organization foreign-key check takes an implicit KEY SHARE lock on the organization row. The update does not lock the user, the session, or membership rows. It re-checks membership and, for a session, that the session is still present and unexpired, in the conditional UPDATE. That statement is the linearization point. A different current organization at that snapshot is `409 ORGANIZATION_CHANGED` and does not write. A membership removal, organization deletion, active-organization change, or session revocation that commits before the statement reads its rows returns 409, 400, or `401 UNAUTHENTICATED` with no write. An authorization change that commits after that snapshot can land before the transaction commits and does not cancel the share. A deadlock, serialization failure, or lock timeout retries once and then returns `409 ORGANIZATION_CHANGED` with no write. About 16 seconds is the budget for those two attempts, not a deadline for this endpoint. The update matches the id, the creator, and `accessType` private, so concurrent requests leave one organization-shared row. An artifact that is already `org_shared` returns 200 and does not change its organization, share token, or share password, for any confirmed organizationId and whether or not the caller has a current organization. This route does not create or remove a public share, and it does not change an organization-shared artifact back to private. Cookie-authenticated writes need Origin or Referer to be WEB_ORIGIN or PUBLIC_BASE_URL.",
+      "Owner only. The body picks the change.\n\n**Share with the organization.** JSON body `{ \"accessType\": \"org_shared\", \"organizationId\": \"<current organization id>\" }` switches a private artifact to `org_shared` and sets `organizationId` to that id. The id must be the caller's current membership. The only explicit row lock is the artifact. The organization foreign-key check takes an implicit KEY SHARE lock on the organization row. The update does not lock the user, the session, or membership rows. It re-checks membership and, for a session, that the session is still present and unexpired, in the conditional UPDATE. That statement is the linearization point. A different current organization at that snapshot is `409 ORGANIZATION_CHANGED` and does not write. A membership removal, organization deletion, active-organization change, or session revocation that commits before the statement reads its rows returns 409, 400, or `401 UNAUTHENTICATED` with no write. An authorization change that commits after that snapshot can land before the transaction commits and does not cancel the share. A deadlock, serialization failure, or lock timeout retries once and then returns `409 ORGANIZATION_CHANGED` with no write. About 16 seconds is the budget for those two attempts, not a deadline for this endpoint. The update matches the id, the creator, and `accessType` private, so concurrent requests leave one organization-shared row. An artifact that is already `org_shared` returns 200 and does not change its organization, share token, or share password, for any confirmed organizationId and whether or not the caller has a current organization. Sharing does not create or remove a public share.\n\n**Make private.** JSON body `{ \"accessType\": \"private\" }`, with no `organizationId`, changes an `org_shared` artifact to `private`. Only the creator can then open it in Factrove. A public link and its password are a separate setting and stay as they are, so anyone who has the link can still open it until `DELETE /artifacts/{id}/share` revokes it. `organizationId` stays. The creator must still be a member of the artifact's organization. Members lose access to detail, the organization list, and content at once, including through a content grant issued earlier. The artifact is locked, after its organization, before the session, membership, and access are checked and written. An artifact that is already `private` returns 200 with no write. A lock conflict retries once and then returns `409 ORGANIZATION_CHANGED` with no write.\n\nCookie-authenticated writes need Origin or Referer to be WEB_ORIGIN or PUBLIC_BASE_URL.",
     security: "owner",
     pathParameters: [artifactIdParam],
     requestBody: {
       contentType: "application/json",
       required: true,
-      description: "Share the artifact with the organization the caller confirmed. That id must be the current membership.",
-      schema: shareWithOrganizationRequestSchema,
-      schemaName: "ShareWithOrganizationRequest"
+      description: "Share the artifact with the organization the caller confirmed, whose id must be the current membership, or make it private.",
+      schema: updateArtifactAccessRequestSchema,
+      schemaName: "UpdateArtifactAccessRequest"
     },
     responses: {
       "200": {
-        description: "The artifact is org_shared. A repeat request for an artifact that is already org_shared returns it without writing, for any confirmed organizationId.",
+        description: "The artifact as it now is. A repeat request for the state the artifact is already in returns it without writing. For sharing, that holds for any confirmed organizationId.",
         schema: artifactEnvelopeSchema,
         schemaName: "ArtifactEnvelope"
       },
       "400": {
-        description: `This route shares a private artifact with the confirmed organization. A JSON array, and a JSON object with any other shape, including accessType private or a missing organizationId, is \`400 INVALID_REQUEST\` with message \`${SHARE_WITH_ORGANIZATION_REQUEST_MESSAGE}\` Malformed JSON, null, and JSON primitives are \`400 INVALID_REQUEST\` with message \`The request is invalid.\` A body whose media type is not application/json is \`400 INVALID_REQUEST\` with message \`Send JSON with Content-Type application/json.\` A private artifact and no current organization is \`400 ORGANIZATION_REQUIRED\` and the row stays private. An id that is not a UUID is also \`400 INVALID_REQUEST\`.`,
+        description: `A JSON array, and a JSON object with any other shape, including org_shared without an organizationId or private with one, is \`400 INVALID_REQUEST\` with message \`${UPDATE_ARTIFACT_ACCESS_REQUEST_MESSAGE}\` Malformed JSON, null, and JSON primitives are \`400 INVALID_REQUEST\` with message \`The request is invalid.\` A body whose media type is not application/json is \`400 INVALID_REQUEST\` with message \`Send JSON with Content-Type application/json.\` A private artifact and no current organization is \`400 ORGANIZATION_REQUIRED\` and the row stays private. An id that is not a UUID is also \`400 INVALID_REQUEST\`.`,
         schemaName: "ApiError"
       },
       "401": {

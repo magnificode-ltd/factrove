@@ -156,6 +156,7 @@ function LibraryBody({ state, now }: { state: LibraryModel; now: number }) {
           now={now}
           canShare={artifact.creatorUserId === state.context.user.id}
           organization={state.context.organization}
+          organizationList={state.view === "org"}
         />
       ))}
     </ul>

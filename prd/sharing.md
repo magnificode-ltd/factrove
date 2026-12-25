@@ -2,7 +2,7 @@
 
 ## Purpose
 
-The creator of an artifact can publish one public link. Anyone with the link can read the HTML. The link can require a password. Organization visibility is `org_shared` on the artifact, specified in [artifacts.md](artifacts.md). A public link is a separate step and is left in place when access changes or content is replaced.
+The creator of an artifact can publish one public link. Anyone with the link can read the HTML. The link can require a password. Organization visibility is `org_shared` on the artifact, specified in [artifacts.md](artifacts.md). A public link is a separate step. It is left in place when content is replaced, when the artifact is shared with an organization, and when it is made private again.
 
 ## Current behavior
 
@@ -20,6 +20,16 @@ A correct password returns a grant, `g1.{expiry}.{HMAC-SHA256}`, valid for 15 mi
 
 Public views are limited to 60 requests per 60 seconds per client address, in memory and per process. A page view counts the detail request and up to two content requests in the following 30 seconds. The password budgets are separate: 10 client failures per 10 minutes, refunded after a match or an infrastructure failure, and 30 wrong passwords per 10 minutes for that share token hash. Exhausting the share budget is `429 RATE_LIMITED` with `Retry-After` and no hash verification. Revoking and sharing again mints a fresh share budget. Every verify also spends 20 per minute and 100 per 10 minutes per address. One address may run one verify at a time. A saturated Argon2 gate is `503 UNLOCK_UNAVAILABLE`. IPv6 addresses share a bucket by their /64. `TRUSTED_PROXIES` is what lets the API see the visitor behind a proxy. See [self-host.md](self-host.md).
 
+In the web app, the creator's Share button on a library row and in the viewer opens a panel with two independent settings. Opening it never creates a link.
+
+`Who can open this on Factrove` is a radio group for `accessType`: `Private` (`Only you`) and `Organization` (`Members of {organization name}`, or `Members of your organization` when the name is not known). Both are always shown. `Organization` is disabled with `You are not in an organization` on a private artifact when there is no current organization. Each option has its own help tooltip, which says who can open the artifact with that choice. `Public link` is a switch for the share (`Anyone with the link can open this, no account needed`, or `Anyone with the link and its password can open this, no account needed`).
+
+Each change applies at once, without a confirmation. The radio group sends the access `PATCH`. The switch calls `POST .../share` or `DELETE .../share` and leaves `accessType` as it is. The two settings do not change each other, so both choices keep an existing link and its password. While a link exists, `Private` reads `Only you, plus anyone with the public link`, its tooltip says the same, the toast after making it private says the public link still works, and so does the `Make private` confirmation in the artifact menu. When the organization changed (`409 ORGANIZATION_CHANGED`), the panel shows the error and names the current organization, and nothing is shared until the creator chooses again. The panel stays open, and while a link exists it shows the link, Copy link, a line saying that turning it off ends the link for good, and the password controls. A library row has no token, so opening the panel on an artifact with a link reads it with `GET .../share`. The controls ignore input while a request is pending, and an error is shown in the panel with the true state.
+
+The access badge names both settings. It reads `Private + public link` or `Organization + public link` when `shared` is true, and the `accessType` label otherwise. It is text for everyone, and only the Share button opens the panel.
+
+The panel fits a 1280 by 720 window without scrolling in every state. It opens below the button when there is room for its tallest state, and otherwise beside it, so the options do not move when the link appears. A narrow window opens it above or below. The link is one truncated line with Copy link beside it, the password form takes the place of the link while it is open, and the panel scrolls only in a shorter window. With a password set, the line under the link says that the password ends with the link.
+
 ## Decisions
 
 The token is 32 random bytes, encoded as unpadded base64url. The row stores AES-256-GCM ciphertext plus the SHA-256 hash of the token as hex. Lookup uses the hash, checks the artifact id, then decrypts. The artifact id is additional authenticated data. The key is `SHARE_TOKEN_KEY` when set (at least 32 characters) and otherwise HKDF over `BETTER_AUTH_SECRET`. Rotating that input makes existing public URLs return 404, and `shared` becomes false until the creator shares again. The ciphertext and the hash are both null or both set. Application logs do not record the token. When the current key cannot read a stored token, `GET` share reports it as not shared, and the next `POST` mints a new token.
@@ -29,6 +39,8 @@ The token is 32 random bytes, encoded as unpadded base64url. The row stores AES-
 The public unlock route ignores a leftover session cookie and does not use the cookie-origin guard. Owner writes still do. `/api/v1/public` allows the configured browser origins without credentials. The unlock route allows POST. Other public methods are GET, HEAD, and OPTIONS.
 
 Someone who has the link and keeps failing can lock that link for up to ten minutes. The creator recovers by revoking and sharing again.
+
+Arrow keys in the `Who can open this on Factrove` group move focus without selecting. Every choice takes Space, Enter, or a click, because it takes effect at once and a revoked link cannot be restored.
 
 ## Open items
 

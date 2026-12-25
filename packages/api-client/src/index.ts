@@ -146,6 +146,8 @@ export interface FactroveClient {
   replaceArtifactContent(id: string, input: ReplaceArtifactContentInput): Promise<ArtifactEnvelope>;
   /** Shares a private artifact with the confirmed current organization. Does not change a public share. */
   shareArtifactWithOrganization(id: string, organizationId: string): Promise<ArtifactEnvelope>;
+  /** Makes an organization-shared artifact private. A public link stays until it is revoked. */
+  makeArtifactPrivate(id: string): Promise<ArtifactEnvelope>;
   /** Sets the library name. Does not change content, access, or the share. */
   renameArtifact(id: string, name: string): Promise<ArtifactEnvelope>;
   /** Sets the artifact type. Does not change content, name, access, or the share. */
@@ -465,6 +467,16 @@ export function createFactroveClient(options: FactroveClientOptions): FactroveCl
           method: "PATCH",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ accessType: "org_shared", organizationId })
+        },
+        artifactEnvelopeSchema
+      ),
+    makeArtifactPrivate: (id) =>
+      request(
+        `/artifacts/${encodeURIComponent(id)}`,
+        {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ accessType: "private" })
         },
         artifactEnvelopeSchema
       ),

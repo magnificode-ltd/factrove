@@ -138,7 +138,7 @@ describe("viewer bar", () => {
       screen({ owner: true, accessType: "org_shared" })
     );
     await openMenu(shared);
-    expect(itemNames()).toEqual(["Rename", "Change type", "Copy ID", "View raw", "Download", "Docs", "Source code", "Delete"]);
+    expect(itemNames()).toEqual(["Rename", "Change type", "Copy ID", "View raw", "Download", "Make private", "Docs", "Source code", "Delete"]);
 
     act(() => {
       root?.unmount();

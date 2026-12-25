@@ -81,7 +81,7 @@ describe("organization share control", () => {
       const dialog = page.getByRole("dialog", { name: "Share with Local Organization" });
       await dialog.waitFor();
       expect(await dialog.innerText()).toContain(
-        "Members of Local Organization will be able to view this artifact. This can't be undone from the UI yet."
+        "Members of Local Organization will be able to view this artifact. You can make it private again later."
       );
       expect(await focusedText(page)).toContain("Cancel");
       await saveShot(page, "org-share-confirmation.png");

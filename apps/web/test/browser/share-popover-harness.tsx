@@ -1,4 +1,6 @@
+import { useState } from "react";
 import { createRoot } from "react-dom/client";
+import type { ShareState } from "@factrove/contracts";
 import { ShareControl } from "@/components/share-control";
 import "@/app/globals.css";
 
@@ -22,6 +24,18 @@ window.fetch = async () =>
     headers: { "content-type": "application/json" }
   });
 
+function Control() {
+  const [current, setShare] = useState<ShareState>(share);
+  return (
+    <ShareControl
+      artifactId={id}
+      share={current}
+      onShareChange={setShare}
+      accessType="private"
+    />
+  );
+}
+
 const root = document.getElementById("root");
 if (!root) {
   throw new Error("root is required");
@@ -30,7 +44,7 @@ if (!root) {
 createRoot(root).render(
   <div className="min-h-dvh bg-cloud p-6">
     <div className="flex justify-end">
-      <ShareControl artifactId={id} initial={share} />
+      <Control />
     </div>
   </div>
 );

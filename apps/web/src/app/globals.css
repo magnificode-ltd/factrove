@@ -549,7 +549,8 @@
   box-shadow: none;
 }
 
-.ft-artifact-meta .ft-access[data-access="org_shared"] {
+.ft-artifact-meta .ft-access[data-access="org_shared"],
+.ft-artifact-meta .ft-access[data-public="true"] {
   color: var(--peri-d);
   font-weight: 500;
 }

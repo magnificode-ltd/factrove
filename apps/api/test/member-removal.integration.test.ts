@@ -972,6 +972,129 @@ describe("member removal", () => {
     expect(row.accessType).toBe("org_shared");
   });
 
+  // Both requests queue on row locks, so each case fixes which transaction commits first.
+  // A removal preview counts access, so a make-private that commits first makes it stale.
+  it.each([
+    { artifacts: "transfer", first: "removal" },
+    { artifacts: "transfer", first: "make-private" },
+    { artifacts: "delete", first: "removal" },
+    { artifacts: "delete", first: "make-private" },
+  ] as const)("orders make-private against a member removal ($artifacts, $first first)", async ({ artifacts, first }) => {
+    const ada = await owner(`private-${artifacts}`);
+    const bea = await addMember(ada, "Bea Member");
+    const { id, publicPath, shareUrl } = await uploadSharedAndLinked(ada, bea);
+    const linked = await prisma.artifact.findUniqueOrThrow({ where: { id } });
+    const preview = await getJson(`/organization/members/${bea.memberId}/removal-preview`, ada.cookie);
+    expect(preview.response.status).toBe(200);
+    const choice = artifacts === "transfer"
+      ? { artifacts, recipientMemberId: ada.memberId, privateArtifacts: "keep_private" }
+      : { artifacts };
+    const startRemoval = () => remove(ada.cookie, bea.memberId, { ...choice, version: preview.body.version });
+    const startMakePrivate = () => sendJson("PATCH", `/artifacts/${id}`, bea.cookie, { accessType: "private" });
+
+    const held = await holdArtifact(id);
+    let removing: ReturnType<typeof startRemoval>;
+    let makingPrivate: ReturnType<typeof startMakePrivate>;
+    if (first === "removal") {
+      removing = startRemoval();
+      // The removal holds the organization and waits for the artifact.
+      await waitForArtifactRowLock(1);
+      makingPrivate = startMakePrivate();
+      await waitForOrganizationRowWaiters(1);
+    } else {
+      makingPrivate = startMakePrivate();
+      // Make-private holds the organization and waits for the artifact.
+      await waitForLockQuery("SELECT id FROM artifact WHERE id");
+      removing = startRemoval();
+      await waitForOrganizationRowWaiters(1);
+    }
+    await held.release();
+    const [removal, madePrivate] = await Promise.all([removing, makingPrivate]);
+
+    if (first === "removal") {
+      expect(removal.status).toBe(200);
+      expect(madePrivate.status).toBe(404);
+      expect(madePrivate.body.error?.code).toBe("ARTIFACT_NOT_FOUND");
+    } else {
+      expect(madePrivate.status).toBe(200);
+      expect(removal.status).toBe(409);
+      expect((await removal.json()).error.code).toBe("MEMBER_CHANGED");
+      expect(await prisma.member.findUnique({ where: { id: bea.memberId } })).not.toBeNull();
+      expect(await auditCount(ada.organizationId)).toBe(0);
+      const between = await prisma.artifact.findUniqueOrThrow({ where: { id } });
+      expect(between).toMatchObject({
+        creatorUserId: bea.userId,
+        accessType: "private",
+        shareTokenHash: linked.shareTokenHash,
+        deletionClaim: null,
+      });
+      // The owner reads the new preview and removes the member.
+      const retried = await remove(ada.cookie, bea.memberId, choice);
+      expect(retried.status).toBe(200);
+    }
+
+    expect(await prisma.member.findUnique({ where: { id: bea.memberId } })).toBeNull();
+    expect(await auditCount(ada.organizationId)).toBe(1);
+    const row = await prisma.artifact.findUnique({ where: { id } });
+    const publicDetail = await fetch(`${baseUrl}${publicPath}`);
+    if (artifacts === "transfer") {
+      expect(row).toMatchObject({
+        creatorUserId: ada.userId,
+        organizationId: ada.organizationId,
+        accessType: first === "removal" ? "org_shared" : "private",
+        shareToken: linked.shareToken,
+        shareTokenHash: linked.shareTokenHash,
+        deletionClaim: null,
+      });
+      expect(publicDetail.status).toBe(200);
+      const share = await getJson(`/artifacts/${id}/share`, ada.cookie);
+      expect(share.body.share?.shareUrl).toBe(shareUrl);
+    } else {
+      expect(row).toBeNull();
+      expect(publicDetail.status).toBe(404);
+    }
+    await expectNoMemberAccess(bea, id);
+  });
+
+  it.each([
+    { first: "share", accessType: "private" },
+    { first: "make-private", accessType: "org_shared" },
+  ] as const)("orders make-private against an organization share ($first first)", async ({ first, accessType }) => {
+    const ada = await owner("private-share");
+    const bea = await addMember(ada, "Bea Member");
+    const cal = await addMember(ada, "Cal Member");
+    const id = await upload(bea.cookie, "both.html", "<p>both</p>");
+    const link = await sendJson("POST", `/artifacts/${id}/share`, bea.cookie, undefined);
+    expect(link.status).toBe(200);
+    const linked = await prisma.artifact.findUniqueOrThrow({ where: { id } });
+    const startShare = () => sendJson("PATCH", `/artifacts/${id}`, bea.cookie, {
+      accessType: "org_shared",
+      organizationId: ada.organizationId,
+    });
+    const startMakePrivate = () => sendJson("PATCH", `/artifacts/${id}`, bea.cookie, { accessType: "private" });
+
+    const held = await holdOrganization(ada.organizationId);
+    const winner = first === "share" ? startShare() : startMakePrivate();
+    await waitForOrganizationRowWaiters(1);
+    const loser = first === "share" ? startMakePrivate() : startShare();
+    await waitForOrganizationRowWaiters(2);
+    await held.release();
+    const results = await Promise.all([winner, loser]);
+
+    expect(results.map((result) => result.status)).toEqual([200, 200]);
+    const row = await prisma.artifact.findUniqueOrThrow({ where: { id } });
+    expect(row).toMatchObject({
+      creatorUserId: bea.userId,
+      organizationId: ada.organizationId,
+      accessType,
+      shareToken: linked.shareToken,
+      shareTokenHash: linked.shareTokenHash,
+      deletionClaim: null,
+    });
+    const other = await getJson(`/artifacts/${id}`, cal.cookie);
+    expect(other.response.status).toBe(accessType === "org_shared" ? 200 : 404);
+  });
+
   it("does not revive an unbound API key when the member is invited again", async () => {
     const ada = await owner("rekey");
     const bea = await addMember(ada, "Bea Member");
@@ -1676,6 +1799,55 @@ describe("member removal", () => {
       throw new Error("Expected a removal audit row.");
     }
     return row;
+  }
+
+  async function uploadSharedAndLinked(org: Person, creator: Person): Promise<{ id: string; publicPath: string; shareUrl: string }> {
+    const id = await upload(creator.cookie, "linked.html", "<p>linked</p>");
+    const shared = await sendJson("PATCH", `/artifacts/${id}`, creator.cookie, {
+      accessType: "org_shared",
+      organizationId: org.organizationId,
+    });
+    expect(shared.status).toBe(200);
+    const link = await sendJson("POST", `/artifacts/${id}/share`, creator.cookie, undefined);
+    expect(link.status).toBe(200);
+    const shareUrl = String(link.body.share?.shareUrl);
+    const token = shareUrl.slice(shareUrl.lastIndexOf("/") + 1);
+    const publicPath = `/api/v1/public/artifacts/${id}/${token}`;
+    expect((await fetch(`${baseUrl}${publicPath}`)).status).toBe(200);
+    return { id, publicPath, shareUrl };
+  }
+
+  // A removed member has no organization, so every product route refuses the session.
+  async function expectNoMemberAccess(former: Person, id: string): Promise<void> {
+    for (const [method, path] of [
+      ["GET", `/artifacts/${id}`],
+      ["GET", `/artifacts/${id}/content`],
+      ["DELETE", `/artifacts/${id}/share`],
+    ] as const) {
+      const refused = await sendJson(method, path, former.cookie, undefined);
+      expect(refused.status, `${method} ${path}`).toBe(403);
+      expect(refused.body.error?.code, `${method} ${path}`).toBe("ORGANIZATION_SETUP_REQUIRED");
+    }
+  }
+
+  // Requests waiting for an organization row, whichever repository wrote the statement.
+  async function waitForOrganizationRowWaiters(minimum: number): Promise<void> {
+    const started = Date.now();
+    while (Date.now() - started < 3_000) {
+      const rows = await prisma.$queryRaw<Array<{ count: number }>>`
+        SELECT COUNT(*)::int AS count
+        FROM pg_stat_activity
+        WHERE datname = current_database()
+          AND wait_event_type = 'Lock'
+          AND pid <> pg_backend_pid()
+          AND query ~* 'SELECT id[[:space:]]+FROM organization[[:space:]]+WHERE'
+      `;
+      if (Number(rows[0]?.count ?? 0) >= minimum) {
+        return;
+      }
+      await delay(20);
+    }
+    throw new Error(`Timed out waiting for ${minimum} requests on an organization row.`);
   }
 
   async function holdOrganization(organizationId: string): Promise<HeldConnection> {

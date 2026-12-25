@@ -114,6 +114,24 @@ describe("Factrove API client", () => {
     expect(capturedInit?.body).toBe(JSON.stringify({ accessType: "org_shared", organizationId: "local-org" }));
   });
 
+  it("makes an artifact private with a PATCH that names no organization", async () => {
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    const client = createFactroveClient({
+      baseUrl: "http://localhost:3001",
+      apiKey: "ftrv_test",
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        calls.push({ url: String(input), init });
+        return jsonResponse({ artifact });
+      }) as typeof fetch
+    });
+
+    await expect(client.makeArtifactPrivate(artifact.id)).resolves.toEqual({ artifact });
+
+    expect(calls[0]?.url).toBe(`http://localhost:3001/api/v1/artifacts/${artifact.id}`);
+    expect(calls[0]?.init?.method).toBe("PATCH");
+    expect(calls[0]?.init?.body).toBe(JSON.stringify({ accessType: "private" }));
+  });
+
   it("patches a library name and deletes an artifact with an empty success response", async () => {
     const calls: Array<{ url: string; init?: RequestInit }> = [];
     const renamed = { ...artifact, name: "Launch notes" };
