@@ -4,7 +4,7 @@ import type { ArtifactDto, ContextEnvelope } from "@factrove/contracts";
 import { createWebClient } from "../src/api/client";
 import { accessLabel, artifactStoredFormat, artifactTypeLabel, formatBytes, formatRelativeTime, formatUploadedAt, storedFormatLabel } from "../src/format";
 import { docsUrl } from "../src/docs";
-import { libraryViewFromParam, loadLibrary } from "../src/library/load-library";
+import { libraryViewFromParam, loadLibrary, showSharedFromParam } from "../src/library/load-library";
 import { LibraryScreen } from "../src/library/library-screen";
 import { cliApiOrigin } from "../src/public-config";
 import { artifactReturnPath, authPageHref, invitationCookieMaxAge, invitationReturnPath, safeNextPath } from "../src/auth/return-path";
@@ -93,7 +93,7 @@ describe("library requests", () => {
     expect(mineHtml).toContain(">Quarterly plan</a>");
     expect(mineHtml).not.toContain(`>${mineId}</a>`);
     expect(mineHtml).toContain(mineId);
-    expect(mineHtml).toContain(`>${sharedId}</a>`);
+    expect(mineHtml).not.toContain(sharedId);
     expect(mineHtml).not.toContain(otherId);
     expect(mineHtml).not.toContain(`${mineId}.html`);
     expect(mineHtml).toContain("Private");
@@ -104,7 +104,6 @@ describe("library requests", () => {
     expect(mineHtml).toContain(">HTML</span>");
     expect(orgHtml).toContain('data-testid="artifact-format"');
     expect(orgHtml).toContain(">HTML</span>");
-    expect(mineHtml).toContain("Organization shared");
     expect(mineHtml).toContain('aria-label="More actions"');
     expect(mineHtml).not.toContain("Share with Local Organization");
     expect(orgHtml).not.toContain("Share with Local Organization");
@@ -114,8 +113,91 @@ describe("library requests", () => {
     expect(mineHtml).not.toContain("npm i -g factrove");
     expect(orgHtml).toContain(`>${otherId}</a>`);
     expect(orgHtml).not.toContain(mineId);
-    expect(mineHtml.indexOf(">Quarterly plan</a>")).toBeLessThan(mineHtml.indexOf(`>${sharedId}</a>`));
     expect(mineHtml).not.toContain("Deletion pending");
+  });
+
+  describe("organization-shared artifacts on My artifacts", () => {
+    const own = artifact(mineId, "private", "local-user", "Quarterly plan");
+    const linked = { ...artifact(otherId, "private", "local-user", "Linked notes"), shared: true };
+    const shared = artifact(sharedId, "org_shared", "local-user", "Team handbook");
+    const toggleText = "artifacts I shared with the organization";
+
+    function toggleHref(html: string): string | undefined {
+      const link = html.match(/<a\b[^>]*>(?:Show|Hide) artifacts I shared[^<]*<\/a>/)?.[0];
+      return link?.match(/href="([^"]*)"/)?.[1];
+    }
+
+    function render(items: ArtifactDto[], showShared?: boolean): string {
+      return renderToStaticMarkup(
+        <LibraryScreen state={{ status: "ready", view: "mine", context, items }} showShared={showShared} />
+      );
+    }
+
+    it("lists only private artifacts by default, including one with a public link", () => {
+      const html = render([own, shared, linked]);
+      expect(html).toContain(">Quarterly plan</a>");
+      expect(html).toContain(">Linked notes</a>");
+      expect(html).not.toContain("Team handbook");
+      expect(html).not.toContain("Shared with the organization</h2>");
+      expect(html).toContain(`>Show ${toggleText} (1)</a>`);
+      expect(toggleHref(html)).toBe("/?shared=1#org-shared");
+      expect(html).not.toContain('role="switch"');
+      expect(html).toContain('aria-label="Refresh"');
+      expect(html).toContain('href="/"');
+    });
+
+    it("adds a separate headed list when asked, and keeps that on refresh", () => {
+      const html = render([shared, own, linked], true);
+      const heading = html.indexOf("Shared with the organization</h2>");
+      expect(html.indexOf(">Private</h2>")).toBeGreaterThan(-1);
+      expect(html.indexOf(">Quarterly plan</a>")).toBeLessThan(heading);
+      expect(html.indexOf(">Linked notes</a>")).toBeLessThan(heading);
+      expect(html.indexOf(">Team handbook</a>")).toBeGreaterThan(heading);
+      expect(html.match(/<ul/g)).toHaveLength(2);
+      expect(html).toContain(`>Hide ${toggleText} (1)</a>`);
+      expect(toggleHref(html)).toBe("/#org-shared");
+      expect(html).toMatch(/<a[^>]*href="\/\?shared=1"[^>]*aria-label="Refresh"|<a[^>]*aria-label="Refresh"[^>]*href="\/\?shared=1"/);
+    });
+
+    it("has no toggle when nothing is organization-shared", () => {
+      for (const showShared of [false, true]) {
+        const html = render([own, linked], showShared);
+        expect(html).not.toContain(toggleText);
+        expect(html).not.toContain("</h2>");
+        expect(html.match(/<ul/g)).toHaveLength(1);
+      }
+    });
+
+    it("says there are no private artifacts instead of onboarding when all are shared", () => {
+      const off = render([shared]);
+      expect(off).toContain("You have no private artifacts.");
+      expect(off).toContain(`Show ${toggleText} (1)`);
+      expect(off).not.toContain("Upload your first artifact");
+      expect(off).not.toContain("<ul");
+      const on = render([shared], true);
+      expect(on).toContain("You have no private artifacts.");
+      expect(on).toContain(">Team handbook</a>");
+      expect(on.match(/<ul/g)).toHaveLength(1);
+    });
+
+    it("leaves the organization list unchanged", () => {
+      const html = renderToStaticMarkup(
+        <LibraryScreen state={{ status: "ready", view: "org", context, items: [shared] }} showShared />
+      );
+      expect(html).toContain(">Team handbook</a>");
+      expect(html).not.toContain(toggleText);
+      expect(html).not.toContain("</h2>");
+      expect(html).toContain('href="/?view=org"');
+      expect(html).not.toContain("shared=1");
+    });
+
+    it("turns on only for shared=1", () => {
+      expect(showSharedFromParam("1")).toBe(true);
+      expect(showSharedFromParam(["1", "0"])).toBe(true);
+      for (const value of [undefined, "", "0", "true", "yes", ["nope", "1"]]) {
+        expect(showSharedFromParam(value)).toBe(false);
+      }
+    });
   });
 
   it("shows a retry action for an owner's pending deletions", () => {

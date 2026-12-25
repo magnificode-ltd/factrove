@@ -19,6 +19,12 @@ export function libraryViewFromParam(value: string | string[] | undefined): Libr
   return raw === "org" ? "org" : "mine";
 }
 
+/** Whether My artifacts also lists what the caller shared with the organization. Only `?shared=1` turns it on. */
+export function showSharedFromParam(value: string | string[] | undefined): boolean {
+  const raw = Array.isArray(value) ? value[0] : value;
+  return raw === "1";
+}
+
 export async function loadLibrary(client: FactroveClient, view: LibraryView): Promise<LibraryModel> {
   try {
     const [context, list, pending] = await Promise.all([

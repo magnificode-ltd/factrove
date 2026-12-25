@@ -1,7 +1,7 @@
 import { redirect } from "next/navigation";
 import { createRequestClient } from "@/api/server-client";
 import { pendingInvitationPath } from "@/auth/pending-invitation";
-import { libraryViewFromParam, loadLibrary } from "@/library/load-library";
+import { libraryViewFromParam, loadLibrary, showSharedFromParam } from "@/library/load-library";
 import { LibraryScreen } from "@/library/library-screen";
 
 export const dynamic = "force-dynamic";
@@ -9,7 +9,7 @@ export const dynamic = "force-dynamic";
 export default async function HomePage({
   searchParams
 }: {
-  searchParams: Promise<{ view?: string | string[] }>;
+  searchParams: Promise<{ view?: string | string[]; shared?: string | string[] }>;
 }) {
   const params = await searchParams;
   const state = await loadLibrary(await createRequestClient(), libraryViewFromParam(params.view));
@@ -25,5 +25,5 @@ export default async function HomePage({
   ) {
     redirect((await pendingInvitationPath()) ?? "/onboarding");
   }
-  return <LibraryScreen state={state} />;
+  return <LibraryScreen state={state} showShared={showSharedFromParam(params.shared)} />;
 }

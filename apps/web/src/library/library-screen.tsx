@@ -1,4 +1,5 @@
-import type { ContextEnvelope } from "@factrove/contracts";
+import type { ReactNode } from "react";
+import type { ArtifactDto, ContextEnvelope } from "@factrove/contracts";
 import { AccountMenu } from "@/components/account-menu";
 import { ArtifactCard } from "@/components/artifact-card";
 import { CliTerminal } from "@/components/cli-terminal";
@@ -7,6 +8,7 @@ import { DocsLink } from "@/components/docs-link";
 import { RefreshLink } from "@/components/refresh-link";
 import { SourceCodeLink } from "@/components/source-code-link";
 import { Alert, AlertDescription } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { cn } from "@/lib/utils";
 import { gettingStartedCopy } from "@/library/getting-started";
@@ -26,14 +28,15 @@ function accountContext(state: LibraryModel): ContextEnvelope | null {
   return null;
 }
 
-function refreshHref(state: LibraryModel): string {
-  return state.view === "org" ? "/?view=org" : "/";
+function refreshHref(state: LibraryModel, showShared: boolean): string {
+  if (state.view === "org") return "/?view=org";
+  return showShared ? "/?shared=1" : "/";
 }
 
 const textControlClass =
   "inline-flex h-8 shrink-0 items-center rounded-lg px-3 text-sm font-medium no-underline focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-peri-d";
 
-export function LibraryScreen({ state }: { state: LibraryModel }) {
+export function LibraryScreen({ state, showShared = false }: { state: LibraryModel; showShared?: boolean }) {
   const title = state.view === "mine" ? "My artifacts" : "Organization artifacts";
   const now = Date.now();
   const account = accountContext(state);
@@ -45,7 +48,7 @@ export function LibraryScreen({ state }: { state: LibraryModel }) {
             <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-0.5 sm:gap-1">
               <DocsLink className={headerLinkClass} />
               <SourceCodeLink className={headerLinkClass} />
-              <RefreshLink href={refreshHref(state)} />
+              <RefreshLink href={refreshHref(state, showShared)} />
               {account ? (
                 <a href="/account/members" className={cn(headerLinkClass, "hidden sm:inline-flex")}>
                   Members
@@ -81,14 +84,14 @@ export function LibraryScreen({ state }: { state: LibraryModel }) {
           <h1 className="ft-title mt-2 text-4xl sm:text-5xl">{title}</h1>
           {account ? <ModeNote /> : null}
           {account ? <p className="mt-4 text-sm font-medium text-muted-foreground">{contextLabel(account)}</p> : null}
-          <LibraryBody state={state} now={now} />
+          <LibraryBody state={state} showShared={showShared} now={now} />
         </main>
       </div>
     </div>
   );
 }
 
-function LibraryBody({ state, now }: { state: LibraryModel; now: number }) {
+function LibraryBody({ state, showShared, now }: { state: LibraryModel; showShared: boolean; now: number }) {
   if (state.status === "setup-required") {
     return null;
   }
@@ -145,11 +148,9 @@ function LibraryBody({ state, now }: { state: LibraryModel; now: number }) {
     );
   }
 
-  return (
-    <>
-      <PendingDeletions items={state.pending ?? []} />
-      <ul className="mt-10 grid list-none gap-3 p-0">
-      {state.items.map((artifact) => (
+  const list = (items: ArtifactDto[], className: string, labelledBy?: string) => (
+    <ul className={cn("grid list-none gap-3 p-0", className)} aria-labelledby={labelledBy}>
+      {items.map((artifact) => (
         <ArtifactCard
           key={artifact.id}
           artifact={artifact}
@@ -160,6 +161,71 @@ function LibraryBody({ state, now }: { state: LibraryModel; now: number }) {
         />
       ))}
     </ul>
+  );
+
+  return (
+    <>
+      <PendingDeletions items={state.pending ?? []} />
+      {state.view === "mine" ? (
+        <MyArtifacts items={state.items} showShared={showShared} list={list} />
+      ) : (
+        list(state.items, "mt-10")
+      )}
+    </>
+  );
+}
+
+const listHeadingClass = "text-lg font-semibold tracking-tight text-ink";
+
+/** Private artifacts, and on request a second list of the ones the caller shared with the organization. */
+function MyArtifacts({
+  items,
+  showShared,
+  list
+}: {
+  items: ArtifactDto[];
+  showShared: boolean;
+  list: (items: ArtifactDto[], className: string, labelledBy?: string) => ReactNode;
+}) {
+  const privateItems = items.filter((artifact) => artifact.accessType === "private");
+  const sharedItems = items.filter((artifact) => artifact.accessType === "org_shared");
+  const bothLists = showShared && sharedItems.length > 0;
+  return (
+    <>
+      {privateItems.length === 0 ? (
+        <Card role="status" className="mt-10 max-w-xl bg-white">
+          <CardContent>
+            <p className="text-lg leading-relaxed">You have no private artifacts.</p>
+          </CardContent>
+        </Card>
+      ) : bothLists ? (
+        <>
+          <h2 id="private-artifacts-heading" className={cn("mt-10", listHeadingClass)}>
+            Private
+          </h2>
+          {list(privateItems, "mt-4", "private-artifacts-heading")}
+        </>
+      ) : (
+        list(privateItems, "mt-10")
+      )}
+      {sharedItems.length > 0 ? (
+        // The fragment keeps the reader here when the link reloads the page.
+        <div id="org-shared" className="mt-8 scroll-mt-28">
+          <Button asChild variant="outline" className="h-auto min-h-10 max-w-full bg-white px-3 py-2 whitespace-normal">
+            <a href={showShared ? "/#org-shared" : "/?shared=1#org-shared"}>
+              {`${showShared ? "Hide" : "Show"} artifacts I shared with the organization (${sharedItems.length})`}
+            </a>
+          </Button>
+          {showShared ? (
+            <>
+              <h2 id="org-shared-heading" className={cn("mt-8", listHeadingClass)}>
+                Shared with the organization
+              </h2>
+              {list(sharedItems, "mt-4", "org-shared-heading")}
+            </>
+          ) : null}
+        </div>
+      ) : null}
     </>
   );
 }
