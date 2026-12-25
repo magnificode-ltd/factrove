@@ -142,8 +142,7 @@ describe("library requests", () => {
       expect(html).toContain(`>Show ${toggleText} (1)</a>`);
       expect(toggleHref(html)).toBe("/?shared=1#org-shared");
       expect(html).not.toContain('role="switch"');
-      expect(html).toContain('aria-label="Refresh"');
-      expect(html).toContain('href="/"');
+      expect(html).toMatch(/<a[^>]*href="\/"[^>]*aria-label="Refresh"|<a[^>]*aria-label="Refresh"[^>]*href="\/"/);
     });
 
     it("adds a separate headed list when asked, and keeps that on refresh", () => {
@@ -155,7 +154,8 @@ describe("library requests", () => {
       expect(html.indexOf(">Team handbook</a>")).toBeGreaterThan(heading);
       expect(html.match(/<ul/g)).toHaveLength(2);
       expect(html).toContain(`>Hide ${toggleText} (1)</a>`);
-      expect(toggleHref(html)).toBe("/#org-shared");
+      expect(toggleHref(html)).toBe("/");
+      expect(html.indexOf(`Hide ${toggleText}`)).toBeLessThan(html.indexOf(">Quarterly plan</a>"));
       expect(html).toMatch(/<a[^>]*href="\/\?shared=1"[^>]*aria-label="Refresh"|<a[^>]*aria-label="Refresh"[^>]*href="\/\?shared=1"/);
     });
 

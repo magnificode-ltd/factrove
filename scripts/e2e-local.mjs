@@ -824,11 +824,22 @@ async function checkLibrary(plainId, jsonId, sharedId) {
     await page.getByRole("link", { name: "Refresh" }).click();
     await page.waitForURL(`${webOrigin}/`);
     const mineHtml = await page.content();
-    for (const id of [plainId, jsonId, sharedId]) {
+    for (const id of [plainId, jsonId]) {
       if (!mineHtml.includes(`/artifacts/${id}`)) {
         throw new Error(`My artifacts did not list ${id} after refresh.`);
       }
     }
+    // Rows are counted as links. The page data also names artifacts that are not shown.
+    const sharedRow = page.locator(`a[href="/artifacts/${sharedId}"]`);
+    if ((await sharedRow.count()) !== 0) {
+      throw new Error("My artifacts listed the org_shared upload before it was asked for.");
+    }
+    await page.getByRole("link", { name: /^Show artifacts I shared with the organization/ }).click();
+    await sharedRow.waitFor();
+    await renderedLibrary(page);
+    await page.getByRole("link", { name: "Refresh" }).click();
+    await page.waitForURL(`${webOrigin}/?shared=1`);
+    await sharedRow.waitFor();
     if (mineHtml.includes("Inline JavaScript ran successfully.")) {
       throw new Error("Uploaded HTML was injected into the library page.");
     }
