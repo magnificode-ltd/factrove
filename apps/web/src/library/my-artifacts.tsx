@@ -3,11 +3,14 @@
 import { useEffect, useState } from "react";
 import type { ArtifactDto, ContextEnvelope } from "@factrove/contracts";
 import { ArtifactCard } from "@/components/artifact-card";
-import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
+import { Label } from "@/components/ui/label";
+import { Switch } from "@/components/ui/switch";
 import { cn } from "@/lib/utils";
+import { useSharedSwitch } from "@/library/shared-switch";
 
-const TOGGLE_ID = "org-shared-toggle";
+const SWITCH_ID = "org-shared-switch";
 
 const listHeadingClass = "text-lg font-semibold tracking-tight text-ink";
 
@@ -20,21 +23,22 @@ type Moves = { source: ArtifactDto[]; byId: Record<string, ArtifactDto>; lastId:
 export function MyArtifacts({
   context,
   now,
-  items,
-  showShared
+  items
 }: {
   context: ContextEnvelope;
   now: number;
   items: ArtifactDto[];
-  showShared: boolean;
 }) {
+  const { on, setOn } = useSharedSwitch();
   const [moves, setMoves] = useState<Moves>({ source: items, byId: {}, lastId: null });
   // Moves made on an earlier list from the server are out of date.
   const current = moves.source === items ? moves : { source: items, byId: {}, lastId: null };
   const artifacts = items.map((artifact) => current.byId[artifact.id] ?? artifact);
   const privateItems = artifacts.filter((artifact) => artifact.accessType === "private");
   const sharedItems = artifacts.filter((artifact) => artifact.accessType === "org_shared");
-  const bothLists = showShared && sharedItems.length > 0;
+  const hasShared = sharedItems.length > 0;
+  const bothLists = on && hasShared;
+  const listSpacing = bothLists ? "mt-4" : hasShared ? "mt-6" : "mt-10";
 
   function move(next: ArtifactDto) {
     setMoves((previous) => ({
@@ -44,7 +48,7 @@ export function MyArtifacts({
     }));
   }
 
-  // The row that had focus is gone. Follow it, or go to the toggle when it is now hidden.
+  // The row that had focus is gone. Follow it, or go to the switch when it is now hidden.
   useEffect(() => {
     const id = moves.lastId;
     if (!id) {
@@ -56,7 +60,9 @@ export function MyArtifacts({
       if (focused && focused !== document.body && focused.isConnected) {
         return;
       }
-      (document.getElementById(`artifact-access-${id}`) ?? document.getElementById(TOGGLE_ID))?.focus();
+      const target = document.getElementById(`artifact-access-${id}`) ?? document.getElementById(SWITCH_ID);
+      // The reader stays where they are. Without this the page jumps to the focused element.
+      target?.focus({ preventScroll: true });
     }, 0);
     return () => window.clearTimeout(timer);
   }, [moves]);
@@ -79,13 +85,15 @@ export function MyArtifacts({
 
   return (
     <>
-      {sharedItems.length > 0 ? (
-        <div className="mt-10">
-          <Button asChild variant="outline" className="h-auto min-h-10 max-w-full bg-white px-3 py-2 whitespace-normal">
-            <a id={TOGGLE_ID} className="scroll-mt-28" href={showShared ? "/" : "/?shared=1#org-shared"}>
-              {`${showShared ? "Hide" : "Show"} artifacts I shared with the organization (${sharedItems.length})`}
-            </a>
-          </Button>
+      {hasShared ? (
+        <div className="mt-10 flex items-start gap-3">
+          <Switch id={SWITCH_ID} checked={on} onCheckedChange={setOn} />
+          <Label htmlFor={SWITCH_ID} className="block cursor-pointer leading-5 text-ink">
+            Show artifacts I shared with the organization
+            <Badge variant="secondary" className="ml-2 align-top text-muted-foreground tabular-nums">
+              {sharedItems.length}
+            </Badge>
+          </Label>
         </div>
       ) : null}
       {bothLists ? (
@@ -94,16 +102,16 @@ export function MyArtifacts({
         </h2>
       ) : null}
       {privateItems.length > 0 ? (
-        list(privateItems, bothLists ? "mt-4" : "mt-6", bothLists ? "private-artifacts-heading" : undefined)
+        list(privateItems, listSpacing, bothLists ? "private-artifacts-heading" : undefined)
       ) : (
-        <Card role="status" className={cn("max-w-xl bg-white", bothLists ? "mt-4" : "mt-6")}>
+        <Card role="status" className={cn("max-w-xl bg-white", listSpacing)}>
           <CardContent>
             <p className="text-lg leading-relaxed">You have no private artifacts.</p>
           </CardContent>
         </Card>
       )}
       {bothLists ? (
-        <section id="org-shared" className="mt-10 scroll-mt-28" aria-labelledby="org-shared-heading">
+        <section id="org-shared" className="mt-10" aria-labelledby="org-shared-heading">
           <h2 id="org-shared-heading" className={listHeadingClass}>
             Shared with the organization
           </h2>

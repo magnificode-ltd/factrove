@@ -12,6 +12,7 @@ vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 import { toast } from "sonner";
 import type { ArtifactDto, ContextEnvelope } from "@factrove/contracts";
 import { MyArtifacts } from "../src/library/my-artifacts";
+import { LibraryRefreshLink, SharedSwitchProvider } from "../src/library/shared-switch";
 
 const context: ContextEnvelope = {
   user: { id: "local-user", name: "Local User" },
@@ -75,7 +76,10 @@ function render(items: ArtifactDto[], showShared = false) {
   const draw = (next: ArtifactDto[]) =>
     act(() => {
       root?.render(
-        <MyArtifacts context={context} now={Date.parse("2026-11-22T12:02:00.000Z")} items={next} showShared={showShared} />
+        <SharedSwitchProvider initial={showShared}>
+          <LibraryRefreshLink view="mine" />
+          <MyArtifacts context={context} now={Date.parse("2026-11-22T12:02:00.000Z")} items={next} />
+        </SharedSwitchProvider>
       );
     });
   draw(items);
@@ -99,7 +103,9 @@ async function click(element: Element | null | undefined) {
 }
 
 const row = (id: string) => document.getElementById(`artifact-access-${id}`)?.closest("li") ?? null;
-const toggle = () => document.getElementById("org-shared-toggle");
+const toggle = () => document.getElementById("org-shared-switch");
+const toggleLabel = () => document.querySelector('label[for="org-shared-switch"]')?.textContent;
+const refreshHref = () => document.querySelector('a[aria-label="Refresh"]')?.getAttribute("href");
 const names = (list: Element | null | undefined) =>
   [...(list?.querySelectorAll(".ft-artifact-title a") ?? [])].map((link) => link.textContent);
 const sharedNames = () => names(document.getElementById("org-shared"));
@@ -127,7 +133,8 @@ describe("moving rows between the My artifacts lists", () => {
     await confirm("Share with Local Organization");
 
     expect(privateNames()).toEqual(["Notes"]);
-    expect(toggle()?.textContent).toBe("Show artifacts I shared with the organization (1)");
+    expect(toggleLabel()).toBe("Show artifacts I shared with the organization1");
+    expect(toggle()?.getAttribute("aria-checked")).toBe("false");
     expect(document.activeElement).toBe(toggle());
     expect(toast.success).toHaveBeenCalledWith("Shared with \u2068Local Organization\u2069");
   });
@@ -141,7 +148,7 @@ describe("moving rows between the My artifacts lists", () => {
     expect(sharedNames()).toEqual(["Plan", "Notes"]);
     expect(document.body.textContent).toContain("You have no private artifacts.");
     expect(document.body.textContent).not.toContain("Upload your first artifact");
-    expect(toggle()?.textContent).toContain("(2)");
+    expect(toggleLabel()).toContain("organization2");
     expect(document.activeElement).toBe(document.getElementById(`artifact-access-${firstId}`));
   });
 
@@ -174,6 +181,31 @@ describe("moving rows between the My artifacts lists", () => {
 
     expect(privateNames()).toEqual(["Notes"]);
     expect(document.activeElement).toBe(toggle());
+  });
+
+  it("shows and hides the shared list at once, keeping focus, the URL, history state, and Refresh in step", async () => {
+    window.history.replaceState(null, "", "/");
+    const replace = vi.spyOn(window.history, "replaceState");
+    render([artifact(firstId, "Plan"), artifact(secondId, "Notes", { accessType: "org_shared" })]);
+    const control = toggle();
+    expect(control?.getAttribute("role")).toBe("switch");
+    expect(sharedNames()).toEqual([]);
+    control?.focus();
+
+    await click(control);
+    expect(control?.getAttribute("aria-checked")).toBe("true");
+    expect(sharedNames()).toEqual(["Notes"]);
+    expect(toggleLabel()).toBe("Show artifacts I shared with the organization1");
+    expect(document.activeElement).toBe(control);
+    expect(replace).toHaveBeenLastCalledWith(null, "", "/?shared=1");
+    expect(refreshHref()).toBe("/?shared=1");
+
+    await click(document.querySelector('label[for="org-shared-switch"]'));
+    expect(control?.getAttribute("aria-checked")).toBe("false");
+    expect(sharedNames()).toEqual([]);
+    expect(replace).toHaveBeenLastCalledWith(null, "", "/");
+    expect(refreshHref()).toBe("/");
+    replace.mockRestore();
   });
 
   it("takes a newer list from the server over its own moves", async () => {

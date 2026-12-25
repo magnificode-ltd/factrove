@@ -120,11 +120,10 @@ describe("library requests", () => {
     const own = artifact(mineId, "private", "local-user", "Quarterly plan");
     const linked = { ...artifact(otherId, "private", "local-user", "Linked notes"), shared: true };
     const shared = artifact(sharedId, "org_shared", "local-user", "Team handbook");
-    const toggleText = "artifacts I shared with the organization";
+    const toggleText = "Show artifacts I shared with the organization";
 
-    function toggleHref(html: string): string | undefined {
-      const link = html.match(/<a\b[^>]*>(?:Show|Hide) artifacts I shared[^<]*<\/a>/)?.[0];
-      return link?.match(/href="([^"]*)"/)?.[1];
+    function switchState(html: string): string | undefined {
+      return html.match(/<button\b[^>]*role="switch"[^>]*>/)?.[0].match(/aria-checked="([^"]*)"/)?.[1];
     }
 
     function render(items: ArtifactDto[], showShared?: boolean): string {
@@ -139,9 +138,8 @@ describe("library requests", () => {
       expect(html).toContain(">Linked notes</a>");
       expect(html).not.toContain("Team handbook");
       expect(html).not.toContain("Shared with the organization</h2>");
-      expect(html).toContain(`>Show ${toggleText} (1)</a>`);
-      expect(toggleHref(html)).toBe("/?shared=1#org-shared");
-      expect(html).not.toContain('role="switch"');
+      expect(html).toContain(toggleText);
+      expect(switchState(html)).toBe("false");
       expect(html).toMatch(/<a[^>]*href="\/"[^>]*aria-label="Refresh"|<a[^>]*aria-label="Refresh"[^>]*href="\/"/);
     });
 
@@ -153,9 +151,8 @@ describe("library requests", () => {
       expect(html.indexOf(">Linked notes</a>")).toBeLessThan(heading);
       expect(html.indexOf(">Team handbook</a>")).toBeGreaterThan(heading);
       expect(html.match(/<ul/g)).toHaveLength(2);
-      expect(html).toContain(`>Hide ${toggleText} (1)</a>`);
-      expect(toggleHref(html)).toBe("/");
-      expect(html.indexOf(`Hide ${toggleText}`)).toBeLessThan(html.indexOf(">Quarterly plan</a>"));
+      expect(switchState(html)).toBe("true");
+      expect(html.indexOf(toggleText)).toBeLessThan(html.indexOf(">Quarterly plan</a>"));
       expect(html).toMatch(/<a[^>]*href="\/\?shared=1"[^>]*aria-label="Refresh"|<a[^>]*aria-label="Refresh"[^>]*href="\/\?shared=1"/);
     });
 
@@ -164,6 +161,8 @@ describe("library requests", () => {
         const html = render([own, linked], showShared);
         expect(html).not.toContain(toggleText);
         expect(html).not.toContain("</h2>");
+        expect(html).not.toContain('role="switch"');
+        expect(html).toContain("mt-10");
         expect(html.match(/<ul/g)).toHaveLength(1);
       }
     });
@@ -171,7 +170,7 @@ describe("library requests", () => {
     it("says there are no private artifacts instead of onboarding when all are shared", () => {
       const off = render([shared]);
       expect(off).toContain("You have no private artifacts.");
-      expect(off).toContain(`Show ${toggleText} (1)`);
+      expect(off).toContain(toggleText);
       expect(off).not.toContain("Upload your first artifact");
       expect(off).not.toContain("<ul");
       const on = render([shared], true);

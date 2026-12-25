@@ -84,7 +84,7 @@ describe("library page", () => {
     const ignored = renderToStaticMarkup(await HomePage({ searchParams: Promise.resolve({ shared: "true" }) }));
     for (const html of [off, ignored]) {
       expect(html).not.toContain(">Quarterly plan</a>");
-      expect(html).toContain("Show artifacts I shared with the organization (1)");
+      expect(html).toContain("Show artifacts I shared with the organization");
     }
     const on = renderToStaticMarkup(await HomePage({ searchParams: Promise.resolve({ shared: "1" }) }));
     expect(on).toContain(">Quarterly plan</a>");
