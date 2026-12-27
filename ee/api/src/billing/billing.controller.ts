@@ -478,7 +478,8 @@ export class BillingController {
           (transaction.origin === "subscription_recurring" &&
             transaction.collectionMode === "automatic" &&
             (transaction.status === "past_due" ||
-              (row?.status === "past_due" && ["billed", "paid", "completed"].includes(transaction.status)))));
+              (row?.status === "past_due" && ["billed", "paid", "completed"].includes(transaction.status)) ||
+              ["paid", "completed"].includes(transaction.status))));
       if (
         transaction === null ||
         row === null ||
@@ -686,12 +687,48 @@ export class BillingController {
     } catch {
       throw providerError();
     }
-    if (
-      customerBinding.status !== "bound" ||
-      customerBinding.taggedOrganizationId !== actor.actor.organization.id ||
-      customerBinding.historyOrganizationId !== actor.actor.organization.id
-    ) {
+    const [ownedIntents, ownedSubscriptions] = await Promise.all([
+      this.prisma.billingCheckoutIntent.findMany({
+        where: { provider: provider.name, providerCustomerId: subscription.providerCustomerId, organizationId: actor.actor.organization.id },
+        select: { providerTransactionId: true },
+      }),
+      this.prisma.subscription.findMany({
+        where: { provider: provider.name, providerCustomerId: subscription.providerCustomerId, organizationId: actor.actor.organization.id },
+        select: { providerSubscriptionId: true },
+      }),
+    ]);
+    let historyVerified = false;
+    try {
+      historyVerified = customerBinding.status === "bound" &&
+        typeof provider.auditPortalHistory === "function" &&
+        await provider.auditPortalHistory({
+          providerCustomerId: subscription.providerCustomerId as string,
+          transactionIds: ownedIntents.map((intent) => intent.providerTransactionId),
+          subscriptionIds: ownedSubscriptions.flatMap((owned) => owned.providerSubscriptionId === null ? [] : [owned.providerSubscriptionId]),
+        });
+    } catch {
+      throw providerError();
+    }
+    if (!historyVerified) {
       throw billingError(409, "BILLING_CUSTOMER_HISTORY_UNVERIFIED", "Billing history could not be verified. Contact support to restore subscription management.");
+    }
+    if (customerBinding.taggedOrganizationId === null) {
+      try {
+        customerBinding = await provider.ensureCustomerBound({
+          organizationId: actor.actor.organization.id,
+          providerCustomerId: subscription.providerCustomerId as string,
+          attributableCustomerIds: await this.attributableCustomerIdsForOwnership(
+            actor.actor.organization.id,
+            provider.name,
+            [subscription.providerCustomerId],
+          ),
+        });
+      } catch {
+        throw providerError();
+      }
+      if (customerBinding.status !== "bound" || customerBinding.taggedOrganizationId !== actor.actor.organization.id) {
+        throw billingError(409, "BILLING_CUSTOMER_HISTORY_UNVERIFIED", "Billing history could not be verified. Contact support to restore subscription management.");
+      }
     }
     // Paddle's overview portal exposes customer-wide billing history. A
     // locally exclusive legacy row does not prove that older provider-side
@@ -731,6 +768,7 @@ export class BillingController {
         return planChangePreviewResponseSchema.parse({
           amountDueNow: preview.amountDueNow,
           creditToBalance: preview.creditToBalance,
+          creditKind: preview.creditKind,
           currency: preview.currency,
           nextBilledAt: preview.nextBilledAt === null ? null : preview.nextBilledAt.toISOString(),
         });

@@ -712,10 +712,6 @@ it("keeps polling beyond the old timeout without replacing billing controls, the
   getPayTransaction.mockResolvedValue({ kind: "recovery", confirmed: true });
   await act(async () => { poll?.(); });
   await flush();
-  expect(container.textContent).toContain("Checkout completed.");
-  getPayTransaction.mockResolvedValue({ kind: "purchase", confirmed: true });
-  await act(async () => { poll?.(); });
-  await flush();
   expect(container.textContent).not.toContain("Checkout completed.");
   expect(container.textContent).toContain("Manage Subscription");
 });
@@ -740,6 +736,13 @@ it("keeps transaction tracking after the notice is dismissed", async () => {
     await flush();
   }
   expect(getPayTransaction.mock.calls.length).toBeGreaterThan(callsBeforePolling + 6);
+  getPayTransaction.mockResolvedValue({ kind: "recovery", confirmed: true });
+  const callsBeforeConfirmation = getPayTransaction.mock.calls.length;
+  await act(async () => { poll?.(); });
+  await flush();
+  expect(getPayTransaction.mock.calls.length).toBe(callsBeforeConfirmation + 1);
+  expect(container.textContent).not.toContain("Checkout completed.");
+  expect(container.textContent).toContain("Manage Subscription");
 });
 
 it("refreshes the organization banner when a paid active subscription is observed", async () => {

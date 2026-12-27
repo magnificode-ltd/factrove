@@ -1012,6 +1012,23 @@ describe("BillingController.getPayTransaction", () => {
     });
   });
 
+  it("confirms a paid recurring renewal after the webhook has activated the local subscription", async () => {
+    const { provider } = providerWithTransaction(transactionDetails({
+      status: "paid",
+      origin: "subscription_recurring",
+      collectionMode: "automatic",
+      providerCustomerId: storedSubscription.providerCustomerId,
+      providerSubscriptionId: storedSubscription.providerSubscriptionId,
+    }));
+    const { controller } = createController(
+      sessionActor("org_active", "membership_owner"), "owner", provider, null,
+      { ...storedSubscription, status: "active" },
+    );
+    await expect(controller.getPayTransaction(request, transactionId)).resolves.toEqual({
+      kind: "recovery", confirmed: true,
+    });
+  });
+
   it("rejects a member before looking up the transaction", async () => {
     const { provider, getTransactionDetails } = providerWithTransaction(transactionDetails());
     const { controller } = createController(

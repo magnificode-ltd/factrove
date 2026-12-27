@@ -48,6 +48,7 @@ export const planChangePreviewResponseSchema = z
   .object({
     amountDueNow: z.number().int(),
     creditToBalance: z.number().int(),
+    creditKind: z.enum(["balance", "proration"]).optional(),
     currency: z.string().regex(/^[A-Z]{3}$/),
     nextBilledAt: z.string().datetime().nullable()
   })

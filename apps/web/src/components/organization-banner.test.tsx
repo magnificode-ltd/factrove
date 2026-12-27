@@ -6,6 +6,7 @@ import { act, type ReactNode } from "react";
 Reflect.set(globalThis, "IS_REACT_ACT_ENVIRONMENT", true);
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { FactroveApiError } from "@factrove/api-client";
 
 const getEntitlements = vi.fn();
 const getContext = vi.fn<
@@ -94,6 +95,27 @@ describe("organization banner", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("clears a stale banner and does not retry a signed-out context response", async () => {
+    vi.useFakeTimers();
+    getEntitlements.mockResolvedValue({ banner: { text: "Previously active" } });
+    const container = await render(<OrganizationBanner />);
+    expect(container.textContent).toContain("Previously active");
+    getContext.mockRejectedValueOnce(new FactroveApiError("Signed out", { status: 401, code: "UNAUTHORIZED" }));
+    await act(async () => { window.dispatchEvent(new Event("factrove:entitlements-refresh")); });
+    expect(container.textContent).not.toContain("Previously active");
+    await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+    expect(getContext).toHaveBeenCalledTimes(2);
+    vi.useRealTimers();
+  });
+
+  it("reads entitlements after a suspended context response", async () => {
+    getContext.mockRejectedValueOnce(new FactroveApiError("Suspended", { status: 403, code: "ORGANIZATION_SUSPENDED" }));
+    getEntitlements.mockResolvedValue({ banner: { text: "Suspended billing notice" } });
+    const container = await render(<OrganizationBanner />);
+    expect(container.textContent).toContain("Suspended billing notice");
+    expect(getEntitlements).toHaveBeenCalledOnce();
   });
 
   it("does not request entitlements before an organization exists", async () => {

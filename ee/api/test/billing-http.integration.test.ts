@@ -173,6 +173,7 @@ class FakeProvider implements BillingProvider {
   readonly changePlanRequests: ChangePlanInput[] = [];
   readonly portalRequests: PortalSessionInput[] = [];
   portalHistoryVerified = true;
+  legacyCustomerUnbound = false;
   readonly customerBindingChecks: Parameters<BillingProvider["checkCustomerBound"]>[0][] = [];
   readonly customerBindingWrites: Parameters<BillingProvider["ensureCustomerBound"]>[0][] = [];
   readonly transactionIdsBySubscription = new Map<string, string[]>();
@@ -225,7 +226,7 @@ class FakeProvider implements BillingProvider {
       ? {
           status: "bound",
           providerCustomerId: input.providerCustomerId,
-          taggedOrganizationId: input.organizationId,
+          taggedOrganizationId: this.legacyCustomerUnbound ? null : input.organizationId,
           ...(this.portalHistoryVerified
             ? { historyOrganizationId: input.organizationId }
             : {}),
@@ -254,6 +255,10 @@ class FakeProvider implements BillingProvider {
           providerCustomerId: input.providerCustomerId,
           taggedOrganizationId: null,
         };
+  }
+
+  async auditPortalHistory(): Promise<boolean> {
+    return this.portalHistoryVerified;
   }
 
   async previewPlanChange(input: PreviewPlanChangeInput): Promise<PlanChangePreview> {
@@ -1097,6 +1102,28 @@ describe("billing HTTP", () => {
       providerCustomerId: "ctm_portal_session",
       providerSubscriptionId: "sub_portal_session",
     });
+  });
+
+  it("backfills an exclusively owned untagged legacy customer before opening its portal", async () => {
+    const owner = await createOwnerOrganization(baseUrl, "portal-legacy-unbound");
+    provider.legacyCustomerUnbound = true;
+    await seedSubscription(owner.organizationId, {
+      plan: "team", interval: "month", status: "past_due",
+      provider: "paddle", providerSubscriptionId: "sub_legacy_portal",
+      providerCustomerId: "ctm_legacy_portal",
+    });
+    try {
+      const response = await request(baseUrl, PORTAL_ROUTE, owner.cookie);
+      expect(response.status).toBe(201);
+      expect(provider.portalRequests).toContainEqual({
+        providerCustomerId: "ctm_legacy_portal", providerSubscriptionId: "sub_legacy_portal",
+      });
+      expect(provider.customerBindingWrites).toContainEqual(expect.objectContaining({
+        organizationId: owner.organizationId, providerCustomerId: "ctm_legacy_portal",
+      }));
+    } finally {
+      provider.legacyCustomerUnbound = false;
+    }
   });
 
   it("does not create a portal session when the Paddle customer is shared", async () => {

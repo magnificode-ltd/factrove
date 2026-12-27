@@ -38,6 +38,7 @@ export interface SubscriptionSnapshot {
 export interface PlanChangePreview {
   amountDueNow: number; // minor units, tax included
   creditToBalance: number; // minor units credited to the customer balance
+  creditKind?: "balance" | "proration";
   currency: string;
   nextBilledAt: Date | null;
 }
@@ -157,6 +158,7 @@ export interface BillingProvider {
     providerCustomerId: string;
     attributableCustomerIds: readonly string[];
   }): Promise<CustomerBindingResult>;
+  auditPortalHistory?(i: { providerCustomerId: string; transactionIds: readonly string[]; subscriptionIds: readonly string[] }): Promise<boolean>;
   previewPlanChange(i: { providerSubscriptionId: string; plan: PlanKey; interval: Interval; extraSeats: number }): Promise<PlanChangePreview>;
   changePlan(
     i: { providerSubscriptionId: string; plan: PlanKey; interval: Interval; extraSeats: number },

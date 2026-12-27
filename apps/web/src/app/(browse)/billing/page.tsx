@@ -61,6 +61,7 @@ export default function BillingPage() {
   const [disabled, setDisabled] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [checkoutCompleted, setCheckoutCompleted] = useState(false);
+  const [checkoutNoticeDismissed, setCheckoutNoticeDismissed] = useState(false);
   const [trackingCheckout, setTrackingCheckout] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [loadFailedAfterEnabled, setLoadFailedAfterEnabled] = useState(false);
@@ -386,7 +387,7 @@ export default function BillingPage() {
   }, [loadData]);
 
   useEffect(() => {
-    if (!checkoutCompleted) return;
+    if (!trackingCheckout) return;
     const poll = async () => {
       const startedAt = checkoutTrackingStartedAtRef.current;
       if (startedAt !== null && Date.now() - startedAt >= checkoutTrackingTimeoutMs) {
@@ -398,8 +399,22 @@ export default function BillingPage() {
       if (!id) return;
       pollInFlightRef.current = true;
       try {
-        const confirmed = (await createWebClient().getPayTransaction(id)).confirmed;
-        if (confirmed && mountedRef.current) await loadData();
+        const client = createWebClient();
+        const confirmed = (await client.getPayTransaction(id)).confirmed;
+        if (confirmed && mountedRef.current) {
+          const refreshed = await client.getBillingSubscription();
+          if (mountedRef.current) setSubscription(refreshed.subscription);
+          window.dispatchEvent(new Event("factrove:entitlements-refresh"));
+          setCheckoutCompleted(false);
+          setTrackingCheckout(false);
+          checkoutTrackingRef.current = false;
+          checkoutTransactionRef.current = null;
+          window.sessionStorage.removeItem(checkoutTransactionStorageKey);
+          const url = new URL(window.location.href);
+          url.searchParams.delete("checkout");
+          url.searchParams.delete("_ptxn");
+          window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
+        }
       } catch {
         // Keep the return marker and try again while the provider processes payment.
       } finally {
@@ -413,7 +428,7 @@ export default function BillingPage() {
       window.clearInterval(timer);
       window.removeEventListener("focus", focus);
     };
-  }, [checkoutCompleted, trackingCheckout, loadData]);
+  }, [trackingCheckout]);
 
   // The Cancel checkout button is gone by now, so focus moves to the result.
   useEffect(() => {
@@ -472,7 +487,7 @@ export default function BillingPage() {
         />
       ) : (
         <>
-          {checkoutCompleted &&
+          {checkoutCompleted && !checkoutNoticeDismissed &&
             !isLoading &&
             !disabled &&
             entitlements !== null &&
@@ -486,7 +501,7 @@ export default function BillingPage() {
                 size="icon-sm"
                 aria-label="Dismiss checkout notice"
                 onClick={() => {
-                  setCheckoutCompleted(false);
+                  setCheckoutNoticeDismissed(true);
                   focusAfterCheckoutNoticeDismissal(plansHeadingRef.current);
                   const url = new URL(window.location.href);
                   url.searchParams.delete("checkout");

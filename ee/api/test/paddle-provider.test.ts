@@ -758,7 +758,7 @@ describe("createCheckoutSession", () => {
 });
 
 describe("ensureCustomerBound", () => {
-  it("verifies a legacy customer's complete provider transaction history", async () => {
+  it("does not use client supplied transaction custom data as an ownership proof", async () => {
     const { fetchImpl, calls } = makeFetch([
       (call) => call.url.endsWith("/customers/ctm_legacy")
         ? { status: 200, body: { data: { id: "ctm_legacy", custom_data: {} } } }
@@ -774,11 +774,11 @@ describe("ensureCustomerBound", () => {
     await expect(provider.checkCustomerBound({
       organizationId: "org_123", providerCustomerId: "ctm_legacy",
       attributableCustomerIds: ["ctm_legacy"],
-    })).resolves.toMatchObject({ status: "bound", historyOrganizationId: "org_123" });
+    })).resolves.toMatchObject({ status: "bound", taggedOrganizationId: null });
     expect(calls.some((call) => call.method === "PATCH")).toBe(false);
   });
 
-  it("refuses a legacy customer whose provider transactions identify another organization", async () => {
+  it("leaves provider history auditing to the portal-specific server-owned ID check", async () => {
     const { fetchImpl } = makeFetch([
       (call) => call.url.endsWith("/customers/ctm_mixed")
         ? { status: 200, body: { data: { id: "ctm_mixed", custom_data: {} } } }
@@ -794,7 +794,45 @@ describe("ensureCustomerBound", () => {
     await expect(provider.checkCustomerBound({
       organizationId: "org_123", providerCustomerId: "ctm_mixed",
       attributableCustomerIds: ["ctm_mixed"],
-    })).resolves.toMatchObject({ status: "bound", historyOrganizationId: "org_456" });
+    })).resolves.toMatchObject({ status: "bound", taggedOrganizationId: null });
+  });
+
+  it("backfills an attributable legacy customer through ensureCustomerBound", async () => {
+    const { fetchImpl, calls } = makeFetch([
+      (call) => call.url.endsWith("/customers/ctm_legacy")
+        ? { status: 200, body: { data: { id: "ctm_legacy", custom_data: {} } } }
+        : undefined,
+      (call) => call.method === "PATCH" && call.url.endsWith("/customers/ctm_legacy")
+        ? { status: 200, body: { data: { id: "ctm_legacy" } } }
+        : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+    await expect(provider.ensureCustomerBound({
+      organizationId: "org_123", providerCustomerId: "ctm_legacy", attributableCustomerIds: ["ctm_legacy"],
+    })).resolves.toMatchObject({ status: "bound", taggedOrganizationId: "org_123" });
+    expect(calls.some((call) => call.method === "PATCH")).toBe(true);
+  });
+
+  it("audits portal transactions and subscriptions against server-owned IDs", async () => {
+    const { fetchImpl } = makeFetch([
+      (call) => call.url.includes("/transactions?")
+        ? { status: 200, body: { data: [{ id: "txn_owned", customer_id: "ctm_legacy", subscription_id: "sub_owned" }], meta: { pagination: { has_more: false, next: null } } } }
+        : undefined,
+      (call) => call.url.includes("/subscriptions?")
+        ? { status: 200, body: { data: [{ id: "sub_owned", customer_id: "ctm_legacy" }], meta: { pagination: { has_more: false, next: null } } } }
+        : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+    await expect(provider.auditPortalHistory({ providerCustomerId: "ctm_legacy", transactionIds: ["txn_owned"], subscriptionIds: ["sub_owned"] })).resolves.toBe(true);
+    const unknownProvider = new PaddleProvider(CONFIG, makeFetch([
+      (call) => call.url.includes("/transactions?")
+        ? { status: 200, body: { data: [{ id: "txn_unknown", customer_id: "ctm_legacy", subscription_id: null }], meta: { pagination: { has_more: false, next: null } } } }
+        : undefined,
+      (call) => call.url.includes("/subscriptions?")
+        ? { status: 200, body: { data: [], meta: { pagination: { has_more: false, next: null } } } }
+        : undefined,
+    ]).fetchImpl);
+    await expect(unknownProvider.auditPortalHistory({ providerCustomerId: "ctm_legacy", transactionIds: [], subscriptionIds: ["sub_owned"] })).resolves.toBe(false);
   });
 
   it("accepts a customer tagged for the same organization without patching it", async () => {
@@ -828,7 +866,6 @@ describe("ensureCustomerBound", () => {
       status: "bound",
       providerCustomerId: "ctm_bound",
       taggedOrganizationId: "org_123",
-      historyOrganizationId: "org_123",
     });
     expect(findCall(calls, "PATCH", "/customers/")).toBeUndefined();
   });
@@ -952,6 +989,23 @@ describe("ensureCustomerBound", () => {
 });
 
 describe("previewPlanChange", () => {
+  it("uses the explicit balance credit when it differs from the proration summary", async () => {
+    const { fetchImpl } = makeFetch([
+      pricesRoute(),
+      (call) => call.method === "PATCH" && call.url.endsWith("/preview")
+        ? { status: 200, body: { data: {
+            immediate_transaction: { details: { totals: { grand_total: "0", credit_to_balance: "5000", currency_code: "USD" } } },
+            next_transaction: null,
+            update_summary: { result: { action: "credit", amount: "9798", currency_code: "USD" } },
+          } } }
+        : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+    await expect(provider.previewPlanChange({
+      providerSubscriptionId: "sub_1", plan: "team", interval: "month", extraSeats: 0,
+    })).resolves.toMatchObject({ creditToBalance: 5000, creditKind: "balance" });
+  });
+
   it("normalizes a signed summary credit when no immediate transaction totals exist", async () => {
     const { fetchImpl } = makeFetch([
       pricesRoute(),
@@ -1094,6 +1148,7 @@ describe("previewPlanChange", () => {
     expect(preview).toEqual({
       amountDueNow: 1234,
       creditToBalance: 0,
+      creditKind: "proration",
       currency: "USD",
       nextBilledAt: new Date("2027-02-01T00:00:00Z"),
     });

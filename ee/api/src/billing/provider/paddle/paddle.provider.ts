@@ -60,6 +60,7 @@ export type PaddleFetch = (
 const REQUEST_TIMEOUT_MS = 10_000;
 const MAX_SUBSCRIPTION_LIST_PAGES = 500;
 const MAX_TRANSACTION_LIST_PAGES = 500;
+const MAX_PORTAL_AUDIT_PAGES = 3;
 const BASE_URLS: Record<PaddleConfig["environment"], string> = {
   sandbox: "https://sandbox-api.paddle.com",
   production: "https://api.paddle.com",
@@ -632,18 +633,11 @@ export class PaddleProvider implements BillingProvider {
     }
     const customer = unwrapData(raw);
     const tag = customerOrganizationTag(customer);
-    const markedHistoryOrganizationId = stringField(
-      asRecord(customer.custom_data),
-      "billing_history_organization_id",
-    );
     if (tag.tagged && tag.organizationId === organizationId) {
-      const historyOrganizationId = markedHistoryOrganizationId ??
-        (bindLegacy ? null : await this.auditCustomerTransactionHistory(providerCustomerId));
       return {
         status: "bound",
         providerCustomerId,
         taggedOrganizationId: tag.organizationId,
-        ...(historyOrganizationId === null ? {} : { historyOrganizationId }),
       };
     }
     if (tag.tagged) {
@@ -654,8 +648,6 @@ export class PaddleProvider implements BillingProvider {
       };
     }
     if (attributableCustomerIds.includes(providerCustomerId)) {
-      const historyOrganizationId = markedHistoryOrganizationId ??
-        (bindLegacy ? null : await this.auditCustomerTransactionHistory(providerCustomerId));
       if (bindLegacy) {
         await this.bindLegacyCustomer(
           providerCustomerId,
@@ -667,7 +659,6 @@ export class PaddleProvider implements BillingProvider {
         status: "bound",
         providerCustomerId,
         taggedOrganizationId: bindLegacy ? organizationId : tag.organizationId,
-        ...(historyOrganizationId === null ? {} : { historyOrganizationId }),
       };
     }
     return {
@@ -677,33 +668,57 @@ export class PaddleProvider implements BillingProvider {
     };
   }
 
-  // Legacy customer-wide portal access is safe only when every provider-side
-  // transaction can be attributed to one organization. Missing metadata makes
-  // the history unverifiable; mixed metadata is never accepted.
-  private async auditCustomerTransactionHistory(providerCustomerId: string): Promise<string | null> {
+  // Portal history is verified against server-owned IDs by the caller. Never
+  // authorize customer-wide access from transaction custom_data.
+  async auditPortalHistory(i: { providerCustomerId: string; transactionIds: readonly string[]; subscriptionIds: readonly string[] }): Promise<boolean> {
+    const { providerCustomerId, transactionIds: knownTransactionIds, subscriptionIds: knownSubscriptionIds } = i;
+    const deadline = this.clock() + 30_000;
     let url = `${this.baseUrl}/transactions?customer_id=${encodeURIComponent(providerCustomerId)}&per_page=100`;
-    let organizationId: string | null = null;
-    let seen = 0;
-    for (let page = 0; page < MAX_TRANSACTION_LIST_PAGES; page += 1) {
-      const raw = await this.request("GET", url);
+    const knownTransactions = new Set(knownTransactionIds);
+    const knownSubscriptions = new Set(knownSubscriptionIds);
+    let transactionListComplete = false;
+    for (let page = 0; page < MAX_PORTAL_AUDIT_PAGES; page += 1) {
+      const raw = await this.request("GET", url, undefined, { deadline });
       if (!Array.isArray(raw.data)) throw new PaddleApiError(200, "invalid_transaction_list");
       for (const value of raw.data) {
         const transaction = asRecord(value);
-        const customData = asRecord(transaction?.custom_data);
-        const current = stringField(customData, "organizationId") ??
-          stringField(customData, "organization_id");
-        seen += 1;
-        if (current === null || (organizationId !== null && organizationId !== current)) return null;
-        organizationId = current;
+        const id = stringField(transaction, "id");
+        const subscriptionId = stringField(transaction, "subscription_id");
+        if (
+          id === null ||
+          stringField(transaction, "customer_id") !== providerCustomerId ||
+          (subscriptionId !== null && !knownSubscriptions.has(subscriptionId)) ||
+          (!knownTransactions.has(id) && subscriptionId === null)
+        ) return false;
       }
       const pagination = requirePagination(raw, "incomplete_transaction_list");
-      if (!pagination.has_more) return seen > 0 ? organizationId : null;
+      if (!pagination.has_more) {
+        transactionListComplete = true;
+        break;
+      }
       const next = stringField(pagination, "next");
       if (next === null) throw new PaddleApiError(200, "incomplete_transaction_list");
       this.validateApiUrl(next);
       url = next;
     }
-    throw new PaddleApiError(200, "incomplete_transaction_list");
+    if (!transactionListComplete) throw new PaddleApiError(200, "incomplete_transaction_list");
+    url = `${this.baseUrl}/subscriptions?customer_id=${encodeURIComponent(providerCustomerId)}&per_page=100`;
+    for (let page = 0; page < MAX_PORTAL_AUDIT_PAGES; page += 1) {
+      const raw = await this.request("GET", url, undefined, { deadline });
+      if (!Array.isArray(raw.data)) throw new PaddleApiError(200, "invalid_subscription_list");
+      for (const value of raw.data) {
+        const subscription = asRecord(value);
+        const id = stringField(subscription, "id");
+        if (id === null || !knownSubscriptions.has(id) || stringField(subscription, "customer_id") !== providerCustomerId) return false;
+      }
+      const pagination = requirePagination(raw, "incomplete_subscription_list");
+      if (!pagination.has_more) return true;
+      const next = stringField(pagination, "next");
+      if (next === null) throw new PaddleApiError(200, "incomplete_subscription_list");
+      this.validateApiUrl(next);
+      url = next;
+    }
+    throw new PaddleApiError(200, "incomplete_subscription_list");
   }
 
   async checkCustomerBound(i: {
@@ -764,7 +779,7 @@ export class PaddleProvider implements BillingProvider {
       }
       amountDueNow = Number.parseInt(grandTotal, 10);
     }
-    let creditAmount = 0;
+    let prorationCredit = 0;
     if (summaryAction !== null) {
       if (
         (summaryAction !== "credit" && summaryAction !== "charge") ||
@@ -773,11 +788,10 @@ export class PaddleProvider implements BillingProvider {
       ) {
         throw new PaddleApiError(200, "invalid_preview_total");
       }
-      if (summaryAction === "credit") creditAmount = Math.abs(Number.parseInt(summaryAmount, 10));
+      if (summaryAction === "credit") prorationCredit = Math.abs(Number.parseInt(summaryAmount, 10));
     }
-    if (creditToBalance !== null && /^\d+$/.test(creditToBalance)) {
-      creditAmount = Math.max(creditAmount, Number.parseInt(creditToBalance, 10));
-    }
+    const hasBalanceCredit = creditToBalance !== null && /^\d+$/.test(creditToBalance);
+    const creditAmount = hasBalanceCredit ? Number.parseInt(creditToBalance, 10) : prorationCredit;
     const currency =
       stringField(immediateTotals, "currency_code") ??
       stringField(asRecord(asRecord(next?.details)?.totals), "currency_code") ??
@@ -791,6 +805,7 @@ export class PaddleProvider implements BillingProvider {
     return {
       amountDueNow,
       creditToBalance: creditAmount,
+      creditKind: hasBalanceCredit ? "balance" : "proration",
       currency,
       nextBilledAt: startsAt === null ? null : new Date(startsAt),
     };
