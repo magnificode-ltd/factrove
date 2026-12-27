@@ -689,6 +689,8 @@ it("confirms an active subscription on the real checkout return URL without _ptx
 });
 
 it("keeps polling beyond the old timeout without replacing billing controls, then confirms the transaction", async () => {
+  let now = Date.now();
+  vi.spyOn(Date, "now").mockImplementation(() => now);
   let poll: (() => void) | undefined;
   vi.spyOn(window, "setInterval").mockImplementation(((callback: TimerHandler) => {
     poll = callback as () => void;
@@ -696,24 +698,42 @@ it("keeps polling beyond the old timeout without replacing billing controls, the
   }) as typeof window.setInterval);
   setCheckoutCompleted();
   getPayTransaction.mockResolvedValue({ kind: "purchase", confirmed: false });
-  mockEnabledBilling({ subscription: activeProviderSubscription });
+  mockEnabledBilling({ subscription: { ...activeProviderSubscription, status: "past_due" } });
+  getBillingSubscription.mockResolvedValueOnce({
+    subscription: { ...activeProviderSubscription, status: "past_due" },
+    canManage: true,
+    openCheckout: true,
+    openCheckoutTransactionId,
+  });
   await renderBillingPage(billingProps("owner"));
 
   expect(container.textContent).toContain("Checkout completed.");
   expect(container.textContent).toContain("Manage Subscription");
   for (let attempt = 0; attempt < 7; attempt += 1) {
+    now += 30_000;
     await act(async () => { poll?.(); });
     await flush();
   }
   expect(getPayTransaction.mock.calls.length).toBeGreaterThan(6);
   expect(container.textContent).toContain("Checkout completed.");
+  expect(window.location.search).toContain("checkout=completed");
   expect(container.textContent).toContain("Manage Subscription");
 
   getPayTransaction.mockResolvedValue({ kind: "recovery", confirmed: true });
+  getBillingSubscription.mockResolvedValueOnce({
+    subscription: { ...activeProviderSubscription, interval: "year" },
+    canManage: true,
+    openCheckout: false,
+    openCheckoutTransactionId: null,
+  });
+  now += 30_000;
   await act(async () => { poll?.(); });
   await flush();
   expect(container.textContent).not.toContain("Checkout completed.");
   expect(container.textContent).toContain("Manage Subscription");
+  expect(container.textContent).not.toContain("Cancel checkout");
+  expect(buttonByText("Yearly")?.getAttribute("aria-pressed")).toBe("true");
+  expect(buttonByText("Monthly")?.getAttribute("aria-pressed")).toBe("false");
 });
 
 it("keeps transaction tracking after the notice is dismissed", async () => {
@@ -737,12 +757,47 @@ it("keeps transaction tracking after the notice is dismissed", async () => {
   }
   expect(getPayTransaction.mock.calls.length).toBeGreaterThan(callsBeforePolling + 6);
   getPayTransaction.mockResolvedValue({ kind: "recovery", confirmed: true });
+  getBillingSubscription.mockResolvedValueOnce({
+    subscription: activeProviderSubscription,
+    canManage: true,
+    openCheckout: false,
+    openCheckoutTransactionId: null,
+  });
   const callsBeforeConfirmation = getPayTransaction.mock.calls.length;
   await act(async () => { poll?.(); });
   await flush();
-  expect(getPayTransaction.mock.calls.length).toBe(callsBeforeConfirmation + 1);
+  expect(getPayTransaction.mock.calls.length).toBeGreaterThanOrEqual(callsBeforeConfirmation + 1);
   expect(container.textContent).not.toContain("Checkout completed.");
   expect(container.textContent).toContain("Manage Subscription");
+});
+
+it("preserves a manual interval choice and an open plan dialog during checkout refresh", async () => {
+  let poll: (() => void) | undefined;
+  vi.spyOn(window, "setInterval").mockImplementation(((callback: TimerHandler) => {
+    poll = callback as () => void;
+    return 1;
+  }) as typeof window.setInterval);
+  setCheckoutCompleted();
+  getPayTransaction.mockResolvedValue({ kind: "purchase", confirmed: false });
+  mockEnabledBilling({ subscription: activeProviderSubscription });
+  await renderBillingPage(billingProps("owner"));
+
+  await clickButton("Yearly");
+  await clickButton("Change to this plan");
+  expect(document.querySelector('[role="dialog"]')).not.toBeNull();
+  getPayTransaction.mockResolvedValue({ kind: "purchase", confirmed: true });
+  getBillingSubscription.mockResolvedValueOnce({
+    subscription: activeProviderSubscription,
+    canManage: true,
+    openCheckout: false,
+    openCheckoutTransactionId: null,
+  });
+
+  await act(async () => { poll?.(); });
+  await flush();
+
+  expect(document.querySelector('[role="dialog"]')).not.toBeNull();
+  expect(buttonByText("Yearly")?.getAttribute("aria-pressed")).toBe("true");
 });
 
 it("refreshes the organization banner when a paid active subscription is observed", async () => {

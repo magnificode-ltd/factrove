@@ -790,8 +790,11 @@ export class PaddleProvider implements BillingProvider {
       }
       if (summaryAction === "credit") prorationCredit = Math.abs(Number.parseInt(summaryAmount, 10));
     }
-    const hasBalanceCredit = creditToBalance !== null && /^\d+$/.test(creditToBalance);
-    const creditAmount = hasBalanceCredit ? Number.parseInt(creditToBalance, 10) : prorationCredit;
+    const parsedBalanceCredit = creditToBalance !== null && /^\d+$/.test(creditToBalance)
+      ? Number.parseInt(creditToBalance, 10)
+      : 0;
+    const hasBalanceCredit = parsedBalanceCredit > 0;
+    const creditAmount = hasBalanceCredit ? parsedBalanceCredit : prorationCredit;
     const currency =
       stringField(immediateTotals, "currency_code") ??
       stringField(asRecord(asRecord(next?.details)?.totals), "currency_code") ??

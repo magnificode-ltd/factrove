@@ -6,6 +6,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { isSameOriginPath, type EntitlementsResponse } from "@factrove/contracts";
 import { createWebClient } from "@/api/client";
+import { getEntitlementsForOrganization } from "@/components/billing/organization-entitlements";
 
 type Banner = NonNullable<EntitlementsResponse["banner"]>;
 
@@ -25,25 +26,11 @@ export function OrganizationBanner() {
       const request = ++latestRequest.current;
       try {
         const client = createWebClient();
-        try {
-          const context = await client.getContext();
-          if (!context.organization) {
-            if (!cancelled && request === latestRequest.current) setBanner(null);
-            return;
-          }
-        } catch (error) {
-          if (error instanceof FactroveApiError && error.status !== null && [401, 403].includes(error.status)) {
-            if (error.status === 401) {
-              if (!cancelled && request === latestRequest.current) setBanner(null);
-              return;
-            }
-            // Suspended organizations may still read entitlements; use that
-            // permitted response to clear or update an old banner.
-          } else {
-            throw error;
-          }
+        const entitlements = await getEntitlementsForOrganization(client);
+        if (entitlements === null) {
+          if (!cancelled && request === latestRequest.current) setBanner(null);
+          return;
         }
-        const entitlements = await client.getEntitlements();
         if (!cancelled && request === latestRequest.current) setBanner(entitlements.banner ?? null);
       } catch (error) {
         if (error instanceof FactroveApiError && error.status !== null && [401, 403].includes(error.status)) {

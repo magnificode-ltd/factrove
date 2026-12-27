@@ -111,15 +111,18 @@ describe("organization banner", () => {
   });
 
   it("reads entitlements after a suspended context response", async () => {
-    getContext.mockRejectedValueOnce(new FactroveApiError("Suspended", { status: 403, code: "ORGANIZATION_SUSPENDED" }));
+    getContext.mockRejectedValueOnce(new FactroveApiError("Suspended", { status: 403, code: "ACCESS_SUSPENDED" }));
     getEntitlements.mockResolvedValue({ banner: { text: "Suspended billing notice" } });
     const container = await render(<OrganizationBanner />);
     expect(container.textContent).toContain("Suspended billing notice");
     expect(getEntitlements).toHaveBeenCalledOnce();
   });
 
-  it("does not request entitlements before an organization exists", async () => {
-    getContext.mockResolvedValue({ organization: null });
+  it("does not request entitlements for the actual organization setup response", async () => {
+    getContext.mockRejectedValueOnce(new FactroveApiError("Create an organization to continue.", {
+      status: 403,
+      code: "ORGANIZATION_SETUP_REQUIRED",
+    }));
     const container = await render(<OrganizationBanner />);
     expect(container.textContent).not.toContain("Maintenance");
     expect(getEntitlements).not.toHaveBeenCalled();

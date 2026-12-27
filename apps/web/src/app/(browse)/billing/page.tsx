@@ -13,7 +13,7 @@ import { createWebClient } from "@/api/client";
 import { authPageHref } from "@/auth/return-path";
 import { billingEnabledForInstance } from "@/components/billing/availability";
 import { BillingChangeDialog } from "@/components/billing/billing-change-dialog";
-import { checkoutReturnConfirmed, focusAfterCheckoutNoticeDismissal } from "@/components/billing/checkout-notice";
+import { checkoutPollDue, checkoutReturnConfirmed, focusAfterCheckoutNoticeDismissal } from "@/components/billing/checkout-notice";
 import { displayedExtraSeats } from "@/components/billing/plan-card";
 import { getEntitlementsForOrganization } from "@/components/billing/organization-entitlements";
 import {
@@ -79,6 +79,7 @@ export default function BillingPage() {
   const checkoutTrackingRef = useRef(false);
   const checkoutTransactionRef = useRef<string | null>(null);
   const checkoutTrackingStartedAtRef = useRef<number | null>(null);
+  const lastSlowCheckoutPollAtRef = useRef<number | null>(null);
   const paidBannerRefreshRef = useRef(false);
   const pollInFlightRef = useRef(false);
   const checkoutBaselineRef = useRef<string | null | undefined>(undefined);
@@ -132,10 +133,10 @@ export default function BillingPage() {
     window.location.assign(url);
   }, []);
 
-  const loadData = useCallback(async () => {
+  const loadData = useCallback(async (options: { preserveDialog?: boolean } = {}) => {
     const seq = ++loadSeqRef.current;
     setOwnerOnly(false);
-    setChangeDialog(null);
+    if (!options.preserveDialog) setChangeDialog(null);
     if (initialLoadRef.current) setIsLoading(true);
     setActionError(null);
     setLoadFailedAfterEnabled(false);
@@ -166,7 +167,7 @@ export default function BillingPage() {
       setOfferedPlans([]);
       setOpenCheckout(false);
       setOpenCheckoutTransactionId(null);
-      setChangeDialog(null);
+      if (!options.preserveDialog) setChangeDialog(null);
       setIsLoading(false);
       return;
     }
@@ -256,8 +257,9 @@ export default function BillingPage() {
         checkoutTrackingStartedAtRef.current = null;
         checkoutBaselineRef.current = undefined;
         const url = new URL(window.location.href);
-        if (url.searchParams.get("checkout") === "completed") {
+        if (url.searchParams.has("checkout") || url.searchParams.has("_ptxn")) {
           url.searchParams.delete("checkout");
+          url.searchParams.delete("_ptxn");
           window.history.replaceState(
             window.history.state,
             "",
@@ -379,6 +381,7 @@ export default function BillingPage() {
       checkoutTransactionRef.current = window.sessionStorage.getItem(checkoutTransactionStorageKey);
     }
     checkoutTrackingStartedAtRef.current = query.get("checkout") === "completed" ? Date.now() : null;
+    lastSlowCheckoutPollAtRef.current = null;
     setTrackingCheckout(query.get("checkout") === "completed");
   }, []);
 
@@ -388,12 +391,17 @@ export default function BillingPage() {
 
   useEffect(() => {
     if (!trackingCheckout) return;
-    const poll = async () => {
+    const poll = async (force = false) => {
       const startedAt = checkoutTrackingStartedAtRef.current;
-      if (startedAt !== null && Date.now() - startedAt >= checkoutTrackingTimeoutMs) {
-        setTrackingCheckout(false);
-        checkoutTrackingRef.current = false;
-      }
+      const now = Date.now();
+      if (!checkoutPollDue({
+        startedAt,
+        now,
+        lastPollAt: lastSlowCheckoutPollAtRef.current,
+        timeoutMs: checkoutTrackingTimeoutMs,
+        force,
+      })) return;
+      if (startedAt !== null && now - startedAt >= checkoutTrackingTimeoutMs) lastSlowCheckoutPollAtRef.current = now;
       if (pollInFlightRef.current) return;
       const id = checkoutTransactionRef.current ?? new URL(window.location.href).searchParams.get("_ptxn") ?? window.sessionStorage.getItem(checkoutTransactionStorageKey);
       if (!id) return;
@@ -402,18 +410,7 @@ export default function BillingPage() {
         const client = createWebClient();
         const confirmed = (await client.getPayTransaction(id)).confirmed;
         if (confirmed && mountedRef.current) {
-          const refreshed = await client.getBillingSubscription();
-          if (mountedRef.current) setSubscription(refreshed.subscription);
-          window.dispatchEvent(new Event("factrove:entitlements-refresh"));
-          setCheckoutCompleted(false);
-          setTrackingCheckout(false);
-          checkoutTrackingRef.current = false;
-          checkoutTransactionRef.current = null;
-          window.sessionStorage.removeItem(checkoutTransactionStorageKey);
-          const url = new URL(window.location.href);
-          url.searchParams.delete("checkout");
-          url.searchParams.delete("_ptxn");
-          window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
+          await loadData({ preserveDialog: true });
         }
       } catch {
         // Keep the return marker and try again while the provider processes payment.
@@ -421,14 +418,14 @@ export default function BillingPage() {
         pollInFlightRef.current = false;
       }
     };
-    const timer = window.setInterval(() => void poll(), trackingCheckout ? 5000 : 30_000);
-    const focus = () => void poll();
+    const timer = window.setInterval(() => void poll(), 5000);
+    const focus = () => void poll(true);
     window.addEventListener("focus", focus);
     return () => {
       window.clearInterval(timer);
       window.removeEventListener("focus", focus);
     };
-  }, [trackingCheckout]);
+  }, [loadData, trackingCheckout]);
 
   // The Cancel checkout button is gone by now, so focus moves to the result.
   useEffect(() => {

@@ -835,6 +835,23 @@ describe("ensureCustomerBound", () => {
     await expect(unknownProvider.auditPortalHistory({ providerCustomerId: "ctm_legacy", transactionIds: [], subscriptionIds: ["sub_owned"] })).resolves.toBe(false);
   });
 
+  it("accepts transactions from a verified historical subscription after resubscription", async () => {
+    const { fetchImpl } = makeFetch([
+      (call) => call.url.includes("/transactions?")
+        ? { status: 200, body: { data: [{ id: "txn_old", customer_id: "ctm_history", subscription_id: "sub_old" }, { id: "txn_new", customer_id: "ctm_history", subscription_id: "sub_new" }], meta: { pagination: { has_more: false, next: null } } } }
+        : undefined,
+      (call) => call.url.includes("/subscriptions?")
+        ? { status: 200, body: { data: [{ id: "sub_old", customer_id: "ctm_history" }, { id: "sub_new", customer_id: "ctm_history" }], meta: { pagination: { has_more: false, next: null } } } }
+        : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+    await expect(provider.auditPortalHistory({
+      providerCustomerId: "ctm_history",
+      transactionIds: ["txn_old", "txn_new"],
+      subscriptionIds: ["sub_old", "sub_new"],
+    })).resolves.toBe(true);
+  });
+
   it("accepts a customer tagged for the same organization without patching it", async () => {
     const { fetchImpl, calls } = makeFetch([
       (call) =>
@@ -1004,6 +1021,23 @@ describe("previewPlanChange", () => {
     await expect(provider.previewPlanChange({
       providerSubscriptionId: "sub_1", plan: "team", interval: "month", extraSeats: 0,
     })).resolves.toMatchObject({ creditToBalance: 5000, creditKind: "balance" });
+  });
+
+  it("falls back to the summary proration credit when balance credit is zero", async () => {
+    const { fetchImpl } = makeFetch([
+      pricesRoute(),
+      (call) => call.method === "PATCH" && call.url.endsWith("/preview")
+        ? { status: 200, body: { data: {
+            immediate_transaction: { details: { totals: { grand_total: "0", credit_to_balance: "0", currency_code: "USD" } } },
+            next_transaction: null,
+            update_summary: { result: { action: "credit", amount: "4200", currency_code: "USD" } },
+          } } }
+        : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+    await expect(provider.previewPlanChange({
+      providerSubscriptionId: "sub_1", plan: "team", interval: "month", extraSeats: 0,
+    })).resolves.toMatchObject({ creditToBalance: 4200, creditKind: "proration" });
   });
 
   it("normalizes a signed summary credit when no immediate transaction totals exist", async () => {

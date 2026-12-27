@@ -1,8 +1,15 @@
 /** @vitest-environment happy-dom */
 import { describe, expect, it } from "vitest";
-import { checkoutReturnConfirmed, focusAfterCheckoutNoticeDismissal } from "./checkout-notice";
+import { checkoutPollDue, checkoutReturnConfirmed, focusAfterCheckoutNoticeDismissal } from "./checkout-notice";
 
 describe("checkout notice dismissal", () => {
+  it("keeps polling slowly after three minutes and polls immediately on focus", () => {
+    const startedAt = 1_000;
+    expect(checkoutPollDue({ startedAt, now: startedAt + 180_000, lastPollAt: startedAt + 180_000, timeoutMs: 180_000 })).toBe(false);
+    expect(checkoutPollDue({ startedAt, now: startedAt + 210_000, lastPollAt: startedAt + 180_000, timeoutMs: 180_000 })).toBe(true);
+    expect(checkoutPollDue({ startedAt, now: startedAt + 181_000, lastPollAt: startedAt + 180_000, timeoutMs: 180_000, force: true })).toBe(true);
+  });
+
   it("moves focus to the plans heading after the dismiss button is removed", () => {
     const heading = document.createElement("h2");
     heading.tabIndex = -1;

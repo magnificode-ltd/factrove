@@ -172,6 +172,7 @@ class FakeProvider implements BillingProvider {
   readonly previewRequests: PreviewPlanChangeInput[] = [];
   readonly changePlanRequests: ChangePlanInput[] = [];
   readonly portalRequests: PortalSessionInput[] = [];
+  readonly portalHistoryRequests: Parameters<NonNullable<BillingProvider["auditPortalHistory"]>>[0][] = [];
   portalHistoryVerified = true;
   legacyCustomerUnbound = false;
   readonly customerBindingChecks: Parameters<BillingProvider["checkCustomerBound"]>[0][] = [];
@@ -185,6 +186,7 @@ class FakeProvider implements BillingProvider {
     this.previewRequests.length = 0;
     this.changePlanRequests.length = 0;
     this.portalRequests.length = 0;
+    this.portalHistoryRequests.length = 0;
     this.customerBindingChecks.length = 0;
     this.customerBindingWrites.length = 0;
     this.transactionIdsBySubscription.clear();
@@ -257,7 +259,8 @@ class FakeProvider implements BillingProvider {
         };
   }
 
-  async auditPortalHistory(): Promise<boolean> {
+  async auditPortalHistory(input: Parameters<NonNullable<BillingProvider["auditPortalHistory"]>>[0]): Promise<boolean> {
+    this.portalHistoryRequests.push(input);
     return this.portalHistoryVerified;
   }
 
@@ -1144,6 +1147,53 @@ describe("billing HTTP", () => {
     const response = await request(baseUrl, PORTAL_ROUTE, owner.cookie);
     await expectApiError(response, 409, "BILLING_CUSTOMER_SHARED", "Billing portal is unavailable for this customer.");
     expect(provider.portalRequests).toEqual([]);
+  });
+
+  it("rejects an unbound foreign checkout intent that reuses the current transaction and subscription IDs", async () => {
+    const owner = await createOwnerOrganization(baseUrl, "portal-id-conflict-owner");
+    const other = await createOwnerOrganization(baseUrl, "portal-id-conflict-other");
+    const customerId = `ctm_id_conflict_${randomUUID()}`;
+    await seedSubscription(owner.organizationId, {
+      plan: "team", interval: "month", status: "active", provider: "paddle",
+      providerSubscriptionId: `sub_id_conflict_${randomUUID()}`, providerCustomerId: customerId,
+    });
+    const current = await prisma.subscription.findFirstOrThrow({ where: { organizationId: owner.organizationId } });
+    await seedIntent({
+      organizationId: other.organizationId,
+      providerTransactionId: `txn_id_conflict_${randomUUID()}`,
+      providerSubscriptionId: current.providerSubscriptionId,
+      providerCustomerId: null,
+      plan: "team", interval: "month",
+    });
+
+    const response = await request(baseUrl, PORTAL_ROUTE, owner.cookie);
+    await expectApiError(response, 409, "BILLING_CUSTOMER_SHARED", "Billing portal is unavailable for this customer.");
+    expect(provider.customerBindingWrites).toEqual([]);
+    expect(provider.portalRequests).toEqual([]);
+  });
+
+  it("includes a completed same-organization historical subscription in portal audit ownership", async () => {
+    const owner = await createOwnerOrganization(baseUrl, "portal-resubscription-history");
+    const customerId = `ctm_resubscribe_${randomUUID()}`;
+    await seedSubscription(owner.organizationId, {
+      plan: "team", interval: "year", status: "active", provider: "paddle",
+      providerSubscriptionId: `sub_resubscribed_${randomUUID()}`, providerCustomerId: customerId,
+    });
+    const current = await prisma.subscription.findFirstOrThrow({ where: { organizationId: owner.organizationId } });
+    const oldSubscriptionId = `sub_canceled_old_${randomUUID()}`;
+    await seedIntent({
+      organizationId: owner.organizationId,
+      providerTransactionId: `txn_old_${randomUUID()}`,
+      providerSubscriptionId: oldSubscriptionId,
+      providerCustomerId: customerId,
+      plan: "team", interval: "month", status: "completed",
+    });
+
+    const response = await request(baseUrl, PORTAL_ROUTE, owner.cookie);
+    expect(response.status).toBe(201);
+    const audit = provider.portalHistoryRequests.at(-1);
+    expect(audit?.subscriptionIds).toContain(oldSubscriptionId);
+    expect(audit?.subscriptionIds).toContain(current.providerSubscriptionId);
   });
 
   it("runs portal ownership checks under the limiter", async () => {
