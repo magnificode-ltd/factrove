@@ -36,7 +36,7 @@ export interface SubscriptionSnapshot {
 }
 
 export interface PlanChangePreview {
-  amountDueNow: number; // minor units, tax included; map from immediate_transaction
+  amountDueNow: number; // minor units, tax included; signed values represent Paddle credits
   currency: string;
   nextBilledAt: Date | null;
 }

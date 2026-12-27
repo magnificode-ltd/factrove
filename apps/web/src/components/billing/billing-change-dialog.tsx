@@ -382,22 +382,25 @@ export function BillingChangeDialog({
               <p className="font-semibold">{formatPlanName(selectedPlan.key)}</p>
               <p>
                 {formatMoney(
-                  selectedPlan.price.amount,
+                  selectedPlan.price.amount +
+                    (selectedPlan.extraSeatPrice?.amount ?? 0) * extraSeats,
                   selectedPlan.price.currency,
                 )}{" / "}
                 {selectedPlan.interval}
               </p>
-              <p>Included seats: {selectedPlan.includedSeats}</p>
-              <p>Total seats: {selectedPlan.includedSeats + extraSeats}</p>
               {selectedPlan.allowsExtraSeats && selectedPlan.extraSeatPrice && (
                 <p>
-                  Extra seat price:{" "}
+                  Base{" "}
+                  {formatMoney(selectedPlan.price.amount, selectedPlan.price.currency)} +{" "}
                   {formatMoney(
                     selectedPlan.extraSeatPrice.amount,
                     selectedPlan.extraSeatPrice.currency,
-                  )}
+                  )}{" "}
+                  per extra seat
                 </p>
               )}
+              <p>Included seats: {selectedPlan.includedSeats}</p>
+              <p>Total seats: {selectedPlan.includedSeats + extraSeats}</p>
             </section>
           )}
 

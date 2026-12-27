@@ -177,6 +177,7 @@ class FakeProvider implements BillingProvider {
   readonly customerBindingWrites: Parameters<BillingProvider["ensureCustomerBound"]>[0][] = [];
   readonly transactionIdsBySubscription = new Map<string, string[]>();
   offeredPrices: OfferedPrice[] = [];
+  previewResult: PlanChangePreview = { amountDueNow: 0, currency: "USD", nextBilledAt: null };
 
   reset(): void {
     this.checkoutRequests.length = 0;
@@ -187,6 +188,7 @@ class FakeProvider implements BillingProvider {
     this.customerBindingWrites.length = 0;
     this.transactionIdsBySubscription.clear();
     this.offeredPrices = [];
+    this.previewResult = { amountDueNow: 0, currency: "USD", nextBilledAt: null };
   }
 
   async createCheckoutSession(input: CheckoutSessionInput): Promise<{
@@ -253,7 +255,7 @@ class FakeProvider implements BillingProvider {
 
   async previewPlanChange(input: PreviewPlanChangeInput): Promise<PlanChangePreview> {
     this.previewRequests.push(input);
-    return { amountDueNow: 0, currency: "USD", nextBilledAt: null };
+    return this.previewResult;
   }
 
   async changePlan(
@@ -1005,6 +1007,64 @@ describe("billing HTTP", () => {
     expect(provider.changePlanRequests).toEqual([]);
     expect(provider.portalRequests).toEqual([]);
     expect(provider.previewRequests).toEqual([]);
+  });
+
+  it("preserves a negative provider proration credit in the preview response", async () => {
+    const owner = await createOwnerOrganization(baseUrl, "preview-credit");
+    await seedSubscription(owner.organizationId, {
+      plan: "team",
+      interval: "year",
+      status: "active",
+      extraSeats: 4,
+      provider: "paddle",
+      providerSubscriptionId: "sub_preview_credit",
+      providerCustomerId: "ctm_preview_credit",
+      currentPeriodEnd: new Date("2027-12-13T00:00:00Z"),
+      cancelAtPeriodEnd: false,
+    });
+    provider.previewResult = {
+      amountDueNow: -22537,
+      currency: "USD",
+      nextBilledAt: new Date("2027-01-01T00:00:00Z"),
+    };
+
+    const response = await request(
+      baseUrl,
+      PREVIEW_ROUTE,
+      owner.cookie,
+      undefined,
+      JSON.stringify({ plan: "team", interval: "month", extraSeats: 1 }),
+    );
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual({
+      amountDueNow: -22537,
+      currency: "USD",
+      nextBilledAt: "2027-01-01T00:00:00.000Z",
+    });
+  });
+
+  it("returns an authenticated portal session for the stored customer and subscription", async () => {
+    const owner = await createOwnerOrganization(baseUrl, "portal-session");
+    await seedSubscription(owner.organizationId, {
+      plan: "team",
+      interval: "year",
+      status: "active",
+      extraSeats: 1,
+      provider: "paddle",
+      providerSubscriptionId: "sub_portal_session",
+      providerCustomerId: "ctm_portal_session",
+      currentPeriodEnd: new Date("2027-12-13T00:00:00Z"),
+      cancelAtPeriodEnd: false,
+    });
+
+    const response = await request(baseUrl, PORTAL_ROUTE, owner.cookie);
+    expect(response.status).toBe(201);
+    await expect(response.json()).resolves.toEqual({ url: "https://example.com/portal" });
+    expect(provider.portalRequests).toContainEqual({
+      providerCustomerId: "ctm_portal_session",
+      providerSubscriptionId: "sub_portal_session",
+    });
   });
 
   it("reports canManage for owners and members of a suspended organization", async () => {

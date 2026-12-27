@@ -133,7 +133,7 @@ describe("Account menu", () => {
       limits: {},
       billing: { enabled: true }
     });
-    render(<AccountMenu name="Local User" organization={null} />);
+    render(<AccountMenu name="Local User" organization="Example organization" />);
     await flush();
     openMenu();
     expect(document.querySelector('a[href="/billing"]')?.textContent).toBe("Billing");

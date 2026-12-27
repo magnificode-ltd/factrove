@@ -24,6 +24,10 @@ function initials(name: string): string {
 export function AccountMenu({ name, organization }: { name: string; organization: string | null }) {
   const [billingEnabled, setBillingEnabled] = useState(false);
   useEffect(() => {
+    if (organization === null) {
+      setBillingEnabled(false);
+      return;
+    }
     let cancelled = false;
     void createWebClient()
       .getEntitlements()
@@ -38,7 +42,7 @@ export function AccountMenu({ name, organization }: { name: string; organization
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [organization]);
 
   return (
     <DropdownMenu.Root>

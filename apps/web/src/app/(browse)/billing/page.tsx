@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Check } from "lucide-react";
+import { Check, X } from "lucide-react";
 import { FactroveApiError } from "@factrove/api-client";
 import type {
   BillingInterval,
@@ -65,6 +65,7 @@ export default function BillingPage() {
     useState<ChangeDialogTarget | null>(null);
   const loadSeqRef = useRef(0);
   const mountedRef = useRef(true);
+  const initializedIntervalRef = useRef(false);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -192,12 +193,32 @@ export default function BillingPage() {
       setEntitlements(entitlementsResponse);
       setSubscription(subscriptionResponse);
       setOfferedPlans(offeredPlansResponse);
+      if (subscriptionResponse !== null && !initializedIntervalRef.current) {
+        setSelectedInterval(subscriptionResponse.interval);
+        initializedIntervalRef.current = true;
+      }
       setCanManage(canManageResponse === true);
       setOpenCheckout(openCheckoutResponse === true);
       setOpenCheckoutTransactionId(openCheckoutTransactionIdResponse ?? null);
       setDisabled(false);
       setLoadFailedAfterEnabled(false);
       setIsLoading(false);
+      if (
+        subscriptionResponse?.source === "provider" &&
+        subscriptionResponse.status === "active"
+      ) {
+        setCheckoutCompleted(false);
+        const url = new URL(window.location.href);
+        if (url.searchParams.get("checkout") === "completed") {
+          url.searchParams.delete("checkout");
+          window.history.replaceState(
+            window.history.state,
+            "",
+            `${url.pathname}${url.search}${url.hash}`,
+          );
+        }
+        window.dispatchEvent(new Event("factrove:entitlements-refresh"));
+      }
     } catch (caught) {
       if (!mountedRef.current || seq !== loadSeqRef.current) return;
 
@@ -355,10 +376,27 @@ export default function BillingPage() {
             !disabled &&
             entitlements !== null &&
             entitlements.billing?.enabled === true && (
-            <Alert>
+            <Alert className="mb-4">
               <AlertDescription>
                 Checkout completed. Your subscription will update shortly.
               </AlertDescription>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                aria-label="Dismiss checkout notice"
+                onClick={() => {
+                  setCheckoutCompleted(false);
+                  const url = new URL(window.location.href);
+                  url.searchParams.delete("checkout");
+                  window.history.replaceState(
+                    window.history.state,
+                    "",
+                    `${url.pathname}${url.search}${url.hash}`,
+                  );
+                }}
+              >
+                <X aria-hidden="true" className="size-4" />
+              </Button>
               <Button
                 onClick={() => {
                   void loadData();
@@ -381,7 +419,7 @@ export default function BillingPage() {
           )}
 
           {actionError !== null && (
-            <Alert variant="destructive">
+            <Alert variant="destructive" className="mb-4">
               <AlertDescription>{actionError}</AlertDescription>
               {loadFailedAfterEnabled && (
                 <Button
@@ -421,7 +459,7 @@ export default function BillingPage() {
           ) : entitlements === null ? null : (
             <>
               {entitlements.status === "suspended" && (
-                <Alert variant="destructive">
+                <Alert variant="destructive" className="mb-4">
                   <AlertDescription>
                     Access to this organization is suspended. Subscribe or
                     update your subscription to restore access.
@@ -574,7 +612,7 @@ export default function BillingPage() {
                             void openPortal();
                           }}
                         >
-                          Manage billing
+                          Manage Subscription
                         </Button>
                       </div>
                     )}
@@ -586,8 +624,8 @@ export default function BillingPage() {
                       subscription.cancelAtPeriodEnd) && (
                       <p className="text-sm text-muted-foreground">
                         {subscription.status === "paused"
-                          ? "Contact support to resume this subscription. Use Manage billing for other billing tasks."
-                          : "Use Manage billing to manage this subscription in the billing portal."}
+                          ? "Contact support to resume this subscription. Use Manage Subscription for other billing tasks."
+                          : "Use Manage Subscription to manage this subscription in the billing portal."}
                       </p>
                     )}
 
@@ -679,13 +717,25 @@ export default function BillingPage() {
 
                           <p className="text-2xl font-semibold text-foreground">
                             {formatMoney(
-                              plan.price.amount,
+                              plan.price.amount +
+                                (plan.extraSeatPrice?.amount ?? 0) * extraSeats,
                               plan.price.currency,
                             )}
                             <span className="text-sm font-normal text-muted-foreground">
                               {` / ${plan.interval}`}
                             </span>
                           </p>
+                          {plan.allowsExtraSeats && plan.extraSeatPrice && (
+                            <p className="-mt-4 text-sm text-muted-foreground">
+                              Base{" "}
+                              {formatMoney(plan.price.amount, plan.price.currency)} +{" "}
+                              {formatMoney(
+                                plan.extraSeatPrice.amount,
+                                plan.extraSeatPrice.currency,
+                              )}{" "}
+                              per extra seat / {plan.interval}
+                            </p>
+                          )}
 
                           {features.length > 0 ? (
                             <ul role="list" className="grid list-none gap-2 p-0">
@@ -711,12 +761,9 @@ export default function BillingPage() {
                             </p>
                           )}
 
-                          {plan.allowsExtraSeats && plan.extraSeatPrice && (
+                          {plan.allowsExtraSeats && (
                             <p className="text-sm text-muted-foreground">
-                              {`+${formatMoney(
-                                plan.extraSeatPrice.amount,
-                                plan.extraSeatPrice.currency,
-                              )} / extra seat / ${plan.interval}`}
+                              Total seats: {plan.includedSeats + extraSeats}
                             </p>
                           )}
 
@@ -738,9 +785,10 @@ export default function BillingPage() {
                                         value={extraSeats}
                                         className="w-28"
                                         onChange={(event) => {
-                                          const parsed = Number(
-                                            event.target.value,
-                                          );
+                                          const parsed =
+                                            event.target.value === ""
+                                              ? 0
+                                              : Number(event.target.value);
                                           const normalized = Number.isFinite(
                                             parsed,
                                           )

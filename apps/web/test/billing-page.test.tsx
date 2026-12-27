@@ -510,6 +510,82 @@ it("renders trial billing with offered plans, interval toggle, and checkout flow
   expect(assignSpy).toHaveBeenCalledWith(checkoutUrl);
 });
 
+it("updates Team plan totals live for monthly and yearly extra seats", async () => {
+  mockEnabledBilling({ subscription: null });
+  await renderBillingPage(billingProps("owner"));
+
+  const updateSeats = async (interval: "month" | "year", value: string) => {
+    const input = container.querySelector<HTMLInputElement>(`#extra-seats-amber_guild-${interval}`);
+    expect(input).toBeTruthy();
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, value);
+    input?.dispatchEvent(new Event("input", { bubbles: true }));
+    input?.dispatchEvent(new Event("change", { bubbles: true }));
+    await flush();
+  };
+
+  expect(container.textContent).toContain("€63.00 / month");
+  await updateSeats("month", "1");
+  expect(container.textContent).toContain("€72.00 / month");
+  expect(container.textContent).toContain("Total seats: 13");
+  await updateSeats("month", "2");
+  expect(container.textContent).toContain("€81.00 / month");
+  expect(container.textContent).toContain("Total seats: 14");
+  await updateSeats("month", "");
+  expect(container.textContent).toContain("€63.00 / month");
+
+  await clickButton("Yearly");
+  await updateSeats("year", "0");
+  expect(container.textContent).toContain("€630.00 / year");
+  await updateSeats("year", "1");
+  expect(container.textContent).toContain("€720.00 / year");
+  await updateSeats("year", "3");
+  expect(container.textContent).toContain("€900.00 / year");
+});
+
+it("defaults the plans interval to the active subscription interval", async () => {
+  mockEnabledBilling({
+    subscription: { ...activeProviderSubscription, plan: "amber_guild", interval: "year" },
+  });
+  await renderBillingPage(billingProps("owner"));
+  expect(buttonByText("Yearly")?.getAttribute("aria-pressed")).toBe("true");
+  expect(buttonByText("Monthly")?.getAttribute("aria-pressed")).toBe("false");
+});
+
+it("keeps a manually selected plans interval during an in-page refresh", async () => {
+  setCheckoutCompleted();
+  mockEnabledBilling({
+    subscription: {
+      ...activeProviderSubscription,
+      plan: "amber_guild",
+      interval: "year",
+      source: "grant",
+    },
+  });
+  await renderBillingPage(billingProps("owner"));
+
+  await clickButton("Monthly");
+  expect(buttonByText("Monthly")?.getAttribute("aria-pressed")).toBe("true");
+  await clickButton("Refresh");
+
+  expect(buttonByText("Monthly")?.getAttribute("aria-pressed")).toBe("true");
+  expect(buttonByText("Yearly")?.getAttribute("aria-pressed")).toBe("false");
+
+  await act(async () => {
+    document.querySelector<HTMLButtonElement>('[aria-label="Dismiss checkout notice"]')?.click();
+  });
+  await flush();
+  expect(container.textContent).not.toContain("Checkout completed");
+});
+
+it("clears the checkout banner after the refreshed subscription is active", async () => {
+  setCheckoutCompleted();
+  mockEnabledBilling({ subscription: activeProviderSubscription });
+
+  await renderBillingPage(billingProps("owner"));
+
+  expect(container.textContent).not.toContain("Checkout completed");
+});
+
 it("keeps the seat line and omits the feature list when display fields are absent", async () => {
   mockEnabledBilling({
     subscription: null,
@@ -535,7 +611,7 @@ it("renders provider billing controls for an owner", async () => {
 
   await renderBillingPage(billingProps("owner"));
 
-  await clickButton("Manage billing");
+  await clickButton("Manage Subscription");
   expect(createPortalSession).toHaveBeenCalledTimes(1);
   expect(assignSpy).toHaveBeenCalledWith(portalUrl);
 
@@ -553,6 +629,22 @@ it("renders provider billing controls for an owner", async () => {
 
   await clickButton("Confirm change");
   expect(changeSubscription).toHaveBeenCalledTimes(1);
+});
+
+it("shows a Paddle proration credit in the change dialog", async () => {
+  mockEnabledBilling({ subscription: activeProviderSubscription });
+  vi.mocked(previewPlanChange).mockResolvedValueOnce({
+    amountDueNow: -22537,
+    currency: "USD",
+    nextBilledAt: null,
+  });
+
+  await renderBillingPage(billingProps("owner"));
+  planButtonByText("Change to this plan", "Amber Guild")?.click();
+  await flush();
+
+  const dialog = document.querySelector('[role="dialog"]');
+  expect(dialog?.textContent).toContain("Amount due now: Credit of $225.37");
 });
 
 it("renders complimentary grant billing with a Subscribe button", async () => {
@@ -602,7 +694,7 @@ it("shows the owner-only message to members and hides billing controls", async (
   );
   const labels = buttonLabels();
   expect(labels).not.toContain("Subscribe");
-  expect(labels).not.toContain("Manage billing");
+  expect(labels).not.toContain("Manage Subscription");
   expect(labels).not.toContain("Change plan or seats");
 });
 
@@ -643,6 +735,16 @@ it("formats zero-decimal JPY plan prices and preview amounts without dividing by
   expect(previewPlanChange).toHaveBeenCalledTimes(1);
   expect(dialog?.textContent).toContain("¥1,500");
   expect(dialog?.textContent).not.toContain("¥15");
+
+  const extraSeatsInput = dialog?.querySelector<HTMLInputElement>("input");
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(extraSeatsInput, "2");
+    extraSeatsInput?.dispatchEvent(new Event("input", { bubbles: true }));
+    extraSeatsInput?.dispatchEvent(new Event("change", { bubbles: true }));
+  });
+  await flush();
+  expect(dialog?.textContent).toContain("¥3,300");
+  expect(dialog?.textContent).toContain("Total seats: 14");
 });
 
 it("renders Page not found without redirecting or fetching billing data when entitlements fail", async () => {
@@ -736,7 +838,7 @@ it("shows a suspended notice and owner-only message to suspended members while h
 
   const labels = buttonLabels();
   expect(labels).not.toContain("Subscribe");
-  expect(labels).not.toContain("Manage billing");
+  expect(labels).not.toContain("Manage Subscription");
   expect(labels).not.toContain("Change plan or seats");
 });
 
@@ -781,7 +883,7 @@ it("closes the dialog, hides owner controls, and shows the server error when pre
 
   expect(document.querySelector('[role="dialog"]')).toBeNull();
   const labels = buttonLabels();
-  expect(labels).not.toContain("Manage billing");
+  expect(labels).not.toContain("Manage Subscription");
   expect(labels).not.toContain("Change plan or seats");
   expect(labels).not.toContain("Change to this plan");
   expect(labels).not.toContain("Adjust seats");
@@ -792,7 +894,7 @@ it("closes the dialog, hides owner controls, and shows the server error when pre
 
 it("keeps the latest disabled billing state when overlapping refreshes resolve out of order", async () => {
   setCheckoutCompleted();
-  mockEnabledBilling();
+  mockEnabledBilling({ subscription: null });
 
   const lateRefresh = deferred<{
     status: string;
@@ -873,7 +975,7 @@ it("ignores a late preview rejection after the dialog is closed", async () => {
 
   expect(document.querySelector('[role="dialog"]')).toBeNull();
   const labels = buttonLabels();
-  expect(labels).toContain("Manage billing");
+  expect(labels).toContain("Manage Subscription");
   expect(labels).toContain("Change plan or seats");
   expect(labels).toContain("Change to this plan");
   expect(container.textContent).not.toContain("Late forbidden response");
@@ -933,7 +1035,7 @@ it("shows portal-only management for past-due subscriptions scheduled to cancel"
 
   await renderBillingPage(billingProps("owner"));
 
-  expect(buttonByText("Manage billing")).toBeTruthy();
+  expect(buttonByText("Manage Subscription")).toBeTruthy();
   expect(container.textContent.toLowerCase()).toContain("portal");
 
   const labels = buttonLabels();
@@ -958,9 +1060,9 @@ it("shows pause-specific guidance for paused subscriptions", async () => {
 
   await renderBillingPage(billingProps("owner"));
 
-  expect(buttonByText("Manage billing")).toBeTruthy();
+  expect(buttonByText("Manage Subscription")).toBeTruthy();
   expect(container.textContent).toContain(
-    "Contact support to resume this subscription. Use Manage billing for other billing tasks.",
+    "Contact support to resume this subscription. Use Manage Subscription for other billing tasks.",
   );
 
   const labels = buttonLabels();
@@ -972,17 +1074,15 @@ it("shows pause-specific guidance for paused subscriptions", async () => {
 it("fails closed when refreshing the subscription fails", async () => {
   setCheckoutCompleted();
   mockEnabledBilling({
-    subscription: activeProviderSubscription,
+    subscription: {
+      ...activeProviderSubscription,
+      status: "trialing",
+    },
     canManage: true,
   });
 
   await renderBillingPage(billingProps("owner"));
-
-  expect(buttonByText("Manage billing")).toBeTruthy();
-  expect(buttonByText("Change plan or seats")).toBeTruthy();
-  expect(buttonByText("Change to this plan")).toBeTruthy();
-
-  buttonByText("Change plan or seats")?.click();
+  planButtonByText("Change to this plan", "Amber Guild")?.click();
   await flush();
   expect(document.querySelector('[role="dialog"]')).not.toBeNull();
 
@@ -992,12 +1092,12 @@ it("fails closed when refreshing the subscription fails", async () => {
 
   expect(container.textContent).toContain("Action failed. Try again.");
   expect(buttonByText("Retry")).toBeTruthy();
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
   const labels = buttonLabels();
-  expect(labels).not.toContain("Manage billing");
+  expect(labels).not.toContain("Manage Subscription");
   expect(labels).not.toContain("Change plan or seats");
   expect(labels).not.toContain("Change to this plan");
   expect(labels).not.toContain("Adjust seats");
-  expect(document.querySelector('[role="dialog"]')).toBeNull();
 
   const entitlementsCallsBeforeRetry = getEntitlements.mock.calls.length;
   const subscriptionCallsBeforeRetry = getBillingSubscription.mock.calls.length;
@@ -1014,13 +1114,16 @@ it("fails closed when refreshing the subscription fails", async () => {
   expect(listOfferedPlans.mock.calls.length).toBe(
     plansCallsBeforeRetry + 1,
   );
-  expect(buttonByText("Manage billing")).toBeTruthy();
+  expect(container.textContent).toContain("Checkout completed");
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
+  expect(buttonByText("Manage Subscription")).toBeTruthy();
   expect(buttonByText("Change plan or seats")).toBeTruthy();
+  expect(buttonByText("Change to this plan")).toBeTruthy();
 });
 
 it("hides the checkout completed banner while entitlements are pending, then shows it when enabled", async () => {
   setCheckoutCompleted();
-  mockEnabledBilling();
+  mockEnabledBilling({ subscription: null });
 
   const entitlements = deferred<{
     status: string;
@@ -1173,7 +1276,7 @@ it("reloads and shows the reason when the checkout was already paid", async () =
   expect(cancelCheckoutSession).toHaveBeenCalledWith(openCheckoutTransactionId);
   expect(container.textContent).toContain("The organization already has an active subscription.");
   expect(hasButton("Cancel checkout")).toBe(false);
-  expect(hasButton("Manage billing")).toBe(true);
+  expect(hasButton("Manage Subscription")).toBe(true);
 });
 
 it("reloads without canceling when the displayed checkout has no transaction id", async () => {

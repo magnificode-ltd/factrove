@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
+import { usePathname } from "next/navigation";
 import { isSameOriginPath, type EntitlementsResponse } from "@factrove/contracts";
 import { createWebClient } from "@/api/client";
 
@@ -9,22 +10,29 @@ type Banner = NonNullable<EntitlementsResponse["banner"]>;
 
 export function OrganizationBanner() {
   const [banner, setBanner] = useState<Banner | null>(null);
+  const pathname = usePathname();
 
   useEffect(() => {
     let cancelled = false;
-    void createWebClient()
-      .getEntitlements()
-      .then((entitlements) => {
-        if (cancelled) {
+    const refresh = async () => {
+      try {
+        const client = createWebClient();
+        const context = await client.getContext();
+        if (!context.organization) {
+          if (!cancelled) setBanner(null);
           return;
         }
-        setBanner(entitlements.banner ?? null);
-      })
-      .catch(() => {
+        const entitlements = await client.getEntitlements();
+        if (!cancelled) setBanner(entitlements.banner ?? null);
+      } catch {
         // Signed out, suspended, or an unexpected failure: render nothing.
-      });
+      }
+    };
+    void refresh();
+    window.addEventListener("factrove:entitlements-refresh", refresh);
     return () => {
       cancelled = true;
+      window.removeEventListener("factrove:entitlements-refresh", refresh);
     };
   }, []);
 
@@ -38,7 +46,7 @@ export function OrganizationBanner() {
     <div role="region" aria-label="Organization notice" className="border-b border-border bg-white">
       <div className="mx-auto flex w-full max-w-6xl flex-wrap items-center gap-x-4 gap-y-2 px-5 py-3 sm:px-8">
         <p className="min-w-0 flex-1 text-sm leading-relaxed text-ink">{banner.text}</p>
-        {href ? (
+        {href && href !== pathname ? (
           <Link
             href={href}
             className="font-semibold text-ink underline-offset-4 hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-peri-d"

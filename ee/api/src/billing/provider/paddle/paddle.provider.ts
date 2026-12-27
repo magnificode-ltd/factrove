@@ -206,17 +206,6 @@ function isRetryableScanError(error: unknown): boolean {
   ) || !(error instanceof PaddleApiError);
 }
 
-function subscriptionPortalUrl(url: string | null, subscriptionId: string): string | null {
-  if (url === null) {
-    return null;
-  }
-  try {
-    return new URL(url).searchParams.get("subscription_id") === subscriptionId ? url : null;
-  } catch {
-    return null;
-  }
-}
-
 const PORTAL_HOSTNAMES = [
   "customer-portal.paddle.com",
   "sandbox-customer-portal.paddle.com",
@@ -232,10 +221,6 @@ function portalSessionUrl(url: string): string {
   if (parsed.protocol !== "https:" || !PORTAL_HOSTNAMES.includes(parsed.hostname)) {
     throw new PaddleApiError(200, "missing_portal_url");
   }
-  if (!parsed.searchParams.has("token")) {
-    return url;
-  }
-  parsed.searchParams.delete("token");
   return parsed.toString();
 }
 
@@ -720,15 +705,38 @@ export class PaddleProvider implements BillingProvider {
     const next = asRecord(data.next_transaction);
     const immediateTotals = asRecord(asRecord(immediate?.details)?.totals);
     const grandTotal = stringField(immediateTotals, "grand_total");
+    const summaryResult = asRecord(asRecord(data.update_summary)?.result);
+    const summaryAction = stringField(summaryResult, "action");
+    const summaryAmount = stringField(summaryResult, "amount");
+    const creditToBalance = stringField(immediateTotals, "credit_to_balance");
     if (data.immediate_transaction === undefined) {
       throw new PaddleApiError(200, "invalid_preview_total");
     }
     let amountDueNow = 0;
     if (data.immediate_transaction !== null) {
-      if (immediate === null || grandTotal === null || !/^\d+$/.test(grandTotal)) {
+      if (immediate === null || grandTotal === null || !/^-?\d+$/.test(grandTotal)) {
         throw new PaddleApiError(200, "invalid_preview_total");
       }
       amountDueNow = Number.parseInt(grandTotal, 10);
+    }
+    // grand_total is the transaction balance after credits. The summary gives
+    // the net proration result, which may be a credit even when that is zero.
+    if (summaryAction !== null) {
+      if (
+        (summaryAction !== "credit" && summaryAction !== "charge") ||
+        summaryAmount === null ||
+        !/^\d+$/.test(summaryAmount)
+      ) {
+        throw new PaddleApiError(200, "invalid_preview_total");
+      }
+      const summaryValue = Number.parseInt(summaryAmount, 10);
+      amountDueNow = summaryAction === "credit" ? -summaryValue : summaryValue;
+    } else if (
+      creditToBalance !== null &&
+      /^\d+$/.test(creditToBalance) &&
+      Number.parseInt(creditToBalance, 10) > 0
+    ) {
+      amountDueNow = -Number.parseInt(creditToBalance, 10);
     }
     const currency =
       stringField(immediateTotals, "currency_code") ??
@@ -790,25 +798,7 @@ export class PaddleProvider implements BillingProvider {
       { subscription_ids: [i.providerSubscriptionId] },
     );
     const urls = asRecord(unwrapData(raw).urls);
-    const subscriptions = Array.isArray(urls?.subscriptions) ? urls.subscriptions : [];
-    const hasSubscriptionIds = subscriptions.some(
-      (entry) => stringField(asRecord(entry), "id") !== null,
-    );
-    let subscription: Record<string, unknown> | null = null;
-    if (hasSubscriptionIds) {
-      subscription =
-        subscriptions
-          .map((entry) => asRecord(entry))
-          .find((entry) => stringField(entry, "id") === i.providerSubscriptionId) ?? null;
-    } else if (subscriptions.length === 1) {
-      subscription = asRecord(subscriptions[0]);
-    }
-    const paymentMethodUrl = stringField(subscription, "update_subscription_payment_method");
-    const cancelUrl = stringField(subscription, "cancel_subscription");
-    const url = hasSubscriptionIds
-      ? paymentMethodUrl ?? cancelUrl
-      : subscriptionPortalUrl(paymentMethodUrl, i.providerSubscriptionId) ??
-        subscriptionPortalUrl(cancelUrl, i.providerSubscriptionId);
+    const url = stringField(asRecord(urls?.general), "overview");
     if (url === null) {
       throw new PaddleApiError(200, "missing_portal_url");
     }

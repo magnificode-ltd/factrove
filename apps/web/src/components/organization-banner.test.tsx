@@ -8,10 +8,14 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const getEntitlements = vi.fn();
+const getContext = vi.fn<
+  () => Promise<{ organization: { id: string; name: string } | null }>
+>(() => Promise.resolve({ organization: { id: "org-1", name: "Example" } }));
 
 vi.mock("@/api/client", () => ({
-  createWebClient: () => ({ getEntitlements }),
+  createWebClient: () => ({ getEntitlements, getContext }),
 }));
+vi.mock("next/navigation", () => ({ usePathname: () => "/billing" }));
 
 import { OrganizationBanner } from "./organization-banner";
 
@@ -24,6 +28,8 @@ afterEach(() => {
   root = undefined;
   document.body.innerHTML = "";
   getEntitlements.mockReset();
+  getContext.mockReset();
+  getContext.mockResolvedValue({ organization: { id: "org-1", name: "Example" } });
 });
 
 describe("organization banner", () => {
@@ -40,6 +46,15 @@ describe("organization banner", () => {
     const container = await render(<OrganizationBanner />);
     const link = container.querySelector('a[href="/maintenance"]');
     expect(link?.textContent).toBe("View details");
+  });
+
+  it("hides the redundant link when the banner points to the current billing page", async () => {
+    getEntitlements.mockResolvedValue({
+      banner: { text: "Your free trial ends soon.", href: "/billing" },
+    });
+    const container = await render(<OrganizationBanner />);
+    expect(container.textContent).toContain("Your free trial ends soon.");
+    expect(container.querySelector("a")).toBeNull();
   });
 
   it("renders no link for an external href", async () => {
@@ -62,6 +77,27 @@ describe("organization banner", () => {
     const container = await render(<OrganizationBanner />);
     expect(container.textContent).not.toContain("Maintenance");
   });
+
+  it("does not request entitlements before an organization exists", async () => {
+    getContext.mockResolvedValue({ organization: null });
+    const container = await render(<OrganizationBanner />);
+    expect(container.textContent).not.toContain("Maintenance");
+    expect(getEntitlements).not.toHaveBeenCalled();
+  });
+
+  it("refreshes entitlements after billing checkout updates the subscription", async () => {
+    getEntitlements
+      .mockResolvedValueOnce({ banner: { text: "Trial ends soon" } })
+      .mockResolvedValueOnce({ banner: null });
+    const container = await render(<OrganizationBanner />);
+    expect(container.textContent).toContain("Trial ends soon");
+    await act(async () => {
+      window.dispatchEvent(new Event("factrove:entitlements-refresh"));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(container.textContent).not.toContain("Trial ends soon");
+    expect(getEntitlements).toHaveBeenCalledTimes(2);
+  });
 });
 
 async function render(node: ReactNode): Promise<HTMLElement> {
@@ -77,6 +113,8 @@ async function render(node: ReactNode): Promise<HTMLElement> {
   });
   await act(async () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
+    await Promise.resolve();
+    await Promise.resolve();
   });
   return container;
 }
