@@ -89,6 +89,7 @@ model Organization {
   subscription           Subscription?
   billingNotices         BillingNotice[]
   billingCheckoutIntents BillingCheckoutIntent[]
+  billingPortalAuditProgress BillingPortalAuditProgress[]
   memberRemovals         MemberRemovalAudit[]
 
   @@unique([slug])
@@ -297,6 +298,20 @@ model BillingCheckoutIntent {
   @@unique([provider, providerSubscriptionId])
   @@index([organizationId, status])
   @@map("billing_checkout_intent")
+}
+
+model BillingPortalAuditProgress {
+  id                 String       @id @default(cuid())
+  organizationId     String       @map("organization_id")
+  organization       Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  provider           String
+  providerCustomerId String       @map("provider_customer_id")
+  cursor             Json
+  createdAt          DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt          DateTime     @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  @@unique([organizationId, provider, providerCustomerId])
+  @@map("billing_portal_audit_progress")
 }
 
 model BillingEvent {

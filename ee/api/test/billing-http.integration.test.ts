@@ -174,6 +174,7 @@ class FakeProvider implements BillingProvider {
   readonly portalRequests: PortalSessionInput[] = [];
   readonly portalHistoryRequests: Parameters<NonNullable<BillingProvider["auditPortalHistory"]>>[0][] = [];
   portalHistoryVerified = true;
+  portalHistoryInProgressOnce = false;
   portalHistoryExtraTransactionIds: string[] = [];
   portalHistoryExtraSubscriptionIds: string[] = [];
   legacyCustomerUnbound = false;
@@ -263,6 +264,17 @@ class FakeProvider implements BillingProvider {
 
   async auditPortalHistory(input: Parameters<NonNullable<BillingProvider["auditPortalHistory"]>>[0]): ReturnType<NonNullable<BillingProvider["auditPortalHistory"]>> {
     this.portalHistoryRequests.push(input);
+    if (this.portalHistoryInProgressOnce && input.cursor === undefined) {
+      return {
+        inProgress: true,
+        cursor: {
+          phase: "transactions",
+          nextUrl: "https://sandbox-api.paddle.com/transactions?page=21",
+          transactionRecords: [],
+          subscriptionIds: [],
+        },
+      };
+    }
     return this.portalHistoryVerified ? { verified: true, transactionIds: [...input.transactionIds, ...this.portalHistoryExtraTransactionIds], subscriptionIds: [...input.subscriptionIds, ...this.portalHistoryExtraSubscriptionIds] } : false;
   }
 
@@ -1069,9 +1081,23 @@ describe("billing HTTP", () => {
       nextBilledAt: new Date("2027-01-01T00:00:00Z"),
     };
 
-    const response = await request(
+    const legacyResponse = await request(
       baseUrl,
       PREVIEW_ROUTE,
+      owner.cookie,
+      undefined,
+      JSON.stringify({ plan: "team", interval: "month", extraSeats: 1 }),
+    );
+    expect(legacyResponse.status).toBe(200);
+    await expect(legacyResponse.json()).resolves.toEqual({
+      amountDueNow: 0,
+      currency: "USD",
+      nextBilledAt: "2027-01-01T00:00:00.000Z",
+    });
+
+    const response = await request(
+      baseUrl,
+      `${PREVIEW_ROUTE}?extensions=v2`,
       owner.cookie,
       undefined,
       JSON.stringify({ plan: "team", interval: "month", extraSeats: 1 }),
@@ -1107,6 +1133,27 @@ describe("billing HTTP", () => {
       providerCustomerId: "ctm_portal_session",
       providerSubscriptionId: "sub_portal_session",
     });
+  });
+
+  it("persists bounded portal audit progress and resumes it on the next owner request", async () => {
+    const owner = await createOwnerOrganization(baseUrl, "portal-progress");
+    provider.portalHistoryInProgressOnce = true;
+    await seedSubscription(owner.organizationId, {
+      plan: "team", interval: "year", status: "active", extraSeats: 1,
+      provider: "paddle", providerSubscriptionId: "sub_portal_progress",
+      providerCustomerId: "ctm_portal_progress", currentPeriodEnd: new Date("2027-12-13T00:00:00Z"),
+      cancelAtPeriodEnd: false,
+    });
+    try {
+      const pending = await request(baseUrl, PORTAL_ROUTE, owner.cookie);
+      expect(pending.status).toBe(409);
+      await expect(pending.json()).resolves.toMatchObject({ error: { code: "BILLING_HISTORY_AUDIT_IN_PROGRESS" } });
+      const completed = await request(baseUrl, PORTAL_ROUTE, owner.cookie);
+      expect(completed.status).toBe(201);
+      expect(provider.portalHistoryRequests[1]?.cursor?.nextUrl).toContain("page=21");
+    } finally {
+      provider.portalHistoryInProgressOnce = false;
+    }
   });
 
   it("backfills an exclusively owned untagged legacy customer before opening its portal", async () => {
@@ -1730,7 +1777,7 @@ describe("billing HTTP", () => {
       for (let count = 0; count < BILLING_RATE_LIMITS.payTransaction.max; count += 1) {
         const response = await request(
           baseUrl,
-          `GET /api/v1/billing/pay-transactions/${transactionId}`,
+          `GET /api/v1/billing/pay-transactions/${transactionId}?extensions=v2`,
           owner.cookie,
         );
         expect(response.status).toBe(200);
@@ -1738,7 +1785,7 @@ describe("billing HTTP", () => {
       }
       const limited = await request(
         baseUrl,
-        `GET /api/v1/billing/pay-transactions/${transactionId}`,
+        `GET /api/v1/billing/pay-transactions/${transactionId}?extensions=v2`,
         owner.cookie,
       );
       expect(limited.headers.get("retry-after")).toMatch(/^[1-9]\d*$/);
@@ -1787,7 +1834,7 @@ describe("billing HTTP", () => {
       const calls = Array.from({ length: BILLING_MAX_IN_FLIGHT + 1 }, async () => {
         const response = await request(
           baseUrl,
-          `GET /api/v1/billing/pay-transactions/${transactionId}`,
+          `GET /api/v1/billing/pay-transactions/${transactionId}?extensions=v2`,
           owner.cookie,
         );
         settled.push(response);
@@ -2017,12 +2064,12 @@ describe("billing HTTP", () => {
       for (const accepted of [recovery, paymentMethodChange]) {
         const response = await request(baseUrl, `GET /api/v1/billing/pay-transactions/${accepted}`, owner.cookie);
         expect(response.status).toBe(200);
-        expect(await response.json()).toMatchObject({ kind: "recovery" });
+        await expect(response.json()).resolves.toEqual({ kind: "recovery" });
       }
       for (const accepted of [paidRecovery, completedRecovery]) {
-        const response = await request(baseUrl, `GET /api/v1/billing/pay-transactions/${accepted}`, owner.cookie);
+        const response = await request(baseUrl, `GET /api/v1/billing/pay-transactions/${accepted}?extensions=v2`, owner.cookie);
         expect(response.status).toBe(200);
-        await expect(response.json()).resolves.toMatchObject({ kind: "recovery", confirmed: true, settled: true });
+        await expect(response.json()).resolves.toEqual({ kind: "recovery", confirmed: true });
       }
       for (const rejected of [subscriptionMismatch, customerMismatch, unrelatedOrigin]) {
         const response = await request(baseUrl, `GET /api/v1/billing/pay-transactions/${rejected}`, owner.cookie);
@@ -2061,7 +2108,7 @@ describe("billing HTTP", () => {
       status: "paid", providerCustomerId, providerSubscriptionId, items: [], origin: "api",
     } : null;
     try {
-      const response = await request(baseUrl, `GET /api/v1/billing/pay-transactions/${transactionId}`, owner.cookie);
+      const response = await request(baseUrl, `GET /api/v1/billing/pay-transactions/${transactionId}?extensions=v2`, owner.cookie);
       expect(response.status).toBe(200);
       await expect(response.json()).resolves.toEqual({ kind: "purchase", confirmed: true, settled: true });
     } finally {
@@ -2365,7 +2412,7 @@ describe("billing HTTP", () => {
 
       const pay = await request(
         baseUrl,
-        `GET /api/v1/billing/pay-transactions/${transactionId}`,
+        `GET /api/v1/billing/pay-transactions/${transactionId}?extensions=v2`,
         owner.cookie,
       );
       expect(pay.status).toBe(200);
@@ -2427,7 +2474,7 @@ describe("billing HTTP", () => {
 
       const pay = await request(
         baseUrl,
-        `GET /api/v1/billing/pay-transactions/${transactionId}`,
+        `GET /api/v1/billing/pay-transactions/${transactionId}?extensions=v2`,
         owner.cookie,
       );
       expect(pay.status).toBe(200);

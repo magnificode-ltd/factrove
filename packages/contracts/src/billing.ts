@@ -47,12 +47,12 @@ export const billingRedirectResponseSchema = z
 export const planChangePreviewResponseSchema = z
   .object({
     amountDueNow: z.number().int(),
-    creditToBalance: z.number().int(),
+    creditToBalance: z.number().int().optional(),
     creditKind: z.enum(["balance", "proration"]).optional(),
     currency: z.string().regex(/^[A-Z]{3}$/),
     nextBilledAt: z.string().datetime().nullable()
   })
-  .passthrough();
+  .strict();
 
 // 202; a later server event updates the row.
 export const changeSubscriptionResponseSchema = z
@@ -81,7 +81,7 @@ export const billingSubscriptionResponseSchema = z
     openCheckout: z.boolean().optional(),
     openCheckoutTransactionId: z.string().optional()
   })
-  .passthrough();
+  .strict();
 
 // Minor units.
 export const billingPriceSchema = z
@@ -130,10 +130,10 @@ export const checkoutConfigResponseSchema = z
 export const billingPayTransactionResponseSchema = z
   .object({
     kind: z.enum(["purchase", "recovery"]),
-    confirmed: z.boolean(),
+    confirmed: z.boolean().optional(),
     settled: z.boolean().optional(),
   })
-  .passthrough();
+  .strict();
 
 export type BillingPlanKey = z.infer<typeof billingPlanKeySchema>;
 export type BillingInterval = z.infer<typeof billingIntervalSchema>;

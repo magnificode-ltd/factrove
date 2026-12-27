@@ -16,7 +16,7 @@ import { jsonBody } from "@factrove/api/dist/controllers/json-body.js";
 import { ActorService, type ActorWithOrganization } from "@factrove/api/dist/auth/actor.service.js";
 import { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
 import { ApiErrorException, type ApiErrorCode } from "@factrove/api/dist/services/api-error.js";
-import { BILLING_PROVIDER, type BillingProvider, type ChangePlanOptions, type CheckoutSessionResult, type CheckoutTransaction, type SubscriptionLifecycle, type SubscriptionSnapshot, type TransactionDetails, type TransactionItem } from "./provider/billing-provider.js";
+import { BILLING_PROVIDER, type BillingProvider, type ChangePlanOptions, type CheckoutSessionResult, type CheckoutTransaction, type PortalHistoryAuditCursor, type SubscriptionLifecycle, type SubscriptionSnapshot, type TransactionDetails, type TransactionItem } from "./provider/billing-provider.js";
 import { BillingAlerts } from "./alerts.js";
 import { BillingRateLimiter } from "./billing-rate-limit.js";
 import { CLOCK, type Clock } from "./clock.js";
@@ -167,6 +167,7 @@ type BillingErrorCode =
   | "SUBSCRIPTION_NOT_FOUND"
   | "BILLING_CUSTOMER_SHARED"
   | "BILLING_CUSTOMER_HISTORY_UNVERIFIED"
+  | "BILLING_HISTORY_AUDIT_IN_PROGRESS"
   | "CHECKOUT_NOT_FOUND"
   | "PROVIDER_ERROR";
 
@@ -389,6 +390,7 @@ export class BillingController {
   async getPayTransaction(
     @Req() request: JsonRequest,
     @Param("transactionId") transactionId: unknown,
+    @Query("extensions") extensions?: unknown,
   ): Promise<unknown> {
     const owner = await this.requireOwnerSession(request);
     if (
@@ -430,7 +432,7 @@ export class BillingController {
           transaction.providerCustomerId === row.providerCustomerId &&
           ["paid", "completed"].includes(transaction.status)
         ) {
-          return billingPayTransactionResponseSchema.parse({ kind: "purchase", confirmed: true, settled: true });
+          return billingPayTransactionResponseSchema.parse(extensions === "v2" ? { kind: "purchase", confirmed: true, settled: true } : { kind: "purchase" });
         }
       }
       if (!hasLiveSubscription(row)) {
@@ -459,11 +461,11 @@ export class BillingController {
           } catch {
             throw providerError();
           }
-          return billingPayTransactionResponseSchema.parse({
+          return billingPayTransactionResponseSchema.parse(extensions === "v2" ? {
             kind: "purchase",
             confirmed: transaction !== null && ["paid", "completed"].includes(transaction.status),
             ...(transaction !== null && ["paid", "completed"].includes(transaction.status) ? { settled: true } : {}),
-          });
+          } : { kind: "purchase" });
         }
       }
       let transaction: TransactionDetails | null;
@@ -493,11 +495,11 @@ export class BillingController {
       ) {
         throw billingError(404, "CHECKOUT_NOT_FOUND", CHECKOUT_NOT_FOUND_MESSAGE);
       }
-      return billingPayTransactionResponseSchema.parse({
+      return billingPayTransactionResponseSchema.parse(extensions === "v2" ? {
         kind: "recovery",
         confirmed: ["paid", "completed"].includes(transaction.status),
-        ...(["paid", "completed"].includes(transaction.status) ? { settled: true } : {}),
-      });
+        ...(["paid", "completed"].includes(transaction.status) && row.status !== "past_due" ? { settled: true } : {}),
+      } : { kind: "recovery" });
     });
   }
 
@@ -735,15 +737,47 @@ export class BillingController {
     }
     let auditedHistory: false | { verified: true; transactionIds: string[]; subscriptionIds: string[] } = false;
     try {
-      auditedHistory = customerBinding.status === "bound" &&
-        typeof provider.auditPortalHistory === "function" ?
-        await provider.auditPortalHistory({
+      if (customerBinding.status === "bound" && typeof provider.auditPortalHistory === "function") {
+        const progress = await this.prisma.billingPortalAuditProgress.findUnique({
+          where: {
+            organizationId_provider_providerCustomerId: {
+              organizationId: actor.actor.organization.id,
+              provider: provider.name,
+              providerCustomerId: subscription.providerCustomerId as string,
+            },
+          },
+        });
+        const audit = await provider.auditPortalHistory({
           organizationId: actor.actor.organization.id,
           providerCustomerId: subscription.providerCustomerId as string,
           transactionIds,
           subscriptionIds,
-        }) : false;
-    } catch {
+          ...(progress === null ? {} : { cursor: progress.cursor as unknown as PortalHistoryAuditCursor }),
+        });
+        if (audit !== false && "inProgress" in audit) {
+          await this.prisma.billingPortalAuditProgress.upsert({
+            where: {
+              organizationId_provider_providerCustomerId: {
+                organizationId: actor.actor.organization.id,
+                provider: provider.name,
+                providerCustomerId: subscription.providerCustomerId as string,
+              },
+            },
+            create: {
+              organizationId: actor.actor.organization.id,
+              provider: provider.name,
+              providerCustomerId: subscription.providerCustomerId as string,
+              cursor: audit.cursor as unknown as Prisma.InputJsonValue,
+            },
+            update: { cursor: audit.cursor as unknown as Prisma.InputJsonValue },
+          });
+          throw billingError(409, "BILLING_HISTORY_AUDIT_IN_PROGRESS", "Billing history verification is continuing. Try Manage Subscription again shortly.");
+        }
+        if (progress !== null) await this.prisma.billingPortalAuditProgress.deleteMany({ where: { id: progress.id } });
+        auditedHistory = audit;
+      }
+    } catch (error) {
+      if (error instanceof ApiErrorException) throw error;
       throw providerError();
     }
     if (!auditedHistory || !auditedHistory.verified) {
@@ -766,10 +800,9 @@ export class BillingController {
     if (auditedForeignIntents > 0 || auditedForeignSubscriptions > 0) {
       throw billingError(409, "BILLING_CUSTOMER_SHARED", "Billing portal is unavailable for this customer.");
     }
-    // A complete provider audit can recover pre-intent subscriptions only when
-    // their provider record carried this organization marker. Persist those
-    // verified IDs so later portal requests do not depend on reconstructing
-    // ownership from a subscription row that has since been replaced.
+    // A complete provider audit can recover only subscriptions already witnessed
+    // by server-owned IDs or operator-verified mappings. Paddle metadata is never
+    // used as ownership evidence.
     const existingHistoricalIds = new Set(ownedIntents.flatMap((intent) => intent.providerSubscriptionId === null ? [] : [intent.providerSubscriptionId]));
     const verifiedHistoricalIds = auditedHistory.subscriptionIds.filter((id) =>
       !existingHistoricalIds.has(id) && !subscriptionIds.includes(id),
@@ -808,9 +841,9 @@ export class BillingController {
         throw billingError(409, "BILLING_CUSTOMER_HISTORY_UNVERIFIED", "Billing history could not be verified. Contact support to restore subscription management.");
       }
     }
-    // Paddle's overview portal exposes customer-wide billing history. A
-    // locally exclusive legacy row does not prove that older provider-side
-    // history is exclusive too, so require the provider's history marker.
+    // Paddle's overview portal exposes customer-wide billing history. A locally
+    // exclusive current row does not prove older provider history is exclusive,
+    // so finish the bounded provider audit before issuing a customer-wide token.
       try {
         const result = await provider.createPortalSession({
           providerCustomerId: subscription.providerCustomerId as string,
@@ -825,7 +858,7 @@ export class BillingController {
 
   @Post("billing/plan-change-previews")
   @HttpCode(200)
-  async previewPlanChange(@Req() request: JsonRequest): Promise<unknown> {
+  async previewPlanChange(@Req() request: JsonRequest, @Query("extensions") extensions?: unknown): Promise<unknown> {
     const owner = await this.requireOwnerSession(request);
     const provider = this.configuredProvider();
     const parsed = planChangePreviewRequestSchema.safeParse(jsonBody(request));
@@ -843,13 +876,13 @@ export class BillingController {
           interval: change.interval,
           extraSeats: change.extraSeats,
         });
-        return planChangePreviewResponseSchema.parse({
+        const response = {
           amountDueNow: preview.amountDueNow,
-          creditToBalance: preview.creditToBalance,
-          creditKind: preview.creditKind,
           currency: preview.currency,
           nextBilledAt: preview.nextBilledAt === null ? null : preview.nextBilledAt.toISOString(),
-        });
+          ...(extensions === "v2" ? { creditToBalance: preview.creditToBalance, creditKind: preview.creditKind } : {}),
+        };
+        return planChangePreviewResponseSchema.parse(response);
       } catch {
         throw providerError();
       }

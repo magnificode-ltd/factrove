@@ -702,16 +702,30 @@ it("refreshes billing and clears a return when the return URL has no transaction
   expect(replaceState).toHaveBeenCalled();
 });
 
-it("clears a settled recovery return when the subscription did not change", async () => {
+it("falls back to billing refresh when a stored return transaction is rejected as missing", async () => {
+  let poll: (() => void) | undefined;
+  vi.spyOn(window, "setInterval").mockImplementation(((callback: TimerHandler) => { poll = callback as () => void; return 1; }) as typeof window.setInterval);
+  setCheckoutCompleted();
+  window.sessionStorage.setItem("factrove.checkout-return-transaction", "txn_0123456789abcdefghjkmnpqrs");
+  mockEnabledBilling({ subscription: activeProviderSubscription });
+  getPayTransaction.mockRejectedValue(new FactroveApiError("missing", { status: 404, code: "CHECKOUT_NOT_FOUND" }));
+  await renderBillingPage(billingProps("owner"));
+  await act(async () => { poll?.(); });
+  await flush();
+  expect(getPayTransaction).toHaveBeenCalled();
+  expect(getBillingSubscription.mock.calls.length).toBeGreaterThan(1);
+  expect(window.sessionStorage.getItem("factrove.checkout-return-transaction")).toBeNull();
+});
+
+it("keeps the checkout notice while recovery is still rendered as past due", async () => {
   setCheckoutCompleted();
   mockEnabledBilling({ subscription: { ...activeProviderSubscription, status: "past_due" } });
   getPayTransaction.mockResolvedValue({ kind: "recovery", confirmed: true, settled: true });
-  const replaceState = vi.spyOn(window.history, "replaceState");
 
   await renderBillingPage(billingProps("owner"));
 
-  expect(container.textContent).not.toContain("Checkout completed");
-  expect(replaceState).toHaveBeenCalled();
+  expect(container.textContent).toContain("Payment is past due");
+  expect(container.textContent).toContain("Checkout completed");
 });
 
 it("keeps action feedback while background checkout retries refresh billing", async () => {
@@ -845,6 +859,22 @@ it("preserves a manual interval choice and an open plan dialog during checkout r
 
   expect(document.querySelector('[role="dialog"]')).not.toBeNull();
   expect(buttonByText("Yearly")?.getAttribute("aria-pressed")).toBe("true");
+});
+
+it("moves focus from a checkout notice control to Plans when completion clears the notice", async () => {
+  let poll: (() => void) | undefined;
+  vi.spyOn(window, "setInterval").mockImplementation(((callback: TimerHandler) => { poll = callback as () => void; return 1; }) as typeof window.setInterval);
+  setCheckoutCompleted();
+  getPayTransaction.mockResolvedValue({ kind: "purchase", confirmed: false });
+  mockEnabledBilling({ subscription: { ...activeProviderSubscription, status: "past_due" } });
+  await renderBillingPage(billingProps("owner"));
+  container.querySelector<HTMLButtonElement>('button[aria-label="Dismiss checkout notice"]')?.focus();
+  getPayTransaction.mockResolvedValue({ kind: "purchase", confirmed: true, settled: true });
+  getBillingSubscription.mockResolvedValueOnce({ subscription: activeProviderSubscription, canManage: true, openCheckout: false });
+  await act(async () => { poll?.(); });
+  await flush();
+  expect(container.textContent).not.toContain("Checkout completed");
+  expect(document.activeElement).toBe([...container.querySelectorAll("h2")].find((heading) => heading.textContent === "Plans"));
 });
 
 it("refreshes the organization banner when a paid active subscription is observed", async () => {

@@ -84,6 +84,13 @@ export interface CustomerBindingResult {
   historyOrganizationId?: string | null;
 }
 
+export type PortalHistoryAuditCursor = {
+  phase: "transactions" | "subscriptions";
+  nextUrl: string;
+  transactionRecords: Array<{ id: string; subscriptionId: string | null }>;
+  subscriptionIds: string[];
+};
+
 export interface TransactionItem {
   priceId: string;
   quantity: number;
@@ -158,7 +165,7 @@ export interface BillingProvider {
     providerCustomerId: string;
     attributableCustomerIds: readonly string[];
   }): Promise<CustomerBindingResult>;
-  auditPortalHistory?(i: { organizationId: string; providerCustomerId: string; transactionIds: readonly string[]; subscriptionIds: readonly string[] }): Promise<false | { verified: true; transactionIds: string[]; subscriptionIds: string[] }>;
+  auditPortalHistory?(i: { organizationId: string; providerCustomerId: string; transactionIds: readonly string[]; subscriptionIds: readonly string[]; cursor?: PortalHistoryAuditCursor }): Promise<false | { verified: true; transactionIds: string[]; subscriptionIds: string[] } | { inProgress: true; cursor: PortalHistoryAuditCursor }>;
   previewPlanChange(i: { providerSubscriptionId: string; plan: PlanKey; interval: Interval; extraSeats: number }): Promise<PlanChangePreview>;
   changePlan(
     i: { providerSubscriptionId: string; plan: PlanKey; interval: Interval; extraSeats: number },

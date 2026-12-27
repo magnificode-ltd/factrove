@@ -793,9 +793,11 @@ describe("BillingPayPage", () => {
     );
     expect(buttonLabels).toContain("Reopen checkout");
 
+    expect(window.sessionStorage.getItem("factrove.checkout-return-transaction")).toBeNull();
     act(() => {
       eventCallback?.({ name: "checkout.completed" });
     });
+    expect(window.sessionStorage.getItem("factrove.checkout-return-transaction")).toBe("txn_0123456789abcdefghjkmnpqrs");
     expect(container.textContent).toContain("Payment completed");
     expect(headerLabels(container)).toEqual(["factrove", "Sign out"]);
     expectSecondaryHeader(container, null);

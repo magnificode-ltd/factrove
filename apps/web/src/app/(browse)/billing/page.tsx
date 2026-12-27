@@ -84,6 +84,7 @@ export default function BillingPage() {
   const pollInFlightRef = useRef(false);
   const checkoutBaselineRef = useRef<string | null | undefined>(undefined);
   const plansHeadingRef = useRef<HTMLHeadingElement>(null);
+  const checkoutNoticeRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -227,8 +228,8 @@ export default function BillingPage() {
       if (checkoutReturned && returnedTransactionId !== null) {
         try {
           const result = await client.getPayTransaction(returnedTransactionId);
-          transactionConfirmed = result.confirmed;
-          confirmedPurchase = result.kind === "purchase" && (result.settled ?? result.confirmed);
+          transactionConfirmed = result.confirmed === true;
+          confirmedPurchase = result.kind === "purchase" && (result.settled ?? result.confirmed) === true;
           transactionSettled = result.settled === true;
         } catch {
           transactionConfirmed = false;
@@ -239,7 +240,7 @@ export default function BillingPage() {
         ? null
         : JSON.stringify(subscriptionResponse);
       const confirmedCheckout = checkoutReturned && transactionConfirmed && (
-        (returnedTransactionId !== null && transactionSettled) || checkoutReturnConfirmed({
+        (returnedTransactionId !== null && transactionSettled && subscriptionResponse?.status === "active") || checkoutReturnConfirmed({
         baseline: checkoutBaselineRef.current,
         current: subscriptionSignature,
         isActiveProviderSubscription:
@@ -256,6 +257,9 @@ export default function BillingPage() {
         checkoutBaselineRef.current = subscriptionSignature;
       }
       if (confirmedCheckout) {
+        if (checkoutNoticeRef.current?.contains(document.activeElement)) {
+          plansHeadingRef.current?.focus();
+        }
         setCheckoutCompleted(false);
         setTrackingCheckout(false);
         checkoutTrackingRef.current = false;
@@ -426,12 +430,16 @@ export default function BillingPage() {
       try {
         const client = createWebClient();
         const result = await client.getPayTransaction(id);
-        const confirmed = result.settled ?? result.confirmed;
+        const confirmed = (result.settled ?? result.confirmed) === true;
         if (confirmed && mountedRef.current) {
           await loadData({ preserveDialog: true, background: true });
         }
-      } catch {
-        // Keep the return marker and try again while the provider processes payment.
+      } catch (error) {
+        if (error instanceof FactroveApiError && (error.status === 400 || error.status === 404) && mountedRef.current) {
+          checkoutTransactionRef.current = null;
+          window.sessionStorage.removeItem(checkoutTransactionStorageKey);
+          await loadData({ preserveDialog: true, background: true });
+        }
       } finally {
         pollInFlightRef.current = false;
       }
@@ -507,7 +515,7 @@ export default function BillingPage() {
             !disabled &&
             entitlements !== null &&
             entitlements.billing?.enabled === true && (
-            <Alert className="mb-4">
+            <Alert ref={checkoutNoticeRef} className="mb-4">
               <AlertDescription>
                 Checkout completed. Your subscription will update shortly.
               </AlertDescription>

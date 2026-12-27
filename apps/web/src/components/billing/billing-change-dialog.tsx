@@ -421,8 +421,8 @@ export function BillingChangeDialog({
               <p>
                 Amount due now: {formatMoney(preview.amountDueNow, preview.currency)}
               </p>
-              {preview.creditToBalance > 0 && (
-                <p>{preview.creditKind === "proration" ? "Proration credit" : "Credit to balance"}: {formatMoney(preview.creditToBalance, preview.currency)}</p>
+              {(preview.creditToBalance ?? 0) > 0 && (
+                <p>{preview.creditKind === "proration" ? "Proration credit" : "Credit to balance"}: {formatMoney(preview.creditToBalance ?? 0, preview.currency)}</p>
               )}
               {preview.nextBilledAt != null && (
                 <p>

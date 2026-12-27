@@ -1830,8 +1830,7 @@ export class BillingService {
       if (
         row.providerSubscriptionId !== null &&
         row.providerSubscriptionId !== s.providerSubscriptionId &&
-        row.providerCustomerId !== null &&
-        row.providerCustomerId === s.providerCustomerId
+        row.providerCustomerId !== null
       ) {
         const historicalIntent = await tx.billingCheckoutIntent.findUnique({
           where: {

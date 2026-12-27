@@ -325,7 +325,7 @@ export function createFactroveClient(options: FactroveClientOptions): FactroveCl
     getCheckoutConfig: () => request("/billing/checkout-config", { method: "GET" }, checkoutConfigResponseSchema),
     getPayTransaction: (transactionId: string) =>
       request(
-        `/billing/pay-transactions/${encodeURIComponent(transactionId)}`,
+        `/billing/pay-transactions/${encodeURIComponent(transactionId)}?extensions=v2`,
         { method: "GET" },
         billingPayTransactionResponseSchema
       ),
@@ -349,7 +349,7 @@ export function createFactroveClient(options: FactroveClientOptions): FactroveCl
       request("/billing/portal-sessions", { method: "POST" }, billingRedirectResponseSchema),
     previewPlanChange: (body) =>
       request(
-        "/billing/plan-change-previews",
+        "/billing/plan-change-previews?extensions=v2",
         {
           method: "POST",
           headers: { "content-type": "application/json" },

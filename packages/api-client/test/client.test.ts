@@ -742,7 +742,7 @@ describe("Factrove API client", () => {
     const client = createFactroveClient({ baseUrl: "http://localhost:3001", cookie: "session=1", fetch: fetchStub as typeof fetch });
 
     await expect(client.getPayTransaction(transactionId)).resolves.toEqual({ kind: "recovery", confirmed: true });
-    expect(captured?.url).toBe(`http://localhost:3001/api/v1/billing/pay-transactions/${transactionId}`);
+    expect(captured?.url).toBe(`http://localhost:3001/api/v1/billing/pay-transactions/${transactionId}?extensions=v2`);
     expect(captured?.init?.method).toBe("GET");
   });
 
@@ -751,7 +751,7 @@ describe("Factrove API client", () => {
     const fetchStub = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       calls.push({ url: String(input), init });
       const url = String(input);
-      if (url.endsWith("/billing/plan-change-previews")) {
+      if (url.includes("/billing/plan-change-previews?extensions=v2")) {
         return jsonResponse({ amountDueNow: 1200, creditToBalance: 0, currency: "USD", nextBilledAt: "2027-01-16T00:00:00.000Z" });
       }
       if (url.endsWith("/billing/subscription")) {
@@ -773,7 +773,7 @@ describe("Factrove API client", () => {
 
     expect(calls.map((call) => `${call.init?.method} ${call.url}`)).toEqual([
       "POST http://localhost:3001/api/v1/billing/checkout-sessions",
-      "POST http://localhost:3001/api/v1/billing/plan-change-previews",
+      "POST http://localhost:3001/api/v1/billing/plan-change-previews?extensions=v2",
       "PUT http://localhost:3001/api/v1/billing/subscription"
     ]);
     for (const call of calls) {

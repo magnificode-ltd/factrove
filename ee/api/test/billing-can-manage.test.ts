@@ -308,6 +308,12 @@ describe("BillingController.getSubscription canManage", () => {
       openCheckout: true,
       openCheckoutTransactionId: transactionId,
     });
+    await expect(controller.getSubscription(request)).resolves.toEqual({
+      subscription: null,
+      canManage: true,
+      openCheckout: true,
+      openCheckoutTransactionId: transactionId,
+    });
     expect(billingCheckoutIntentFindFirst).toHaveBeenCalledWith({
       where: { organizationId: "org_active", provider: "paddle", status: "open" },
       select: { providerTransactionId: true, providerCustomerId: true },
@@ -509,10 +515,11 @@ describe("BillingController.getPayTransaction", () => {
       null,
     );
 
-    await expect(controller.getPayTransaction(request, transactionId)).resolves.toEqual({
+    await expect(controller.getPayTransaction(request, transactionId, "v2")).resolves.toEqual({
       kind: "purchase",
       confirmed: false,
     });
+    await expect(controller.getPayTransaction(request, transactionId)).resolves.toEqual({ kind: "purchase" });
     expect(billingCheckoutIntentFindFirst).toHaveBeenCalledWith({
       where: {
         organizationId: "org_active",
@@ -549,7 +556,7 @@ describe("BillingController.getPayTransaction", () => {
       { emailVerified: false },
     );
 
-    await expect(controller.getPayTransaction(request, transactionId)).rejects.toMatchObject({
+    await expect(controller.getPayTransaction(request, transactionId, "v2")).rejects.toMatchObject({
       status: 403,
       code: "EMAIL_VERIFICATION_REQUIRED",
       message: "Verify your email address before starting checkout.",
@@ -582,7 +589,7 @@ describe("BillingController.getPayTransaction", () => {
       null,
     );
 
-    await expect(controller.getPayTransaction(request, transactionId)).rejects.toMatchObject({
+    await expect(controller.getPayTransaction(request, transactionId, "v2")).rejects.toMatchObject({
       status: 404,
       code: "CHECKOUT_NOT_FOUND",
       message: "No open checkout was found for that transaction.",
@@ -628,7 +635,7 @@ describe("BillingController.getPayTransaction", () => {
       },
     );
 
-    await expect(controller.getPayTransaction(request, transactionId)).rejects.toMatchObject({
+    await expect(controller.getPayTransaction(request, transactionId, "v2")).rejects.toMatchObject({
       status: 404,
       code: "CHECKOUT_NOT_FOUND",
     });
@@ -672,7 +679,7 @@ describe("BillingController.getPayTransaction", () => {
       },
     );
 
-    await expect(controller.getPayTransaction(request, transactionId)).resolves.toEqual({
+    await expect(controller.getPayTransaction(request, transactionId, "v2")).resolves.toEqual({
       kind: "purchase",
       confirmed: false,
     });
@@ -707,7 +714,7 @@ describe("BillingController.getPayTransaction", () => {
       null,
     );
 
-    await expect(controller.getPayTransaction(request, transactionId)).rejects.toMatchObject({
+    await expect(controller.getPayTransaction(request, transactionId, "v2")).rejects.toMatchObject({
       status: 404,
       code: "CHECKOUT_NOT_FOUND",
     });
@@ -733,7 +740,7 @@ describe("BillingController.getPayTransaction", () => {
       null,
     );
 
-    await expect(controller.getPayTransaction(request, transactionId)).rejects.toMatchObject({
+    await expect(controller.getPayTransaction(request, transactionId, "v2")).rejects.toMatchObject({
       status: 404,
       code: "CHECKOUT_NOT_FOUND",
     });
@@ -758,7 +765,7 @@ describe("BillingController.getPayTransaction", () => {
       null,
     );
 
-    await expect(controller.getPayTransaction(request, transactionId)).rejects.toMatchObject({
+    await expect(controller.getPayTransaction(request, transactionId, "v2")).rejects.toMatchObject({
       status: 502,
       code: "PROVIDER_ERROR",
       message: "Billing provider request failed. Try again.",
@@ -789,7 +796,7 @@ describe("BillingController.getPayTransaction", () => {
       { emailVerified: false },
     );
 
-    await expect(controller.getPayTransaction(request, transactionId)).resolves.toEqual({
+    await expect(controller.getPayTransaction(request, transactionId, "v2")).resolves.toEqual({
       kind: "recovery",
       confirmed: false,
     });
@@ -806,7 +813,7 @@ describe("BillingController.getPayTransaction", () => {
       storedSubscription,
     );
 
-    await expect(controller.getPayTransaction(request, transactionId)).resolves.toEqual({
+    await expect(controller.getPayTransaction(request, transactionId, "v2")).resolves.toEqual({
       kind: "recovery",
       confirmed: false,
     });
@@ -834,7 +841,7 @@ describe("BillingController.getPayTransaction", () => {
       storedSubscription,
     );
 
-    await expect(controller.getPayTransaction(request, transactionId)).rejects.toMatchObject({
+    await expect(controller.getPayTransaction(request, transactionId, "v2")).rejects.toMatchObject({
       status: 404,
       code: "CHECKOUT_NOT_FOUND",
       message: "No open checkout was found for that transaction.",
@@ -853,7 +860,7 @@ describe("BillingController.getPayTransaction", () => {
       storedSubscription,
     );
 
-    await expect(controller.getPayTransaction(request, transactionId)).rejects.toMatchObject({
+    await expect(controller.getPayTransaction(request, transactionId, "v2")).rejects.toMatchObject({
       status: 404,
       code: "CHECKOUT_NOT_FOUND",
     });
@@ -871,7 +878,7 @@ describe("BillingController.getPayTransaction", () => {
       storedSubscription,
     );
 
-    await expect(controller.getPayTransaction(request, transactionId)).rejects.toMatchObject({
+    await expect(controller.getPayTransaction(request, transactionId, "v2")).rejects.toMatchObject({
       status: 404,
       code: "CHECKOUT_NOT_FOUND",
     });
@@ -895,7 +902,7 @@ describe("BillingController.getPayTransaction", () => {
         { ...storedSubscription, status: "past_due" },
       );
 
-      await expect(controller.getPayTransaction(request, transactionId)).resolves.toEqual({
+      await expect(controller.getPayTransaction(request, transactionId, "v2")).resolves.toEqual({
         kind: "recovery",
         confirmed: false,
       });
@@ -918,7 +925,7 @@ describe("BillingController.getPayTransaction", () => {
       storedSubscription,
     );
 
-    await expect(controller.getPayTransaction(request, transactionId)).resolves.toEqual({
+    await expect(controller.getPayTransaction(request, transactionId, "v2")).resolves.toEqual({
       kind: "recovery",
       confirmed: false,
     });
@@ -990,7 +997,7 @@ describe("BillingController.getPayTransaction", () => {
       { ...storedSubscription, status: subscriptionStatus },
     );
 
-    await expect(controller.getPayTransaction(request, transactionId)).rejects.toMatchObject({
+    await expect(controller.getPayTransaction(request, transactionId, "v2")).rejects.toMatchObject({
       status: 404,
       code: "CHECKOUT_NOT_FOUND",
     });
@@ -1006,7 +1013,7 @@ describe("BillingController.getPayTransaction", () => {
       storedSubscription,
     );
 
-    await expect(controller.getPayTransaction(request, transactionId)).rejects.toMatchObject({
+    await expect(controller.getPayTransaction(request, transactionId, "v2")).rejects.toMatchObject({
       status: 404,
       code: "CHECKOUT_NOT_FOUND",
     });
@@ -1024,7 +1031,7 @@ describe("BillingController.getPayTransaction", () => {
       sessionActor("org_active", "membership_owner"), "owner", provider, null,
       { ...storedSubscription, status: "active" },
     );
-    await expect(controller.getPayTransaction(request, transactionId)).resolves.toEqual({
+    await expect(controller.getPayTransaction(request, transactionId, "v2")).resolves.toEqual({
       kind: "recovery", confirmed: true, settled: true,
     });
   });
@@ -1039,7 +1046,7 @@ describe("BillingController.getPayTransaction", () => {
       storedSubscription,
     );
 
-    await expect(controller.getPayTransaction(request, transactionId)).rejects.toMatchObject({
+    await expect(controller.getPayTransaction(request, transactionId, "v2")).rejects.toMatchObject({
       status: 403,
       code: "FORBIDDEN",
       message: "Only an owner can manage billing.",
@@ -1075,7 +1082,7 @@ describe("BillingController.getPayTransaction", () => {
       storedSubscription,
     );
 
-    await expect(controller.getPayTransaction(request, transactionId)).rejects.toMatchObject({
+    await expect(controller.getPayTransaction(request, transactionId, "v2")).rejects.toMatchObject({
       status: 502,
       code: "PROVIDER_ERROR",
       message: "Billing provider request failed. Try again.",
