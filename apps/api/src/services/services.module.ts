@@ -8,6 +8,7 @@ import { StorageModule } from "../storage/index.js";
 import { ArtifactsService } from "./artifacts.service.js";
 import { MemberRemovalService } from "./member-removal.service.js";
 import { OrganizationMembershipService } from "./organization-membership.service.js";
+import { ProjectsService } from "./projects.service.js";
 
 @Module({
   imports: [StorageModule, AuthModule, MailModule],
@@ -25,9 +26,10 @@ import { OrganizationMembershipService } from "./organization-membership.service
       useFactory: () => new ShareTicketLedger(),
     },
     ArtifactsService,
+    ProjectsService,
     OrganizationMembershipService,
     MemberRemovalService,
   ],
-  exports: [ArtifactsService, OrganizationMembershipService, MemberRemovalService, PublicViewLimiter, PasswordAttemptLimiter, ShareTicketLedger],
+  exports: [ArtifactsService, ProjectsService, OrganizationMembershipService, MemberRemovalService, PublicViewLimiter, PasswordAttemptLimiter, ShareTicketLedger],
 })
 export class ServicesModule {}

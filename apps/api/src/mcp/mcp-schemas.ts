@@ -13,6 +13,7 @@ export const uploadInputSchema = z.strictObject({
   name: z.string().optional().describe("Library name. One line of 1 to 120 characters."),
   type: typeSchema.optional().describe("tech_spec or general. Defaults to general."),
   access: accessSchema.optional().describe("private or org_shared. Defaults to private."),
+  project: idSchema.optional().describe("Optional project UUID in the API key's organization. Omit to create an unlinked artifact."),
 });
 
 export const replaceInputSchema = z.strictObject({
@@ -25,6 +26,7 @@ export const replaceInputSchema = z.strictObject({
 export const listInputSchema = z.strictObject({
   view: viewSchema.optional().describe("mine or org. Defaults to mine."),
   type: typeSchema.optional().describe("When set, only artifacts of this type."),
+  project: idSchema.optional().describe("Optional project UUID in the API key's organization. When set, only artifacts linked to that project."),
 });
 
 export const getInputSchema = z.strictObject({
@@ -49,6 +51,7 @@ export const renameInputSchema = z.strictObject({
 export const artifactSummarySchema = z.strictObject({
   id: idSchema,
   name: z.string().nullable(),
+  project_id: idSchema.nullable(),
   type: typeSchema,
   access: accessSchema,
   format: formatSchema,

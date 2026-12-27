@@ -161,6 +161,7 @@ describe("PostgreSQL artifact persistence", () => {
       "20261223150000_checkout_intent_send_deadline",
       "20261223160000_subscription_pending_dispatch_may_have_sent",
       "20261223170000_checkout_transaction_send_refused",
+      "20261227000000_add_projects",
     ]);
   });
 
@@ -195,6 +196,7 @@ describe("PostgreSQL artifact persistence", () => {
       "member",
       "member_removal_audit",
       "organization",
+      "project",
       "session",
       "subscription",
       "user",
@@ -218,6 +220,7 @@ describe("PostgreSQL artifact persistence", () => {
     expect(foreignKeys).toEqual([
       { column_name: "creator_user_id", foreign_table: "user", delete_rule: "RESTRICT" },
       { column_name: "organization_id", foreign_table: "organization", delete_rule: "RESTRICT" },
+      { column_name: "project_id", foreign_table: "project", delete_rule: "SET NULL" },
     ]);
 
     const memberIndexes = await prisma.$queryRaw<{ indexdef: string }[]>`
@@ -239,6 +242,7 @@ describe("PostgreSQL artifact persistence", () => {
       "artifact_creator_created_id_idx",
       "artifact_org_access_created_id_idx",
       "artifact_pkey",
+      "artifact_project_id_idx",
       "artifact_share_token_hash_key",
     ]);
 

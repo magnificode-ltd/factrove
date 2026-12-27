@@ -35,6 +35,7 @@ function artifact(
     id,
     creatorUserId,
     organizationId: "local-org",
+    projectId: null,
     accessType,
     type: "general",
     filename: `${id}.html`,

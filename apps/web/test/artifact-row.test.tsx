@@ -18,6 +18,7 @@ function artifact(id: string, accessType: ArtifactDto["accessType"], name: strin
     id,
     creatorUserId: "local-user",
     organizationId: "local-org",
+    projectId: null,
     accessType,
     type: "general",
     filename: `${id}.html`,

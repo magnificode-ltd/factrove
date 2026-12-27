@@ -23,6 +23,7 @@ function artifact(
     id,
     creatorUserId: "local-user",
     organizationId: "local-org",
+    projectId: null,
     accessType: "private",
     type: "tech_spec",
     filename: `${id}.${mimeType === "text/markdown" ? "md" : "html"}`,

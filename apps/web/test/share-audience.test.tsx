@@ -37,6 +37,7 @@ function artifact(overrides: Partial<ArtifactDto> = {}): ArtifactDto {
     id,
     creatorUserId: "local-user",
     organizationId: "local-org",
+    projectId: null,
     accessType: "private",
     type: "general",
     filename: `${id}.html`,

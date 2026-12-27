@@ -27,6 +27,7 @@ function artifact(index: number): ArtifactDto {
     id,
     creatorUserId: context.user.id,
     organizationId: "local-org",
+    projectId: null,
     accessType: "private",
     type: index === 2 ? "tech_spec" : "general",
     filename: `${id}.html`,

@@ -7,6 +7,7 @@ import {
   artifactViewSchema,
   ARTIFACT_TYPE_MESSAGE,
   contentFormatSchema,
+  projectDtoSchema,
   shareEnvelopeSchema,
   type ArtifactEnvelope,
   type ArtifactListEnvelope,
@@ -94,6 +95,13 @@ export class ArtifactsController {
     return { artifact: artifactDtoSchema.parse(artifact) };
   }
 
+  // Owner only. Links, changes, or clears the project in the artifact's organization.
+  @Patch(":id/project")
+  async updateProject(@Req() request: JsonRequest, @Param("id") id: string): Promise<ArtifactEnvelope> {
+    const artifact = await this.artifacts.updateProject(request, parseArtifactId(id), () => jsonBody(request));
+    return { artifact: artifactDtoSchema.parse(artifact) };
+  }
+
   // Owner only. Removes the row and the current HTML object. A missing object still removes the row.
   @Delete(":id")
   @HttpCode(204)
@@ -115,8 +123,15 @@ export class ArtifactsController {
     @Query("view") view: unknown,
     @Query("type") type: unknown,
     @Query("state") state: unknown,
+    @Query("projectId") projectId: unknown,
   ): Promise<ArtifactListEnvelope> {
-    const records = await this.artifacts.list(request, parseView(view), parseArtifactType(type), parseListState(state));
+    const records = await this.artifacts.list(
+      request,
+      parseView(view),
+      parseArtifactType(type),
+      parseListState(state),
+      parseProjectIdQuery(projectId),
+    );
     return { items: records };
   }
 
@@ -215,6 +230,17 @@ function parseArtifactId(value: string): string {
   const parsed = artifactDtoSchema.shape.id.safeParse(value);
   if (!parsed.success) {
     throw new ApiErrorException(400, "INVALID_REQUEST", "Artifact id must be a UUID.");
+  }
+  return parsed.data;
+}
+
+function parseProjectIdQuery(value: unknown): string | undefined {
+  if (value === undefined) {
+    return undefined;
+  }
+  const parsed = projectDtoSchema.shape.id.safeParse(value);
+  if (!parsed.success) {
+    throw new ApiErrorException(400, "INVALID_REQUEST", "projectId must be a UUID.");
   }
   return parsed.data;
 }

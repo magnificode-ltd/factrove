@@ -19,6 +19,7 @@ function artifact(format: "html" | "markdown"): ArtifactDto {
     id,
     creatorUserId: "local-user",
     organizationId: "local-org",
+    projectId: null,
     accessType: "private",
     type: "general",
     filename: `${id}.${markdown ? "md" : "html"}`,

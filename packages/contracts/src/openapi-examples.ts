@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { ARTIFACT_NAME_MESSAGE, ORGANIZATION_CHANGED_MESSAGE, UPDATE_ARTIFACT_ACCESS_REQUEST_MESSAGE } from "./index.js";
 
 const ARTIFACT_ID = "11111111-1111-4111-8111-111111111111";
+const PROJECT_ID = "22222222-2222-4222-8222-222222222222";
 const SHARE_TOKEN = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const UPLOADED_AT = "2026-10-21T12:00:00.000Z";
 const WEB_ORIGIN = "http://localhost:3000";
@@ -16,6 +17,7 @@ const artifact = {
   id: ARTIFACT_ID,
   creatorUserId: "user_example",
   organizationId: null,
+  projectId: null,
   accessType: "private",
   type: "general",
   filename: `${ARTIFACT_ID}.html`,
@@ -30,6 +32,17 @@ const artifact = {
   contentUrl: `${API_ORIGIN}/api/v1/artifacts/${ARTIFACT_ID}/content`,
   shared: false,
   passwordProtected: false,
+};
+
+const project = {
+  id: PROJECT_ID,
+  organizationId: "org_example",
+  createdByUserId: "user_example",
+  name: "Acme backend",
+  repositoryProviderDomain: "github.com",
+  repositoryId: "acme/acme-backend",
+  createdAt: UPLOADED_AT,
+  updatedAt: UPLOADED_AT,
 };
 
 const publicArtifact = {
@@ -75,6 +88,11 @@ const ERROR_BODIES: Record<string, { code: string; message: string }> = {
   UNAUTHENTICATED: { code: "UNAUTHENTICATED", message: "Sign in to continue." },
   FORBIDDEN: { code: "FORBIDDEN", message: "This request origin is not allowed." },
   ARTIFACT_NOT_FOUND: { code: "ARTIFACT_NOT_FOUND", message: "Artifact was not found." },
+  PROJECT_NOT_FOUND: { code: "PROJECT_NOT_FOUND", message: "Project was not found." },
+  PROJECT_CONFLICT: {
+    code: "PROJECT_CONFLICT",
+    message: "A project with this repository already exists in the organization.",
+  },
   FILE_TOO_LARGE: { code: "FILE_TOO_LARGE", message: "The file exceeds the 10 MiB limit." },
   UNSUPPORTED_FILE_TYPE: { code: "UNSUPPORTED_FILE_TYPE", message: "Only .html, .htm, .md, and .markdown files are supported." },
   STORAGE_UNAVAILABLE: { code: "STORAGE_UNAVAILABLE", message: "Object storage is unavailable." },
@@ -117,6 +135,13 @@ const REQUEST_EXAMPLES: Record<string, unknown> = {
   CreateShareRequest: { password: "example-link-password" },
   UpdateArtifactAccessRequest: { accessType: "org_shared", organizationId: "org_example" },
   RenameArtifactRequest: { name: "Launch notes" },
+  UpdateArtifactProjectRequest: { projectId: PROJECT_ID },
+  CreateProjectRequest: {
+    name: "Acme backend",
+    repositoryProviderDomain: "github.com",
+    repositoryId: "acme/acme-backend",
+  },
+  UpdateProjectRequest: { name: "Acme platform" },
   PublicUnlockRequest: { password: "example-link-password" },
   RemoveMemberRequest: {
     artifacts: "transfer",
@@ -189,10 +214,22 @@ function successExample(operationId: string, schemaName: string | undefined): un
     if (operationId === "renameArtifact") {
       return { artifact: { ...artifact, name: "Launch notes" } };
     }
+    if (operationId === "updateArtifactProject") {
+      return { artifact: { ...artifact, projectId: PROJECT_ID } };
+    }
     return { artifact };
   }
   if (schemaName === "ArtifactListEnvelope") {
     return { items: [artifact] };
+  }
+  if (schemaName === "ProjectEnvelope") {
+    if (operationId === "updateProject") {
+      return { project: { ...project, name: "Acme platform" } };
+    }
+    return { project };
+  }
+  if (schemaName === "ProjectListEnvelope") {
+    return { items: [project] };
   }
   if (schemaName === "HealthEnvelope") {
     return { status: "ok" };

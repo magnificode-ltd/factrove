@@ -27,6 +27,10 @@ export class ArtifactMembershipError extends Error {
   override readonly name = "ArtifactMembershipError";
 }
 
+export class ArtifactProjectNotFoundError extends Error {
+  override readonly name = "ArtifactProjectNotFoundError";
+}
+
 export type ArtifactOwner = {
   creatorUserId: string;
   organizationId: string;
@@ -37,6 +41,7 @@ const ARTIFACT_RETURNING = Prisma.sql`
     id::text AS id,
     creator_user_id AS "creatorUserId",
     organization_id AS "organizationId",
+    project_id::text AS "projectId",
     access_type::text AS "accessType",
     type::text AS type,
     name,
@@ -69,6 +74,7 @@ function toArtifactRecord(row: Artifact): ArtifactRecord {
     id: row.id,
     creatorUserId: row.creatorUserId,
     organizationId: row.organizationId,
+    projectId: row.projectId,
     accessType: row.accessType,
     type: row.type,
     name: row.name,
@@ -133,11 +139,24 @@ export class ArtifactsRepository {
           }
         }
       }
+      if (input.projectId !== undefined && input.projectId !== null) {
+        const projects = await tx.$queryRaw<Array<{ id: string }>>`
+          SELECT id::text AS id
+          FROM project
+          WHERE id = ${input.projectId}::uuid
+            AND organization_id = ${input.organizationId}
+          FOR SHARE
+        `;
+        if (projects.length !== 1) {
+          throw new ArtifactProjectNotFoundError();
+        }
+      }
       const row = await tx.artifact.create({
         data: {
           id: input.id,
           creatorUserId: input.creatorUserId,
           organizationId: input.organizationId,
+          projectId: input.projectId ?? null,
           accessType: input.accessType,
           type: input.type ?? "general",
           mimeType: input.mimeType,
@@ -356,11 +375,54 @@ export class ArtifactsRepository {
     });
   }
 
+  // Sets, changes, or clears the project only while the creator still matches and
+  // the artifact is still in the organization that was checked. A project row is
+  // locked FOR SHARE before the artifact so deleting that project cannot race the
+  // link; a project id in another organization is treated as missing.
+  async updateProject(input: {
+    id: string;
+    creatorUserId: string;
+    organizationId: string;
+    projectId: string | null;
+  }): Promise<ArtifactRecord | null> {
+    return this.prisma.$transaction(async (tx) => {
+      if (input.projectId !== null) {
+        const projects = await tx.$queryRaw<Array<{ id: string }>>`
+          SELECT id::text AS id
+          FROM project
+          WHERE id = ${input.projectId}::uuid
+            AND organization_id = ${input.organizationId}
+          FOR SHARE
+        `;
+        if (projects.length !== 1) {
+          throw new ArtifactProjectNotFoundError();
+        }
+      }
+      await tx.$queryRaw`SELECT id FROM artifact WHERE id = ${input.id}::uuid FOR UPDATE`;
+      const projectSql = input.projectId === null
+        ? Prisma.sql`NULL`
+        : Prisma.sql`${input.projectId}::uuid`;
+      const rows = await tx.$queryRaw<ArtifactRecord[]>`
+        UPDATE artifact
+        SET project_id = ${projectSql},
+            updated_at = CURRENT_TIMESTAMP
+        WHERE id = ${input.id}::uuid
+          AND creator_user_id = ${input.creatorUserId}
+          AND organization_id = ${input.organizationId}
+          AND deletion_claim IS NULL
+          AND ${memberStillInOrganization(input.creatorUserId, input.organizationId)}
+        ${ARTIFACT_RETURNING}
+      `;
+      return rows[0] ?? null;
+    });
+  }
+
   async update(id: string, input: UpdateArtifactInput): Promise<ArtifactRecord> {
     const row = await this.prisma.artifact.update({
       where: { id },
       data: {
         organizationId: input.organizationId,
+        projectId: input.projectId,
         accessType: input.accessType,
         mimeType: input.mimeType,
         sizeBytes: input.sizeBytes,
@@ -584,12 +646,16 @@ export class ArtifactsRepository {
     return this.prisma.$transaction((tx) => finishArtifactDeletion(tx, input));
   }
 
-  listPendingDeletions(organizationId: string, type?: ArtifactType): Promise<ArtifactRecord[]> {
+  async listPendingDeletions(organizationId: string, type?: ArtifactType, projectId?: string): Promise<ArtifactRecord[]> {
+    if (projectId !== undefined) {
+      await this.requireProjectInOrganization(organizationId, projectId);
+    }
     return this.prisma.artifact.findMany({
       where: {
         organizationId,
         deletionClaim: { not: null },
         ...(type === undefined ? {} : { type }),
+        ...(projectId === undefined ? {} : { projectId }),
       },
       orderBy: [{ createdAt: "desc" }, { id: "desc" }],
     }).then((rows) => rows.map(toArtifactRecord));
@@ -607,6 +673,7 @@ export class ArtifactsRepository {
         id::text AS id,
         creator_user_id AS "creatorUserId",
         organization_id AS "organizationId",
+        project_id::text AS "projectId",
         access_type::text AS "accessType",
         type::text AS type,
         name,
@@ -640,6 +707,7 @@ export class ArtifactsRepository {
         id: true,
         creatorUserId: true,
         organizationId: true,
+        projectId: true,
         accessType: true,
         type: true,
         name: true,
@@ -667,28 +735,51 @@ export class ArtifactsRepository {
       if (input.organizationId === null) {
         return [];
       }
+      if (input.projectId !== undefined) {
+        await this.requireProjectInOrganization(input.organizationId, input.projectId);
+      }
       const rows = await this.prisma.artifact.findMany({
         where: {
           organizationId: input.organizationId,
           accessType: "org_shared",
           deletionClaim: null,
           ...(input.type === undefined ? {} : { type: input.type }),
+          ...(input.projectId === undefined ? {} : { projectId: input.projectId }),
         },
         orderBy: [{ createdAt: "desc" }, { id: "desc" }],
       });
       return rows.map(toArtifactRecord);
     }
 
+    if (input.projectId !== undefined) {
+      if (input.organizationId === null) {
+        throw new ArtifactProjectNotFoundError();
+      }
+      await this.requireProjectInOrganization(input.organizationId, input.projectId);
+    }
+
     const rows = await this.prisma.artifact.findMany({
       where: {
         creatorUserId: input.userId,
         deletionClaim: null,
-        ...(input.mineOrganizationId ? { organizationId: input.mineOrganizationId } : {}),
+        ...(input.projectId === undefined
+          ? (input.mineOrganizationId ? { organizationId: input.mineOrganizationId } : {})
+          : { organizationId: input.organizationId!, projectId: input.projectId }),
         ...(input.type === undefined ? {} : { type: input.type }),
       },
       orderBy: [{ createdAt: "desc" }, { id: "desc" }],
     });
     return rows.map(toArtifactRecord);
+  }
+
+  private async requireProjectInOrganization(organizationId: string, projectId: string): Promise<void> {
+    const project = await this.prisma.project.findFirst({
+      where: { id: projectId, organizationId },
+      select: { id: true },
+    });
+    if (!project) {
+      throw new ArtifactProjectNotFoundError();
+    }
   }
 }
 

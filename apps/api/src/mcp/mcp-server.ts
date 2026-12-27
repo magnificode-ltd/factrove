@@ -52,7 +52,7 @@ export function createFactroveMcpServer(deps: FactroveMcpDeps): McpServer {
 
   server.registerTool("factrove_upload", {
     title: "Upload artifact",
-    description: "Uploads inline HTML or Markdown and creates an artifact. content is the file text, not a filesystem path. format is html or markdown. type defaults to general. access defaults to private. The stored bytes follow the same size, NUL-byte, and UTF-8 rules as an API upload. Returns the artifact id, name, type, access, format, and viewer URL.",
+    description: "Uploads inline HTML or Markdown and creates an artifact. content is the file text, not a filesystem path. format is html or markdown. type defaults to general. access defaults to private. Optional project links the new artifact to a project in the API key's organization; omit it to leave the artifact unlinked. A project from another organization is rejected. The stored bytes follow the same size, NUL-byte, and UTF-8 rules as an API upload. Returns the artifact id, name, project id, type, access, format, and viewer URL.",
     inputSchema: uploadInputSchema,
     outputSchema: uploadOutputSchema,
     annotations: FACTROVE_TOOL_ANNOTATIONS.factrove_upload,
@@ -66,6 +66,9 @@ export function createFactroveMcpServer(deps: FactroveMcpDeps): McpServer {
     }
     if (args.access !== undefined) {
       fields.accessType = args.access;
+    }
+    if (args.project !== undefined) {
+      fields.projectId = args.project;
     }
     const artifact = await deps.artifacts.upload(deps.request, uploadFile(args.format, args.content), fields);
     return summarize(artifact);
@@ -93,12 +96,12 @@ export function createFactroveMcpServer(deps: FactroveMcpDeps): McpServer {
 
   server.registerTool("factrove_list", {
     title: "List artifacts",
-    description: "Lists artifacts for the API key's user and organization. view defaults to mine. org lists organization-shared artifacts in that organization. type, when set, keeps only tech_spec or general.",
+    description: "Lists artifacts for the API key's user and organization. view defaults to mine. org lists organization-shared artifacts in that organization. type, when set, keeps only tech_spec or general. Optional project filters to artifacts linked to that project in the API key's organization; omit it for all projects and unlinked artifacts. A project from another organization is rejected.",
     inputSchema: listInputSchema,
     outputSchema: listOutputSchema,
     annotations: FACTROVE_TOOL_ANNOTATIONS.factrove_list,
   }, async (args) => run(async () => {
-    const records = await deps.artifacts.list(deps.request, args.view ?? "mine", args.type);
+    const records = await deps.artifacts.list(deps.request, args.view ?? "mine", args.type, undefined, args.project);
     return { items: records.map((record) => summarize(record)) };
   }));
 
@@ -240,6 +243,7 @@ function summarize(artifact: ArtifactDto): Record<string, unknown> {
   return {
     id: artifact.id,
     name: artifact.name,
+    project_id: artifact.projectId,
     type: artifact.type,
     access: artifact.accessType,
     format: artifact.storedFormat === "markdown" || artifact.mimeType === "text/markdown" ? "markdown" : "html",
