@@ -74,7 +74,9 @@ export const entitlementSuspensionSchema = z.object({
 
 export const entitlementBannerSchema = z.object({
   text: plainText(ENTITLEMENT_BANNER_TEXT_MAX_LENGTH),
-  href: sameOriginPathSchema.optional()
+  href: sameOriginPathSchema.optional(),
+  // Shown instead of text and href to a caller who is not an owner. Never sent to clients.
+  memberText: plainText(ENTITLEMENT_BANNER_TEXT_MAX_LENGTH).optional()
 });
 
 export const entitlementBillingSchema = z.object({

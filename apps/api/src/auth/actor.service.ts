@@ -294,6 +294,14 @@ export class ActorService {
     });
   }
 
+  async isOwner(membershipId: string | null): Promise<boolean> {
+    if (membershipId === null) {
+      return false;
+    }
+    const member = await this.prisma.member.findUnique({ where: { id: membershipId }, select: { role: true } });
+    return member?.role === "owner";
+  }
+
   private async membershipId(userId: string, organizationId: string): Promise<string | null> {
     const member = await this.prisma.member.findFirst({
       where: { userId, organizationId },

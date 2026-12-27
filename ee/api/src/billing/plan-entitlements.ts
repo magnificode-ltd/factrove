@@ -14,7 +14,7 @@ export const SHARE_NOTICE = "This link isn't available because its owner's subsc
 export const ACCESS_CHECK_MESSAGE = "Organization access could not be checked. Try again.";
 export const SUSPENDED_MESSAGE = "Access to this organization is suspended.";
 export const SEATS_FULL_MESSAGE = "All seats are in use. Add seats in Billing.";
-export const PASSWORD_PLAN_MESSAGE = "Password-protected links need the Team plan. Change plans in Billing.";
+export const PASSWORD_PLAN_MESSAGE = "Password-protected links need the Team plan. An owner can change plans in Billing.";
 
 export type SubscriptionRow = { plan: string; status: "trialing" | "active" | "past_due" | "paused" | "canceled"; extraSeats: number; pendingSeatLimit: number | null; pendingSeatLimitAt: Date | null; currentPeriodEnd: Date | null; verifiedPaidThrough?: Date | null; provider: string; providerSubscriptionId?: string | null; providerUpdatedAt: Date; pausedAt: Date | null; deletesAt: Date | null };
 export type OrganizationState =
@@ -148,17 +148,19 @@ export function toEntitlements(state: OrganizationState, now: Date): Entitlement
   if (state.kind === "paying") {
     const p = plans[state.plan];
     const members = seatCount(state.plan, state.extraSeats);
-    let banner: { text: string; href: string } | null = null;
+    let banner: { text: string; href: string; memberText: string } | null = null;
     if (state.grantEndsAt !== null && state.grantEndsAt.getTime() - now.getTime() <= GRANT_BANNER_DAYS * DAY_MS) {
       const n = daysLeft(state.grantEndsAt, now);
-      banner = { text: "Your free Team access ends in " + n + (n === 1 ? " day" : " days") + ". Choose a plan in Billing.", href: BILLING_PATH };
+      const ends = "Your free Team access ends in " + n + (n === 1 ? " day" : " days") + ".";
+      banner = { text: ends + " Choose a plan in Billing.", href: BILLING_PATH, memberText: ends };
     }
     return entitlementsSchema.parse({ status: "active", limits: { members }, features: { ...p.features }, banner, billing: { enabled: true } });
   }
   if (state.kind === "trial") {
     const p = plans[TRIAL_PLAN];
     const n = daysLeft(state.endsAt, now);
-    return entitlementsSchema.parse({ status: "active", limits: { members: p.includedSeats }, features: { ...p.features }, banner: { text: "Your free trial ends in " + n + (n === 1 ? " day" : " days") + ". Choose a plan in Billing.", href: BILLING_PATH }, billing: { enabled: true } });
+    const ends = "Your free trial ends in " + n + (n === 1 ? " day" : " days") + ".";
+    return entitlementsSchema.parse({ status: "active", limits: { members: p.includedSeats }, features: { ...p.features }, banner: { text: ends + " Choose a plan in Billing.", href: BILLING_PATH, memberText: ends }, billing: { enabled: true } });
   }
   return entitlementsSchema.parse({ status: "suspended", limits: { members: 0 }, features: { "share.password": false }, suspension: { redirectTo: BILLING_PATH, shareNotice: SHARE_NOTICE }, banner: null, billing: { enabled: true } });
 }
