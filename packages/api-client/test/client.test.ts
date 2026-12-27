@@ -746,6 +746,17 @@ describe("Factrove API client", () => {
     expect(captured?.init?.method).toBe("GET");
   });
 
+  it("checks checkout returns through the dedicated confirmation route", async () => {
+    let captured = "";
+    const fetchStub = vi.fn(async (input: RequestInfo | URL) => {
+      captured = String(input);
+      return jsonResponse({ kind: "purchase", confirmed: true, settled: true });
+    });
+    const client = createFactroveClient({ baseUrl: "http://localhost:3001", cookie: "session=1", fetch: fetchStub as typeof fetch });
+    await expect(client.getCheckoutConfirmation("txn_0123456789abcdefghjkmnpqrs")).resolves.toEqual({ kind: "purchase", confirmed: true, settled: true });
+    expect(captured).toBe("http://localhost:3001/api/v1/billing/checkout-confirmations/txn_0123456789abcdefghjkmnpqrs");
+  });
+
   it("sends the plan change body for checkout, preview, and change", async () => {
     const calls: Array<{ url: string; init?: RequestInit }> = [];
     const fetchStub = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {

@@ -227,12 +227,23 @@ export default function BillingPage() {
       let transactionSettled = false;
       if (checkoutReturned && returnedTransactionId !== null) {
         try {
-          const result = await client.getPayTransaction(returnedTransactionId);
+          const result = await client.getCheckoutConfirmation(returnedTransactionId);
           transactionConfirmed = result.confirmed === true;
           confirmedPurchase = result.kind === "purchase" && (result.settled ?? result.confirmed) === true;
           transactionSettled = result.settled === true;
-        } catch {
+          if (result.confirmed === undefined && mountedRef.current) {
+            await client.getBillingSubscription();
+          }
+        } catch (error) {
           transactionConfirmed = false;
+          if (error instanceof FactroveApiError && (error.status === 400 || error.status === 404)) {
+            checkoutTransactionRef.current = null;
+            window.sessionStorage.removeItem(checkoutTransactionStorageKey);
+            const url = new URL(window.location.href);
+            url.searchParams.delete("_ptxn");
+            window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
+            await client.getBillingSubscription().catch(() => null);
+          }
         }
       }
       if (!mountedRef.current || seq !== loadSeqRef.current) return;
@@ -429,15 +440,18 @@ export default function BillingPage() {
       pollInFlightRef.current = true;
       try {
         const client = createWebClient();
-        const result = await client.getPayTransaction(id);
+        const result = await client.getCheckoutConfirmation(id);
         const confirmed = (result.settled ?? result.confirmed) === true;
-        if (confirmed && mountedRef.current) {
+        if ((confirmed || result.confirmed === undefined) && mountedRef.current) {
           await loadData({ preserveDialog: true, background: true });
         }
       } catch (error) {
         if (error instanceof FactroveApiError && (error.status === 400 || error.status === 404) && mountedRef.current) {
           checkoutTransactionRef.current = null;
           window.sessionStorage.removeItem(checkoutTransactionStorageKey);
+          const url = new URL(window.location.href);
+          url.searchParams.delete("_ptxn");
+          window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
           await loadData({ preserveDialog: true, background: true });
         }
       } finally {

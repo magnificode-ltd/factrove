@@ -678,9 +678,21 @@ export class PaddleProvider implements BillingProvider {
     const transactionRecords = i.cursor?.transactionRecords ?? [];
     const auditedSubscriptions = new Set(i.cursor?.subscriptionIds ?? []);
     let phase = i.cursor?.phase ?? "transactions";
+    let reconciling = i.cursor?.reconcile === true;
     let url = i.cursor?.nextUrl ?? `${this.baseUrl}/transactions?customer_id=${encodeURIComponent(providerCustomerId)}&per_page=100`;
+    const initialTransactionsUrl = `${this.baseUrl}/transactions?customer_id=${encodeURIComponent(providerCustomerId)}&per_page=100`;
+    const inProgress = (): { inProgress: true; cursor: import("../billing-provider.js").PortalHistoryAuditCursor } => ({
+      inProgress: true,
+      cursor: { phase, nextUrl: url, transactionRecords, subscriptionIds: [...auditedSubscriptions], reconcile: reconciling },
+    });
     for (let page = 0; page < MAX_PORTAL_AUDIT_PAGES; page += 1) {
-      const raw = await this.request("GET", url, undefined, { deadline });
+      let raw: Record<string, unknown>;
+      try {
+        raw = await this.request("GET", url, undefined, { deadline });
+      } catch (error) {
+        if (isDeadlineOrAbortError(error)) return inProgress();
+        throw error;
+      }
       if (!Array.isArray(raw.data)) throw new PaddleApiError(200, phase === "transactions" ? "invalid_transaction_list" : "invalid_subscription_list");
       for (const value of raw.data) {
         const record = asRecord(value);
@@ -703,6 +715,26 @@ export class PaddleProvider implements BillingProvider {
         phase = "subscriptions";
         url = `${this.baseUrl}/subscriptions?customer_id=${encodeURIComponent(providerCustomerId)}&per_page=100`;
       } else {
+        if (!reconciling) {
+          // The first pass can span multiple calls. Start again from the newest
+          // provider records before trusting its cached results.
+          reconciling = true;
+          phase = "transactions";
+          url = initialTransactionsUrl;
+          continue;
+        }
+        // Cached and newly observed subscription IDs must still belong to this
+        // customer at the time the portal token is issued.
+        for (const subscriptionId of auditedSubscriptions) {
+          let current: Record<string, unknown>;
+          try {
+            current = unwrapData(await this.request("GET", `${this.baseUrl}/subscriptions/${encodeURIComponent(subscriptionId)}`, undefined, { deadline }));
+          } catch (error) {
+            if (error instanceof PaddleApiError && error.status === 404) return false;
+            throw error;
+          }
+          if (stringField(current, "id") !== subscriptionId || stringField(current, "customer_id") !== providerCustomerId) return false;
+        }
         const auditedTransactions = new Set<string>();
         for (const transaction of transactionRecords) {
           if (knownTransactions.has(transaction.id) || (transaction.subscriptionId !== null && auditedSubscriptions.has(transaction.subscriptionId))) {
@@ -713,7 +745,7 @@ export class PaddleProvider implements BillingProvider {
         return { verified: true, transactionIds: [...auditedTransactions], subscriptionIds: [...auditedSubscriptions] };
       }
     }
-    return { inProgress: true, cursor: { phase, nextUrl: url, transactionRecords, subscriptionIds: [...auditedSubscriptions] } };
+    return inProgress();
   }
 
   async checkCustomerBound(i: {

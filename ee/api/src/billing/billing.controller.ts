@@ -411,29 +411,12 @@ export class BillingController {
           providerCustomerId: true,
         },
       });
-      const completedIntent = await this.prisma.billingCheckoutIntent.findFirst({
-        where: {
-          organizationId,
-          provider: provider.name,
-          providerTransactionId: transactionId,
-          status: "completed",
-        },
+      const completedPurchase = await this.prisma.billingCheckoutIntent.findFirst({
+        where: { organizationId, provider: provider.name, providerTransactionId: transactionId, status: "completed" },
+        select: { id: true },
       });
-      if (
-        completedIntent !== null &&
-        row !== null &&
-        hasLiveSubscription(row) &&
-        completedIntent.providerSubscriptionId === row.providerSubscriptionId
-      ) {
-        const transaction = await provider.getTransactionDetails(transactionId).catch(() => null);
-        if (
-          transaction !== null &&
-          transaction.providerSubscriptionId === row.providerSubscriptionId &&
-          transaction.providerCustomerId === row.providerCustomerId &&
-          ["paid", "completed"].includes(transaction.status)
-        ) {
-          return billingPayTransactionResponseSchema.parse(extensions === "v2" ? { kind: "purchase", confirmed: true, settled: true } : { kind: "purchase" });
-        }
+      if (completedPurchase != null) {
+        throw billingError(404, "CHECKOUT_NOT_FOUND", CHECKOUT_NOT_FOUND_MESSAGE);
       }
       if (!hasLiveSubscription(row)) {
         const openIntent = await this.openCheckoutIntent(
@@ -455,17 +438,7 @@ export class BillingController {
           ) {
             throw billingError(404, "CHECKOUT_NOT_FOUND", CHECKOUT_NOT_FOUND_MESSAGE);
           }
-          let transaction: TransactionDetails | null;
-          try {
-            transaction = await provider.getTransactionDetails(transactionId);
-          } catch {
-            throw providerError();
-          }
-          return billingPayTransactionResponseSchema.parse(extensions === "v2" ? {
-            kind: "purchase",
-            confirmed: transaction !== null && ["paid", "completed"].includes(transaction.status),
-            ...(transaction !== null && ["paid", "completed"].includes(transaction.status) ? { settled: true } : {}),
-          } : { kind: "purchase" });
+          return billingPayTransactionResponseSchema.parse(extensions === "v2" ? { kind: "purchase", confirmed: false } : { kind: "purchase" });
         }
       }
       let transaction: TransactionDetails | null;
@@ -500,6 +473,31 @@ export class BillingController {
         confirmed: ["paid", "completed"].includes(transaction.status),
         ...(["paid", "completed"].includes(transaction.status) && row.status !== "past_due" ? { settled: true } : {}),
       } : { kind: "recovery" });
+    });
+  }
+
+  @Get("billing/checkout-confirmations/:transactionId")
+  async getCheckoutConfirmation(
+    @Req() request: JsonRequest,
+    @Param("transactionId") transactionId: unknown,
+  ): Promise<unknown> {
+    const owner = await this.requireOwnerSession(request);
+    if (typeof transactionId !== "string" || !CHECKOUT_TRANSACTION_ID_PATTERN.test(transactionId)) {
+      throw new ApiErrorException(400, "INVALID_REQUEST", INVALID_CHECKOUT_TRANSACTION_MESSAGE);
+    }
+    const provider = this.configuredProvider();
+    const organizationId = owner.actor.organization.id;
+    return this.limits.run(organizationId, "payTransaction", async () => {
+      const [row, intent] = await Promise.all([
+        this.prisma.subscription.findUnique({ where: { organizationId }, select: { status: true, provider: true, providerSubscriptionId: true, providerCustomerId: true } }),
+        this.prisma.billingCheckoutIntent.findFirst({ where: { organizationId, provider: provider.name, providerTransactionId: transactionId, status: "completed" } }),
+      ]);
+      let transaction: TransactionDetails | null;
+      try { transaction = await provider.getTransactionDetails(transactionId); } catch { throw providerError(); }
+      const settled = transaction !== null && ["paid", "completed"].includes(transaction.status) &&
+        ((intent !== null && row !== null && hasLiveSubscription(row) && intent.providerSubscriptionId === row.providerSubscriptionId && transaction.providerSubscriptionId === row.providerSubscriptionId && transaction.providerCustomerId === row.providerCustomerId) ||
+          (row !== null && row.provider !== "grant" && row.providerSubscriptionId !== null && transaction.providerSubscriptionId === row.providerSubscriptionId && transaction.providerCustomerId === row.providerCustomerId));
+      return billingPayTransactionResponseSchema.parse({ kind: intent !== null ? "purchase" : "recovery", confirmed: settled, ...(settled ? { settled: true } : {}) });
     });
   }
 

@@ -69,7 +69,7 @@ function createController(
       providerTransactionId?: string;
     };
   }) => {
-    if (openCheckoutIntent === null) {
+    if (openCheckoutIntent === null || where.status === "completed") {
       return null;
     }
     if (
@@ -193,7 +193,7 @@ function providerWithPurchase(options: {
     providerSubscriptionId: null,
     providerCustomerId: "ctm_open",
   };
-  const getTransactionDetails = vi.fn(async () => null);
+  const getTransactionDetails = vi.fn(async (): Promise<TransactionDetails | null> => null);
   const getCheckoutTransaction = vi.fn(async () => {
     if (options.transactionError !== undefined) {
       throw options.transactionError;
@@ -475,6 +475,32 @@ describe("BillingController.getPayTransaction", () => {
     providerCustomerId: "ctm_stored",
   };
 
+  it("keeps completed purchases off the reopen lookup", async () => {
+    const { provider, getTransactionDetails } = providerWithPurchase();
+    const { controller, billingCheckoutIntentFindFirst } = createController(
+      sessionActor("org_active", "membership_owner"), "owner", provider, null, storedSubscription,
+    );
+    billingCheckoutIntentFindFirst.mockImplementation(async ({ where }) =>
+      where.status === "completed" ? { providerTransactionId: "txn_0123456789abcdefghjkmnpqrs", providerCustomerId: "ctm_stored" } : null,
+    );
+    await expect(controller.getPayTransaction(request, "txn_0123456789abcdefghjkmnpqrs"))
+      .rejects.toMatchObject({ status: 404, code: "CHECKOUT_NOT_FOUND" });
+    expect(getTransactionDetails).not.toHaveBeenCalled();
+  });
+
+  it("confirms a paid checkout through the dedicated return lookup", async () => {
+    const { provider, getTransactionDetails } = providerWithPurchase();
+    getTransactionDetails.mockResolvedValue({
+      status: "paid", providerCustomerId: "ctm_stored", providerSubscriptionId: "sub_stored", items: [],
+    });
+    const { controller } = createController(
+      sessionActor("org_active", "membership_owner"), "owner", provider, null, storedSubscription,
+    );
+    await expect(controller.getCheckoutConfirmation(request, "txn_0123456789abcdefghjkmnpqrs"))
+      .resolves.toEqual({ kind: "recovery", confirmed: true, settled: true });
+    expect(getTransactionDetails).toHaveBeenCalledWith("txn_0123456789abcdefghjkmnpqrs");
+  });
+
   function providerWithTransaction(transaction: TransactionDetails | null | Error) {
     const getTransactionDetails = vi.fn(async () => {
       if (transaction instanceof Error) {
@@ -536,7 +562,7 @@ describe("BillingController.getPayTransaction", () => {
       attributableCustomerIds: ["ctm_open"],
     });
     expect(ensureCustomerBound).not.toHaveBeenCalled();
-    expect(getTransactionDetails).toHaveBeenCalledWith(transactionId);
+    expect(getTransactionDetails).not.toHaveBeenCalled();
   });
 
   it("rejects a purchase reclassify when the owner's email is unverified", async () => {
@@ -689,7 +715,7 @@ describe("BillingController.getPayTransaction", () => {
       attributableCustomerIds: ["ctm_legacy"],
     });
     expect(ensureCustomerBound).not.toHaveBeenCalled();
-    expect(getTransactionDetails).toHaveBeenCalledWith(transactionId);
+    expect(getTransactionDetails).not.toHaveBeenCalled();
   });
 
   it("does not expose a checkout whose intent and transaction customers differ", async () => {

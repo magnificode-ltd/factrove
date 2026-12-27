@@ -310,7 +310,7 @@ model BillingPortalAuditProgress {
   createdAt          DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
   updatedAt          DateTime     @updatedAt @map("updated_at") @db.Timestamptz(3)
 
-  @@unique([organizationId, provider, providerCustomerId])
+  @@unique([organizationId, provider, providerCustomerId], map: "billing_portal_audit_progress_org_provider_customer_key")
   @@map("billing_portal_audit_progress")
 }
 

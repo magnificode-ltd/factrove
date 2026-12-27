@@ -1797,6 +1797,18 @@ describe("billing HTTP", () => {
     }
   });
 
+  it("rate limits checkout confirmation lookups per organization", async () => {
+    const owner = await createOwnerFromNewAddress("checkout-confirmation-limit");
+    const transactionId = `txn_${randomUUID().replace(/-/g, "").slice(0, 26)}`;
+    const route = `GET /api/v1/billing/checkout-confirmations/${transactionId}`;
+    for (let count = 0; count < BILLING_RATE_LIMITS.payTransaction.max; count += 1) {
+      expect((await request(baseUrl, route, owner.cookie)).status).toBe(200);
+    }
+    const limited = await request(baseUrl, route, owner.cookie);
+    expect(limited.headers.get("retry-after")).toMatch(/^[1-9]\d*$/);
+    await expectApiError(limited, 429, "RATE_LIMITED", "Too many billing requests. Try again later.");
+  });
+
   it("refuses provider-backed pay-transaction checks over the in-flight cap", async () => {
     const owner = await createOwnerFromNewAddress("pay-transaction-in-flight");
     const transactionId = `txn_${randomUUID().replace(/-/g, "").slice(0, 26)}`;
@@ -2108,9 +2120,17 @@ describe("billing HTTP", () => {
       status: "paid", providerCustomerId, providerSubscriptionId, items: [], origin: "api",
     } : null;
     try {
-      const response = await request(baseUrl, `GET /api/v1/billing/pay-transactions/${transactionId}?extensions=v2`, owner.cookie);
+      const reopenResponse = await request(baseUrl, `GET /api/v1/billing/pay-transactions/${transactionId}?extensions=v2`, owner.cookie);
+      await expectApiError(reopenResponse, 404, "CHECKOUT_NOT_FOUND", "No open checkout was found for that transaction.");
+
+      const response = await request(baseUrl, `GET /api/v1/billing/checkout-confirmations/${transactionId}`, owner.cookie);
       expect(response.status).toBe(200);
       await expect(response.json()).resolves.toEqual({ kind: "purchase", confirmed: true, settled: true });
+
+      const otherOwner = await createOwnerFromNewAddress("foreign-completed-purchase-return");
+      const foreignResponse = await request(baseUrl, `GET /api/v1/billing/checkout-confirmations/${transactionId}`, otherOwner.cookie);
+      expect(foreignResponse.status).toBe(200);
+      await expect(foreignResponse.json()).resolves.toEqual({ kind: "recovery", confirmed: false });
     } finally {
       provider.getTransactionDetails = original;
     }

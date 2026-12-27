@@ -9,7 +9,7 @@ CREATE TABLE "billing_portal_audit_progress" (
   CONSTRAINT "billing_portal_audit_progress_pkey" PRIMARY KEY ("id")
 );
 
-CREATE UNIQUE INDEX "billing_portal_audit_progress_organization_id_provider_provider_customer_id_key"
+CREATE UNIQUE INDEX "billing_portal_audit_progress_org_provider_customer_key"
   ON "billing_portal_audit_progress"("organization_id", "provider", "provider_customer_id");
 
 ALTER TABLE "billing_portal_audit_progress"

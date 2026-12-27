@@ -89,6 +89,7 @@ export type PortalHistoryAuditCursor = {
   nextUrl: string;
   transactionRecords: Array<{ id: string; subscriptionId: string | null }>;
   subscriptionIds: string[];
+  reconcile?: boolean;
 };
 
 export interface TransactionItem {

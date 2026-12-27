@@ -821,6 +821,9 @@ describe("ensureCustomerBound", () => {
       (call) => call.url.includes("/subscriptions?")
         ? { status: 200, body: { data: [{ id: "sub_owned", customer_id: "ctm_legacy" }], meta: { pagination: { has_more: false, next: null } } } }
         : undefined,
+      (call) => call.url.endsWith("/subscriptions/sub_owned")
+        ? { status: 200, body: { data: { id: "sub_owned", customer_id: "ctm_legacy" } } }
+        : undefined,
     ]);
     const provider = new PaddleProvider(CONFIG, fetchImpl);
     await expect(provider.auditPortalHistory({ organizationId: "org_123", providerCustomerId: "ctm_legacy", transactionIds: ["txn_owned"], subscriptionIds: ["sub_owned"] })).resolves.toMatchObject({ verified: true, transactionIds: ["txn_owned"], subscriptionIds: ["sub_owned"] });
@@ -842,6 +845,9 @@ describe("ensureCustomerBound", () => {
         : undefined,
       (call) => call.url.includes("/subscriptions?")
         ? { status: 200, body: { data: [{ id: "sub_old", customer_id: "ctm_history" }, { id: "sub_new", customer_id: "ctm_history" }], meta: { pagination: { has_more: false, next: null } } } }
+        : undefined,
+      (call) => call.url.endsWith("/subscriptions/sub_old") || call.url.endsWith("/subscriptions/sub_new")
+        ? { status: 200, body: { data: { id: call.url.endsWith("/subscriptions/sub_old") ? "sub_old" : "sub_new", customer_id: "ctm_history" } } }
         : undefined,
     ]);
     const provider = new PaddleProvider(CONFIG, fetchImpl);
@@ -870,20 +876,19 @@ describe("ensureCustomerBound", () => {
   });
 
   it("audits transaction histories beyond Paddle's three page boundary", async () => {
-    let transactionPage = 0;
     const { fetchImpl, calls } = makeFetch([
       (call) => {
         if (!call.url.includes("/transactions?")) return undefined;
-        transactionPage += 1;
+        const requestedPage = Number(new URL(call.url).searchParams.get("page") ?? 1);
         return {
           status: 200,
           body: {
             data: Array.from({ length: 30 }, (_, i) => ({
-              id: `txn_page${transactionPage}_${i}`,
+              id: `txn_page${requestedPage}_${i}`,
               customer_id: "ctm_long",
               subscription_id: null,
             })),
-            meta: { pagination: { has_more: transactionPage < 4, next: transactionPage < 4 ? `https://sandbox-api.paddle.com/transactions?page=${transactionPage + 1}` : null } },
+            meta: { pagination: { has_more: requestedPage < 4, next: requestedPage < 4 ? `https://sandbox-api.paddle.com/transactions?page=${requestedPage + 1}` : null } },
           },
         };
       },
@@ -895,7 +900,7 @@ describe("ensureCustomerBound", () => {
     const provider = new PaddleProvider(CONFIG, fetchImpl);
     await expect(provider.auditPortalHistory({ organizationId: "org_123", providerCustomerId: "ctm_long", transactionIds: ids, subscriptionIds: [] }))
       .resolves.toMatchObject({ verified: true, transactionIds: ids, subscriptionIds: [] });
-    expect(calls.filter((call) => call.url.includes("/transactions?")).length).toBe(4);
+    expect(calls.filter((call) => call.url.includes("/transactions?")).length).toBe(8);
   });
 
   it("continues portal audits past the per-request page budget", async () => {
@@ -904,9 +909,10 @@ describe("ensureCustomerBound", () => {
       (call) => {
         if (!call.url.includes("/transactions?")) return undefined;
         transactionPage += 1;
+        const requestedPage = Number(new URL(call.url).searchParams.get("page") ?? 1);
         return { status: 200, body: {
-          data: Array.from({ length: 30 }, (_, index) => ({ id: `txn_batch_${transactionPage}_${index}`, customer_id: "ctm_batch", subscription_id: null })),
-          meta: { pagination: { has_more: transactionPage < 21, next: transactionPage < 21 ? `https://sandbox-api.paddle.com/transactions?page=${transactionPage + 1}` : null } },
+          data: Array.from({ length: 30 }, (_, index) => ({ id: `txn_batch_${requestedPage}_${index}`, customer_id: "ctm_batch", subscription_id: null })),
+          meta: { pagination: { has_more: requestedPage < 21, next: requestedPage < 21 ? `https://sandbox-api.paddle.com/transactions?page=${requestedPage + 1}` : null } },
         } };
       },
       (call) => call.url.includes("/subscriptions?")
@@ -918,9 +924,84 @@ describe("ensureCustomerBound", () => {
     const first = await provider.auditPortalHistory({ organizationId: "org_123", providerCustomerId: "ctm_batch", transactionIds: ids, subscriptionIds: [] });
     expect(first).toMatchObject({ inProgress: true });
     if (first === false || !("inProgress" in first)) throw new Error("Expected a resumable audit cursor.");
-    const completed = await provider.auditPortalHistory({ organizationId: "org_123", providerCustomerId: "ctm_batch", transactionIds: ids, subscriptionIds: [], cursor: first.cursor });
-    expect(completed).toMatchObject({ verified: true, transactionIds: ids });
-    expect(transactionPage).toBe(21);
+    let result = await provider.auditPortalHistory({ organizationId: "org_123", providerCustomerId: "ctm_batch", transactionIds: ids, subscriptionIds: [], cursor: first.cursor });
+    while (result !== false && "inProgress" in result) {
+      result = await provider.auditPortalHistory({ organizationId: "org_123", providerCustomerId: "ctm_batch", transactionIds: ids, subscriptionIds: [], cursor: result.cursor });
+    }
+    expect(result).toMatchObject({ verified: true, transactionIds: ids });
+    expect(transactionPage).toBeGreaterThan(21);
+  });
+
+  it("reconciles newly added provider history before verifying a resumed audit", async () => {
+    let transactionPage = 0;
+    let sawReconciliation = false;
+    const { fetchImpl } = makeFetch([
+      (call) => {
+        if (!call.url.includes("/transactions?")) return undefined;
+        transactionPage += 1;
+        if (transactionPage === 22) sawReconciliation = true;
+        const page = transactionPage <= 21 ? transactionPage : Number(new URL(call.url).searchParams.get("page") ?? 1);
+        return { status: 200, body: { data: [
+          { id: `txn_newest_${page}`, customer_id: "ctm_changed", subscription_id: null },
+          ...(sawReconciliation && page === 1 ? [{ id: "txn_added_between_batches", customer_id: "ctm_changed", subscription_id: null }] : []),
+        ], meta: { pagination: { has_more: page < 21, next: page < 21 ? `https://sandbox-api.paddle.com/transactions?page=${page + 1}` : null } } } };
+      },
+      (call) => call.url.includes("/subscriptions?")
+        ? { status: 200, body: { data: [], meta: { pagination: { has_more: false, next: null } } } }
+        : undefined,
+    ]);
+    const ids = Array.from({ length: 21 }, (_, index) => `txn_newest_${index + 1}`);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+    const first = await provider.auditPortalHistory({ organizationId: "org_123", providerCustomerId: "ctm_changed", transactionIds: ids, subscriptionIds: [] });
+    if (first === false || !("inProgress" in first)) throw new Error("Expected a resumable audit cursor.");
+    const resumed = await provider.auditPortalHistory({ organizationId: "org_123", providerCustomerId: "ctm_changed", transactionIds: ids, subscriptionIds: [], cursor: first.cursor });
+    expect(resumed).toMatchObject({ inProgress: true, cursor: { reconcile: true } });
+    if (resumed === false || !("inProgress" in resumed)) throw new Error("Expected reconciliation cursor.");
+    await expect(provider.auditPortalHistory({ organizationId: "org_123", providerCustomerId: "ctm_changed", transactionIds: ids, subscriptionIds: [], cursor: resumed.cursor })).resolves.toBe(false);
+  });
+
+  it("rechecks cached subscription ownership when resuming a portal audit", async () => {
+    let detailReads = 0;
+    const { fetchImpl } = makeFetch([
+      (call) => call.url.includes("/transactions?")
+        ? { status: 200, body: { data: [{ id: "txn_owned", customer_id: "ctm_revoke", subscription_id: "sub_owned" }], meta: { pagination: { has_more: false, next: null } } } }
+        : undefined,
+      (call) => call.url.includes("/subscriptions?")
+        ? { status: 200, body: { data: [{ id: "sub_owned", customer_id: "ctm_revoke" }], meta: { pagination: { has_more: false, next: null } } } }
+        : undefined,
+      (call) => call.url.endsWith("/subscriptions/sub_owned")
+        ? { status: 200, body: { data: { id: "sub_owned", customer_id: ++detailReads === 1 ? "ctm_other" : "ctm_revoke" } } }
+        : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+    await expect(provider.auditPortalHistory({
+      organizationId: "org_123", providerCustomerId: "ctm_revoke", transactionIds: ["txn_owned"], subscriptionIds: ["sub_owned"],
+      cursor: {
+        phase: "subscriptions",
+        nextUrl: "https://sandbox-api.paddle.com/subscriptions?customer_id=ctm_revoke&per_page=100",
+        transactionRecords: [{ id: "txn_owned", subscriptionId: "sub_owned" }],
+        subscriptionIds: ["sub_owned"],
+        reconcile: true,
+      },
+    })).resolves.toBe(false);
+    expect(detailReads).toBe(1);
+  });
+
+  it("returns its last completed page when the audit deadline expires before the page limit", async () => {
+    let now = 1_000;
+    let page = 0;
+    const { fetchImpl } = makeFetch([
+      (call) => {
+        if (!call.url.includes("/transactions?")) return undefined;
+        page += 1;
+        if (page === 2) now = 32_000;
+        return { status: 200, body: { data: [{ id: `txn_clock_${page}`, customer_id: "ctm_clock", subscription_id: null }], meta: { pagination: { has_more: true, next: `https://sandbox-api.paddle.com/transactions?page=${page + 1}` } } } };
+      },
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl, () => now);
+    const result = await provider.auditPortalHistory({ organizationId: "org_123", providerCustomerId: "ctm_clock", transactionIds: ["txn_clock_1", "txn_clock_2"], subscriptionIds: [] });
+    expect(result).toMatchObject({ inProgress: true, cursor: { nextUrl: expect.stringContaining("page=3"), transactionRecords: [{ id: "txn_clock_1" }, { id: "txn_clock_2" }] } });
+    expect(page).toBe(2);
   });
 
   it("accepts a customer tagged for the same organization without patching it", async () => {

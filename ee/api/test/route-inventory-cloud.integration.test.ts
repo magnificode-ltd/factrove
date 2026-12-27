@@ -185,6 +185,7 @@ const MEMBER_ROUTES = [
 
 const OWNER_ONLY_ROUTES = [
   "GET /api/v1/billing/pay-transactions/:transactionId",
+  "GET /api/v1/billing/checkout-confirmations/:transactionId",
   "POST /api/v1/billing/checkout-sessions",
   "DELETE /api/v1/billing/checkout-sessions",
   "POST /api/v1/billing/portal-sessions",
