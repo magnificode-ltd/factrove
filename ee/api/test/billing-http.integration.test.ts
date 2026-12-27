@@ -35,7 +35,6 @@ import {
 import { verifyPaddleSignature } from "../src/billing/provider/paddle/paddle-signature.js";
 import {
   createFirstOrganization,
-  signUp,
   TEST_AUTH_SECRET,
 } from "../../../apps/api/test/auth-session.js";
 import {
@@ -452,7 +451,7 @@ async function createOwnerOrganization(
   label: string,
 ): Promise<{ organizationId: string; cookie: string; email: string }> {
   const email = `${label}-${randomUUID()}@example.com`;
-  const owner = await signUp(authBaseUrl, {
+  const owner = await signUpFromNewAddress(authBaseUrl, {
     email,
     password: "billing-http-test-password-1",
     name: `${label} owner`,
@@ -464,6 +463,33 @@ async function createOwnerOrganization(
     `${label} organization`,
   );
   return { organizationId: organization.id, cookie: owner.cookie, email };
+}
+
+let signupAddress = 0;
+
+async function signUpFromNewAddress(
+  authBaseUrl: string,
+  input: { email: string; password: string; name: string },
+): Promise<{ userId: string; email: string; name: string; cookie: string }> {
+  signupAddress += 1;
+  const address = `198.18.${Math.floor((signupAddress - 1) / 254)}.${((signupAddress - 1) % 254) + 1}`;
+  const response = await request(
+    authBaseUrl,
+    "POST /api/auth/sign-up/email",
+    undefined,
+    { "x-forwarded-for": address },
+    JSON.stringify(input),
+  );
+  const text = await response.text();
+  if (!response.ok) throw new Error(`sign-up failed ${response.status}: ${text}`);
+  const body = JSON.parse(text) as { user?: { id?: string } };
+  if (!body.user?.id) throw new Error(`sign-up did not return a user: ${text}`);
+  return {
+    userId: body.user.id,
+    email: input.email,
+    name: input.name,
+    cookie: response.headers.getSetCookie().map((value) => value.split(";")[0]).join("; "),
+  };
 }
 
 async function addMember(organizationId: string, role: "owner" | "member" = "member"): Promise<void> {
@@ -1106,7 +1132,7 @@ describe("billing HTTP", () => {
     provider.portalHistoryVerified = true;
   });
 
-  it("reports canManage for owners and members of a suspended organization", async () => {
+  it("shows a suspended organization's subscription to owners only", async () => {
     const owner = await createOwnerOrganization(baseUrl, "can-manage");
     await suspendOrganization(owner.organizationId);
 
@@ -1114,7 +1140,7 @@ describe("billing HTTP", () => {
     expect(ownerSubscription.canManage).toBe(true);
 
     const memberEmail = `can-manage-member-${randomUUID()}@example.com`;
-    const member = await signUp(baseUrl, {
+    const member = await signUpFromNewAddress(baseUrl, {
       email: memberEmail,
       password: "billing-http-test-password-1",
       name: "can-manage member",
@@ -1129,8 +1155,7 @@ describe("billing HTTP", () => {
       },
     });
 
-    const memberSubscription = await getSubscriptionView(baseUrl, member.cookie);
-    expect(memberSubscription.canManage).toBe(false);
+    expect((await request(baseUrl, SUBSCRIPTION_ROUTE, member.cookie)).status).toBe(403);
   });
 
   it("verifies webhook signatures over raw bytes, applies subscriptions, rejects tampering, and deduplicates redelivery", async () => {
@@ -2339,7 +2364,7 @@ describe("billing HTTP", () => {
       expect((await request(baseUrl, CHECKOUT_ROUTE, owner.cookie, undefined, teamCheckout)).status).toBe(201);
       expect(await getSubscriptionView(baseUrl, owner.cookie)).toMatchObject({ openCheckout: true });
       await prisma.member.updateMany({ where: { organizationId: owner.organizationId }, data: { role: "member" } });
-      expect(await getSubscriptionView(baseUrl, owner.cookie)).not.toHaveProperty("openCheckout");
+      expect((await request(baseUrl, SUBSCRIPTION_ROUTE, owner.cookie)).status).toBe(403);
       await prisma.member.updateMany({ where: { organizationId: owner.organizationId }, data: { role: "owner" } });
 
       expect((await request(baseUrl, CANCEL_CHECKOUT_ROUTE, owner.cookie)).status).toBe(204);

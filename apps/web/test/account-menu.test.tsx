@@ -22,7 +22,11 @@ vi.mock("@/auth/client", () => ({
   }
 }));
 
-vi.mock("@/api/client", () => ({ createWebClient: () => ({ getEntitlements }) }));
+const listOrganizationMembers = vi.fn(() => Promise.resolve({ caller: { role: "owner" } }));
+
+vi.mock("@/api/client", () => ({
+  createWebClient: () => ({ getEntitlements, listOrganizationMembers })
+}));
 
 import { AccountMenu } from "../src/components/account-menu";
 
@@ -63,8 +67,7 @@ function openMenu() {
 
 async function flush() {
   await act(async () => {
-    await Promise.resolve();
-    await Promise.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 0));
   });
 }
 
@@ -109,7 +112,7 @@ describe("Account menu", () => {
   });
 
   it("hides the Billing item when billing is disabled or entitlements fail", async () => {
-    render(<AccountMenu name="Local User" organization={null} />);
+    render(<AccountMenu name="Local User" organization="Example organization" />);
     await flush();
     openMenu();
     expect(document.querySelector('a[href="/billing"]')).toBeNull();
@@ -121,7 +124,7 @@ describe("Account menu", () => {
     document.body.innerHTML = "";
 
     getEntitlements.mockRejectedValueOnce(new Error("Entitlements unavailable"));
-    render(<AccountMenu name="Local User" organization={null} />);
+    render(<AccountMenu name="Local User" organization="Example organization" />);
     await flush();
     openMenu();
     expect(document.querySelector('a[href="/billing"]')).toBeNull();
@@ -137,5 +140,15 @@ describe("Account menu", () => {
     await flush();
     openMenu();
     expect(document.querySelector('a[href="/billing"]')?.textContent).toBe("Billing");
+  });
+
+  it("hides the Billing item from members", async () => {
+    getEntitlements.mockResolvedValue({ status: "active", limits: {}, billing: { enabled: true } });
+    listOrganizationMembers.mockResolvedValueOnce({ caller: { role: "member" } });
+    render(<AccountMenu name="Local User" organization="Example organization" />);
+    await flush();
+    openMenu();
+    expect(listOrganizationMembers).toHaveBeenCalled();
+    expect(document.querySelector('a[href="/billing"]')).toBeNull();
   });
 });

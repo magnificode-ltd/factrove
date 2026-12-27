@@ -1482,7 +1482,7 @@ export const httpOperations: HttpOperation[] = [
     tags: ["Billing"],
     summary: "Return the current organization's subscription",
     description:
-      "Session cookie only. An API key is rejected. Any member of the current organization can call it. The organization is the caller's membership, never a client-supplied id. `subscription` is null when the organization has none. `plan` and `interval` come from the server, not an enum. `status` is trialing, active, past_due, paused, or canceled. `currentPeriodEnd` is null when there is no period end. `cancelAtPeriodEnd` reports whether the current period ends with cancellation. `source` is provider or grant. A session with no organization is `403 ORGANIZATION_SETUP_REQUIRED`. This route is unpublished and is not part of the public OpenAPI reference.",
+      "Session cookie only. An API key is rejected. Only an owner of the current organization can call it. The organization is the caller's membership, never a client-supplied id. `subscription` is null when the organization has none. `plan` and `interval` come from the server, not an enum. `status` is trialing, active, past_due, paused, or canceled. `currentPeriodEnd` is null when there is no period end. `cancelAtPeriodEnd` reports whether the current period ends with cancellation. `source` is provider or grant. A session with no organization is `403 ORGANIZATION_SETUP_REQUIRED`. This route is unpublished and is not part of the public OpenAPI reference.",
     security: "session",
     published: false,
     responses: {
@@ -1493,7 +1493,7 @@ export const httpOperations: HttpOperation[] = [
       },
       "401": { description: "No session, or the caller sent an API key. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
       "403": {
-        description: "Authenticated, with no organization membership. Code `ORGANIZATION_SETUP_REQUIRED`.",
+        description: "The caller is not an owner, or has no organization. Codes `FORBIDDEN` and `ORGANIZATION_SETUP_REQUIRED`.",
         schemaName: "ApiError"
       },
       "404": { description: "Billing is not configured on this server. Code `BILLING_NOT_CONFIGURED`.", schemaName: "ApiError" },
@@ -1551,7 +1551,7 @@ export const httpOperations: HttpOperation[] = [
     tags: ["Billing"],
     summary: "List plans the server offers",
     description:
-      "Session cookie only. An API key is rejected. Any member of the current organization can call it. Each plan has `key`, `interval`, `includedSeats`, `allowsExtraSeats`, `price`, and a nullable `extraSeatPrice`, in minor units. When the request includes `display=1`, each plan also includes a plain-text `description` and a `features` list of plain-text strings; any other value returns the default shape. A session with no organization is `403 ORGANIZATION_SETUP_REQUIRED`. This route is unpublished and is not part of the public OpenAPI reference.",
+      "Session cookie only. An API key is rejected. Only an owner of the current organization can call it. Each plan has `key`, `interval`, `includedSeats`, `allowsExtraSeats`, `price`, and a nullable `extraSeatPrice`, in minor units. When the request includes `display=1`, each plan also includes a plain-text `description` and a `features` list of plain-text strings; any other value returns the default shape. A session with no organization is `403 ORGANIZATION_SETUP_REQUIRED`. This route is unpublished and is not part of the public OpenAPI reference.",
     security: "session",
     published: false,
     responses: {
@@ -1562,7 +1562,7 @@ export const httpOperations: HttpOperation[] = [
       },
       "401": { description: "No session, or the caller sent an API key. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
       "403": {
-        description: "Authenticated, with no organization membership. Code `ORGANIZATION_SETUP_REQUIRED`.",
+        description: "The caller is not an owner, or has no organization. Codes `FORBIDDEN` and `ORGANIZATION_SETUP_REQUIRED`.",
         schemaName: "ApiError"
       },
       "404": { description: "Billing is not configured on this server. Code `BILLING_NOT_CONFIGURED`.", schemaName: "ApiError" },
@@ -1579,7 +1579,7 @@ export const httpOperations: HttpOperation[] = [
     tags: ["Billing"],
     summary: "Return client-side checkout configuration",
     description:
-      "Session cookie only. An API key is rejected. Any member of the current organization can call it. Returns `environment` and a public `clientToken` for the pay page, never a server secret. A session with no organization is `403 ORGANIZATION_SETUP_REQUIRED`. This route is unpublished and is not part of the public OpenAPI reference.",
+      "Session cookie only. An API key is rejected. Only an owner of the current organization can call it. Returns `environment` and a public `clientToken` for the pay page, never a server secret. A session with no organization is `403 ORGANIZATION_SETUP_REQUIRED`. This route is unpublished and is not part of the public OpenAPI reference.",
     security: "session",
     published: false,
     responses: {
@@ -1590,7 +1590,7 @@ export const httpOperations: HttpOperation[] = [
       },
       "401": { description: "No session, or the caller sent an API key. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
       "403": {
-        description: "Authenticated, with no organization membership. Code `ORGANIZATION_SETUP_REQUIRED`.",
+        description: "The caller is not an owner, or has no organization. Codes `FORBIDDEN` and `ORGANIZATION_SETUP_REQUIRED`.",
         schemaName: "ApiError"
       },
       "404": { description: "Billing is not configured on this server. Code `BILLING_NOT_CONFIGURED`.", schemaName: "ApiError" },

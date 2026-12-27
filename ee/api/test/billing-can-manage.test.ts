@@ -248,12 +248,20 @@ describe("BillingController.getSubscription canManage", () => {
     expect(result).toMatchObject({ canManage: true });
   });
 
-  it("is false for a member in an active organization", async () => {
-    const { controller } = createController(sessionActor("org_active", "membership_member"), "member");
+  it("rejects a member from every billing read", async () => {
+    const { controller, subscriptionFindUnique } = createController(
+      sessionActor("org_active", "membership_member"),
+      "member",
+    );
 
-    const result = await controller.getSubscription(request);
-
-    expect(result).toMatchObject({ canManage: false });
+    for (const read of [
+      () => controller.getSubscription(request),
+      () => controller.listPlans(request),
+      () => controller.getCheckoutConfig(request),
+    ]) {
+      await expect(read()).rejects.toMatchObject({ status: 403, code: "FORBIDDEN" });
+    }
+    expect(subscriptionFindUnique).not.toHaveBeenCalled();
   });
 
   it("is true for an owner in a suspended organization", async () => {
@@ -264,36 +272,17 @@ describe("BillingController.getSubscription canManage", () => {
     expect(result).toMatchObject({ canManage: true });
   });
 
-  it("is false for a member in a suspended organization", async () => {
-    const { controller } = createController(sessionActor("org_suspended", "membership_member"), "member");
-
-    const result = await controller.getSubscription(request);
-
-    expect(result).toMatchObject({ canManage: false });
-  });
-
-  it("is false without a membership id and skips the membership lookup", async () => {
+  it("rejects a session without a membership id and skips the membership lookup", async () => {
     const { controller, memberFindUnique } = createController(sessionActor("org_active", null), null);
 
-    const result = await controller.getSubscription(request);
-
-    expect(result).toMatchObject({ canManage: false });
+    await expect(controller.getSubscription(request)).rejects.toMatchObject({ status: 403 });
     expect(memberFindUnique).not.toHaveBeenCalled();
   });
 
-  it("is false when the membership row is missing", async () => {
-    const { controller, memberFindUnique } = createController(
-      sessionActor("org_active", "membership_missing"),
-      null,
-    );
+  it("rejects when the membership row is missing", async () => {
+    const { controller } = createController(sessionActor("org_active", "membership_missing"), null);
 
-    const result = await controller.getSubscription(request);
-
-    expect(result).toMatchObject({ canManage: false });
-    expect(memberFindUnique).toHaveBeenCalledWith({
-      where: { id: "membership_missing" },
-      select: { role: true },
-    });
+    await expect(controller.getSubscription(request)).rejects.toMatchObject({ status: 403 });
   });
 
   it("returns a locally owned open checkout transaction id without provider calls", async () => {
@@ -1173,8 +1162,8 @@ describe("BillingController.listPlans", () => {
       listOfferedPrices: async () => offeredPrices,
     } as unknown as BillingProvider;
     return createController(
-      sessionActor("org_active", "membership_member"),
-      "member",
+      sessionActor("org_active", "membership_owner"),
+      "owner",
       provider,
     ).controller;
   }

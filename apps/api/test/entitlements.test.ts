@@ -1,4 +1,6 @@
 import "reflect-metadata";
+import { EntitlementsController } from "../src/controllers/entitlements.controller.js";
+import type { ActorService } from "../src/auth/actor.service.js";
 import { Injectable } from "@nestjs/common";
 import { Test } from "@nestjs/testing";
 import {
@@ -216,5 +218,26 @@ describe("entitlements binding", () => {
     expect(() => AppModule.register({ rawBodyPaths: ["hooks/raw"] })).toThrow(/absolute request paths/);
     expect(() => AppModule.register({ rawBodyPaths: ["/hooks/raw?x=1"] })).toThrow(/absolute request paths/);
     expect(() => AppModule.register({ rawBodyPaths: ["//hooks/raw"] })).toThrow(/absolute request paths/);
+  });
+});
+
+describe("EntitlementsController banner", () => {
+  const banner = { text: "Ends soon. Change it.", href: "/account", memberText: "Ends soon." };
+
+  async function bannerFor(owner: boolean) {
+    const actors = {
+      requireOrganizationActor: async () => ({ organization: { id: "org-1" }, membershipId: "member-1" }),
+      organizationAccess: async () => ({ status: "active", limits: {}, banner }),
+      isOwner: async () => owner
+    } as unknown as ActorService;
+    return (await new EntitlementsController(actors).getEntitlements({ headers: {} })).banner;
+  }
+
+  it("gives owners the text and link", async () => {
+    await expect(bannerFor(true)).resolves.toEqual({ text: banner.text, href: banner.href });
+  });
+
+  it("gives members only the member text", async () => {
+    await expect(bannerFor(false)).resolves.toEqual({ text: banner.memberText });
   });
 });

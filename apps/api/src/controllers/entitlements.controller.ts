@@ -14,6 +14,12 @@ export class EntitlementsController {
   @Get("entitlements")
   async getEntitlements(@Req() request: HeaderRequest): Promise<EntitlementsResponse> {
     const actor = await this.actors.requireOrganizationActor(request);
-    return await this.actors.organizationAccess(actor.organization.id);
+    const access = await this.actors.organizationAccess(actor.organization.id);
+    if (access.banner?.memberText === undefined) {
+      return access;
+    }
+    const { memberText, ...banner } = access.banner;
+    const owner = await this.actors.isOwner(actor.membershipId);
+    return { ...access, banner: owner ? banner : { text: memberText } };
   }
 }

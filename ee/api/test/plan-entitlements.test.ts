@@ -90,6 +90,7 @@ describe("trial lifecycle", () => {
     expect(e.features?.["share.password"]).toBe(true);
     expect(e.banner).toEqual({
       text: "Your free trial ends in 14 days. Choose a plan in Billing.",
+      memberText: "Your free trial ends in 14 days.",
       href: "/billing",
     });
     expect(e.billing).toEqual({ enabled: true });
@@ -102,6 +103,7 @@ describe("trial lifecycle", () => {
     const e = toEntitlements(state, now);
     expect(e.banner).toEqual({
       text: "Your free trial ends in 3 days. Choose a plan in Billing.",
+      memberText: "Your free trial ends in 3 days.",
       href: "/billing",
     });
   });
@@ -112,6 +114,7 @@ describe("trial lifecycle", () => {
     const e = toEntitlements(state, now);
     expect(e.banner).toEqual({
       text: "Your free trial ends in 1 day. Choose a plan in Billing.",
+      memberText: "Your free trial ends in 1 day.",
       href: "/billing",
     });
   });
@@ -179,6 +182,7 @@ describe("grant", () => {
     const e = toEntitlements(state, now);
     expect(e.banner).toEqual({
       text: "Your free Team access ends in 30 days. Choose a plan in Billing.",
+      memberText: "Your free Team access ends in 30 days.",
       href: "/billing",
     });
   });
@@ -189,6 +193,7 @@ describe("grant", () => {
     const e = toEntitlements(state, now);
     expect(e.banner).toEqual({
       text: "Your free Team access ends in 1 day. Choose a plan in Billing.",
+      memberText: "Your free Team access ends in 1 day.",
       href: "/billing",
     });
   });

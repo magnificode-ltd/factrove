@@ -50,7 +50,8 @@ export default function BillingPage() {
   const [subscription, setSubscription] =
     useState<BillingSubscription | null>(null);
   const [offeredPlans, setOfferedPlans] = useState<OfferedPlan[]>([]);
-  const [canManage, setCanManage] = useState(false);
+  const [ownerOnly, setOwnerOnly] = useState(false);
+  const [suspended, setSuspended] = useState(false);
   const [openCheckout, setOpenCheckout] = useState(false);
   const [openCheckoutTransactionId, setOpenCheckoutTransactionId] =
     useState<string | null>(null);
@@ -113,12 +114,6 @@ export default function BillingPage() {
         return;
       }
 
-      if (caught.status === 403 && caught.code === "FORBIDDEN") {
-        setCanManage(false);
-        setActionError(caught.message);
-        return;
-      }
-
       setActionError(caught.message);
       return;
     }
@@ -137,7 +132,7 @@ export default function BillingPage() {
 
   const loadData = useCallback(async () => {
     const seq = ++loadSeqRef.current;
-    setCanManage(false);
+    setOwnerOnly(false);
     setChangeDialog(null);
     if (initialLoadRef.current) setIsLoading(true);
     setActionError(null);
@@ -167,7 +162,6 @@ export default function BillingPage() {
       setEntitlements(null);
       setSubscription(null);
       setOfferedPlans([]);
-      setCanManage(false);
       setOpenCheckout(false);
       setOpenCheckoutTransactionId(null);
       setChangeDialog(null);
@@ -182,7 +176,6 @@ export default function BillingPage() {
       setEntitlements(null);
       setSubscription(null);
       setOfferedPlans([]);
-      setCanManage(false);
       setOpenCheckout(false);
       setOpenCheckoutTransactionId(null);
       setActionError(null);
@@ -212,7 +205,8 @@ export default function BillingPage() {
       if (subscriptionResponse !== null && !userSelectedIntervalRef.current) {
         setSelectedInterval(subscriptionResponse.interval);
       }
-      setCanManage(canManageResponse === true);
+      setSuspended(entitlementsResponse.status === "suspended");
+      setOwnerOnly(canManageResponse !== true);
       setOpenCheckout(openCheckoutResponse === true);
       setOpenCheckoutTransactionId(openCheckoutTransactionIdResponse ?? null);
       setDisabled(false);
@@ -276,9 +270,13 @@ export default function BillingPage() {
     } catch (caught) {
       if (!mountedRef.current || seq !== loadSeqRef.current) return;
 
-      setLoadFailedAfterEnabled(true);
-      handleActionError(caught);
-      setCanManage(false);
+      if (caught instanceof FactroveApiError && caught.status === 403 && caught.code === "FORBIDDEN") {
+        setSuspended(entitlementsResponse.status === "suspended");
+        setOwnerOnly(true);
+      } else {
+        setLoadFailedAfterEnabled(true);
+        handleActionError(caught);
+      }
       setChangeDialog(null);
       setSubscription(null);
       setOfferedPlans([]);
@@ -288,6 +286,20 @@ export default function BillingPage() {
       setIsLoading(false);
     }
   }, [handleActionError]);
+
+  // A refused action may mean the caller is no longer an owner, so the server decides what to show.
+  const handleFailedAction = useCallback(
+    async (caught: unknown) => {
+      if (caught instanceof FactroveApiError && caught.status === 403 && caught.code === "FORBIDDEN") {
+        await loadData();
+        if (mountedRef.current) setActionError(caught.message);
+        return;
+      }
+
+      handleActionError(caught);
+    },
+    [handleActionError, loadData],
+  );
 
   const subscribe = useCallback(
     async (plan: OfferedPlan, extraSeats: number) => {
@@ -303,20 +315,10 @@ export default function BillingPage() {
 
         redirectToSafeUrl(response.url);
       } catch (caught) {
-        if (
-          caught instanceof FactroveApiError &&
-          caught.status === 403 &&
-          caught.code === "FORBIDDEN"
-        ) {
-          setCanManage(false);
-          setActionError(caught.message);
-          return;
-        }
-
-        handleActionError(caught);
+        await handleFailedAction(caught);
       }
     },
-    [handleActionError, redirectToSafeUrl],
+    [handleFailedAction, redirectToSafeUrl],
   );
 
   const openPortal = useCallback(async () => {
@@ -327,19 +329,9 @@ export default function BillingPage() {
       const response = await client.createPortalSession();
       redirectToSafeUrl(response.url);
     } catch (caught) {
-      if (
-        caught instanceof FactroveApiError &&
-        caught.status === 403 &&
-        caught.code === "FORBIDDEN"
-      ) {
-        setCanManage(false);
-        setActionError(caught.message);
-        return;
-      }
-
-      handleActionError(caught);
+      await handleFailedAction(caught);
     }
-  }, [handleActionError, redirectToSafeUrl]);
+  }, [handleFailedAction, redirectToSafeUrl]);
 
   const cancelCheckout = useCallback(async () => {
     const client = createWebClient();
@@ -364,11 +356,11 @@ export default function BillingPage() {
         return;
       }
 
-      handleActionError(caught);
+      await handleFailedAction(caught);
     } finally {
       if (mountedRef.current) setCanceling(false);
     }
-  }, [handleActionError, loadData, openCheckoutTransactionId]);
+  }, [handleFailedAction, loadData, openCheckoutTransactionId]);
 
   useEffect(() => {
     const query = new URLSearchParams(window.location.search);
@@ -432,11 +424,12 @@ export default function BillingPage() {
     subscription.status !== "past_due" &&
     subscription.status !== "paused" &&
     !subscription.cancelAtPeriodEnd;
-  const mainClassName = disabled ? secondaryPageMainClassNoPadding : undefined;
+  const mainClassName = disabled || ownerOnly ? secondaryPageMainClassNoPadding : undefined;
 
   return (
     <SecondaryPageShell
-      back={{ href: "/", label: "Back to library" }}
+      // A suspended organization's library redirects here, so there is nowhere to go back to.
+      back={ownerOnly && suspended ? null : { href: "/", label: "Back to library" }}
       mainClassName={mainClassName}
     >
       {disabled ? (
@@ -444,6 +437,16 @@ export default function BillingPage() {
           heading="Page not found"
           body="This page is not available on this server."
           statusLine="page not found"
+        />
+      ) : ownerOnly ? (
+        <NotFoundNotice
+          heading={suspended ? "Access is suspended" : "Billing is for owners"}
+          body={
+            suspended
+              ? "Access to this organization is suspended. Ask an organization owner to update the subscription."
+              : "Only an organization owner can view billing."
+          }
+          statusLine={suspended ? "access suspended" : "owners only"}
         />
       ) : (
         <>
@@ -671,8 +674,7 @@ export default function BillingPage() {
                   ) : null}
 
                   {subscription !== null &&
-                    subscription.source === "provider" &&
-                    canManage && (
+                    subscription.source === "provider" && (
                       <div className="flex flex-wrap items-center gap-2">
                         {canChangeProviderPlan && (
                           <Button
@@ -694,8 +696,7 @@ export default function BillingPage() {
                       </div>
                     )}
 
-                  {canManage &&
-                    subscription?.source === "provider" &&
+                  {subscription?.source === "provider" &&
                     (subscription.status === "past_due" ||
                       subscription.status === "paused" ||
                       subscription.cancelAtPeriodEnd) && (
@@ -706,7 +707,7 @@ export default function BillingPage() {
                       </p>
                     )}
 
-                  {canManage && openCheckout && !checkoutCompleted && (
+                  {openCheckout && !checkoutCompleted && (
                     <div className="flex flex-wrap items-center gap-3">
                       <p className="text-sm text-muted-foreground">
                         A checkout is still open. Until you pay or cancel it, seats are limited to its plan.
@@ -721,12 +722,6 @@ export default function BillingPage() {
                         Cancel checkout
                       </Button>
                     </div>
-                  )}
-
-                  {!canManage && (
-                    <p className="text-sm text-muted-foreground">
-                      Only an organization owner can manage billing.
-                    </p>
                   )}
                 </CardContent>
               </Card>
@@ -851,8 +846,7 @@ export default function BillingPage() {
                             </p>
                           )}
 
-                          {canManage &&
-                            (canSubscribe || canChangeProviderPlan) && (
+                          {(canSubscribe || canChangeProviderPlan) && (
                             <div className="mt-auto space-y-3">
                               {canSubscribe ? (
                                 <>
@@ -925,8 +919,7 @@ export default function BillingPage() {
               </section>
 
               {changeDialog !== null &&
-                subscription !== null &&
-                canManage === true && (
+                subscription !== null && (
                 <BillingChangeDialog
                   plans={offeredPlans}
                   subscription={subscription}
@@ -940,8 +933,9 @@ export default function BillingPage() {
                     void loadData();
                   }}
                   onForbiddenOwner={(message) => {
-                    setCanManage(false);
-                    setActionError(message);
+                    void loadData().then(() => {
+                      if (mountedRef.current) setActionError(message);
+                    });
                   }}
                 />
               )}

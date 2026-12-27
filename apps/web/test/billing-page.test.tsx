@@ -840,7 +840,7 @@ it("renders suspended organization billing with a Subscribe button", async () =>
   expect(buttonByText("Subscribe")).toBeTruthy();
 });
 
-it("shows the owner-only message to members and hides billing controls", async () => {
+it("shows members an owner-only notice instead of the billing page", async () => {
   mockEnabledBilling({
     callerRole: "member",
     canManage: false,
@@ -850,8 +850,10 @@ it("shows the owner-only message to members and hides billing controls", async (
   await renderBillingPage(billingProps("member"));
 
   expect(container.textContent).toContain(
-    "Only an organization owner can manage billing.",
+    "Only an organization owner can view billing.",
   );
+  expect(container.textContent).not.toContain("Current plan");
+  expect(container.textContent).not.toContain("Plans");
   const labels = buttonLabels();
   expect(labels).not.toContain("Subscribe");
   expect(labels).not.toContain("Manage Subscription");
@@ -979,7 +981,7 @@ it("renders Page not found for an initial entitlements 401 when billing is disab
   expect(listOfferedPlans).not.toHaveBeenCalled();
 });
 
-it("shows a suspended notice and owner-only message to suspended members while hiding controls", async () => {
+it("tells suspended members to ask an owner, without billing details", async () => {
   mockEnabledBilling({
     status: "suspended",
     banner: { text: "Organization suspended" },
@@ -991,9 +993,8 @@ it("shows a suspended notice and owner-only message to suspended members while h
 
   await renderBillingPage(billingProps("member", "suspended"));
 
-  expect(container.textContent.toLowerCase()).toContain("suspended");
   expect(container.textContent).toContain(
-    "Only an organization owner can manage billing.",
+    "Access to this organization is suspended. Ask an organization owner",
   );
 
   const labels = buttonLabels();
@@ -1002,7 +1003,7 @@ it("shows a suspended notice and owner-only message to suspended members while h
   expect(labels).not.toContain("Change plan or seats");
 });
 
-it("closes the dialog, hides owner controls, and shows the server error when previewing a plan change is forbidden", async () => {
+it("replaces the billing page with the owner-only notice when previewing a plan change is forbidden", async () => {
   mockEnabledBilling({
     subscription: activeProviderSubscription,
     canManage: true,
@@ -1048,8 +1049,24 @@ it("closes the dialog, hides owner controls, and shows the server error when pre
   expect(labels).not.toContain("Change to this plan");
   expect(labels).not.toContain("Adjust seats");
   expect(container.textContent).toContain(
-    "The server rejected this billing change.",
+    "Only an organization owner can view billing.",
   );
+});
+
+it("keeps an owner's page and shows the reason when an action is refused", async () => {
+  mockEnabledBilling();
+  vi.mocked(createPortalSession).mockRejectedValueOnce(
+    forbiddenError("This request origin is not allowed."),
+  );
+
+  await renderBillingPage(billingProps("owner"));
+  await act(async () => {
+    await clickButton("Manage Subscription");
+  });
+  await flush();
+
+  expect(container.textContent).toContain("This request origin is not allowed.");
+  expect(buttonLabels()).toContain("Manage Subscription");
 });
 
 it("keeps the latest disabled billing state when overlapping refreshes resolve out of order", async () => {
@@ -1494,4 +1511,19 @@ it("does not offer to cancel right after a completed checkout", async () => {
   expect(container.textContent).toContain("Checkout completed.");
   expect(container.textContent).not.toContain("A checkout is still open.");
   expect(hasButton("Cancel checkout")).toBe(false);
+});
+
+it("shows the owner-only notice when the server refuses billing data", async () => {
+  mockEnabledBilling({ callerRole: "member" });
+  vi.mocked(getBillingSubscription).mockRejectedValue(
+    forbiddenError("Only an owner can manage billing."),
+  );
+
+  await renderBillingPage(billingProps("member"));
+
+  expect(container.textContent).toContain(
+    "Only an organization owner can view billing.",
+  );
+  expect(container.textContent).not.toContain("Plans");
+  expect(buttonLabels()).not.toContain("Retry");
 });
