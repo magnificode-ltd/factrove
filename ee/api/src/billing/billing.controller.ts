@@ -340,7 +340,7 @@ export class BillingController {
 
   @Get("billing/subscription")
   async getSubscription(@Req() request: JsonRequest): Promise<unknown> {
-    const actor = await this.requireMemberSession(request);
+    const { actor } = await this.requireOwnerSession(request);
     const provider = this.configuredProvider();
     const row = await this.prisma.subscription.findUnique({
       where: { organizationId: actor.organization.id },
@@ -354,15 +354,8 @@ export class BillingController {
         provider: true,
       },
     });
-    const membership = actor.membershipId === null
-      ? null
-      : await this.prisma.member.findUnique({
-          where: { id: actor.membershipId },
-          select: { role: true },
-        });
-    const canManage = membership?.role === "owner";
     const openIntent =
-      canManage && !hasLiveSubscription(row)
+      !hasLiveSubscription(row)
         ? await this.openCheckoutIntent(actor.organization.id, provider.name)
         : null;
     const openCheckoutTransactionId =
@@ -382,7 +375,7 @@ export class BillingController {
             cancelAtPeriodEnd: row.cancelAtPeriodEnd,
             source: row.provider === "grant" ? "grant" : "provider",
           },
-      canManage,
+      canManage: true,
       ...(openCheckoutTransactionId === null
         ? {}
         : { openCheckout: true, openCheckoutTransactionId }),
@@ -472,7 +465,7 @@ export class BillingController {
     @Req() request: JsonRequest,
     @Query("display") display?: unknown,
   ): Promise<unknown> {
-    await this.requireMemberSession(request);
+    await this.requireOwnerSession(request);
     const provider = this.configuredProvider();
     try {
       const prices = await provider.listOfferedPrices();
@@ -498,7 +491,7 @@ export class BillingController {
 
   @Get("billing/checkout-config")
   async getCheckoutConfig(@Req() request: JsonRequest): Promise<unknown> {
-    await this.requireMemberSession(request);
+    await this.requireOwnerSession(request);
     const provider = this.configuredProvider();
     try {
       return checkoutConfigResponseSchema.parse(provider.clientConfig());

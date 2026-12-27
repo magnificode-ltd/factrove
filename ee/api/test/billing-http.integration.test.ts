@@ -1007,7 +1007,7 @@ describe("billing HTTP", () => {
     expect(provider.previewRequests).toEqual([]);
   });
 
-  it("reports canManage for owners and members of a suspended organization", async () => {
+  it("shows a suspended organization's subscription to owners only", async () => {
     const owner = await createOwnerOrganization(baseUrl, "can-manage");
     await suspendOrganization(owner.organizationId);
 
@@ -1030,8 +1030,7 @@ describe("billing HTTP", () => {
       },
     });
 
-    const memberSubscription = await getSubscriptionView(baseUrl, member.cookie);
-    expect(memberSubscription.canManage).toBe(false);
+    expect((await request(baseUrl, SUBSCRIPTION_ROUTE, member.cookie)).status).toBe(403);
   });
 
   it("verifies webhook signatures over raw bytes, applies subscriptions, rejects tampering, and deduplicates redelivery", async () => {
@@ -2240,7 +2239,7 @@ describe("billing HTTP", () => {
       expect((await request(baseUrl, CHECKOUT_ROUTE, owner.cookie, undefined, teamCheckout)).status).toBe(201);
       expect(await getSubscriptionView(baseUrl, owner.cookie)).toMatchObject({ openCheckout: true });
       await prisma.member.updateMany({ where: { organizationId: owner.organizationId }, data: { role: "member" } });
-      expect(await getSubscriptionView(baseUrl, owner.cookie)).not.toHaveProperty("openCheckout");
+      expect((await request(baseUrl, SUBSCRIPTION_ROUTE, owner.cookie)).status).toBe(403);
       await prisma.member.updateMany({ where: { organizationId: owner.organizationId }, data: { role: "owner" } });
 
       expect((await request(baseUrl, CANCEL_CHECKOUT_ROUTE, owner.cookie)).status).toBe(204);

@@ -6817,6 +6817,11 @@
                   },
                   "href": {
                     "type": "string"
+                  },
+                  "memberText": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 280
                   }
                 },
                 "required": [

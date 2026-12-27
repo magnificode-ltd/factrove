@@ -5157,27 +5157,33 @@ describe("HTTP API", () => {
         const shared = await shareWithPassword(artifact.id, password);
         shares.push({ id: artifact.id, token: shared.token });
       }
-      const attacker = visitorIp();
-      const victim = visitorIp();
-      for (let index = 0; index < 5; index += 1) {
-        const share = shares[index];
-        if (!share) {
-          throw new Error("missing starve share");
+      // A minute rolling over mid-count would discount earlier attempts and admit the next one.
+      frozenLimiterTime = performance.now();
+      try {
+        const attacker = visitorIp();
+        const victim = visitorIp();
+        for (let index = 0; index < 5; index += 1) {
+          const share = shares[index];
+          if (!share) {
+            throw new Error("missing starve share");
+          }
+          for (let attempt = 0; attempt < 4; attempt += 1) {
+            expect((await unlock(attacker, share.id, share.token, password)).status).toBe(200);
+          }
         }
-        for (let attempt = 0; attempt < 4; attempt += 1) {
-          expect((await unlock(attacker, share.id, share.token, password)).status).toBe(200);
+        expect(5 * 4).toBe(VERIFY_ATTEMPTS_PER_MINUTE);
+        const last = shares[5];
+        if (!last) {
+          throw new Error("missing victim share");
         }
+        const blocked = await unlock(attacker, last.id, last.token, password);
+        expect(blocked.status).toBe(429);
+        expectRetryAfter(blocked);
+        expect((await errorOf(blocked)).code).toBe("RATE_LIMITED");
+        expect((await unlock(victim, last.id, last.token, password)).status).toBe(200);
+      } finally {
+        frozenLimiterTime = undefined;
       }
-      expect(5 * 4).toBe(VERIFY_ATTEMPTS_PER_MINUTE);
-      const last = shares[5];
-      if (!last) {
-        throw new Error("missing victim share");
-      }
-      const blocked = await unlock(attacker, last.id, last.token, password);
-      expect(blocked.status).toBe(429);
-      expectRetryAfter(blocked);
-      expect((await errorOf(blocked)).code).toBe("RATE_LIMITED");
-      expect((await unlock(victim, last.id, last.token, password)).status).toBe(200);
     });
 
     it("does not let concurrent wrong guesses overshoot the share cap", async () => {
@@ -5435,6 +5441,9 @@ describe("HTTP API", () => {
   });
 });
 
+// Holds the password limiter's clock still, for a test that counts attempts exactly.
+let frozenLimiterTime: number | undefined;
+
 async function createApp(appConfig: ApiConfig, store: BlobStore): Promise<INestApplication> {
   const moduleRef = await Test.createTestingModule({
     imports: [AppModule.register()],
@@ -5449,7 +5458,7 @@ async function createApp(appConfig: ApiConfig, store: BlobStore): Promise<INestA
         PASSWORD_ATTEMPTS_PER_CLIENT,
         PASSWORD_ATTEMPTS_PER_SHARE,
         PASSWORD_ATTEMPT_WINDOW_MS,
-        () => performance.now(),
+        () => frozenLimiterTime ?? performance.now(),
         PASSWORD_ATTEMPT_MAX_KEYS,
         0,
       ),

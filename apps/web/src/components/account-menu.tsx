@@ -22,19 +22,20 @@ function initials(name: string): string {
 }
 
 export function AccountMenu({ name, organization }: { name: string; organization: string | null }) {
-  const [billingEnabled, setBillingEnabled] = useState(false);
+  const [showBilling, setShowBilling] = useState(false);
   useEffect(() => {
     let cancelled = false;
-    void createWebClient()
-      .getEntitlements()
-      .then((entitlements) => {
-        if (!cancelled) {
-          setBillingEnabled(entitlements.billing?.enabled === true);
-        }
-      })
-      .catch(() => {
-        // Ignore failures; keep Billing hidden.
-      });
+    const client = createWebClient();
+    void (async () => {
+      const entitlements = await client.getEntitlements();
+      if (entitlements.billing?.enabled !== true) return;
+      const { caller } = await client.listOrganizationMembers({ limit: 1 });
+      if (!cancelled) {
+        setShowBilling(caller.role === "owner");
+      }
+    })().catch(() => {
+      // Ignore failures; keep Billing hidden.
+    });
     return () => {
       cancelled = true;
     };
@@ -70,7 +71,7 @@ export function AccountMenu({ name, organization }: { name: string; organization
               API keys
             </a>
           </DropdownMenu.Item>
-          {billingEnabled ? (
+          {showBilling ? (
             <DropdownMenu.Item asChild>
               <a href="/billing" className={itemClass}>
                 Billing
