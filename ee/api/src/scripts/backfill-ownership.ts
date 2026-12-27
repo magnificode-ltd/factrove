@@ -29,7 +29,7 @@ export async function assertPaddleBackfillOwnership(
     (row.providerCustomerId === input.providerCustomerId && row.organizationId !== input.organizationId) ||
     (row.providerSubscriptionId === input.providerSubscriptionId && (row.organizationId !== input.organizationId || row.providerCustomerId !== input.providerCustomerId)) ||
     (expectedTransactions.includes(row.providerTransactionId) && (row.organizationId !== input.organizationId || row.providerCustomerId !== input.providerCustomerId ||
-      (row.providerTransactionId === `legacy-subscription:${input.providerSubscriptionId}` ? row.providerSubscriptionId !== input.providerSubscriptionId : row.providerSubscriptionId !== null)))
+      (row.providerTransactionId === `legacy-subscription:${input.providerSubscriptionId}` ? row.providerSubscriptionId !== input.providerSubscriptionId : row.providerSubscriptionId !== null && row.providerSubscriptionId !== input.providerSubscriptionId)))
   )) {
     throw new Error("Refusing conflicting Paddle customer, subscription, or transaction mapping.");
   }

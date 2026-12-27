@@ -28,8 +28,12 @@ try {
     const current = await tx.subscription.findUnique({ where: { organizationId } });
     if (!current) throw new Error("Organization has no subscription row; verify and establish its current billing record first.");
     await assertPaddleBackfillOwnership(tx, { organizationId, providerCustomerId, providerSubscriptionId, transactionIds });
+    const existingSubscriptionMapping = await tx.billingCheckoutIntent.findFirst({
+      where: { provider: "paddle", organizationId, providerCustomerId, providerSubscriptionId },
+      select: { id: true },
+    });
     const rows = [
-      { organizationId, provider: "paddle", providerTransactionId: `legacy-subscription:${providerSubscriptionId}`, providerCustomerId, providerSubscriptionId, plan: current.plan, interval: current.interval, extraSeats: current.extraSeats, status: "completed" },
+      ...(existingSubscriptionMapping ? [] : [{ organizationId, provider: "paddle", providerTransactionId: `legacy-subscription:${providerSubscriptionId}`, providerCustomerId, providerSubscriptionId, plan: current.plan, interval: current.interval, extraSeats: current.extraSeats, status: "completed" }]),
       ...transactionIds.map((providerTransactionId) => ({ organizationId, provider: "paddle", providerTransactionId, providerCustomerId, providerSubscriptionId: null, plan: current.plan, interval: current.interval, extraSeats: current.extraSeats, status: "completed" })),
     ];
     for (const row of rows) {

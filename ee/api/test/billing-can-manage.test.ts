@@ -162,6 +162,7 @@ function createController(
     billingCheckoutIntent: {
       findFirst: billingCheckoutIntentFindFirst,
       findMany: billingCheckoutIntentFindMany,
+      count: vi.fn(async () => 0),
     },
   } as unknown as PrismaService;
   const controller = new BillingController(
@@ -509,7 +510,7 @@ describe("BillingController.getPayTransaction", () => {
       return transaction;
     });
     return {
-      provider: { name: "paddle", getTransactionDetails } as unknown as BillingProvider,
+      provider: { name: "paddle", getTransactionDetails, getLastPaidPeriodEnd: async () => new Date("2030-01-01T00:00:00.000Z") } as unknown as BillingProvider,
       getTransactionDetails,
     };
   }
@@ -1045,7 +1046,7 @@ describe("BillingController.getPayTransaction", () => {
     });
   });
 
-  it("confirms a paid recurring renewal after the webhook has activated the local subscription", async () => {
+  it("rejects a paid renewal on the reopen route and confirms it after the stored period advances", async () => {
     const { provider } = providerWithTransaction(transactionDetails({
       status: "paid",
       origin: "subscription_recurring",
@@ -1055,9 +1056,15 @@ describe("BillingController.getPayTransaction", () => {
     }));
     const { controller } = createController(
       sessionActor("org_active", "membership_owner"), "owner", provider, null,
-      { ...storedSubscription, status: "active" },
+      { ...storedSubscription, status: "active", currentPeriodEnd: new Date("2029-01-01T00:00:00.000Z") },
     );
-    await expect(controller.getPayTransaction(request, transactionId, "v2")).resolves.toEqual({
+    await expect(controller.getPayTransaction(request, transactionId, "v2")).rejects.toMatchObject({ status: 404, code: "CHECKOUT_NOT_FOUND" });
+    await expect(controller.getCheckoutConfirmation(request, transactionId)).resolves.toEqual({ kind: "recovery", confirmed: false });
+    const { controller: updatedController } = createController(
+      sessionActor("org_active", "membership_owner"), "owner", provider, null,
+      { ...storedSubscription, status: "active", currentPeriodEnd: new Date("2030-01-01T00:00:00.000Z") },
+    );
+    await expect(updatedController.getCheckoutConfirmation(request, transactionId)).resolves.toEqual({
       kind: "recovery", confirmed: true, settled: true,
     });
   });

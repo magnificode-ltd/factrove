@@ -177,6 +177,7 @@ class FakeProvider implements BillingProvider {
   portalHistoryInProgressOnce = false;
   portalHistoryExtraTransactionIds: string[] = [];
   portalHistoryExtraSubscriptionIds: string[] = [];
+  paidPeriodEnd: Date | null = null;
   legacyCustomerUnbound = false;
   readonly customerBindingChecks: Parameters<BillingProvider["checkCustomerBound"]>[0][] = [];
   readonly customerBindingWrites: Parameters<BillingProvider["ensureCustomerBound"]>[0][] = [];
@@ -195,6 +196,7 @@ class FakeProvider implements BillingProvider {
     this.transactionIdsBySubscription.clear();
     this.offeredPrices = [];
     this.previewResult = { amountDueNow: 0, creditToBalance: 0, currency: "USD", nextBilledAt: null };
+    this.paidPeriodEnd = null;
   }
 
   async createCheckoutSession(input: CheckoutSessionInput): Promise<{
@@ -276,6 +278,10 @@ class FakeProvider implements BillingProvider {
       };
     }
     return this.portalHistoryVerified ? { verified: true, transactionIds: [...input.transactionIds, ...this.portalHistoryExtraTransactionIds], subscriptionIds: [...input.subscriptionIds, ...this.portalHistoryExtraSubscriptionIds] } : false;
+  }
+
+  async getLastPaidPeriodEnd(): Promise<Date | null> {
+    return this.paidPeriodEnd;
   }
 
   async previewPlanChange(input: PreviewPlanChangeInput): Promise<PlanChangePreview> {
@@ -1800,13 +1806,25 @@ describe("billing HTTP", () => {
   it("rate limits checkout confirmation lookups per organization", async () => {
     const owner = await createOwnerFromNewAddress("checkout-confirmation-limit");
     const transactionId = `txn_${randomUUID().replace(/-/g, "").slice(0, 26)}`;
+    const providerSubscriptionId = `sub_${randomUUID().replace(/-/g, "")}`;
+    const providerCustomerId = `ctm_${randomUUID().replace(/-/g, "")}`;
+    await seedSubscription(owner.organizationId, { plan: "team", interval: "month", status: "active", provider: "paddle", providerSubscriptionId, providerCustomerId });
+    await seedIntent({ organizationId: owner.organizationId, providerTransactionId: transactionId, providerCustomerId, providerSubscriptionId, status: "completed", plan: "team", interval: "month" });
+    const original = provider.getTransactionDetails;
+    provider.getTransactionDetails = async (id?: string) => id === transactionId
+      ? { status: "ready", providerCustomerId, providerSubscriptionId, items: [], origin: "api" }
+      : null;
     const route = `GET /api/v1/billing/checkout-confirmations/${transactionId}`;
-    for (let count = 0; count < BILLING_RATE_LIMITS.payTransaction.max; count += 1) {
-      expect((await request(baseUrl, route, owner.cookie)).status).toBe(200);
+    try {
+      for (let count = 0; count < BILLING_RATE_LIMITS.payTransaction.max; count += 1) {
+        expect((await request(baseUrl, route, owner.cookie)).status).toBe(200);
+      }
+      const limited = await request(baseUrl, route, owner.cookie);
+      expect(limited.headers.get("retry-after")).toMatch(/^[1-9]\d*$/);
+      await expectApiError(limited, 429, "RATE_LIMITED", "Too many billing requests. Try again later.");
+    } finally {
+      provider.getTransactionDetails = original;
     }
-    const limited = await request(baseUrl, route, owner.cookie);
-    expect(limited.headers.get("retry-after")).toMatch(/^[1-9]\d*$/);
-    await expectApiError(limited, 429, "RATE_LIMITED", "Too many billing requests. Try again later.");
   });
 
   it("refuses provider-backed pay-transaction checks over the in-flight cap", async () => {
@@ -2072,6 +2090,9 @@ describe("billing HTTP", () => {
         providerSubscriptionId,
         providerCustomerId,
       });
+      const paidPeriodEnd = new Date(Date.now() + 86_400_000);
+      provider.paidPeriodEnd = paidPeriodEnd;
+      await prisma.subscription.update({ where: { organizationId: owner.organizationId }, data: { currentPeriodEnd: paidPeriodEnd } });
 
       for (const accepted of [recovery, paymentMethodChange]) {
         const response = await request(baseUrl, `GET /api/v1/billing/pay-transactions/${accepted}`, owner.cookie);
@@ -2080,8 +2101,10 @@ describe("billing HTTP", () => {
       }
       for (const accepted of [paidRecovery, completedRecovery]) {
         const response = await request(baseUrl, `GET /api/v1/billing/pay-transactions/${accepted}?extensions=v2`, owner.cookie);
-        expect(response.status).toBe(200);
-        await expect(response.json()).resolves.toEqual({ kind: "recovery", confirmed: true });
+        await expectApiError(response, 404, "CHECKOUT_NOT_FOUND", "No open checkout was found for that transaction.");
+        const confirmation = await request(baseUrl, `GET /api/v1/billing/checkout-confirmations/${accepted}`, owner.cookie);
+        expect(confirmation.status).toBe(200);
+        await expect(confirmation.json()).resolves.toEqual({ kind: "recovery", confirmed: true, settled: true });
       }
       for (const rejected of [subscriptionMismatch, customerMismatch, unrelatedOrigin]) {
         const response = await request(baseUrl, `GET /api/v1/billing/pay-transactions/${rejected}`, owner.cookie);
@@ -2097,6 +2120,7 @@ describe("billing HTTP", () => {
       expect(transactions.canceled).toEqual([]);
     } finally {
       provider.getTransactionDetails = originalGetTransactionDetails;
+      provider.paidPeriodEnd = null;
       transactions.restore();
     }
   });
@@ -2129,11 +2153,40 @@ describe("billing HTTP", () => {
 
       const otherOwner = await createOwnerFromNewAddress("foreign-completed-purchase-return");
       const foreignResponse = await request(baseUrl, `GET /api/v1/billing/checkout-confirmations/${transactionId}`, otherOwner.cookie);
-      expect(foreignResponse.status).toBe(200);
-      await expect(foreignResponse.json()).resolves.toEqual({ kind: "recovery", confirmed: false });
+      await expectApiError(foreignResponse, 404, "CHECKOUT_NOT_FOUND", "No open checkout was found for that transaction.");
     } finally {
       provider.getTransactionDetails = original;
     }
+  });
+
+  it("rejects foreign or missing confirmation IDs and does not settle a stale active renewal", async () => {
+    const owner = await createOwnerFromNewAddress("confirmation-ownership-recheck");
+    const other = await createOwnerFromNewAddress("confirmation-foreign-intent");
+    const transactionId = () => `txn_${randomUUID().replace(/-/g, "").slice(0, 26)}`;
+    const providerSubscriptionId = `sub_${randomUUID().replace(/-/g, "")}`;
+    const providerCustomerId = `ctm_${randomUUID().replace(/-/g, "")}`;
+    const foreignId = transactionId();
+    const missingId = transactionId();
+    const recurringId = transactionId();
+    const pastDueId = transactionId();
+    const paidPeriodEnd = new Date(Date.now() + 86_400_000);
+    provider.paidPeriodEnd = paidPeriodEnd;
+    await seedSubscription(owner.organizationId, { plan: "team", interval: "month", status: "active", provider: "paddle", providerSubscriptionId, providerCustomerId });
+    await prisma.subscription.update({ where: { organizationId: owner.organizationId }, data: { currentPeriodEnd: new Date(Date.now() - 86_400_000) } });
+    await seedIntent({ organizationId: other.organizationId, providerTransactionId: foreignId, providerCustomerId: null, providerSubscriptionId: null, status: "completed", plan: "team", interval: "month" });
+    const original = provider.getTransactionDetails;
+    provider.getTransactionDetails = async (id?: string) => id === foreignId || id === recurringId || id === pastDueId ? {
+      status: "paid", providerCustomerId, providerSubscriptionId, items: [], origin: "subscription_recurring", collectionMode: "automatic",
+    } : null;
+    try {
+      await expectApiError(await request(baseUrl, `GET /api/v1/billing/checkout-confirmations/${foreignId}`, owner.cookie), 404, "CHECKOUT_NOT_FOUND", "No open checkout was found for that transaction.");
+      await expectApiError(await request(baseUrl, `GET /api/v1/billing/checkout-confirmations/${missingId}`, owner.cookie), 404, "CHECKOUT_NOT_FOUND", "No open checkout was found for that transaction.");
+      const stale = await request(baseUrl, `GET /api/v1/billing/checkout-confirmations/${recurringId}`, owner.cookie);
+      expect(await stale.json()).toEqual({ kind: "recovery", confirmed: false });
+      await prisma.subscription.update({ where: { organizationId: owner.organizationId }, data: { status: "past_due", currentPeriodEnd: paidPeriodEnd } });
+      const recovered = await request(baseUrl, `GET /api/v1/billing/checkout-confirmations/${pastDueId}`, owner.cookie);
+      expect(await recovered.json()).toEqual({ kind: "recovery", confirmed: true, settled: true });
+    } finally { provider.getTransactionDetails = original; provider.paidPeriodEnd = null; }
   });
 
   it("classifies a past_due renewal while the local subscription is stale active and rejects foreign transactions", async () => {

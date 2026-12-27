@@ -900,7 +900,7 @@ describe("ensureCustomerBound", () => {
     const provider = new PaddleProvider(CONFIG, fetchImpl);
     await expect(provider.auditPortalHistory({ organizationId: "org_123", providerCustomerId: "ctm_long", transactionIds: ids, subscriptionIds: [] }))
       .resolves.toMatchObject({ verified: true, transactionIds: ids, subscriptionIds: [] });
-    expect(calls.filter((call) => call.url.includes("/transactions?")).length).toBe(8);
+    expect(calls.filter((call) => call.url.includes("/transactions?")).length).toBe(9);
   });
 
   it("continues portal audits past the per-request page budget", async () => {
@@ -1002,6 +1002,23 @@ describe("ensureCustomerBound", () => {
     const result = await provider.auditPortalHistory({ organizationId: "org_123", providerCustomerId: "ctm_clock", transactionIds: ["txn_clock_1", "txn_clock_2"], subscriptionIds: [] });
     expect(result).toMatchObject({ inProgress: true, cursor: { nextUrl: expect.stringContaining("page=3"), transactionRecords: [{ id: "txn_clock_1" }, { id: "txn_clock_2" }] } });
     expect(page).toBe(2);
+  });
+
+  it("returns a resumable detail cursor when the deadline expires during subscription verification", async () => {
+    let now = 5_000;
+    const { fetchImpl } = makeFetch([
+      (call) => {
+        if (!call.url.endsWith("/subscriptions/sub_slow")) return undefined;
+        now = 36_000;
+        throw new DOMException("deadline", "AbortError");
+      },
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl, () => now);
+    const result = await provider.auditPortalHistory({
+      organizationId: "org_123", providerCustomerId: "ctm_slow", transactionIds: ["txn_slow"], subscriptionIds: ["sub_slow"],
+      cursor: { phase: "subscriptions", nextUrl: "https://sandbox-api.paddle.com/subscriptions?customer_id=ctm_slow&per_page=100", transactionRecords: [{ id: "txn_slow", subscriptionId: "sub_slow" }], subscriptionIds: ["sub_slow"], reconcile: true, detailIndex: 0 },
+    });
+    expect(result).toMatchObject({ inProgress: true, cursor: { detailIndex: 0, subscriptionIds: ["sub_slow"] } });
   });
 
   it("accepts a customer tagged for the same organization without patching it", async () => {

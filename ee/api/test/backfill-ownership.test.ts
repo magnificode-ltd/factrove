@@ -36,4 +36,10 @@ describe("verified billing history backfill ownership", () => {
       { organizationId: "org_target", providerCustomerId: "ctm_target", providerSubscriptionId: null, providerTransactionId: "txn_unrelated" },
     ]), input)).resolves.toBeUndefined();
   });
+
+  it("reuses an existing completed purchase bound to the subscription", async () => {
+    await expect(assertPaddleBackfillOwnership(tx([
+      { organizationId: "org_target", providerCustomerId: "ctm_target", providerSubscriptionId: "sub_target", providerTransactionId: "txn_target" },
+    ]), input)).resolves.toBeUndefined();
+  });
 });

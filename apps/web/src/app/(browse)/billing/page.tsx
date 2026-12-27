@@ -224,12 +224,14 @@ export default function BillingPage() {
       const returnedTransactionId = checkoutTransactionRef.current ?? new URL(window.location.href).searchParams.get("_ptxn") ?? window.sessionStorage.getItem(checkoutTransactionStorageKey);
       let transactionConfirmed = true;
       let confirmedPurchase = false;
+      let confirmedUnsettledRecovery = false;
       let transactionSettled = false;
       if (checkoutReturned && returnedTransactionId !== null) {
         try {
           const result = await client.getCheckoutConfirmation(returnedTransactionId);
           transactionConfirmed = result.confirmed === true;
           confirmedPurchase = result.kind === "purchase" && (result.settled ?? result.confirmed) === true;
+          confirmedUnsettledRecovery = result.kind === "recovery" && result.confirmed === true && result.settled !== true;
           transactionSettled = result.settled === true;
           if (result.confirmed === undefined && mountedRef.current) {
             await client.getBillingSubscription();
@@ -258,10 +260,10 @@ export default function BillingPage() {
           subscriptionResponse?.source === "provider" &&
           subscriptionResponse.status === "active",
         hasOpenCheckout: openCheckoutResponse === true,
-        hasConfirmedReturnTransaction: confirmedPurchase || (
+        hasConfirmedReturnTransaction: confirmedPurchase || (!confirmedUnsettledRecovery && (
           returnedTransactionId !== null && transactionConfirmed &&
           checkoutBaselineRef.current !== undefined && checkoutBaselineRef.current !== subscriptionSignature
-        ) || (returnedTransactionId === null && checkoutReturned),
+        )) || (returnedTransactionId === null && checkoutReturned),
         })
       );
       if (checkoutReturned && checkoutBaselineRef.current === undefined && !confirmedCheckout) {
