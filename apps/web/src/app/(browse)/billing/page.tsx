@@ -78,6 +78,7 @@ export default function BillingPage() {
   const initialLoadRef = useRef(true);
   const checkoutTrackingRef = useRef(false);
   const checkoutTransactionRef = useRef<string | null>(null);
+  const rejectedCheckoutTransactionRef = useRef(false);
   const checkoutTrackingStartedAtRef = useRef<number | null>(null);
   const lastSlowCheckoutPollAtRef = useRef<number | null>(null);
   const paidBannerRefreshRef = useRef(false);
@@ -232,18 +233,29 @@ export default function BillingPage() {
           transactionSettled = result.settled === true || (result.confirmed === true && result.settled === undefined && subscriptionResponse?.source === "provider");
           if (result.confirmed === undefined || result.settled === true || (result.confirmed === true && subscriptionResponse?.source === "provider")) {
             confirmedSubscriptionResponse = (await client.getBillingSubscription()).subscription;
-            if (mountedRef.current && seq === loadSeqRef.current) setSubscription(confirmedSubscriptionResponse);
+            if (mountedRef.current && seq === loadSeqRef.current) {
+              setSubscription(confirmedSubscriptionResponse);
+              if (confirmedSubscriptionResponse !== null && !userSelectedIntervalRef.current) {
+                setSelectedInterval(confirmedSubscriptionResponse.interval);
+              }
+            }
           }
         } catch (error) {
           transactionConfirmed = false;
           if (error instanceof FactroveApiError && (error.status === 400 || error.status === 404)) {
+            rejectedCheckoutTransactionRef.current = true;
             checkoutTransactionRef.current = null;
             window.sessionStorage.removeItem(checkoutTransactionStorageKey);
             const url = new URL(window.location.href);
             url.searchParams.delete("_ptxn");
             window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
             confirmedSubscriptionResponse = (await client.getBillingSubscription().catch(() => ({ subscription: subscriptionResponse }))).subscription;
-            if (mountedRef.current && seq === loadSeqRef.current) setSubscription(confirmedSubscriptionResponse);
+            if (mountedRef.current && seq === loadSeqRef.current) {
+              setSubscription(confirmedSubscriptionResponse);
+              if (confirmedSubscriptionResponse !== null && !userSelectedIntervalRef.current) {
+                setSelectedInterval(confirmedSubscriptionResponse.interval);
+              }
+            }
           }
         }
       }
@@ -259,7 +271,7 @@ export default function BillingPage() {
           subscriptionResponse?.source === "provider" &&
           subscriptionResponse.status === "active",
         hasOpenCheckout: openCheckoutResponse === true,
-        hasConfirmedReturnTransaction: checkoutReturned,
+        hasConfirmedReturnTransaction: checkoutReturned && !rejectedCheckoutTransactionRef.current,
         }))
       );
       if (checkoutReturned && checkoutBaselineRef.current === undefined && !confirmedCheckout) {
@@ -273,6 +285,7 @@ export default function BillingPage() {
         setTrackingCheckout(false);
         checkoutTrackingRef.current = false;
         checkoutTransactionRef.current = null;
+        rejectedCheckoutTransactionRef.current = false;
         window.sessionStorage.removeItem(checkoutTransactionStorageKey);
         checkoutTrackingStartedAtRef.current = null;
         checkoutBaselineRef.current = undefined;
@@ -445,6 +458,7 @@ export default function BillingPage() {
         }
       } catch (error) {
         if (error instanceof FactroveApiError && (error.status === 400 || error.status === 404) && mountedRef.current) {
+          rejectedCheckoutTransactionRef.current = true;
           checkoutTransactionRef.current = null;
           window.sessionStorage.removeItem(checkoutTransactionStorageKey);
           const url = new URL(window.location.href);

@@ -175,6 +175,7 @@ class FakeProvider implements BillingProvider {
   customerHistoryBound = true;
   paidPeriodEnd: Date | null = null;
   legacyCustomerUnbound = false;
+  foreignCustomerBinding = false;
   readonly customerBindingChecks: Parameters<BillingProvider["checkCustomerBound"]>[0][] = [];
   readonly customerBindingWrites: Parameters<BillingProvider["ensureCustomerBound"]>[0][] = [];
   readonly transactionIdsBySubscription = new Map<string, string[]>();
@@ -192,6 +193,7 @@ class FakeProvider implements BillingProvider {
     this.offeredPrices = [];
     this.previewResult = { amountDueNow: 0, creditToBalance: 0, currency: "USD", nextBilledAt: null };
     this.paidPeriodEnd = null;
+    this.foreignCustomerBinding = false;
   }
 
   async createCheckoutSession(input: CheckoutSessionInput): Promise<{
@@ -224,6 +226,9 @@ class FakeProvider implements BillingProvider {
     attributableCustomerIds: readonly string[];
   }): Promise<CustomerBindingResult> {
     this.customerBindingChecks.push(input);
+    if (this.foreignCustomerBinding) {
+      return { status: "foreign", providerCustomerId: input.providerCustomerId, taggedOrganizationId: "org_foreign" };
+    }
     return input.attributableCustomerIds.includes(input.providerCustomerId)
       ? {
           status: "bound",
@@ -1121,7 +1126,7 @@ describe("billing HTTP", () => {
     });
   });
 
-  it("creates a subscription-scoped portal link without relying on resumable provider history", async () => {
+  it("submits the locally owned subscription IDs for the authenticated customer portal", async () => {
     const owner = await createOwnerOrganization(baseUrl, "portal-progress");
 
     await seedSubscription(owner.organizationId, {
@@ -1181,6 +1186,24 @@ describe("billing HTTP", () => {
     expect(provider.portalRequests).toEqual([]);
   });
 
+  it("rejects a foreign Paddle customer binding even when a local subscription is present", async () => {
+    const owner = await createOwnerOrganization(baseUrl, "portal-foreign-tag");
+    await seedSubscription(owner.organizationId, {
+      plan: "team", interval: "month", status: "active", provider: "paddle",
+      providerSubscriptionId: `sub_foreign_tag_${randomUUID()}`,
+      providerCustomerId: `ctm_foreign_tag_${randomUUID()}`,
+    });
+    provider.foreignCustomerBinding = true;
+
+    try {
+      const response = await request(baseUrl, PORTAL_ROUTE, owner.cookie);
+      await expectApiError(response, 409, "BILLING_CUSTOMER_SHARED", "Billing portal is unavailable for this customer.");
+      expect(provider.portalRequests).toEqual([]);
+    } finally {
+      provider.foreignCustomerBinding = false;
+    }
+  });
+
   it("rejects an unbound foreign checkout intent that reuses the current transaction and subscription IDs", async () => {
     const owner = await createOwnerOrganization(baseUrl, "portal-id-conflict-owner");
     const other = await createOwnerOrganization(baseUrl, "portal-id-conflict-other");
@@ -1204,7 +1227,7 @@ describe("billing HTTP", () => {
     expect(provider.portalRequests).toEqual([]);
   });
 
-  it("keeps provider-only transaction history outside the scoped subscription portal link", async () => {
+  it("does not treat provider-only transaction IDs as local subscription ownership", async () => {
     const owner = await createOwnerOrganization(baseUrl, "portal-audited-transaction-conflict-owner");
     const other = await createOwnerOrganization(baseUrl, "portal-audited-transaction-conflict-other");
     const customerId = `ctm_audited_conflict_${randomUUID()}`;

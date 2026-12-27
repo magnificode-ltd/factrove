@@ -1439,8 +1439,8 @@ describe("changePlan", () => {
 });
 
 describe("createPortalSession", () => {
-  it("returns a subscription-scoped deep link", async () => {
-    const url = "https://sandbox-customer-portal.paddle.com/view?token=session-secret";
+  it("returns the authenticated customer overview URL", async () => {
+    const url = "https://sandbox-customer-portal.paddle.com/overview?token=wide";
     const { fetchImpl, calls } = makeFetch([
       (call) =>
         call.method === "POST" && call.url.endsWith("/portal-sessions")

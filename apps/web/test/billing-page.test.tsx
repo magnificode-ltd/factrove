@@ -704,7 +704,10 @@ it("refreshes billing and clears a return when the return URL has no transaction
 
 it("falls back to billing refresh when a stored return transaction is rejected as missing", async () => {
   let poll: (() => void) | undefined;
-  const replaceState = vi.spyOn(window.history, "replaceState");
+  const originalReplaceState = window.history.replaceState.bind(window.history);
+  const replaceState = vi.spyOn(window.history, "replaceState").mockImplementation((state, title, url) => {
+    originalReplaceState(state, title, url);
+  });
   vi.spyOn(window, "setInterval").mockImplementation(((callback: TimerHandler) => { poll = callback as () => void; return 1; }) as typeof window.setInterval);
   setCheckoutCompleted();
   window.sessionStorage.setItem("factrove.checkout-return-transaction", "txn_0123456789abcdefghjkmnpqrs");
@@ -717,6 +720,10 @@ it("falls back to billing refresh when a stored return transaction is rejected a
   expect(getBillingSubscription.mock.calls.length).toBeGreaterThan(1);
   expect(window.sessionStorage.getItem("factrove.checkout-return-transaction")).toBeNull();
   expect(replaceState.mock.calls.some(([, , url]) => typeof url === "string" && !url.includes("_ptxn"))).toBe(true);
+  expect(container.textContent).toContain("Checkout completed");
+  await act(async () => { poll?.(); });
+  await flush();
+  expect(window.location.search).toContain("checkout=completed");
   expect(container.textContent).toContain("Checkout completed");
 });
 
@@ -749,6 +756,8 @@ it("applies the post-confirmation subscription snapshot before clearing checkout
   expect(getBillingSubscription).toHaveBeenCalledTimes(2);
   expect(container.textContent).not.toContain("Checkout completed");
   expect(container.textContent).toContain("Renews on 1 January 2028 UTC");
+  expect(buttonByText("Yearly")?.getAttribute("aria-pressed")).toBe("true");
+  expect(buttonByText("Monthly")?.getAttribute("aria-pressed")).toBe("false");
 });
 
 it("keeps the checkout notice while recovery is still rendered as past due", async () => {

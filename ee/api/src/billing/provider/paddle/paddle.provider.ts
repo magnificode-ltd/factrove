@@ -804,14 +804,12 @@ export class PaddleProvider implements BillingProvider {
       `${this.baseUrl}/customers/${encodeURIComponent(i.providerCustomerId)}/portal-sessions`,
       { subscription_ids: [...new Set(i.providerSubscriptionIds)].slice(0, 25) },
     );
+    // Paddle uses the same session credential for subscription deep links and
+    // the general overview. The overview is the authenticated portal required
+    // by FCT-92, so the controller must prove exclusive customer ownership.
     const urls = asRecord(unwrapData(raw).urls);
-    const subscriptions = Array.isArray(urls?.subscriptions) ? urls.subscriptions : [];
-    const requestedId = i.providerSubscriptionIds[0];
-    const entry = subscriptions.find((value) => {
-      const record = asRecord(value);
-      return stringField(record, "subscription_id") === requestedId || stringField(record, "id") === requestedId;
-    });
-    const url = stringField(asRecord(entry), "view_subscription");
+    const general = asRecord(urls?.general);
+    const url = stringField(general, "overview");
     if (url === null) {
       throw new PaddleApiError(200, "missing_portal_url");
     }

@@ -61,11 +61,12 @@ function createController(
         },
   );
   const subscriptionFindUnique = vi.fn(async () => subscription);
+  const subscriptionCount = vi.fn(async () => 0);
   const billingCheckoutIntentFindFirst = vi.fn(async ({ where }: {
     where: {
       organizationId: string;
       provider: string;
-      status: string;
+      status: string | { in: string[] };
       providerTransactionId?: string;
     };
   }) => {
@@ -157,7 +158,7 @@ function createController(
     subscription: {
       findUnique: subscriptionFindUnique,
       findMany: subscriptionFindMany,
-      count: vi.fn(async () => 0),
+      count: subscriptionCount,
     },
     member: { findUnique: memberFindUnique },
     billingCheckoutIntent: {
@@ -178,6 +179,7 @@ function createController(
     memberFindUnique,
     subscriptionFindUnique,
     subscriptionFindMany,
+    subscriptionCount,
     billingCheckoutIntentFindFirst,
     billingCheckoutIntentFindMany,
   };
@@ -501,6 +503,55 @@ describe("BillingController.getPayTransaction", () => {
     await expect(controller.getCheckoutConfirmation(request, "txn_0123456789abcdefghjkmnpqrs"))
       .resolves.toEqual({ kind: "recovery", confirmed: true, settled: true });
     expect(getTransactionDetails).toHaveBeenCalledWith("txn_0123456789abcdefghjkmnpqrs");
+  });
+
+  it("rejects confirmation when another organization's subscription claims the transaction customer", async () => {
+    const { provider } = providerWithTransaction(transactionDetails({ status: "paid" }));
+    const { controller, subscriptionCount } = createController(
+      sessionActor("org_active", "membership_owner"), "owner", provider, null, storedSubscription,
+    );
+    subscriptionCount.mockResolvedValue(1);
+
+    await expect(controller.getCheckoutConfirmation(request, transactionId))
+      .rejects.toMatchObject({ status: 404, code: "CHECKOUT_NOT_FOUND" });
+    expect(subscriptionCount).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({
+        OR: expect.arrayContaining([{ providerCustomerId: "ctm_stored" }]),
+      }),
+    }));
+  });
+
+  it("keeps an operator backfilled renewal out of purchase lookup and confirms it as recovery", async () => {
+    const renewal = transactionDetails({
+      status: "paid",
+      origin: "subscription_recurring",
+      collectionMode: "automatic",
+      billingPeriodEnd: new Date("2030-01-01T00:00:00.000Z"),
+    });
+    const { provider, getTransactionDetails } = providerWithTransaction(renewal);
+    const { controller, billingCheckoutIntentFindFirst } = createController(
+      sessionActor("org_active", "membership_owner"), "owner", provider, null,
+      { ...storedSubscription, status: "active", currentPeriodEnd: new Date("2030-01-01T00:00:00.000Z") },
+    );
+    billingCheckoutIntentFindFirst.mockImplementation(async ({ where }) => {
+      if (where.status === "completed") return null;
+      if (typeof where.status === "object" && where.status.in.includes("ownership_verified")) {
+        return {
+          providerTransactionId: transactionId,
+          providerCustomerId: "ctm_stored",
+          providerSubscriptionId: null,
+          status: "ownership_verified",
+        };
+      }
+      return null;
+    });
+
+    await expect(controller.getPayTransaction(request, transactionId, "v2"))
+      .rejects.toMatchObject({ status: 404, code: "CHECKOUT_NOT_FOUND" });
+    expect(getTransactionDetails).toHaveBeenCalledTimes(1);
+    await expect(controller.getCheckoutConfirmation(request, transactionId)).resolves.toEqual({
+      kind: "recovery", confirmed: true, settled: true,
+    });
   });
 
   function providerWithTransaction(transaction: TransactionDetails | null | Error) {

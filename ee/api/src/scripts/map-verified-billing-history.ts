@@ -33,8 +33,8 @@ try {
       select: { id: true },
     });
     const rows = [
-      ...(existingSubscriptionMapping ? [] : [{ organizationId, provider: "paddle", providerTransactionId: `legacy-subscription:${providerSubscriptionId}`, providerCustomerId, providerSubscriptionId, plan: current.plan, interval: current.interval, extraSeats: current.extraSeats, status: "completed" }]),
-      ...transactionIds.map((providerTransactionId) => ({ organizationId, provider: "paddle", providerTransactionId, providerCustomerId, providerSubscriptionId: null, plan: current.plan, interval: current.interval, extraSeats: current.extraSeats, status: "completed" })),
+      ...(existingSubscriptionMapping ? [] : [{ organizationId, provider: "paddle", providerTransactionId: `legacy-subscription:${providerSubscriptionId}`, providerCustomerId, providerSubscriptionId, plan: current.plan, interval: current.interval, extraSeats: current.extraSeats, status: "ownership_verified" }]),
+      ...transactionIds.map((providerTransactionId) => ({ organizationId, provider: "paddle", providerTransactionId, providerCustomerId, providerSubscriptionId: null, plan: current.plan, interval: current.interval, extraSeats: current.extraSeats, status: "ownership_verified" })),
     ];
     for (const row of rows) {
       await tx.billingCheckoutIntent.upsert({
