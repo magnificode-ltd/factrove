@@ -62,6 +62,12 @@ export function ArtifactProjectControl({
   const currentSelection = projectId ?? "";
   const confirmDisabled = pending || selection === currentSelection;
 
+  function focusFilterTab() {
+    if (!focusEnabled(document.querySelector<HTMLElement>('nav[aria-label="Filter artifacts by project"] [aria-current="page"]'))) {
+      focusEnabled(document.querySelector<HTMLElement>('nav[aria-label="Filter artifacts by project"] [data-filter="all"]'));
+    }
+  }
+
   useEffect(() => {
     if (open) {
       return;
@@ -73,7 +79,7 @@ export function ArtifactProjectControl({
     }
     if (!focusEnabled(target)) {
       if (!focusEnabled(document.getElementById(`artifact-access-${artifactId}`))) {
-        focusEnabled(document.querySelector<HTMLElement>('nav[aria-label="Filter artifacts by project"] [aria-current="page"]'));
+        focusFilterTab();
       }
     }
   }, [artifactId, open]);
@@ -195,7 +201,7 @@ export function ArtifactProjectControl({
         }
         if (!focusEnabled(triggerRef.current)) {
           if (!focusEnabled(document.getElementById(`artifact-access-${artifactId}`))) {
-            focusEnabled(document.querySelector<HTMLElement>('nav[aria-label="Filter artifacts by project"] [aria-current="page"]'));
+            focusFilterTab();
           }
         }
       });

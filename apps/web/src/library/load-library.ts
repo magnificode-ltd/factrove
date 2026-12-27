@@ -16,6 +16,7 @@ export type LibraryModel =
       pending?: ArtifactDto[];
       projects?: ProjectDto[];
       filter?: LibraryProjectFilter;
+      filterUnavailable?: LibraryProjectFilter;
     }
   | {
       status: "empty";
@@ -24,6 +25,7 @@ export type LibraryModel =
       pending?: ArtifactDto[];
       projects?: ProjectDto[];
       filter?: LibraryProjectFilter;
+      filterUnavailable?: LibraryProjectFilter;
     }
   | { status: "no-organization"; view: "org"; context: ContextEnvelope }
   | { status: "setup-required"; view: LibraryView }
@@ -70,6 +72,19 @@ export async function loadLibrary(
     }
     if (isAccessSuspended(error)) {
       return { status: "suspended", view, redirectTo: await suspendedRedirectPath(client, "/") };
+    }
+    if (
+      filter !== "all"
+      && filter !== "unlinked"
+      && error instanceof FactroveApiError
+      && error.status === 404
+      && error.code === "PROJECT_NOT_FOUND"
+    ) {
+      const fallback = await loadLibrary(client, view, "all");
+      if (fallback.status === "ready" || fallback.status === "empty") {
+        return { ...fallback, filterUnavailable: filter };
+      }
+      return fallback;
     }
     return { status: "unavailable", view, message: unavailableMessage(error) };
   }

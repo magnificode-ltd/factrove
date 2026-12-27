@@ -488,7 +488,12 @@ export class LifecycleJob {
       return;
     }
     const candidates: string[] = [];
-    for await (const org of this.organizations({ artifacts: { some: {} } })) {
+    for await (const org of this.organizations({
+      OR: [
+        { artifacts: { some: {} } },
+        { projects: { some: {} } },
+      ],
+    })) {
       if (this.overBudget(summary)) {
         return;
       }

@@ -37,8 +37,15 @@ export function LibraryScreen({ state, showShared = false }: { state: LibraryMod
   const account = accountContext(state);
   const filter = state.status === "ready" || state.status === "empty" ? state.filter ?? "all" : "all";
   const projects = state.status === "ready" || state.status === "empty" ? state.projects ?? [] : [];
+  const filterUnavailable = state.status === "ready" || state.status === "empty"
+    ? state.filterUnavailable
+    : undefined;
+  const filterProjects = filterUnavailable === undefined
+    ? projects
+    : projects.filter((project) => project.id !== filterUnavailable);
   const showProjectFilter =
-    (state.status === "ready" || state.status === "empty") && (projects.length > 0 || filter !== "all");
+    (state.status === "ready" || state.status === "empty")
+      && (filterProjects.length > 0 || filter !== "all" || filterUnavailable !== undefined);
   return (
     <SharedSwitchProvider initial={showShared} filter={filter}>
       <div className="ft-canvas min-h-dvh">
@@ -89,7 +96,14 @@ export function LibraryScreen({ state, showShared = false }: { state: LibraryMod
             <h1 className="ft-title mt-2 text-4xl sm:text-5xl">{title}</h1>
             {account ? <ModeNote /> : null}
             {account ? <p className="mt-4 text-sm font-medium text-muted-foreground">{contextLabel(account)}</p> : null}
-            {showProjectFilter ? <ProjectFilterTabs view={state.view} filter={filter} projects={projects} /> : null}
+            {filterUnavailable ? (
+              <Alert className="mt-4 max-w-2xl bg-white">
+                <AlertDescription className="text-base text-ink">
+                  That project filter is unavailable. Showing all artifacts instead.
+                </AlertDescription>
+              </Alert>
+            ) : null}
+            {showProjectFilter ? <ProjectFilterTabs view={state.view} filter={filter} projects={filterProjects} /> : null}
             <LibraryBody state={state} now={now} />
           </main>
         </div>

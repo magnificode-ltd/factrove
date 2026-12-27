@@ -31,6 +31,17 @@ export class ArtifactProjectNotFoundError extends Error {
   override readonly name = "ArtifactProjectNotFoundError";
 }
 
+function artifactProjectConstraintError(error: unknown): ArtifactProjectNotFoundError | undefined {
+  if (!(error instanceof Prisma.PrismaClientKnownRequestError)) {
+    return undefined;
+  }
+  if (error.message.includes("cannot link project")
+    || (error.code === "P2003" && error.message.includes("project"))) {
+    return new ArtifactProjectNotFoundError();
+  }
+  return undefined;
+}
+
 export type ArtifactOwner = {
   creatorUserId: string;
   organizationId: string;
@@ -140,32 +151,38 @@ export class ArtifactsRepository {
         }
       }
       if (input.projectId !== undefined && input.projectId !== null) {
-        const projects = await tx.$queryRaw<Array<{ id: string }>>`
-          SELECT id::text AS id
-          FROM project
-          WHERE id = ${input.projectId}::uuid
-            AND organization_id = ${input.organizationId}
-          FOR SHARE
-        `;
-        if (projects.length !== 1) {
+        const project = await tx.project.findFirst({
+          where: { id: input.projectId, organizationId: input.organizationId },
+          select: { id: true },
+        });
+        if (!project) {
           throw new ArtifactProjectNotFoundError();
         }
       }
-      const row = await tx.artifact.create({
-        data: {
-          id: input.id,
-          creatorUserId: input.creatorUserId,
-          organizationId: input.organizationId,
-          projectId: input.projectId ?? null,
-          accessType: input.accessType,
-          type: input.type ?? "general",
-          mimeType: input.mimeType,
-          sizeBytes: input.sizeBytes,
-          name: input.name ?? null,
-          objectKey: input.objectKey ?? `${input.id}.html`,
-          uploadedAt: input.uploadedAt ?? null,
-        },
-      });
+      let row: Artifact;
+      try {
+        row = await tx.artifact.create({
+          data: {
+            id: input.id,
+            creatorUserId: input.creatorUserId,
+            organizationId: input.organizationId,
+            projectId: input.projectId ?? null,
+            accessType: input.accessType,
+            type: input.type ?? "general",
+            mimeType: input.mimeType,
+            sizeBytes: input.sizeBytes,
+            name: input.name ?? null,
+            objectKey: input.objectKey ?? `${input.id}.html`,
+            uploadedAt: input.uploadedAt ?? null,
+          },
+        });
+      } catch (error) {
+        const projectError = artifactProjectConstraintError(error);
+        if (projectError) {
+          throw projectError;
+        }
+        throw error;
+      }
       return toArtifactRecord(row);
     });
   }
@@ -376,9 +393,10 @@ export class ArtifactsRepository {
   }
 
   // Sets, changes, or clears the project only while the creator still matches and
-  // the artifact is still in the organization that was checked. A project row is
-  // locked FOR SHARE before the artifact so deleting that project cannot race the
-  // link; a project id in another organization is treated as missing.
+  // the artifact is still in the organization that was checked. The conditional
+  // update checks the creator membership in the same statement. A project id in
+  // another organization is treated as missing, and the database guard rejects a
+  // cross-organization link or clears it when an artifact changes organization.
   async updateProject(input: {
     id: string;
     creatorUserId: string;
@@ -387,33 +405,50 @@ export class ArtifactsRepository {
   }): Promise<ArtifactRecord | null> {
     return this.prisma.$transaction(async (tx) => {
       if (input.projectId !== null) {
-        const projects = await tx.$queryRaw<Array<{ id: string }>>`
-          SELECT id::text AS id
-          FROM project
-          WHERE id = ${input.projectId}::uuid
-            AND organization_id = ${input.organizationId}
-          FOR SHARE
-        `;
-        if (projects.length !== 1) {
+        const project = await tx.project.findFirst({
+          where: { id: input.projectId, organizationId: input.organizationId },
+          select: { id: true },
+        });
+        if (!project) {
           throw new ArtifactProjectNotFoundError();
         }
       }
-      await tx.$queryRaw`SELECT id FROM artifact WHERE id = ${input.id}::uuid FOR UPDATE`;
-      const projectSql = input.projectId === null
-        ? Prisma.sql`NULL`
-        : Prisma.sql`${input.projectId}::uuid`;
-      const rows = await tx.$queryRaw<ArtifactRecord[]>`
-        UPDATE artifact
-        SET project_id = ${projectSql},
-            updated_at = CURRENT_TIMESTAMP
-        WHERE id = ${input.id}::uuid
-          AND creator_user_id = ${input.creatorUserId}
-          AND organization_id = ${input.organizationId}
-          AND deletion_claim IS NULL
-          AND ${memberStillInOrganization(input.creatorUserId, input.organizationId)}
-        ${ARTIFACT_RETURNING}
-      `;
-      return rows[0] ?? null;
+      let rows: Artifact[];
+      try {
+        rows = await tx.artifact.updateManyAndReturn({
+          where: {
+            id: input.id,
+            creatorUserId: input.creatorUserId,
+            organizationId: input.organizationId,
+            deletionClaim: null,
+            creator: { members: { some: { organizationId: input.organizationId } } },
+          },
+          data: {
+            projectId: input.projectId,
+            updatedAt: new Date(),
+          },
+        });
+      } catch (error) {
+        const projectError = artifactProjectConstraintError(error);
+        if (projectError) {
+          throw projectError;
+        }
+        throw error;
+      }
+      if (rows.length !== 1) {
+        if (input.projectId !== null) {
+          const project = await tx.project.findFirst({
+            where: { id: input.projectId, organizationId: input.organizationId },
+            select: { id: true },
+          });
+          if (!project) {
+            throw new ArtifactProjectNotFoundError();
+          }
+        }
+        return null;
+      }
+      const updated = rows[0];
+      return updated ? toArtifactRecord(updated) : null;
     });
   }
 
@@ -873,7 +908,11 @@ async function shareWithOrganizationInTransaction(
   // extra lock or version check around that window.
   const updated = await tx.$executeRaw`
     UPDATE artifact
-    SET access_type = 'org_shared'::"access_type",
+    SET project_id = CASE
+          WHEN organization_id = ${input.organizationId} THEN project_id
+          ELSE NULL
+        END,
+        access_type = 'org_shared'::"access_type",
         organization_id = ${input.organizationId},
         updated_at = CURRENT_TIMESTAMP
     WHERE id = ${input.id}::uuid

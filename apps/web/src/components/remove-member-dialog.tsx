@@ -187,7 +187,7 @@ export function RemoveMemberDialog({
                 />
                 <span>
                   <span className="block font-medium text-ink">Transfer artifacts</span>
-                  <span className="block text-sm text-muted-foreground">Give them to someone who is staying.</span>
+                  <span className="block text-sm text-muted-foreground">Give them to someone who is staying. Projects they created move to that recipient too.</span>
                 </span>
               </label>
               <label className="flex items-start gap-3 rounded-xl px-3 py-2 ring-1 ring-foreground/10">
@@ -203,6 +203,7 @@ export function RemoveMemberDialog({
                   <span className="block text-sm text-muted-foreground">
                     {deleteWarning(preview)}
                   </span>
+                  <span className="block text-sm text-muted-foreground">Projects they created stay in the organization and become owned by you, so you can manage them on Projects.</span>
                 </span>
               </label>
             </fieldset>

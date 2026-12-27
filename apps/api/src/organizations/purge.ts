@@ -1,8 +1,7 @@
 export type PurgeOrganizationContentDeps = {
   claimOrganizationArtifacts(organizationId: string): Promise<string[]>;
   completeDeletion(id: string): Promise<"deleted" | "failed" | "missing" | "conflict">;
-  deleteOrganizationProjects?: (organizationId: string) => Promise<number | void>;
-  deleteProjects?: (organizationId: string) => Promise<number | void>;
+  deleteOrganizationProjects: (organizationId: string) => Promise<number | void>;
 };
 
 export type PurgeOrganizationContentResult = {
@@ -41,6 +40,6 @@ export async function purgeOrganizationContent(
       keptArtifactIds.push(id);
     }
   }
-  await (deps.deleteOrganizationProjects ?? deps.deleteProjects)?.(organizationId);
+  await deps.deleteOrganizationProjects(organizationId);
   return { deletedArtifactIds, keptArtifactIds };
 }

@@ -3,6 +3,7 @@ import type { Prisma } from "@prisma/client";
 
 import { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
 import { ArtifactsRepository } from "@factrove/api/dist/database/repositories/artifacts.repository.js";
+import { ProjectsRepository } from "@factrove/api/dist/database/repositories/projects.repository.js";
 import { ArtifactsService } from "@factrove/api/dist/services/artifacts.service.js";
 import { claimOrganizationArtifactsForPurge } from "@factrove/api/dist/database/repositories/deletion-claim.js";
 import { purgeOrganizationContent } from "@factrove/api/dist/organizations/purge.js";
@@ -43,6 +44,7 @@ export class CoreOrgPurge implements OrgPurge {
   constructor(
     @Inject(PrismaService) private readonly prisma: PrismaService,
     @Inject(ArtifactsRepository) private readonly artifacts: ArtifactsRepository,
+    @Inject(ProjectsRepository) private readonly projects: ProjectsRepository,
     @Inject(ArtifactsService) private readonly service: ArtifactsService,
   ) {}
 
@@ -74,6 +76,7 @@ export class CoreOrgPurge implements OrgPurge {
               { maxWait: 10_000, timeout: 60_000 },
             ),
           completeDeletion: async (id) => (shouldStop() ? "failed" : this.service.completeDeletion(id, undefined, null)),
+          deleteOrganizationProjects: (id) => this.projects.deleteByOrganization(id),
         },
         organizationId,
       );

@@ -76,7 +76,12 @@ function jsonResponse(body: unknown, status = 200): Response {
 
 async function loadFiltered(
   filter: "all" | "unlinked" | string,
-  options: { view?: "mine" | "org"; projectsFail?: boolean; projects?: ProjectDto[] } = {}
+  options: {
+    view?: "mine" | "org";
+    projectsFail?: boolean;
+    filterUnavailable?: boolean;
+    projects?: ProjectDto[];
+  } = {}
 ) {
   const urls: string[] = [];
   const fetchImpl = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -90,7 +95,10 @@ async function loadFiltered(
         ? jsonResponse({ error: { code: "STORAGE_UNAVAILABLE", message: "Projects are unavailable" } }, 503)
         : jsonResponse({ items: options.projects ?? projects });
     }
-    const query = filter === "all" || filter === "unlinked" ? "" : filter;
+    const query = new URL(url).searchParams.get("projectId") ?? "";
+    if (options.filterUnavailable && query !== "") {
+      return jsonResponse({ error: { code: "PROJECT_NOT_FOUND", message: "Project was not found." } }, 404);
+    }
     const list = query ? items.filter((item) => item.projectId === query) : items;
     return jsonResponse({ items: list });
   }) as typeof fetch;
@@ -192,6 +200,31 @@ describe("library project filtering", () => {
     expect(filterTabHtml(html, alphaProjectId)).toContain(`href="/?project=${alphaProjectId}"`);
     expect(html).toContain(alphaProjectId.slice(0, 8));
     expect(html).toContain(`title="${alphaProjectId}"`);
+  });
+
+  it("falls back to all artifacts when the selected project filter is unavailable", async () => {
+    for (const [view, filter] of [
+      ["mine", unknownProjectId],
+      ["org", alphaProjectId],
+    ] as const) {
+      const { state, urls } = await loadFiltered(filter, { view, filterUnavailable: true });
+      expect(urls.some((url) => url.includes(`projectId=${filter}`))).toBe(true);
+      expect(urls).toContain(`http://localhost:3001/api/v1/artifacts?view=${view}`);
+      expect(state.status).toBe("ready");
+      if (state.status !== "ready") continue;
+      expect(state.filter).toBe("all");
+      expect(state.filterUnavailable).toBe(filter);
+      expect(state.items).toEqual(items);
+
+      const html = renderToStaticMarkup(<LibraryScreen state={state} />);
+      expect(html).toContain("That project filter is unavailable. Showing all artifacts instead.");
+      expect(filterTabHtml(html, "all")).toContain('aria-current="page"');
+      expect(filterTabHtml(html, "all")).toContain(">All artifacts</span>");
+      expect(filterTabHtml(html, filter)).toBe("");
+      expect(html).toContain(">Alpha notes</a>");
+      expect(html).toContain(">Beta notes</a>");
+      expect(html).toContain(">Loose notes</a>");
+    }
   });
 
   it("shows Current project for an unknown filter and hides it when the project is known", () => {

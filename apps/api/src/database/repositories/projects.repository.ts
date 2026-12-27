@@ -139,22 +139,14 @@ export class ProjectsRepository {
     try {
       return await this.prisma.$transaction(async (tx) => {
         await lockActorMembership(tx, input.organizationId, input.createdByUserId, input.membership);
-        const locked = await tx.$queryRaw<Array<{ id: string }>>`
-          SELECT id::text AS id
-          FROM project
-          WHERE id = ${input.id}::uuid
-            AND organization_id = ${input.organizationId}
-          FOR UPDATE
-        `;
-        if (locked.length !== 1) {
-          return null;
-        }
-        const row = await tx.project.findUnique({ where: { id: input.id } });
-        if (
-          !row
-          || row.organizationId !== input.organizationId
-          || row.createdByUserId !== input.createdByUserId
-        ) {
+        const row = await tx.project.findFirst({
+          where: {
+            id: input.id,
+            organizationId: input.organizationId,
+            createdByUserId: input.createdByUserId,
+          },
+        });
+        if (!row) {
           return null;
         }
         const name = input.name ?? row.name;
@@ -165,15 +157,21 @@ export class ProjectsRepository {
         if (!projectRepositoryPairIsValid(repositoryProviderDomain, repositoryId)) {
           throw new ProjectPairError();
         }
-        const saved = await tx.project.update({
-          where: { id: input.id },
+        const rows = await tx.project.updateManyAndReturn({
+          where: {
+            id: input.id,
+            organizationId: input.organizationId,
+            createdByUserId: input.createdByUserId,
+          },
           data: {
             name,
             repositoryProviderDomain,
             repositoryId,
+            updatedAt: new Date(),
           },
         });
-        return toProjectRecord(saved);
+        const updated = rows[0];
+        return updated ? toProjectRecord(updated) : null;
       });
     } catch (error) {
       const conflict = projectConflict(error);
@@ -192,24 +190,6 @@ export class ProjectsRepository {
   }): Promise<boolean> {
     return this.prisma.$transaction(async (tx) => {
       await lockActorMembership(tx, input.organizationId, input.createdByUserId, input.membership);
-      const locked = await tx.$queryRaw<Array<{ id: string }>>`
-        SELECT id::text AS id
-        FROM project
-        WHERE id = ${input.id}::uuid
-          AND organization_id = ${input.organizationId}
-        FOR UPDATE
-      `;
-      if (locked.length !== 1) {
-        return false;
-      }
-      const row = await tx.project.findUnique({ where: { id: input.id } });
-      if (
-        !row
-        || row.organizationId !== input.organizationId
-        || row.createdByUserId !== input.createdByUserId
-      ) {
-        return false;
-      }
       const deleted = await tx.project.deleteMany({
         where: {
           id: input.id,

@@ -38,3 +38,65 @@ ALTER TABLE "project" ADD CONSTRAINT "project_created_by_user_id_fkey" FOREIGN K
 
 -- AddForeignKey
 ALTER TABLE "artifact" ADD CONSTRAINT "artifact_project_id_fkey" FOREIGN KEY ("project_id") REFERENCES "project"("id") ON DELETE SET NULL ON UPDATE CASCADE;
+
+-- An artifact and its linked project must belong to the same organization. Moving an
+-- artifact between organizations clears the project link atomically; linking a project
+-- from another organization is rejected by PostgreSQL even when the application check
+-- is bypassed.
+CREATE OR REPLACE FUNCTION factrove_artifact_project_organization_guard() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+  project_organization text;
+BEGIN
+  IF NEW.project_id IS NULL THEN
+    RETURN NEW;
+  END IF;
+  SELECT organization_id INTO project_organization FROM project WHERE id = NEW.project_id;
+  IF project_organization IS NULL THEN
+    RETURN NEW;
+  END IF;
+  IF TG_OP = 'UPDATE'
+    AND NEW.project_id IS NOT DISTINCT FROM OLD.project_id
+    AND NEW.organization_id IS DISTINCT FROM OLD.organization_id THEN
+    NEW.project_id := NULL;
+    RETURN NEW;
+  END IF;
+  IF project_organization <> NEW.organization_id THEN
+    RAISE EXCEPTION 'artifact % cannot link project % from another organization', NEW.id, NEW.project_id
+      USING ERRCODE = '23514';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER factrove_artifact_project_organization_guard
+BEFORE INSERT OR UPDATE OF project_id, organization_id ON artifact
+FOR EACH ROW EXECUTE FUNCTION factrove_artifact_project_organization_guard();
+
+-- A project cannot move to another organization while artifacts still link to it.
+CREATE OR REPLACE FUNCTION factrove_project_organization_guard() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.organization_id IS DISTINCT FROM OLD.organization_id AND EXISTS (
+    SELECT 1 FROM artifact WHERE project_id = NEW.id AND organization_id <> NEW.organization_id
+  ) THEN
+    RAISE EXCEPTION 'project % cannot move to another organization while artifacts link to it', NEW.id
+      USING ERRCODE = '23514';
+  END IF;
+  RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER factrove_project_organization_guard
+BEFORE UPDATE OF organization_id ON project
+FOR EACH ROW EXECUTE FUNCTION factrove_project_organization_guard();
+
+-- Prisma stores TIMESTAMP columns as UTC wall-clock values, while PostgreSQL
+-- evaluates CURRENT_TIMESTAMP and clock_timestamp() in the database session
+-- time zone. Pin the database default to UTC so raw comparisons of those
+-- columns use the same time zone as Prisma writes.
+DO $$
+BEGIN
+  EXECUTE format('ALTER DATABASE %I SET timezone = %L', current_database(), 'UTC');
+END
+$$;

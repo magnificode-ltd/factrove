@@ -148,8 +148,8 @@ export class MemberRemovalService {
     //    share that can change organization_id locks every organization it
     //    references before its artifact.
     // 3. The acting membership, then the target membership, then the recipient.
-    // 4. The removed member's project rows in id order.
-    // 5. The removed member's artifact rows in id order.
+    // 4. The removed member's artifact rows in id order.
+    // 5. The removed member's project rows, reassigned by a scoped update.
     // 6. API keys for this organization.
     // Taking a later step before an earlier one can deadlock a transfer, an
     // upload, a key bind, or a share.
@@ -184,7 +184,7 @@ export class MemberRemovalService {
     const recipient = choice.action === "transfer"
       ? await this.lockRecipient(tx, actor.organization.id, target, choice.recipientMemberId)
       : null;
-    const projectIds = await this.organizations.lockMemberProjects(tx, target.userId, actor.organization.id);
+    const projectIds = await this.organizations.memberProjectIds(tx, target.userId, actor.organization.id);
     const artifacts = await this.organizations.lockMemberArtifacts(tx, target.userId, actor.organization.id);
     const artifactIds = artifacts.map((row) => row.id);
     if (artifactSetVersion(artifacts) !== choice.version) {
@@ -230,12 +230,13 @@ export class MemberRemovalService {
       }
       await this.artifacts.attachDeletionAudit(tx, claimedIds, auditId);
     } else {
-      const deletedProjects = await this.organizations.deleteMemberProjects(tx, {
+      const reassignedProjects = await this.organizations.reassignMemberProjects(tx, {
         ids: projectIds,
         fromUserId: target.userId,
         organizationId: actor.organization.id,
+        toUserId: actor.user.id,
       });
-      if (Number(deletedProjects) !== projectIds.length) {
+      if (Number(reassignedProjects) !== projectIds.length) {
         throw new ApiErrorException(409, "MEMBER_CHANGED", CHANGED_MESSAGE);
       }
       const claimedNow = await this.artifacts.claimArtifactsForRemoval(tx, {

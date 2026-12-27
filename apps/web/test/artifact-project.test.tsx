@@ -14,6 +14,7 @@ vi.mock("sonner", () => ({
 import { toast } from "sonner";
 import type { ArtifactDto, ContextEnvelope, ProjectDto } from "@factrove/contracts";
 import { ArtifactCard } from "../src/components/artifact-card";
+import { LibraryScreen } from "../src/library/library-screen";
 import { ViewerScreen } from "../src/viewer/viewer-screen";
 
 const artifactId = "123e4567-e89b-42d3-a456-426614174000";
@@ -386,5 +387,67 @@ describe("artifact project linking", () => {
     expect(badge?.textContent).toBe(missingId.slice(0, 8));
     expect(badge?.getAttribute("title")).toBe(missingId);
     expect(badge?.getAttribute("data-project")).toBe(missingId);
+  });
+
+  it("restores focus to the current filter tab when a project edit removes the row from the filtered list", async () => {
+    stubProjectFetch();
+    const container = render(
+      <LibraryScreen
+        state={{
+          status: "ready",
+          view: "mine",
+          context: { user: { id: "local-user", name: "Local User" }, organization },
+          items: [artifact(alphaId)],
+          projects,
+          filter: alphaId
+        }}
+      />
+    );
+    const trigger = container.querySelector<HTMLButtonElement>('button[aria-label="More actions"]');
+    if (!trigger) throw new Error("row menu trigger missing");
+    await openMenu(trigger);
+    await chooseMenuItem("Change project");
+    await selectProject(betaId);
+    await click(buttonNamed(document.querySelector('[data-testid="artifact-project-dialog"]') ?? document, "Change project"));
+    await flush();
+
+    expect(container.querySelector('[data-testid="artifact-access"]')).toBeNull();
+    const currentFilter = document.querySelector<HTMLElement>(
+      'nav[aria-label="Filter artifacts by project"] [aria-current="page"]'
+    );
+    expect(currentFilter?.textContent).toContain("Alpha");
+    expect(document.activeElement).toBe(currentFilter);
+    expect(document.querySelector('[data-testid="artifact-project-dialog"]')).toBeNull();
+  });
+
+  it("announces an empty organization filter and restores focus after removing its last row", async () => {
+    stubProjectFetch();
+    const container = render(
+      <LibraryScreen
+        state={{
+          status: "ready",
+          view: "org",
+          context: { user: { id: "local-user", name: "Local User" }, organization },
+          items: [{ ...artifact(alphaId), accessType: "org_shared" }],
+          projects,
+          filter: alphaId
+        }}
+      />
+    );
+    const trigger = container.querySelector<HTMLButtonElement>('button[aria-label="More actions"]');
+    if (!trigger) throw new Error("row menu trigger missing");
+    await openMenu(trigger);
+    await chooseMenuItem("Change project");
+    await selectProject(betaId);
+    await click(buttonNamed(document.querySelector('[data-testid="artifact-project-dialog"]') ?? document, "Change project"));
+    await flush();
+
+    expect(container.querySelector("ul")).toBeNull();
+    expect(container.querySelector('[role="status"]')?.textContent).toContain("No artifacts linked to Alpha.");
+    const currentFilter = document.querySelector<HTMLElement>(
+      'nav[aria-label="Filter artifacts by project"] [aria-current="page"]'
+    );
+    expect(currentFilter?.textContent).toContain("Alpha");
+    expect(document.activeElement).toBe(currentFilter);
   });
 });

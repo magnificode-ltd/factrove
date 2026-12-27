@@ -7,7 +7,9 @@ import {
   PROJECT_CONFLICT_MESSAGE,
   PROJECT_NAME_MESSAGE,
   PROJECT_NOT_FOUND_MESSAGE,
+  PROJECT_REPOSITORY_ID_MESSAGE,
   PROJECT_REPOSITORY_PAIR_MESSAGE,
+  PROJECT_REPOSITORY_PROVIDER_DOMAIN_MESSAGE,
   UPDATE_PROJECT_REQUEST_MESSAGE,
   apiErrorSchema,
   artifactEnvelopeSchema,
@@ -248,6 +250,66 @@ describe("organization projects", () => {
     expect(longName.response.status).toBe(400);
     expect((await errorMessage(longName)).message).toBe(PROJECT_NAME_MESSAGE);
 
+    const selfHosted = await sendJson(owner, "POST", "/projects", {
+      name: "Self-hosted nested repository",
+      repositoryProviderDomain: "  Git.Example.COM  ",
+      repositoryId: "  Team/Sub-Team/Nested.Repo  ",
+    });
+    expect(selfHosted.response.status).toBe(201);
+    const nestedProject = projectEnvelopeSchema.parse(selfHosted.body).project;
+    expect(nestedProject.repositoryProviderDomain).toBe("git.example.com");
+    expect(nestedProject.repositoryId).toBe("team/sub-team/nested.repo");
+
+    for (const repositoryProviderDomain of [
+      "https://example.com/path",
+      "git.example.com/team",
+      "git.example.com:8443",
+      "example com",
+      "-git.example.com",
+      "git..example.com",
+    ]) {
+      const invalidHost = await sendJson(owner, "POST", "/projects", {
+        name: "Bad host",
+        repositoryProviderDomain,
+        repositoryId: "acme/backend",
+      });
+      expect(invalidHost.response.status, repositoryProviderDomain).toBe(400);
+      expect((await errorMessage(invalidHost)).message).toBe(PROJECT_REPOSITORY_PROVIDER_DOMAIN_MESSAGE);
+    }
+
+    for (const repositoryId of [
+      "single word",
+      "backend",
+      "/acme/backend",
+      "acme/backend/",
+      "acme//backend",
+      "acme/../backend",
+      "acme/back end",
+    ]) {
+      const invalidRepository = await sendJson(owner, "POST", "/projects", {
+        name: "Bad repository",
+        repositoryProviderDomain: "git.example.com",
+        repositoryId,
+      });
+      expect(invalidRepository.response.status, repositoryId).toBe(400);
+      expect((await errorMessage(invalidRepository)).message).toBe(PROJECT_REPOSITORY_ID_MESSAGE);
+    }
+
+    const invalidHostUpdate = await sendJson(owner, "PATCH", `/projects/${nestedProject.id}`, {
+      repositoryProviderDomain: "https://example.com/path",
+      repositoryId: "team/sub-group/backend",
+    });
+    expect(invalidHostUpdate.response.status).toBe(400);
+    expect((await errorMessage(invalidHostUpdate)).message).toBe(PROJECT_REPOSITORY_PROVIDER_DOMAIN_MESSAGE);
+    const invalidRepositoryUpdate = await sendJson(owner, "PATCH", `/projects/${nestedProject.id}`, {
+      repositoryProviderDomain: "git.example.com",
+      repositoryId: "single word",
+    });
+    expect(invalidRepositoryUpdate.response.status).toBe(400);
+    expect((await errorMessage(invalidRepositoryUpdate)).message).toBe(PROJECT_REPOSITORY_ID_MESSAGE);
+    expect((await prisma.project.findUniqueOrThrow({ where: { id: nestedProject.id } })).repositoryId)
+      .toBe("team/sub-team/nested.repo");
+
     const linked = await sendJson(owner, "POST", "/projects", {
       name: "Backend",
       repositoryProviderDomain: "GitHub.com",
@@ -483,9 +545,9 @@ describe("organization projects", () => {
     await expect(prisma.user.delete({ where: { id: member.userId } })).resolves.toBeTruthy();
   });
 
-  it("deletes projects when a removed member's artifacts are deleted", async () => {
+  it("preserves a removed member's projects when their artifacts are deleted and lets the owner manage them", async () => {
     const member = await addMember(owner, "Deleted Member");
-    const project = await createProject(member, { name: "Deleted member project" });
+    const project = await createProject(member, { name: "Kept member project" });
     const uploaded = await uploadArtifact(member, "gone.html", "<p>gone</p>", project.id);
     const artifact = artifactEnvelopeSchema.parse(uploaded.body).artifact;
     const preview = await sendJson(owner, "GET", `/organization/members/${member.memberId}/removal-preview`, undefined, owner.cookie);
@@ -497,7 +559,26 @@ describe("organization projects", () => {
     const body = removal.body as { artifacts: { count: number; failedToDelete: number } };
     expect(body.artifacts.count).toBe(1);
     expect(await prisma.artifact.findUnique({ where: { id: artifact.id } })).toBeNull();
-    expect(await prisma.project.findUnique({ where: { id: project.id } })).toBeNull();
+    expect((await prisma.project.findUniqueOrThrow({ where: { id: project.id } })).createdByUserId).toBe(owner.userId);
+    const managed = await sendJson(owner, "PATCH", `/projects/${project.id}`, { name: "Owner-managed project" });
+    expect(managed.response.status).toBe(200);
+    expect(projectEnvelopeSchema.parse(managed.body).project.name).toBe("Owner-managed project");
+    const deleted = await sendJson(owner, "DELETE", `/projects/${project.id}`);
+    expect(deleted.response.status).toBe(204);
+    await expect(prisma.user.delete({ where: { id: member.userId } })).resolves.toBeTruthy();
+  });
+
+  it("keeps projects for a removed member who has no artifacts", async () => {
+    const member = await addMember(owner, "Project-only Member");
+    const project = await createProject(member, { name: "Project-only project" });
+    const preview = await sendJson(owner, "GET", `/organization/members/${member.memberId}/removal-preview`, undefined, owner.cookie);
+    expect(preview.response.status).toBe(200);
+    expect((preview.body as { artifacts: { total: number } }).artifacts.total).toBe(0);
+    const version = (preview.body as { version: string }).version;
+
+    const removal = await removeMember(owner, member.memberId, { artifacts: "delete", version });
+    expect(removal.response.status).toBe(200);
+    expect((await prisma.project.findUniqueOrThrow({ where: { id: project.id } })).createdByUserId).toBe(owner.userId);
     await expect(prisma.user.delete({ where: { id: member.userId } })).resolves.toBeTruthy();
   });
 
@@ -599,6 +680,109 @@ describe("organization projects", () => {
       code: "PROJECT_NOT_FOUND",
       message: PROJECT_NOT_FOUND_MESSAGE,
     });
+  });
+
+  it("clears a project link atomically when an artifact moves organizations and never exposes it to the destination", async () => {
+    const sourceOrgId = `source-${randomUUID()}`;
+    await prisma.organization.create({
+      data: { id: sourceOrgId, name: "Source Org", slug: sourceOrgId, createdAt: new Date() },
+    });
+    const projectId = randomUUID();
+    await prisma.project.create({
+      data: {
+        id: projectId,
+        organizationId: sourceOrgId,
+        createdByUserId: owner.userId,
+        name: "Source project",
+      },
+    });
+    const otherProject = await createProject(owner, { name: "Destination project" });
+    const artifactId = randomUUID();
+    await prisma.artifact.create({
+      data: {
+        id: artifactId,
+        creatorUserId: owner.userId,
+        organizationId: sourceOrgId,
+        projectId,
+        accessType: "private",
+        type: "general",
+        name: "Moving artifact",
+        mimeType: "text/html",
+        sizeBytes: 5,
+        objectKey: `${artifactId}/${randomUUID()}.html`,
+        uploadedAt: new Date(),
+      },
+    });
+
+    await expect(prisma.artifact.update({
+      where: { id: artifactId },
+      data: { projectId: otherProject.id },
+    })).rejects.toThrow();
+    expect((await prisma.artifact.findUniqueOrThrow({ where: { id: artifactId } })).projectId).toBe(projectId);
+    await expect(prisma.artifact.create({
+      data: {
+        id: randomUUID(),
+        creatorUserId: owner.userId,
+        organizationId: sourceOrgId,
+        projectId: otherProject.id,
+        accessType: "private",
+        type: "general",
+        name: "Cross-organization insert",
+        mimeType: "text/html",
+        sizeBytes: 5,
+        objectKey: `${randomUUID()}.html`,
+        uploadedAt: new Date(),
+      },
+    })).rejects.toThrow(/cannot link project/);
+    await expect(prisma.project.update({
+      where: { id: projectId },
+      data: { organizationId: owner.organizationId },
+    })).rejects.toThrow(/cannot move to another organization/);
+
+    const movedArtifactId = randomUUID();
+    await prisma.artifact.create({
+      data: {
+        id: movedArtifactId,
+        creatorUserId: owner.userId,
+        organizationId: sourceOrgId,
+        projectId,
+        accessType: "private",
+        type: "general",
+        name: "Raw organization move",
+        mimeType: "text/html",
+        sizeBytes: 5,
+        objectKey: `${movedArtifactId}/${randomUUID()}.html`,
+        uploadedAt: new Date(),
+      },
+    });
+    await prisma.artifact.update({
+      where: { id: movedArtifactId },
+      data: { organizationId: owner.organizationId },
+    });
+    expect((await prisma.artifact.findUniqueOrThrow({ where: { id: movedArtifactId } })).projectId).toBeNull();
+
+    const shared = await sendJson(owner, "PATCH", `/artifacts/${artifactId}`, {
+      accessType: "org_shared",
+      organizationId: owner.organizationId,
+    }, owner.cookie);
+    expect(shared.response.status).toBe(200);
+    expect(artifactEnvelopeSchema.parse(shared.body).artifact.projectId).toBeNull();
+    expect((await prisma.artifact.findUniqueOrThrow({ where: { id: artifactId } })).projectId).toBeNull();
+
+    const listed = await sendJson(owner, "GET", "/artifacts?view=org", undefined, owner.cookie);
+    expect(listed.response.status).toBe(200);
+    const destinationItems = artifactListEnvelopeSchema.parse(listed.body).items;
+    expect(destinationItems.find((item) => item.id === artifactId)?.projectId).toBeNull();
+
+    const mcpList = await callTool(owner.apiKey, "factrove_list", { view: "org" });
+    expect(mcpList.isError).toBe(false);
+    const mcpItems = (mcpList.structured as { items: Array<{ id: string; project_id: string | null }> }).items;
+    expect(mcpItems.find((item) => item.id === artifactId)?.project_id).toBeNull();
+
+    await prisma.artifact.delete({ where: { id: artifactId } });
+    await prisma.artifact.delete({ where: { id: movedArtifactId } });
+    await prisma.project.delete({ where: { id: projectId } });
+    await prisma.organization.delete({ where: { id: sourceOrgId } });
   });
 
   async function createApp(): Promise<INestApplication> {

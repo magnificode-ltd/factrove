@@ -620,15 +620,12 @@ export class OrganizationsRepository {
     return this.listMemberArtifacts(db, userId, organizationId, true);
   }
 
-  async lockMemberProjects(db: InvitationDb, userId: string, organizationId: string): Promise<string[]> {
-    const rows = await db.$queryRaw<Array<{ id: string }>>`
-      SELECT id::text AS id
-      FROM project
-      WHERE created_by_user_id = ${userId}
-        AND organization_id = ${organizationId}
-      ORDER BY id::text
-      FOR UPDATE
-    `;
+  async memberProjectIds(db: InvitationDb, userId: string, organizationId: string): Promise<string[]> {
+    const rows = await db.project.findMany({
+      where: { createdByUserId: userId, organizationId },
+      select: { id: true },
+      orderBy: { id: "asc" },
+    });
     return rows.map((row) => row.id);
   }
 
@@ -644,35 +641,18 @@ export class OrganizationsRepository {
     if (input.ids.length === 0) {
       return 0;
     }
-    const ids = Prisma.join(input.ids.map((id) => Prisma.sql`${id}::uuid`));
-    return db.$executeRaw`
-      UPDATE project
-      SET created_by_user_id = ${input.toUserId},
-          updated_at = CURRENT_TIMESTAMP
-      WHERE id IN (${ids})
-        AND organization_id = ${input.organizationId}
-        AND created_by_user_id = ${input.fromUserId}
-    `;
-  }
-
-  async deleteMemberProjects(
-    db: InvitationDb,
-    input: {
-      ids: readonly string[];
-      fromUserId: string;
-      organizationId: string;
-    },
-  ): Promise<number> {
-    if (input.ids.length === 0) {
-      return 0;
-    }
-    const ids = Prisma.join(input.ids.map((id) => Prisma.sql`${id}::uuid`));
-    return db.$executeRaw`
-      DELETE FROM project
-      WHERE id IN (${ids})
-        AND organization_id = ${input.organizationId}
-        AND created_by_user_id = ${input.fromUserId}
-    `;
+    const updated = await db.project.updateMany({
+      where: {
+        id: { in: [...input.ids] },
+        organizationId: input.organizationId,
+        createdByUserId: input.fromUserId,
+      },
+      data: {
+        createdByUserId: input.toUserId,
+        updatedAt: new Date(),
+      },
+    });
+    return updated.count;
   }
 
   async reassignMemberArtifacts(

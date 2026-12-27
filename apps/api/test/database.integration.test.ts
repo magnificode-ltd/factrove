@@ -165,6 +165,80 @@ describe("PostgreSQL artifact persistence", () => {
     ]);
   });
 
+  it("keeps the artifact project foreign key UUID in Prisma and the migration", async () => {
+    const schema = await readFile(schemaPath, "utf8");
+    expect(schema).toMatch(/projectId\s+String\?\s+@map\("project_id"\)\s+@db\.Uuid/);
+    const columns = await prisma.$queryRaw<Array<{ table_name: string; column_name: string; data_type: string }>>`
+      SELECT c.relname AS table_name,
+             a.attname AS column_name,
+             format_type(a.atttypid, a.atttypmod) AS data_type
+      FROM pg_catalog.pg_attribute AS a
+      JOIN pg_catalog.pg_class AS c ON c.oid = a.attrelid
+      WHERE c.relname IN ('artifact', 'project')
+        AND a.attname IN ('project_id', 'id')
+        AND NOT a.attisdropped
+    `;
+    expect(columns.find((row) => row.table_name === "artifact" && row.column_name === "project_id")?.data_type).toBe("uuid");
+    expect(columns.find((row) => row.table_name === "project" && row.column_name === "id")?.data_type).toBe("uuid");
+  });
+
+  it("updates artifact project links atomically only while the creator is still a member", async () => {
+    const projectId = randomUUID();
+    await prisma.project.create({
+      data: {
+        id: projectId,
+        organizationId: localOrganizationFixture.id,
+        createdByUserId: localUserFixture.id,
+        name: "Membership project",
+      },
+    });
+    try {
+      await prisma.member.create({
+        data: {
+          id: randomUUID(),
+          organizationId: localOrganizationFixture.id,
+          userId: localUserFixture.id,
+          createdAt: new Date(),
+        },
+      });
+      const artifact = await repository.create(artifactInput({ projectId }));
+      expect(artifact.projectId).toBe(projectId);
+
+      const cleared = await repository.updateProject({
+        id: artifact.id,
+        creatorUserId: localUserFixture.id,
+        organizationId: localOrganizationFixture.id,
+        projectId: null,
+      });
+      expect(cleared?.projectId).toBeNull();
+      const relinked = await repository.updateProject({
+        id: artifact.id,
+        creatorUserId: localUserFixture.id,
+        organizationId: localOrganizationFixture.id,
+        projectId,
+      });
+      expect(relinked?.projectId).toBe(projectId);
+
+      await prisma.member.deleteMany({
+        where: { userId: localUserFixture.id, organizationId: localOrganizationFixture.id },
+      });
+      const denied = await repository.updateProject({
+        id: artifact.id,
+        creatorUserId: localUserFixture.id,
+        organizationId: localOrganizationFixture.id,
+        projectId: null,
+      });
+      expect(denied).toBeNull();
+      expect((await prisma.artifact.findUniqueOrThrow({ where: { id: artifact.id } })).projectId).toBe(projectId);
+    } finally {
+      await prisma.artifact.deleteMany();
+      await prisma.project.delete({ where: { id: projectId } });
+      await prisma.member.deleteMany({
+        where: { userId: localUserFixture.id, organizationId: localOrganizationFixture.id },
+      });
+    }
+  });
+
   it("rejects a mime type other than html or markdown", async () => {
     const created = await repository.create(artifactInput());
     await expect(
@@ -730,6 +804,7 @@ describe("PostgreSQL artifact persistence", () => {
         order.push("row:" + id);
         return removed ? "deleted" : "conflict";
       },
+      deleteOrganizationProjects: async () => 0,
     };
 
     const result = await purgeOrganizationContent(deps, first.organizationId);
@@ -761,6 +836,7 @@ describe("PostgreSQL artifact persistence", () => {
         calls.push(id);
         return "missing";
       },
+      deleteOrganizationProjects: async () => 0,
     }, created.organizationId);
 
     expect(result).toEqual({ deletedArtifactIds: [], keptArtifactIds: [] });
@@ -777,6 +853,7 @@ describe("PostgreSQL artifact persistence", () => {
       claimOrganizationArtifacts: (organizationId: string) =>
         repository.claimOrganizationForPurge(organizationId, randomUUID()),
       completeDeletion: async () => "failed",
+      deleteOrganizationProjects: async () => 0,
     }, created.organizationId);
 
     expect(first.keptArtifactIds).toEqual([created.id]);
@@ -802,6 +879,7 @@ describe("PostgreSQL artifact persistence", () => {
         });
         return removed ? "deleted" : "conflict";
       },
+      deleteOrganizationProjects: async () => 0,
     };
     const second = await purgeOrganizationContent(deps, created.organizationId);
 

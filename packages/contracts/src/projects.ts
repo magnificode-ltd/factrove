@@ -5,9 +5,9 @@ export const PROJECT_NAME_MESSAGE = "name must be one line of 1 to 120 character
 export const PROJECT_REPOSITORY_PROVIDER_DOMAIN_MAX_LENGTH = 253;
 export const PROJECT_REPOSITORY_ID_MAX_LENGTH = 255;
 export const PROJECT_REPOSITORY_PROVIDER_DOMAIN_MESSAGE =
-  `repositoryProviderDomain must be at most ${PROJECT_REPOSITORY_PROVIDER_DOMAIN_MAX_LENGTH} characters and cannot contain control characters.`;
+  `repositoryProviderDomain must be a hostname of at most ${PROJECT_REPOSITORY_PROVIDER_DOMAIN_MAX_LENGTH} characters, without a scheme, port, path, or whitespace.`;
 export const PROJECT_REPOSITORY_ID_MESSAGE =
-  `repositoryId must be at most ${PROJECT_REPOSITORY_ID_MAX_LENGTH} characters and cannot contain control characters.`;
+  `repositoryId must be a slash-separated repository path of at most ${PROJECT_REPOSITORY_ID_MAX_LENGTH} characters, with at least two segments and no spaces or empty segments.`;
 export const PROJECT_REPOSITORY_PAIR_MESSAGE =
   "repositoryProviderDomain and repositoryId must both be set or both be empty.";
 export const CREATE_PROJECT_REQUEST_MESSAGE =
@@ -21,6 +21,8 @@ export const PROJECT_CONFLICT_MESSAGE = "A project with this repository already 
 
 const PROJECT_NAME_FORBIDDEN = /[\u0000-\u001F\u007F-\u009F\u2028\u2029]/u;
 const PROJECT_GIT_FIELD_FORBIDDEN = /[\u0000-\u001F\u007F-\u009F\u2028\u2029]/u;
+const PROJECT_HOST_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u;
+const PROJECT_REPOSITORY_SEGMENT = /^[a-z0-9._-]+$/u;
 
 function projectCodePointLength(value: string): number {
   return [...value].length;
@@ -49,17 +51,39 @@ export function normalizeProjectRepositoryId(value: string): string | null {
   return normalized === "" ? null : normalized;
 }
 
-function validProjectGitField(value: string, maxLength: number): boolean {
+function validProjectRepositoryProviderDomain(value: string): boolean {
   const normalized = value.trim().toLowerCase();
-  return !PROJECT_GIT_FIELD_FORBIDDEN.test(normalized)
-    && projectCodePointLength(normalized) <= maxLength;
+  if (normalized === "") {
+    return true;
+  }
+  if (PROJECT_GIT_FIELD_FORBIDDEN.test(normalized)
+    || projectCodePointLength(normalized) > PROJECT_REPOSITORY_PROVIDER_DOMAIN_MAX_LENGTH) {
+    return false;
+  }
+  const labels = normalized.split(".");
+  return labels.every((label) => label.length <= 63 && PROJECT_HOST_LABEL.test(label));
+}
+
+function validProjectRepositoryId(value: string): boolean {
+  const normalized = value.trim().toLowerCase();
+  if (normalized === "") {
+    return true;
+  }
+  if (PROJECT_GIT_FIELD_FORBIDDEN.test(normalized)
+    || projectCodePointLength(normalized) > PROJECT_REPOSITORY_ID_MAX_LENGTH) {
+    return false;
+  }
+  const segments = normalized.split("/");
+  return segments.length >= 2 && segments.every(
+    (segment) => segment !== "" && segment !== "." && segment !== ".." && PROJECT_REPOSITORY_SEGMENT.test(segment),
+  );
 }
 
 function repositoryProviderDomainInputSchema(): z.ZodOptional<z.ZodNullable<z.ZodString>> {
   return z
     .string()
     .refine(
-      (value) => validProjectGitField(value, PROJECT_REPOSITORY_PROVIDER_DOMAIN_MAX_LENGTH),
+      validProjectRepositoryProviderDomain,
       PROJECT_REPOSITORY_PROVIDER_DOMAIN_MESSAGE,
     )
     .nullable()
@@ -70,7 +94,7 @@ function repositoryIdInputSchema(): z.ZodOptional<z.ZodNullable<z.ZodString>> {
   return z
     .string()
     .refine(
-      (value) => validProjectGitField(value, PROJECT_REPOSITORY_ID_MAX_LENGTH),
+      validProjectRepositoryId,
       PROJECT_REPOSITORY_ID_MESSAGE,
     )
     .nullable()

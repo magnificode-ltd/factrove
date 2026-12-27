@@ -60,7 +60,7 @@ export function MyArtifacts({
     setMoves((previous) => ({
       source: items,
       byId: { ...(previous.source === items ? previous.byId : {}), [next.id]: next },
-      lastId: previous.source === items ? previous.lastId : null
+      lastId: next.id
     }));
   }
 
@@ -76,7 +76,10 @@ export function MyArtifacts({
       if (focused && focused !== document.body && focused.isConnected) {
         return;
       }
-      const target = document.getElementById(`artifact-access-${id}`) ?? document.getElementById(SWITCH_ID);
+      const target = document.getElementById(`artifact-access-${id}`)
+        ?? document.getElementById(SWITCH_ID)
+        ?? document.querySelector<HTMLElement>('nav[aria-label="Filter artifacts by project"] [aria-current="page"]')
+        ?? document.querySelector<HTMLElement>('nav[aria-label="Filter artifacts by project"] [data-filter="all"]');
       // The reader stays where they are. Without this the page jumps to the focused element.
       target?.focus({ preventScroll: true });
     }, 0);

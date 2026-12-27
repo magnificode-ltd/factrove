@@ -178,7 +178,7 @@ model Artifact {
   creator           User                    @relation(fields: [creatorUserId], references: [id], onDelete: Restrict)
   organizationId    String                  @map("organization_id")
   organization      Organization            @relation(fields: [organizationId], references: [id], onDelete: Restrict)
-  projectId         String?                 @map("project_id")
+  projectId         String?                 @map("project_id") @db.Uuid
   project           Project?                @relation(fields: [projectId], references: [id], onDelete: SetNull)
   accessType        AccessType              @default(private) @map("access_type")
   // Artifact kind. general when a create request omits type.
