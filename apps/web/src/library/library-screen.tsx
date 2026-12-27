@@ -1,6 +1,5 @@
 import type { ContextEnvelope } from "@factrove/contracts";
 import { AccountMenu } from "@/components/account-menu";
-import { ArtifactCard } from "@/components/artifact-card";
 import { CliTerminal } from "@/components/cli-terminal";
 import { AppBar, headerLinkClass, LibraryTabs, ModeNote } from "@/components/chrome";
 import { DocsLink } from "@/components/docs-link";
@@ -12,6 +11,8 @@ import { gettingStartedCopy } from "@/library/getting-started";
 import { GettingStarted, OrganizationEmpty } from "@/library/getting-started-card";
 import type { LibraryModel } from "@/library/load-library";
 import { MyArtifacts } from "@/library/my-artifacts";
+import { OrganizationArtifacts } from "@/library/organization-artifacts";
+import { ProjectFilterTabs } from "@/library/project-filter-tabs";
 import { LibraryRefreshLink, SharedSwitchProvider } from "@/library/shared-switch";
 import { PendingDeletions } from "@/library/pending-deletions";
 import { cliApiOrigin } from "@/public-config";
@@ -34,8 +35,12 @@ export function LibraryScreen({ state, showShared = false }: { state: LibraryMod
   const title = state.view === "mine" ? "My artifacts" : "Organization artifacts";
   const now = Date.now();
   const account = accountContext(state);
+  const filter = state.status === "ready" || state.status === "empty" ? state.filter ?? "all" : "all";
+  const projects = state.status === "ready" || state.status === "empty" ? state.projects ?? [] : [];
+  const showProjectFilter =
+    (state.status === "ready" || state.status === "empty") && (projects.length > 0 || filter !== "all");
   return (
-    <SharedSwitchProvider initial={showShared}>
+    <SharedSwitchProvider initial={showShared} filter={filter}>
       <div className="ft-canvas min-h-dvh">
         <div className="ft-hero">
           <AppBar
@@ -44,6 +49,11 @@ export function LibraryScreen({ state, showShared = false }: { state: LibraryMod
                 <DocsLink className={headerLinkClass} />
                 <SourceCodeLink className={headerLinkClass} />
                 <LibraryRefreshLink view={state.view} />
+                {account ? (
+                  <a href="/account/projects" className={cn(headerLinkClass, "hidden sm:inline-flex")}>
+                    Projects
+                  </a>
+                ) : null}
                 {account ? (
                   <a href="/account/members" className={cn(headerLinkClass, "hidden sm:inline-flex")}>
                     Members
@@ -71,7 +81,7 @@ export function LibraryScreen({ state, showShared = false }: { state: LibraryMod
             }
           >
             <div className="order-last w-full sm:order-none sm:w-auto">
-              <LibraryTabs view={state.view} />
+              <LibraryTabs view={state.view} filter={filter} />
             </div>
           </AppBar>
           <main className="mx-auto w-full max-w-6xl px-5 py-10 sm:px-8 sm:py-14">
@@ -79,6 +89,7 @@ export function LibraryScreen({ state, showShared = false }: { state: LibraryMod
             <h1 className="ft-title mt-2 text-4xl sm:text-5xl">{title}</h1>
             {account ? <ModeNote /> : null}
             {account ? <p className="mt-4 text-sm font-medium text-muted-foreground">{contextLabel(account)}</p> : null}
+            {showProjectFilter ? <ProjectFilterTabs view={state.view} filter={filter} projects={projects} /> : null}
             <LibraryBody state={state} now={now} />
           </main>
         </div>
@@ -127,6 +138,26 @@ function LibraryBody({ state, now }: { state: LibraryModel; now: number }) {
     );
   }
   if (state.status === "empty") {
+    const filter = state.filter ?? "all";
+    if (filter !== "all") {
+      const projects = state.projects ?? [];
+      const project = projects.find((item) => item.id === filter);
+      const message = filter === "unlinked"
+        ? "No unlinked artifacts."
+        : project
+          ? `No artifacts linked to ${project.name}.`
+          : "No artifacts linked to this project.";
+      return (
+        <>
+          <PendingDeletions items={state.pending ?? []} />
+          <Card role="status" className="mt-10 max-w-xl bg-white">
+            <CardContent>
+              <p className="text-lg leading-relaxed">{message}</p>
+            </CardContent>
+          </Card>
+        </>
+      );
+    }
     const copy = gettingStartedCopy({ apiOrigin: cliApiOrigin() });
     const empty = state.view === "mine" ? (
       <GettingStarted copy={copy} />
@@ -144,24 +175,21 @@ function LibraryBody({ state, now }: { state: LibraryModel; now: number }) {
     );
   }
 
+  const filter = state.filter ?? "all";
+  const projects = state.projects ?? [];
   return (
     <>
       <PendingDeletions items={state.pending ?? []} />
       {state.view === "mine" ? (
-        <MyArtifacts context={state.context} now={now} items={state.items} />
+        <MyArtifacts context={state.context} now={now} items={state.items} projects={projects} filter={filter} />
       ) : (
-        <ul className="mt-10 grid list-none gap-3 p-0">
-          {state.items.map((artifact) => (
-            <ArtifactCard
-              key={artifact.id}
-              artifact={artifact}
-              now={now}
-              canShare={artifact.creatorUserId === state.context.user.id}
-              organization={state.context.organization}
-              organizationList
-            />
-          ))}
-        </ul>
+        <OrganizationArtifacts
+          context={state.context}
+          now={now}
+          items={state.items}
+          projects={projects}
+          filter={filter}
+        />
       )}
     </>
   );

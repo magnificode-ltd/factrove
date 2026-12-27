@@ -1,16 +1,18 @@
 "use client";
 
 import { useState } from "react";
-import type { AccessType, ArtifactDto, ArtifactType, ContextEnvelope, ShareState } from "@factrove/contracts";
+import type { AccessType, ArtifactDto, ArtifactType, ContextEnvelope, ProjectDto, ShareState } from "@factrove/contracts";
 import { AccessBadge } from "@/components/access-badge";
 import { ArtifactFrame, artifactAllowsScripts, CONTENT_LOAD_FAILURE } from "@/components/artifact-frame";
 import { ViewerBar } from "@/components/chrome";
 import { CopyButton } from "@/components/copy-button";
 import { FormatBadge } from "@/components/format-badge";
 import { NotFoundNotice, signedInArtifactNotFound } from "@/components/not-found-notice";
+import { ProjectBadge } from "@/components/project-badge";
 import { keepLink, ShareControl } from "@/components/share-control";
 import { SignInGate } from "@/components/sign-in-gate";
 import { artifactLabel, artifactTypeLabel, formatBytes, formatRelativeTime, formatUploadedAt, isEmbeddableContentUrl } from "@/format";
+import { projectNameFor } from "@/projects/format";
 import type { ViewerModel } from "@/viewer/load-artifact";
 import { ViewerMenu } from "@/viewer/viewer-menu";
 
@@ -23,9 +25,11 @@ export function ViewerScreen({ state }: { state: ViewerModel }) {
     state.status === "ready" ? state.organization ?? null : null
   );
   const [organizationId, setOrganizationId] = useState(state.status === "ready" ? state.artifact.organizationId : null);
+  const [projectId, setProjectId] = useState<string | null>(state.status === "ready" ? state.artifact.projectId ?? null : null);
   const [share, setShare] = useState<ShareState | null>(state.status === "ready" ? state.share ?? null : null);
   // Set once the owner changes access, for the flags when the share state could not be read.
   const [changed, setChanged] = useState<ArtifactDto | null>(null);
+  const projects = state.status === "ready" ? state.projects ?? [] : [];
   if (state.status === "setup-required") {
     return null;
   }
@@ -60,6 +64,8 @@ export function ViewerScreen({ state }: { state: ViewerModel }) {
               accessType={accessType}
               artifactType={artifactType}
               shared={share ? share.shared : changed?.shared ?? state.artifact.shared}
+              projectId={projectId}
+              projectName={projectNameFor(projects, projectId)}
             />
           ) : null
         }
@@ -69,9 +75,12 @@ export function ViewerScreen({ state }: { state: ViewerModel }) {
               state={state}
               accessType={accessType}
               organization={organization}
+              artifactOrganizationId={organizationId}
               name={name}
               artifactType={artifactType}
               share={share}
+              projectId={projectId}
+              projects={projects}
               onShareChange={setShare}
               organizationName={organization && organization.id === organizationId ? organization.name : null}
               onShared={(next) => {
@@ -89,6 +98,7 @@ export function ViewerScreen({ state }: { state: ViewerModel }) {
               onAudienceChange={setOrganization}
               onRenamed={(next) => setName(next.name)}
               onTypeChanged={(next) => setArtifactType(next.type)}
+              onProjectChanged={(next) => setProjectId(next.projectId ?? null)}
             />
           ) : (
             <ViewerMenu />
@@ -117,12 +127,16 @@ function ViewerFacts({
   state,
   accessType,
   artifactType,
-  shared
+  shared,
+  projectId,
+  projectName
 }: {
   state: Extract<ViewerModel, { status: "ready" }>;
   accessType: AccessType;
   artifactType: ArtifactType;
   shared: boolean;
+  projectId: string | null;
+  projectName: string | null;
 }) {
   const { artifact } = state;
   const uploaded = formatUploadedAt(artifact.uploadedAt);
@@ -137,6 +151,7 @@ function ViewerFacts({
         shared={shared}
         className="inline-flex h-5 shrink-0 items-center rounded-md bg-lilac px-1.5 text-xs font-medium text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-peri-d"
       />
+      <ProjectBadge projectId={projectId} projectName={projectName} />
       <time className="min-w-0 shrink truncate" dateTime={artifact.uploadedAt} title={uploaded}>
         <span className="sr-only">{uploaded}</span>
         <span aria-hidden="true">{formatRelativeTime(artifact.uploadedAt)}</span>
@@ -163,9 +178,12 @@ function ViewerTools({
   state,
   accessType,
   organization,
+  artifactOrganizationId,
   name,
   artifactType,
   share,
+  projectId,
+  projects,
   onShareChange,
   organizationName,
   onShared,
@@ -174,14 +192,18 @@ function ViewerTools({
   passwordProtected,
   onAudienceChange,
   onRenamed,
-  onTypeChanged
+  onTypeChanged,
+  onProjectChanged
 }: {
   state: Extract<ViewerModel, { status: "ready" }>;
   accessType: AccessType;
   organization: ContextEnvelope["organization"];
+  artifactOrganizationId: string | null;
   name: string | null;
   artifactType: ArtifactType;
   share: ShareState | null;
+  projectId: string | null;
+  projects: readonly ProjectDto[];
   onShareChange: (share: ShareState) => void;
   organizationName: string | null;
   onShared: (artifact: { accessType: AccessType; organizationId: string | null }) => void;
@@ -191,6 +213,7 @@ function ViewerTools({
   onAudienceChange: (organization: ContextEnvelope["organization"]) => void;
   onRenamed: (artifact: { name: string | null }) => void;
   onTypeChanged: (artifact: { type: ArtifactType }) => void;
+  onProjectChanged: (artifact: ArtifactDto) => void;
 }) {
   const { artifact } = state;
   const showOrgShare = state.owner === true && accessType === "private" && organization !== null;
@@ -231,6 +254,9 @@ function ViewerTools({
         storedFormat={artifact.storedFormat}
         owner={state.owner === true}
         organization={organization}
+        artifactOrganizationId={artifactOrganizationId}
+        projectId={projectId}
+        projects={projects}
         showOrgShare={showOrgShare}
         makePrivate={
           state.owner === true && accessType === "org_shared"
@@ -244,6 +270,7 @@ function ViewerTools({
         }}
         onShared={onShared}
         onAudienceChange={onAudienceChange}
+        onProjectChanged={onProjectChanged}
       />
     </div>
   );

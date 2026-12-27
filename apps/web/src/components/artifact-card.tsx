@@ -3,17 +3,20 @@
 import { useEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { CodeXml, File, MoreHorizontal, Pilcrow, type LucideIcon } from "lucide-react";
 import { DropdownMenu } from "radix-ui";
-import type { AccessType, ArtifactDto, ArtifactType, ContextEnvelope, ShareState } from "@factrove/contracts";
+import type { AccessType, ArtifactDto, ArtifactType, ContextEnvelope, ProjectDto, ShareState } from "@factrove/contracts";
 import { AccessBadge } from "@/components/access-badge";
 import { ArtifactActions, type ArtifactActionHandle } from "@/components/artifact-actions";
+import { ArtifactProjectControl, type ArtifactProjectHandle } from "@/components/artifact-project-control";
 import { copyToClipboard, CopyButton } from "@/components/copy-button";
 import { FormatBadge } from "@/components/format-badge";
 import { MakePrivateControl, type MakePrivateHandle } from "@/components/make-private-control";
 import { OrgShareControl, type OrgShareHandle } from "@/components/org-share-control";
+import { ProjectBadge } from "@/components/project-badge";
 import { keepLink, ShareControl } from "@/components/share-control";
 import { Button } from "@/components/ui/button";
 import { artifactLabel, artifactTypeLabel, formatBytes, formatRelativeTime, formatUploadedAt } from "@/format";
 import { cn } from "@/lib/utils";
+import { projectNameFor } from "@/projects/format";
 
 const menuItemClass =
   "flex h-8 min-w-0 cursor-pointer items-center rounded-md px-2.5 text-sm text-ink outline-none data-highlighted:bg-lilac";
@@ -72,7 +75,9 @@ export function ArtifactCard({
   canShare = false,
   organization = null,
   organizationList = false,
-  onMove
+  onMove,
+  projects = [],
+  onProjectChanged
 }: {
   artifact: ArtifactDto;
   now: number;
@@ -82,9 +87,15 @@ export function ArtifactCard({
   organizationList?: boolean;
   /** For lists split by access: called once the row's access differs from the one it was listed with. */
   onMove?: (artifact: ArtifactDto) => void;
+  projects?: readonly ProjectDto[];
+  onProjectChanged?: (artifact: ArtifactDto) => void;
 }) {
   const [accessType, setAccessType] = useState<AccessType>(artifact.accessType);
   const [organizationId, setOrganizationId] = useState(artifact.organizationId);
+  const [projectId, setProjectId] = useState<string | null>(artifact.projectId ?? null);
+  useEffect(() => {
+    setProjectId(artifact.projectId ?? null);
+  }, [artifact.projectId]);
   const [share, setShare] = useState<ShareState>({
     shared: artifact.shared,
     shareUrl: null,
@@ -100,6 +111,7 @@ export function ArtifactCard({
   const label = artifactLabel({ ...artifact, name });
   const showOrgShare = canShare && accessType === "private" && audience !== null;
   const organizationName = audience && audience.id === organizationId ? audience.name : null;
+  const projectOrganization = audience && audience.id === organizationId ? audience : null;
 
   // A private artifact is not in the organization list. The row stays until the sharing panel is
   // closed, so the owner can still choose something else there.
@@ -122,7 +134,8 @@ export function ArtifactCard({
         name,
         type: artifactType,
         shared: share.shared,
-        passwordProtected: share.passwordProtected
+        passwordProtected: share.passwordProtected,
+        projectId
       });
     }
   }, [movesList]);
@@ -130,6 +143,7 @@ export function ArtifactCard({
   function onAccessChange(next: ArtifactDto) {
     setAccessType(next.accessType);
     setOrganizationId(next.organizationId);
+    setProjectId(next.projectId ?? null);
     setShare((current) => keepLink(current, next));
   }
 
@@ -173,6 +187,16 @@ export function ArtifactCard({
           <MetaPart>
             <span className="ft-meta-size whitespace-nowrap">{formatBytes(artifact.sizeBytes)}</span>
           </MetaPart>
+          {projectId ? (
+            <MetaPart>
+              <ProjectBadge
+                projectId={projectId}
+                projectName={projectNameFor(projects, projectId)}
+                variant="outline"
+                className="ft-project"
+              />
+            </MetaPart>
+          ) : null}
           <MetaPart>
             <span className="inline-flex min-w-0 items-center gap-0.5 whitespace-nowrap">
               <code className="ft-meta-id truncate font-mono text-[13px]" title={artifact.id} aria-label={artifact.id}>
@@ -211,6 +235,9 @@ export function ArtifactCard({
             artifactType={artifactType}
             canShare={canShare}
             audience={showOrgShare ? audience : null}
+            projectId={projectId}
+            projects={projects}
+            projectOrganization={projectOrganization}
             makePrivate={
               canShare && accessType === "org_shared"
                 ? { organizationName, shared: share.shared, passwordProtected: share.passwordProtected, onMadePrivate: onAccessChange }
@@ -226,6 +253,19 @@ export function ArtifactCard({
               setOrganizationId(next.organizationId);
             }}
             onAudienceChange={setAudience}
+            onProjectChanged={(next) => {
+              setProjectId(next.projectId ?? null);
+              onProjectChanged?.({
+                ...artifact,
+                accessType,
+                organizationId,
+                name,
+                type: artifactType,
+                shared: share.shared,
+                passwordProtected: share.passwordProtected,
+                projectId: next.projectId ?? null
+              });
+            }}
           />
         </div>
       </div>
@@ -239,29 +279,39 @@ function RowMenu({
   artifactType,
   canShare,
   audience,
+  projectId,
+  projects,
+  projectOrganization,
   makePrivate,
   onRenamed,
   onTypeChanged,
   onDeleted,
   onShared,
-  onAudienceChange
+  onAudienceChange,
+  onProjectChanged
 }: {
   artifactId: string;
   name: string | null;
   artifactType: ArtifactType;
   canShare: boolean;
   audience: ContextEnvelope["organization"];
+  projectId: string | null;
+  projects: readonly ProjectDto[];
+  projectOrganization: ContextEnvelope["organization"] | null;
   makePrivate: Omit<ComponentProps<typeof MakePrivateControl>, "artifactId" | "ref"> | null;
   onRenamed: (artifact: ArtifactDto) => void;
   onTypeChanged: (artifact: ArtifactDto) => void;
   onDeleted: () => void;
   onShared: (artifact: ArtifactDto) => void;
   onAudienceChange: (organization: ContextEnvelope["organization"]) => void;
+  onProjectChanged: (artifact: ArtifactDto) => void;
 }) {
   const menuRef = useRef<HTMLButtonElement>(null);
   const actionsRef = useRef<ArtifactActionHandle>(null);
   const orgRef = useRef<OrgShareHandle>(null);
   const privateRef = useRef<MakePrivateHandle>(null);
+  const projectRef = useRef<ArtifactProjectHandle>(null);
+  const canManageProject = canShare && projectOrganization !== null && (projects.length > 0 || projectId !== null);
 
   function openFromMenu(run: (trigger: HTMLButtonElement | null) => void) {
     const trigger = menuRef.current;
@@ -306,6 +356,14 @@ function RowMenu({
             >
               Copy ID
             </DropdownMenu.Item>
+            {canManageProject ? (
+              <DropdownMenu.Item
+                className={menuItemClass}
+                onSelect={() => openFromMenu((trigger) => projectRef.current?.open(trigger))}
+              >
+                {projectId ? "Change project" : "Link to project"}
+              </DropdownMenu.Item>
+            ) : null}
             {audience ? (
               <DropdownMenu.Item
                 className={menuItemClass}
@@ -352,6 +410,18 @@ function RowMenu({
         />
       ) : null}
       {makePrivate ? <MakePrivateControl ref={privateRef} artifactId={artifactId} {...makePrivate} /> : null}
+      {canManageProject ? (
+        <ArtifactProjectControl
+          ref={projectRef}
+          artifactId={artifactId}
+          projectId={projectId}
+          projectName={projectNameFor(projects, projectId)}
+          projects={projects}
+          organizationName={projectOrganization?.name ?? null}
+          returnTo="/"
+          onProjectChanged={onProjectChanged}
+        />
+      ) : null}
       {audience ? (
         <OrgShareControl
           ref={orgRef}

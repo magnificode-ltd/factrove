@@ -1,9 +1,10 @@
-import { FactroveApiError, type FactroveClient } from "@factrove/api-client";
-import type { ArtifactDto, ContextEnvelope, ShareState } from "@factrove/contracts";
+import { FactroveApiError, type FactroveProjectsClient } from "@factrove/api-client";
+import type { ArtifactDto, ContextEnvelope, ProjectDto, ShareState } from "@factrove/contracts";
 import { unavailableMessage } from "@/api/errors";
 import { artifactReturnPath } from "@/auth/return-path";
 import { isOrganizationSetupRequired } from "@/library/load-library";
 import { isAccessSuspended, suspendedRedirectPath } from "@/organization/access";
+import { loadProjectsOrEmpty } from "@/projects/load-projects";
 
 export type ViewerModel =
   | {
@@ -12,6 +13,7 @@ export type ViewerModel =
       share?: ShareState | null;
       organization?: ContextEnvelope["organization"];
       owner?: boolean;
+      projects?: ProjectDto[];
     }
   | { status: "missing"; message: string }
   | { status: "signed-out"; message: string; returnTo: string }
@@ -19,9 +21,13 @@ export type ViewerModel =
   | { status: "suspended"; redirectTo: string | null }
   | { status: "unavailable"; message: string };
 
-export async function loadArtifact(client: FactroveClient, id: string): Promise<ViewerModel> {
+export async function loadArtifact(client: FactroveProjectsClient, id: string): Promise<ViewerModel> {
   const returnTo = artifactReturnPath(id);
-  const [contextResult, artifactResult] = await Promise.allSettled([client.getContext(), client.getArtifact(id)]);
+  const [contextResult, artifactResult, projectsResult] = await Promise.allSettled([
+    client.getContext(),
+    client.getArtifact(id),
+    loadProjectsOrEmpty(client)
+  ]);
 
   if (isSetupRequired(contextResult) || isSetupRequired(artifactResult)) {
     return { status: "setup-required" };
@@ -34,14 +40,15 @@ export async function loadArtifact(client: FactroveClient, id: string): Promise<
     const context = contextResult.status === "fulfilled" ? contextResult.value : null;
     const owner = context !== null && context.user.id === artifact.creatorUserId;
     const organization = context?.organization ?? null;
+    const projects = projectsResult.status === "fulfilled" ? projectsResult.value : [];
     if (!owner) {
-      return { status: "ready", artifact, share: null, organization, owner: false };
+      return { status: "ready", artifact, share: null, organization, owner: false, projects };
     }
     try {
       const share = await client.getArtifactShare(artifact.id);
-      return { status: "ready", artifact, share: share.share, organization, owner: true };
+      return { status: "ready", artifact, share: share.share, organization, owner: true, projects };
     } catch {
-      return { status: "ready", artifact, share: null, organization, owner: true };
+      return { status: "ready", artifact, share: null, organization, owner: true, projects };
     }
   }
   if (isUnauthenticated(contextResult) || isUnauthenticated(artifactResult)) {

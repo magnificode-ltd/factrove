@@ -83,6 +83,8 @@ describe("Account menu", () => {
 
     expect(document.body.textContent).toContain("Local User");
     expect(document.body.textContent).toContain("No organization");
+    const projects = document.querySelector('a[href="/account/projects"]');
+    expect(projects?.textContent).toBe("Projects");
     const members = document.querySelector('a[href="/account/members"]');
     expect(members?.textContent).toBe("Members");
     const keys = document.querySelector('a[href="/account/api-keys"]');

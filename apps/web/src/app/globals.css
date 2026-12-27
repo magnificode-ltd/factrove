@@ -537,7 +537,8 @@
 }
 
 .ft-artifact-meta .ft-format,
-.ft-artifact-meta .ft-access {
+.ft-artifact-meta .ft-access,
+.ft-artifact-meta .ft-project {
   height: auto;
   min-height: 0;
   padding: 0;
@@ -553,6 +554,11 @@
 
 .ft-artifact-meta .ft-access[data-access="org_shared"],
 .ft-artifact-meta .ft-access[data-public="true"] {
+  color: var(--peri-d);
+  font-weight: 500;
+}
+
+.ft-artifact-meta .ft-project {
   color: var(--peri-d);
   font-weight: 500;
 }
@@ -667,6 +673,14 @@
 }
 
 .ft-format {
+  flex-shrink: 0;
+  border-radius: 0.3rem;
+  border-color: color-mix(in srgb, var(--peri-d) 48%, var(--line));
+  background: var(--card);
+  color: var(--ink);
+}
+
+.ft-project {
   flex-shrink: 0;
   border-radius: 0.3rem;
   border-color: color-mix(in srgb, var(--peri-d) 48%, var(--line));
