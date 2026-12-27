@@ -897,7 +897,7 @@ describe("BillingController.getPayTransaction", () => {
 
       await expect(controller.getPayTransaction(request, transactionId)).resolves.toEqual({
         kind: "recovery",
-        confirmed: status === "billed",
+        confirmed: false,
       });
     },
   );
@@ -926,11 +926,6 @@ describe("BillingController.getPayTransaction", () => {
   });
 
   it.each([
-    {
-      label: "a paid recurring renewal",
-      transaction: transactionDetails({ status: "paid", origin: "subscription_recurring", collectionMode: "automatic" }),
-      subscriptionStatus: "past_due",
-    },
     {
       label: "a ready recurring renewal",
       transaction: transactionDetails({ status: "ready", origin: "subscription_recurring", collectionMode: "automatic" }),

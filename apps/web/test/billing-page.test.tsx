@@ -262,6 +262,7 @@ function mockEnabledBilling({
 
   vi.mocked(previewPlanChange).mockResolvedValue({
     amountDueNow: 1500,
+    creditToBalance: 0,
     currency: "EUR",
     nextBilledAt: "2027-02-01T00:00:00.000Z",
   });
@@ -704,11 +705,15 @@ it("keeps polling beyond the old timeout without replacing billing controls, the
     await act(async () => { poll?.(); });
     await flush();
   }
-  expect(getBillingSubscription.mock.calls.length).toBeGreaterThan(6);
+  expect(getPayTransaction.mock.calls.length).toBeGreaterThan(6);
   expect(container.textContent).toContain("Checkout completed.");
   expect(container.textContent).toContain("Manage Subscription");
 
   getPayTransaction.mockResolvedValue({ kind: "recovery", confirmed: true });
+  await act(async () => { poll?.(); });
+  await flush();
+  expect(container.textContent).toContain("Checkout completed.");
+  getPayTransaction.mockResolvedValue({ kind: "purchase", confirmed: true });
   await act(async () => { poll?.(); });
   await flush();
   expect(container.textContent).not.toContain("Checkout completed.");
@@ -794,7 +799,8 @@ it("renders provider billing controls for an owner", async () => {
 it("shows a Paddle proration credit in the change dialog", async () => {
   mockEnabledBilling({ subscription: activeProviderSubscription });
   vi.mocked(previewPlanChange).mockResolvedValueOnce({
-    amountDueNow: -22537,
+    amountDueNow: 0,
+    creditToBalance: 22537,
     currency: "USD",
     nextBilledAt: null,
   });
@@ -804,7 +810,8 @@ it("shows a Paddle proration credit in the change dialog", async () => {
   await flush();
 
   const dialog = document.querySelector('[role="dialog"]');
-  expect(dialog?.textContent).toContain("Amount due now: Credit of $225.37");
+  expect(dialog?.textContent).toContain("Amount due now: $0.00");
+  expect(dialog?.textContent).toContain("Credit to balance: $225.37");
 });
 
 it("renders complimentary grant billing with a Subscribe button", async () => {
@@ -880,6 +887,7 @@ it("formats zero-decimal JPY plan prices and preview amounts without dividing by
 
   vi.mocked(previewPlanChange).mockResolvedValue({
     amountDueNow: 1500,
+    creditToBalance: 0,
     currency: "JPY",
     nextBilledAt: "2027-02-01T00:00:00.000Z",
   });

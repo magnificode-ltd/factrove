@@ -758,6 +758,45 @@ describe("createCheckoutSession", () => {
 });
 
 describe("ensureCustomerBound", () => {
+  it("verifies a legacy customer's complete provider transaction history", async () => {
+    const { fetchImpl, calls } = makeFetch([
+      (call) => call.url.endsWith("/customers/ctm_legacy")
+        ? { status: 200, body: { data: { id: "ctm_legacy", custom_data: {} } } }
+        : undefined,
+      (call) => call.url.includes("/transactions?customer_id=ctm_legacy")
+        ? { status: 200, body: {
+            data: [{ custom_data: { organizationId: "org_123" } }],
+            meta: { pagination: { has_more: false, next: null } },
+          } }
+        : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+    await expect(provider.checkCustomerBound({
+      organizationId: "org_123", providerCustomerId: "ctm_legacy",
+      attributableCustomerIds: ["ctm_legacy"],
+    })).resolves.toMatchObject({ status: "bound", historyOrganizationId: "org_123" });
+    expect(calls.some((call) => call.method === "PATCH")).toBe(false);
+  });
+
+  it("refuses a legacy customer whose provider transactions identify another organization", async () => {
+    const { fetchImpl } = makeFetch([
+      (call) => call.url.endsWith("/customers/ctm_mixed")
+        ? { status: 200, body: { data: { id: "ctm_mixed", custom_data: {} } } }
+        : undefined,
+      (call) => call.url.includes("/transactions?customer_id=ctm_mixed")
+        ? { status: 200, body: {
+            data: [{ custom_data: { organizationId: "org_456" } }],
+            meta: { pagination: { has_more: false, next: null } },
+          } }
+        : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+    await expect(provider.checkCustomerBound({
+      organizationId: "org_123", providerCustomerId: "ctm_mixed",
+      attributableCustomerIds: ["ctm_mixed"],
+    })).resolves.toMatchObject({ status: "bound", historyOrganizationId: "org_456" });
+  });
+
   it("accepts a customer tagged for the same organization without patching it", async () => {
     const { fetchImpl, calls } = makeFetch([
       (call) =>
@@ -928,7 +967,7 @@ describe("previewPlanChange", () => {
     const provider = new PaddleProvider(CONFIG, fetchImpl);
     await expect(provider.previewPlanChange({
       providerSubscriptionId: "sub_1", plan: "team", interval: "month", extraSeats: 0,
-    })).resolves.toMatchObject({ amountDueNow: -9798, currency: "USD" });
+    })).resolves.toMatchObject({ amountDueNow: 0, creditToBalance: 9798, currency: "USD" });
   });
   it("reports a yearly to monthly downgrade credit from update_summary", async () => {
     const { fetchImpl } = makeFetch([
@@ -964,7 +1003,7 @@ describe("previewPlanChange", () => {
       plan: "team",
       interval: "month",
       extraSeats: 0,
-    })).resolves.toMatchObject({ amountDueNow: -9798, currency: "USD" });
+    })).resolves.toMatchObject({ amountDueNow: 0, creditToBalance: 9798, currency: "USD" });
   });
 
   it("reports a 4 to 1 extra seat reduction credit from update_summary", async () => {
@@ -1001,7 +1040,7 @@ describe("previewPlanChange", () => {
       plan: "team",
       interval: "year",
       extraSeats: 1,
-    })).resolves.toMatchObject({ amountDueNow: -22537, currency: "USD" });
+    })).resolves.toMatchObject({ amountDueNow: 0, creditToBalance: 22537, currency: "USD" });
   });
 
   it("uses tax-inclusive grand_total after existing customer credits for an upgrade charge", async () => {
@@ -1020,7 +1059,7 @@ describe("previewPlanChange", () => {
     const provider = new PaddleProvider(CONFIG, fetchImpl);
     await expect(provider.previewPlanChange({
       providerSubscriptionId: "sub_1", plan: "team", interval: "month", extraSeats: 0,
-    })).resolves.toMatchObject({ amountDueNow: 8100, currency: "USD" });
+    })).resolves.toMatchObject({ amountDueNow: 8100, creditToBalance: 2500, currency: "USD" });
   });
 
   it("maps immediate_transaction totals and next_transaction billing period", async () => {
@@ -1054,6 +1093,7 @@ describe("previewPlanChange", () => {
 
     expect(preview).toEqual({
       amountDueNow: 1234,
+      creditToBalance: 0,
       currency: "USD",
       nextBilledAt: new Date("2027-02-01T00:00:00Z"),
     });

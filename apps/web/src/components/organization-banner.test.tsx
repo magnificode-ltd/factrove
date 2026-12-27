@@ -78,6 +78,24 @@ describe("organization banner", () => {
     expect(container.textContent).not.toContain("Maintenance");
   });
 
+  it("retries a failed entitlement refresh and shows the updated banner", async () => {
+    vi.useFakeTimers();
+    getEntitlements
+      .mockRejectedValueOnce(new Error("temporary failure"))
+      .mockResolvedValueOnce({ banner: { text: "Paid plan active" } });
+    try {
+      const container = await render(<OrganizationBanner />);
+      expect(container.textContent).not.toContain("Paid plan active");
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5000);
+      });
+      expect(container.textContent).toContain("Paid plan active");
+      expect(getEntitlements).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("does not request entitlements before an organization exists", async () => {
     getContext.mockResolvedValue({ organization: null });
     const container = await render(<OrganizationBanner />);
@@ -131,7 +149,7 @@ async function render(node: ReactNode): Promise<HTMLElement> {
     root?.render(node);
   });
   await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    await Promise.resolve();
     await Promise.resolve();
     await Promise.resolve();
   });

@@ -27,7 +27,8 @@ export function OrganizationBanner() {
         const entitlements = await client.getEntitlements();
         if (!cancelled && request === latestRequest.current) setBanner(entitlements.banner ?? null);
       } catch {
-        // Signed out, suspended, or an unexpected failure: render nothing.
+        // Keep the last known banner and retry transient failures.
+        if (!cancelled) window.setTimeout(() => { if (!cancelled) void refresh(); }, 5000);
       }
     };
     void refresh();

@@ -632,11 +632,13 @@ export class PaddleProvider implements BillingProvider {
     }
     const customer = unwrapData(raw);
     const tag = customerOrganizationTag(customer);
-    const historyOrganizationId = stringField(
+    const markedHistoryOrganizationId = stringField(
       asRecord(customer.custom_data),
       "billing_history_organization_id",
     );
     if (tag.tagged && tag.organizationId === organizationId) {
+      const historyOrganizationId = markedHistoryOrganizationId ??
+        (bindLegacy ? null : await this.auditCustomerTransactionHistory(providerCustomerId));
       return {
         status: "bound",
         providerCustomerId,
@@ -652,6 +654,8 @@ export class PaddleProvider implements BillingProvider {
       };
     }
     if (attributableCustomerIds.includes(providerCustomerId)) {
+      const historyOrganizationId = markedHistoryOrganizationId ??
+        (bindLegacy ? null : await this.auditCustomerTransactionHistory(providerCustomerId));
       if (bindLegacy) {
         await this.bindLegacyCustomer(
           providerCustomerId,
@@ -663,6 +667,7 @@ export class PaddleProvider implements BillingProvider {
         status: "bound",
         providerCustomerId,
         taggedOrganizationId: bindLegacy ? organizationId : tag.organizationId,
+        ...(historyOrganizationId === null ? {} : { historyOrganizationId }),
       };
     }
     return {
@@ -670,6 +675,35 @@ export class PaddleProvider implements BillingProvider {
       providerCustomerId,
       taggedOrganizationId: null,
     };
+  }
+
+  // Legacy customer-wide portal access is safe only when every provider-side
+  // transaction can be attributed to one organization. Missing metadata makes
+  // the history unverifiable; mixed metadata is never accepted.
+  private async auditCustomerTransactionHistory(providerCustomerId: string): Promise<string | null> {
+    let url = `${this.baseUrl}/transactions?customer_id=${encodeURIComponent(providerCustomerId)}&per_page=100`;
+    let organizationId: string | null = null;
+    let seen = 0;
+    for (let page = 0; page < MAX_TRANSACTION_LIST_PAGES; page += 1) {
+      const raw = await this.request("GET", url);
+      if (!Array.isArray(raw.data)) throw new PaddleApiError(200, "invalid_transaction_list");
+      for (const value of raw.data) {
+        const transaction = asRecord(value);
+        const customData = asRecord(transaction?.custom_data);
+        const current = stringField(customData, "organizationId") ??
+          stringField(customData, "organization_id");
+        seen += 1;
+        if (current === null || (organizationId !== null && organizationId !== current)) return null;
+        organizationId = current;
+      }
+      const pagination = requirePagination(raw, "incomplete_transaction_list");
+      if (!pagination.has_more) return seen > 0 ? organizationId : null;
+      const next = stringField(pagination, "next");
+      if (next === null) throw new PaddleApiError(200, "incomplete_transaction_list");
+      this.validateApiUrl(next);
+      url = next;
+    }
+    throw new PaddleApiError(200, "incomplete_transaction_list");
   }
 
   async checkCustomerBound(i: {
@@ -718,7 +752,8 @@ export class PaddleProvider implements BillingProvider {
     const summaryResult = asRecord(asRecord(data.update_summary)?.result);
     const summaryAction = stringField(summaryResult, "action");
     const summaryAmount = stringField(summaryResult, "amount");
-    const creditToBalance = stringField(immediateTotals, "credit_to_balance");
+    const creditToBalance = stringField(immediateTotals, "credit_to_balance") ??
+      stringField(asRecord(asRecord(data.update_summary)?.result), "credit_to_balance");
     if (data.immediate_transaction === undefined) {
       throw new PaddleApiError(200, "invalid_preview_total");
     }
@@ -729,9 +764,7 @@ export class PaddleProvider implements BillingProvider {
       }
       amountDueNow = Number.parseInt(grandTotal, 10);
     }
-    // Paddle's grand_total is the amount actually due after applying existing
-    // customer credits. The summary remains useful for credits earned by
-    // downgrades, but its charge amount omits credits already on the account.
+    let creditAmount = 0;
     if (summaryAction !== null) {
       if (
         (summaryAction !== "credit" && summaryAction !== "charge") ||
@@ -740,19 +773,10 @@ export class PaddleProvider implements BillingProvider {
       ) {
         throw new PaddleApiError(200, "invalid_preview_total");
       }
-      if (data.immediate_transaction === null && summaryAction === "credit") {
-        amountDueNow = -Math.abs(Number.parseInt(summaryAmount, 10));
-      } else if (data.immediate_transaction === null && summaryAction === "charge") {
-        amountDueNow = Math.abs(Number.parseInt(summaryAmount, 10));
-      }
+      if (summaryAction === "credit") creditAmount = Math.abs(Number.parseInt(summaryAmount, 10));
     }
-    if (
-      creditToBalance !== null &&
-      /^\d+$/.test(creditToBalance) &&
-      Number.parseInt(creditToBalance, 10) > 0 &&
-      amountDueNow === 0
-    ) {
-      amountDueNow = -Number.parseInt(creditToBalance, 10);
+    if (creditToBalance !== null && /^\d+$/.test(creditToBalance)) {
+      creditAmount = Math.max(creditAmount, Number.parseInt(creditToBalance, 10));
     }
     const currency =
       stringField(immediateTotals, "currency_code") ??
@@ -766,6 +790,7 @@ export class PaddleProvider implements BillingProvider {
       stringField(data, "next_billed_at");
     return {
       amountDueNow,
+      creditToBalance: creditAmount,
       currency,
       nextBilledAt: startsAt === null ? null : new Date(startsAt),
     };

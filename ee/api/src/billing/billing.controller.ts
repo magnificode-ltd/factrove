@@ -408,6 +408,30 @@ export class BillingController {
           providerCustomerId: true,
         },
       });
+      const completedIntent = await this.prisma.billingCheckoutIntent.findFirst({
+        where: {
+          organizationId,
+          provider: provider.name,
+          providerTransactionId: transactionId,
+          status: "completed",
+        },
+      });
+      if (
+        completedIntent !== null &&
+        row !== null &&
+        hasLiveSubscription(row) &&
+        completedIntent.providerSubscriptionId === row.providerSubscriptionId
+      ) {
+        const transaction = await provider.getTransactionDetails(transactionId).catch(() => null);
+        if (
+          transaction !== null &&
+          transaction.providerSubscriptionId === row.providerSubscriptionId &&
+          transaction.providerCustomerId === row.providerCustomerId &&
+          ["paid", "completed"].includes(transaction.status)
+        ) {
+          return billingPayTransactionResponseSchema.parse({ kind: "purchase", confirmed: true });
+        }
+      }
       if (!hasLiveSubscription(row)) {
         const openIntent = await this.openCheckoutIntent(
           organizationId,
@@ -436,7 +460,7 @@ export class BillingController {
           }
           return billingPayTransactionResponseSchema.parse({
             kind: "purchase",
-            confirmed: transaction !== null && ["paid", "completed", "billed"].includes(transaction.status),
+            confirmed: transaction !== null && ["paid", "completed"].includes(transaction.status),
           });
         }
       }
@@ -454,22 +478,21 @@ export class BillingController {
           (transaction.origin === "subscription_recurring" &&
             transaction.collectionMode === "automatic" &&
             (transaction.status === "past_due" ||
-              (row?.status === "past_due" && transaction.status === "billed"))));
+              (row?.status === "past_due" && ["billed", "paid", "completed"].includes(transaction.status)))));
       if (
         transaction === null ||
         row === null ||
         row.provider === "grant" ||
         row.providerSubscriptionId === null ||
         transaction.providerSubscriptionId !== row.providerSubscriptionId ||
-        (transaction.providerCustomerId !== null &&
-          transaction.providerCustomerId !== row.providerCustomerId) ||
+        transaction.providerCustomerId !== row.providerCustomerId ||
         !originAccepted
       ) {
         throw billingError(404, "CHECKOUT_NOT_FOUND", CHECKOUT_NOT_FOUND_MESSAGE);
       }
       return billingPayTransactionResponseSchema.parse({
         kind: "recovery",
-        confirmed: ["paid", "completed", "billed"].includes(transaction.status),
+        confirmed: ["paid", "completed"].includes(transaction.status),
       });
     });
   }
@@ -627,6 +650,7 @@ export class BillingController {
   async createPortalSession(@Req() request: JsonRequest): Promise<unknown> {
     const actor = await this.requireOwnerSession(request);
     const provider = this.configuredProvider();
+    return this.limits.run(actor.actor.organization.id, "portal", async () => {
     const subscription = await this.requireProviderSubscription(actor.actor.organization.id, true);
     // Check our own records first so known cross-organization reuse gets the
     // more specific refusal, even when the provider history marker is absent.
@@ -667,12 +691,11 @@ export class BillingController {
       customerBinding.taggedOrganizationId !== actor.actor.organization.id ||
       customerBinding.historyOrganizationId !== actor.actor.organization.id
     ) {
-      throw billingError(409, "BILLING_CUSTOMER_HISTORY_UNVERIFIED", "Billing portal is unavailable for this customer.");
+      throw billingError(409, "BILLING_CUSTOMER_HISTORY_UNVERIFIED", "Billing history could not be verified. Contact support to restore subscription management.");
     }
     // Paddle's overview portal exposes customer-wide billing history. A
     // locally exclusive legacy row does not prove that older provider-side
     // history is exclusive too, so require the provider's history marker.
-    return this.limits.run(actor.actor.organization.id, "portal", async () => {
       try {
         const result = await provider.createPortalSession({
           providerCustomerId: subscription.providerCustomerId as string,
@@ -707,6 +730,7 @@ export class BillingController {
         });
         return planChangePreviewResponseSchema.parse({
           amountDueNow: preview.amountDueNow,
+          creditToBalance: preview.creditToBalance,
           currency: preview.currency,
           nextBilledAt: preview.nextBilledAt === null ? null : preview.nextBilledAt.toISOString(),
         });

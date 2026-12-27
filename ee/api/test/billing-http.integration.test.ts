@@ -177,7 +177,7 @@ class FakeProvider implements BillingProvider {
   readonly customerBindingWrites: Parameters<BillingProvider["ensureCustomerBound"]>[0][] = [];
   readonly transactionIdsBySubscription = new Map<string, string[]>();
   offeredPrices: OfferedPrice[] = [];
-  previewResult: PlanChangePreview = { amountDueNow: 0, currency: "USD", nextBilledAt: null };
+  previewResult: PlanChangePreview = { amountDueNow: 0, creditToBalance: 0, currency: "USD", nextBilledAt: null };
 
   reset(): void {
     this.checkoutRequests.length = 0;
@@ -188,7 +188,7 @@ class FakeProvider implements BillingProvider {
     this.customerBindingWrites.length = 0;
     this.transactionIdsBySubscription.clear();
     this.offeredPrices = [];
-    this.previewResult = { amountDueNow: 0, currency: "USD", nextBilledAt: null };
+    this.previewResult = { amountDueNow: 0, creditToBalance: 0, currency: "USD", nextBilledAt: null };
   }
 
   async createCheckoutSession(input: CheckoutSessionInput): Promise<{
@@ -1053,7 +1053,8 @@ describe("billing HTTP", () => {
       cancelAtPeriodEnd: false,
     });
     provider.previewResult = {
-      amountDueNow: -22537,
+      amountDueNow: 0,
+      creditToBalance: 22537,
       currency: "USD",
       nextBilledAt: new Date("2027-01-01T00:00:00Z"),
     };
@@ -1068,7 +1069,8 @@ describe("billing HTTP", () => {
 
     expect(response.status).toBe(200);
     await expect(response.json()).resolves.toEqual({
-      amountDueNow: -22537,
+      amountDueNow: 0,
+      creditToBalance: 22537,
       currency: "USD",
       nextBilledAt: "2027-01-01T00:00:00.000Z",
     });
@@ -1117,6 +1119,34 @@ describe("billing HTTP", () => {
     expect(provider.portalRequests).toEqual([]);
   });
 
+  it("runs portal ownership checks under the limiter", async () => {
+    const owner = await createOwnerOrganization(baseUrl, "portal-limit-ownership");
+    await seedSubscription(owner.organizationId, {
+      plan: "team", interval: "month", status: "active", provider: "paddle",
+      providerSubscriptionId: "sub_portal_limit", providerCustomerId: "ctm_portal_limit",
+    });
+    provider.portalHistoryVerified = false;
+    let ownershipChecks = 0;
+    const check = provider.checkCustomerBound;
+    provider.checkCustomerBound = async (input) => {
+      ownershipChecks += 1;
+      return check.call(provider, input);
+    };
+    try {
+      for (let count = 0; count < BILLING_RATE_LIMITS.portal.max; count += 1) {
+        const response = await request(baseUrl, PORTAL_ROUTE, owner.cookie);
+        expect(response.status).toBe(409);
+      }
+      const limited = await request(baseUrl, PORTAL_ROUTE, owner.cookie);
+      await expectApiError(limited, 429, "RATE_LIMITED", "Too many billing requests. Try again later.");
+      expect(ownershipChecks).toBe(BILLING_RATE_LIMITS.portal.max);
+      expect(provider.portalRequests).toEqual([]);
+    } finally {
+      provider.checkCustomerBound = check;
+      provider.portalHistoryVerified = true;
+    }
+  });
+
   it("fails closed when a legacy customer has no provider history ownership marker", async () => {
     const owner = await createOwnerOrganization(baseUrl, "portal-history-unverified");
     provider.portalHistoryVerified = false;
@@ -1127,7 +1157,7 @@ describe("billing HTTP", () => {
     });
 
     const response = await request(baseUrl, PORTAL_ROUTE, owner.cookie);
-    await expectApiError(response, 409, "BILLING_CUSTOMER_HISTORY_UNVERIFIED", "Billing portal is unavailable for this customer.");
+    await expectApiError(response, 409, "BILLING_CUSTOMER_HISTORY_UNVERIFIED", "Billing history could not be verified. Contact support to restore subscription management.");
     expect(provider.portalRequests).toEqual([]);
     provider.portalHistoryVerified = true;
   });
@@ -1811,12 +1841,16 @@ describe("billing HTTP", () => {
       ...overrides,
     });
     const recovery = transactionId();
+    const paidRecovery = transactionId();
+    const completedRecovery = transactionId();
     const paymentMethodChange = transactionId();
     const subscriptionMismatch = transactionId();
     const customerMismatch = transactionId();
     const unrelatedOrigin = transactionId();
     const listedTransactions: Record<string, ReturnType<typeof details>> = {
       [recovery]: details(),
+      [paidRecovery]: details({ status: "paid" }),
+      [completedRecovery]: details({ status: "completed" }),
       [paymentMethodChange]: details({ status: "ready", origin: "subscription_payment_method_change" }),
       [subscriptionMismatch]: details({ providerSubscriptionId: "sub_other" }),
       [customerMismatch]: details({ providerCustomerId: "ctm_other" }),
@@ -1839,6 +1873,11 @@ describe("billing HTTP", () => {
         expect(response.status).toBe(200);
         expect(await response.json()).toMatchObject({ kind: "recovery" });
       }
+      for (const accepted of [paidRecovery, completedRecovery]) {
+        const response = await request(baseUrl, `GET /api/v1/billing/pay-transactions/${accepted}`, owner.cookie);
+        expect(response.status).toBe(200);
+        await expect(response.json()).resolves.toMatchObject({ kind: "recovery", confirmed: true });
+      }
       for (const rejected of [subscriptionMismatch, customerMismatch, unrelatedOrigin]) {
         const response = await request(baseUrl, `GET /api/v1/billing/pay-transactions/${rejected}`, owner.cookie);
         await expectApiError(response, 404, "CHECKOUT_NOT_FOUND", "No open checkout was found for that transaction.");
@@ -1854,6 +1893,33 @@ describe("billing HTTP", () => {
     } finally {
       provider.getTransactionDetails = originalGetTransactionDetails;
       transactions.restore();
+    }
+  });
+
+  it("confirms an API purchase after its intent and subscription are completed", async () => {
+    const owner = await createOwnerFromNewAddress("completed-purchase-return");
+    const transactionId = `txn_${randomUUID().replace(/-/g, "").slice(0, 26)}`;
+    const providerSubscriptionId = `sub_${randomUUID().replace(/-/g, "")}`;
+    const providerCustomerId = `ctm_${randomUUID().replace(/-/g, "")}`;
+    await seedSubscription(owner.organizationId, {
+      plan: "team", interval: "month", status: "active", provider: "paddle",
+      providerSubscriptionId, providerCustomerId,
+    });
+    await seedIntent({
+      organizationId: owner.organizationId, providerTransactionId: transactionId,
+      providerCustomerId, providerSubscriptionId, status: "completed",
+      plan: "team", interval: "month",
+    });
+    const original = provider.getTransactionDetails;
+    provider.getTransactionDetails = async (id?: string) => id === transactionId ? {
+      status: "paid", providerCustomerId, providerSubscriptionId, items: [], origin: "api",
+    } : null;
+    try {
+      const response = await request(baseUrl, `GET /api/v1/billing/pay-transactions/${transactionId}`, owner.cookie);
+      expect(response.status).toBe(200);
+      await expect(response.json()).resolves.toEqual({ kind: "purchase", confirmed: true });
+    } finally {
+      provider.getTransactionDetails = original;
     }
   });
 

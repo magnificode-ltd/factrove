@@ -752,7 +752,7 @@ describe("Factrove API client", () => {
       calls.push({ url: String(input), init });
       const url = String(input);
       if (url.endsWith("/billing/plan-change-previews")) {
-        return jsonResponse({ amountDueNow: 1200, currency: "USD", nextBilledAt: "2027-01-16T00:00:00.000Z" });
+        return jsonResponse({ amountDueNow: 1200, creditToBalance: 0, currency: "USD", nextBilledAt: "2027-01-16T00:00:00.000Z" });
       }
       if (url.endsWith("/billing/subscription")) {
         return jsonResponse({ status: "pending" }, 202);
@@ -765,6 +765,7 @@ describe("Factrove API client", () => {
     await expect(client.createCheckoutSession(body)).resolves.toEqual({ url: "https://checkout.example.com/session/1" });
     await expect(client.previewPlanChange(body)).resolves.toEqual({
       amountDueNow: 1200,
+      creditToBalance: 0,
       currency: "USD",
       nextBilledAt: "2027-01-16T00:00:00.000Z"
     });

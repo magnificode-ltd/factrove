@@ -97,7 +97,7 @@ class FakeProvider implements BillingProvider {
   }
 
   async previewPlanChange(): Promise<PlanChangePreview> {
-    return { amountDueNow: 0, currency: "USD", nextBilledAt: null };
+    return { amountDueNow: 0, creditToBalance: 0, currency: "USD", nextBilledAt: null };
   }
 
   async changePlan(): Promise<void> {}

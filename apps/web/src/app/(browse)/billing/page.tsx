@@ -79,6 +79,7 @@ export default function BillingPage() {
   const checkoutTransactionRef = useRef<string | null>(null);
   const checkoutTrackingStartedAtRef = useRef<number | null>(null);
   const paidBannerRefreshRef = useRef(false);
+  const pollInFlightRef = useRef(false);
   const checkoutBaselineRef = useRef<string | null | undefined>(undefined);
   const plansHeadingRef = useRef<HTMLHeadingElement>(null);
 
@@ -216,9 +217,12 @@ export default function BillingPage() {
       const checkoutReturned = checkoutTrackingRef.current || new URL(window.location.href).searchParams.get("checkout") === "completed";
       const returnedTransactionId = checkoutTransactionRef.current ?? new URL(window.location.href).searchParams.get("_ptxn") ?? window.sessionStorage.getItem(checkoutTransactionStorageKey);
       let transactionConfirmed = true;
+      let confirmedPurchase = false;
       if (checkoutReturned && returnedTransactionId !== null) {
         try {
-          transactionConfirmed = (await client.getPayTransaction(returnedTransactionId)).confirmed;
+          const result = await client.getPayTransaction(returnedTransactionId);
+          transactionConfirmed = result.confirmed;
+          confirmedPurchase = result.kind === "purchase" && result.confirmed;
         } catch {
           transactionConfirmed = false;
         }
@@ -234,7 +238,10 @@ export default function BillingPage() {
           subscriptionResponse?.source === "provider" &&
           subscriptionResponse.status === "active",
         hasOpenCheckout: openCheckoutResponse === true,
-        hasConfirmedReturnTransaction: returnedTransactionId !== null && transactionConfirmed,
+        hasConfirmedReturnTransaction: confirmedPurchase || (
+          returnedTransactionId !== null && transactionConfirmed &&
+          checkoutBaselineRef.current !== undefined && checkoutBaselineRef.current !== subscriptionSignature
+        ),
       });
       if (checkoutReturned && checkoutBaselineRef.current === undefined && !confirmedCheckout) {
         checkoutBaselineRef.current = subscriptionSignature;
@@ -379,19 +386,34 @@ export default function BillingPage() {
   }, [loadData]);
 
   useEffect(() => {
-    if (!trackingCheckout) return;
-    const timer = window.setInterval(() => {
+    if (!checkoutCompleted) return;
+    const poll = async () => {
       const startedAt = checkoutTrackingStartedAtRef.current;
       if (startedAt !== null && Date.now() - startedAt >= checkoutTrackingTimeoutMs) {
-        window.clearInterval(timer);
         setTrackingCheckout(false);
         checkoutTrackingRef.current = false;
-        return;
       }
-      void loadData();
-    }, 5000);
-    return () => window.clearInterval(timer);
-  }, [trackingCheckout, loadData]);
+      if (pollInFlightRef.current) return;
+      const id = checkoutTransactionRef.current ?? new URL(window.location.href).searchParams.get("_ptxn") ?? window.sessionStorage.getItem(checkoutTransactionStorageKey);
+      if (!id) return;
+      pollInFlightRef.current = true;
+      try {
+        const confirmed = (await createWebClient().getPayTransaction(id)).confirmed;
+        if (confirmed && mountedRef.current) await loadData();
+      } catch {
+        // Keep the return marker and try again while the provider processes payment.
+      } finally {
+        pollInFlightRef.current = false;
+      }
+    };
+    const timer = window.setInterval(() => void poll(), trackingCheckout ? 5000 : 30_000);
+    const focus = () => void poll();
+    window.addEventListener("focus", focus);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", focus);
+    };
+  }, [checkoutCompleted, trackingCheckout, loadData]);
 
   // The Cancel checkout button is gone by now, so focus moves to the result.
   useEffect(() => {

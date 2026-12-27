@@ -47,6 +47,7 @@ export const billingRedirectResponseSchema = z
 export const planChangePreviewResponseSchema = z
   .object({
     amountDueNow: z.number().int(),
+    creditToBalance: z.number().int(),
     currency: z.string().regex(/^[A-Z]{3}$/),
     nextBilledAt: z.string().datetime().nullable()
   })
