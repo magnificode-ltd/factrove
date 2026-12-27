@@ -823,7 +823,7 @@ describe("ensureCustomerBound", () => {
         : undefined,
     ]);
     const provider = new PaddleProvider(CONFIG, fetchImpl);
-    await expect(provider.auditPortalHistory({ providerCustomerId: "ctm_legacy", transactionIds: ["txn_owned"], subscriptionIds: ["sub_owned"] })).resolves.toBe(true);
+    await expect(provider.auditPortalHistory({ organizationId: "org_123", providerCustomerId: "ctm_legacy", transactionIds: ["txn_owned"], subscriptionIds: ["sub_owned"] })).resolves.toMatchObject({ verified: true, transactionIds: ["txn_owned"], subscriptionIds: ["sub_owned"] });
     const unknownProvider = new PaddleProvider(CONFIG, makeFetch([
       (call) => call.url.includes("/transactions?")
         ? { status: 200, body: { data: [{ id: "txn_unknown", customer_id: "ctm_legacy", subscription_id: null }], meta: { pagination: { has_more: false, next: null } } } }
@@ -832,7 +832,7 @@ describe("ensureCustomerBound", () => {
         ? { status: 200, body: { data: [], meta: { pagination: { has_more: false, next: null } } } }
         : undefined,
     ]).fetchImpl);
-    await expect(unknownProvider.auditPortalHistory({ providerCustomerId: "ctm_legacy", transactionIds: [], subscriptionIds: ["sub_owned"] })).resolves.toBe(false);
+    await expect(unknownProvider.auditPortalHistory({ organizationId: "org_123", providerCustomerId: "ctm_legacy", transactionIds: [], subscriptionIds: ["sub_owned"] })).resolves.toBe(false);
   });
 
   it("accepts transactions from a verified historical subscription after resubscription", async () => {
@@ -846,10 +846,56 @@ describe("ensureCustomerBound", () => {
     ]);
     const provider = new PaddleProvider(CONFIG, fetchImpl);
     await expect(provider.auditPortalHistory({
-      providerCustomerId: "ctm_history",
+      organizationId: "org_123", providerCustomerId: "ctm_history",
       transactionIds: ["txn_old", "txn_new"],
       subscriptionIds: ["sub_old", "sub_new"],
-    })).resolves.toBe(true);
+    })).resolves.toMatchObject({ verified: true, transactionIds: ["txn_old", "txn_new"], subscriptionIds: ["sub_old", "sub_new"] });
+  });
+
+  it("recovers a legacy subscription only when Paddle marks it for this organization", async () => {
+    const { fetchImpl } = makeFetch([
+      (call) => call.url.includes("/transactions?")
+        ? { status: 200, body: { data: [
+            { id: "txn_legacy", customer_id: "ctm_legacy", subscription_id: "sub_legacy" },
+            { id: "txn_org_marker", customer_id: "ctm_legacy", subscription_id: null, custom_data: { organizationId: "org_123" } },
+          ], meta: { pagination: { has_more: false, next: null } } } }
+        : undefined,
+      (call) => call.url.includes("/subscriptions?")
+        ? { status: 200, body: { data: [{ id: "sub_legacy", customer_id: "ctm_legacy", custom_data: { organization_id: "org_123" } }], meta: { pagination: { has_more: false, next: null } } } }
+        : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+    await expect(provider.auditPortalHistory({ organizationId: "org_123", providerCustomerId: "ctm_legacy", transactionIds: [], subscriptionIds: ["sub_current"] }))
+      .resolves.toMatchObject({ verified: true, transactionIds: expect.arrayContaining(["txn_legacy", "txn_org_marker"]), subscriptionIds: ["sub_legacy"] });
+  });
+
+  it("audits transaction histories beyond Paddle's three page boundary", async () => {
+    let transactionPage = 0;
+    const { fetchImpl, calls } = makeFetch([
+      (call) => {
+        if (!call.url.includes("/transactions?")) return undefined;
+        transactionPage += 1;
+        return {
+          status: 200,
+          body: {
+            data: Array.from({ length: 30 }, (_, i) => ({
+              id: `txn_page${transactionPage}_${i}`,
+              customer_id: "ctm_long",
+              subscription_id: null,
+            })),
+            meta: { pagination: { has_more: transactionPage < 4, next: transactionPage < 4 ? `https://sandbox-api.paddle.com/transactions?page=${transactionPage + 1}` : null } },
+          },
+        };
+      },
+      (call) => call.url.includes("/subscriptions?")
+        ? { status: 200, body: { data: [], meta: { pagination: { has_more: false, next: null } } } }
+        : undefined,
+    ]);
+    const ids = Array.from({ length: 120 }, (_, i) => `txn_page${Math.floor(i / 30) + 1}_${i % 30}`);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+    await expect(provider.auditPortalHistory({ organizationId: "org_123", providerCustomerId: "ctm_long", transactionIds: ids, subscriptionIds: [] }))
+      .resolves.toMatchObject({ verified: true, transactionIds: ids, subscriptionIds: [] });
+    expect(calls.filter((call) => call.url.includes("/transactions?")).length).toBe(4);
   });
 
   it("accepts a customer tagged for the same organization without patching it", async () => {

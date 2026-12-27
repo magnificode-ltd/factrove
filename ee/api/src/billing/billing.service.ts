@@ -1823,6 +1823,38 @@ export class BillingService {
         update: data,
       });
     } else {
+      // Keep a local ownership witness for the previous subscription before the
+      // organization-scoped row is replaced by a resubscription. This synthetic
+      // transaction key is never sent to Paddle; the provider audit verifies the
+      // subscription and its customer-wide transactions independently.
+      if (
+        row.providerSubscriptionId !== null &&
+        row.providerSubscriptionId !== s.providerSubscriptionId &&
+        row.providerCustomerId !== null &&
+        row.providerCustomerId === s.providerCustomerId
+      ) {
+        const historicalIntent = await tx.billingCheckoutIntent.findUnique({
+          where: {
+            provider_providerSubscriptionId: {
+              provider,
+              providerSubscriptionId: row.providerSubscriptionId,
+            },
+          },
+        });
+        if (historicalIntent === null) await tx.billingCheckoutIntent.create({
+          data: {
+            organizationId,
+            provider,
+            providerTransactionId: `legacy-subscription:${row.providerSubscriptionId}`,
+            providerCustomerId: row.providerCustomerId,
+            providerSubscriptionId: row.providerSubscriptionId,
+            plan: row.plan,
+            interval: row.interval,
+            extraSeats: row.extraSeats,
+            status: "completed",
+          },
+        });
+      }
       const updated = await tx.subscription.updateMany({
         where: {
           organizationId,

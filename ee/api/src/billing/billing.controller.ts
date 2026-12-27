@@ -115,6 +115,7 @@ type ProviderSubscription = {
   providerSubscriptionId: string;
   providerCustomerId: string | null;
   plan: string;
+  interval: "month" | "year";
   extraSeats: number;
 };
 
@@ -429,7 +430,7 @@ export class BillingController {
           transaction.providerCustomerId === row.providerCustomerId &&
           ["paid", "completed"].includes(transaction.status)
         ) {
-          return billingPayTransactionResponseSchema.parse({ kind: "purchase", confirmed: true });
+          return billingPayTransactionResponseSchema.parse({ kind: "purchase", confirmed: true, settled: true });
         }
       }
       if (!hasLiveSubscription(row)) {
@@ -461,6 +462,7 @@ export class BillingController {
           return billingPayTransactionResponseSchema.parse({
             kind: "purchase",
             confirmed: transaction !== null && ["paid", "completed"].includes(transaction.status),
+            ...(transaction !== null && ["paid", "completed"].includes(transaction.status) ? { settled: true } : {}),
           });
         }
       }
@@ -494,6 +496,7 @@ export class BillingController {
       return billingPayTransactionResponseSchema.parse({
         kind: "recovery",
         confirmed: ["paid", "completed"].includes(transaction.status),
+        ...(["paid", "completed"].includes(transaction.status) ? { settled: true } : {}),
       });
     });
   }
@@ -730,20 +733,62 @@ export class BillingController {
     if (foreignIntents > 0 || foreignSubscriptions > 0) {
       throw billingError(409, "BILLING_CUSTOMER_SHARED", "Billing portal is unavailable for this customer.");
     }
-    let historyVerified = false;
+    let auditedHistory: false | { verified: true; transactionIds: string[]; subscriptionIds: string[] } = false;
     try {
-      historyVerified = customerBinding.status === "bound" &&
-        typeof provider.auditPortalHistory === "function" &&
+      auditedHistory = customerBinding.status === "bound" &&
+        typeof provider.auditPortalHistory === "function" ?
         await provider.auditPortalHistory({
+          organizationId: actor.actor.organization.id,
           providerCustomerId: subscription.providerCustomerId as string,
           transactionIds,
           subscriptionIds,
-        });
+        }) : false;
     } catch {
       throw providerError();
     }
-    if (!historyVerified) {
+    if (!auditedHistory || !auditedHistory.verified) {
       throw billingError(409, "BILLING_CUSTOMER_HISTORY_UNVERIFIED", "Billing history could not be verified. Contact support to restore subscription management.");
+    }
+    const [auditedForeignIntents, auditedForeignSubscriptions] = await Promise.all([
+      auditedHistory.transactionIds.length === 0 && auditedHistory.subscriptionIds.length === 0 ? Promise.resolve(0) :
+        this.prisma.billingCheckoutIntent.count({ where: {
+          provider: provider.name, organizationId: { not: actor.actor.organization.id },
+          OR: [
+            ...(auditedHistory.transactionIds.length ? [{ providerTransactionId: { in: auditedHistory.transactionIds } }] : []),
+            ...(auditedHistory.subscriptionIds.length ? [{ providerSubscriptionId: { in: auditedHistory.subscriptionIds } }] : []),
+          ],
+        } }),
+      auditedHistory.subscriptionIds.length === 0 ? Promise.resolve(0) : this.prisma.subscription.count({ where: {
+        provider: provider.name, organizationId: { not: actor.actor.organization.id },
+        providerSubscriptionId: { in: auditedHistory.subscriptionIds },
+      } }),
+    ]);
+    if (auditedForeignIntents > 0 || auditedForeignSubscriptions > 0) {
+      throw billingError(409, "BILLING_CUSTOMER_SHARED", "Billing portal is unavailable for this customer.");
+    }
+    // A complete provider audit can recover pre-intent subscriptions only when
+    // their provider record carried this organization marker. Persist those
+    // verified IDs so later portal requests do not depend on reconstructing
+    // ownership from a subscription row that has since been replaced.
+    const existingHistoricalIds = new Set(ownedIntents.flatMap((intent) => intent.providerSubscriptionId === null ? [] : [intent.providerSubscriptionId]));
+    const verifiedHistoricalIds = auditedHistory.subscriptionIds.filter((id) =>
+      !existingHistoricalIds.has(id) && !subscriptionIds.includes(id),
+    );
+    if (verifiedHistoricalIds.length > 0) {
+      await this.prisma.billingCheckoutIntent.createMany({
+        data: verifiedHistoricalIds.map((providerSubscriptionId) => ({
+          organizationId: actor.actor.organization.id,
+          provider: provider.name,
+          providerTransactionId: `legacy-subscription:${providerSubscriptionId}`,
+          providerCustomerId: subscription.providerCustomerId as string,
+          providerSubscriptionId,
+          plan: subscription.plan,
+          interval: subscription.interval,
+          extraSeats: subscription.extraSeats,
+          status: "completed",
+        })),
+        skipDuplicates: true,
+      });
     }
     if (customerBinding.taggedOrganizationId === null) {
       try {
@@ -2058,7 +2103,7 @@ export class BillingController {
   private async requireProviderSubscription(organizationId: string, requireCustomer: boolean): Promise<ProviderSubscription> {
     const row = await this.prisma.subscription.findUnique({
       where: { organizationId },
-      select: { provider: true, providerCustomerId: true, providerSubscriptionId: true, plan: true, extraSeats: true },
+      select: { provider: true, providerCustomerId: true, providerSubscriptionId: true, plan: true, interval: true, extraSeats: true },
     });
     if (
       row === null ||
@@ -2072,6 +2117,7 @@ export class BillingController {
       providerSubscriptionId: row.providerSubscriptionId,
       providerCustomerId: row.providerCustomerId,
       plan: row.plan,
+      interval: row.interval,
       extraSeats: row.extraSeats,
     };
   }

@@ -52,7 +52,7 @@ export const planChangePreviewResponseSchema = z
     currency: z.string().regex(/^[A-Z]{3}$/),
     nextBilledAt: z.string().datetime().nullable()
   })
-  .strict();
+  .passthrough();
 
 // 202; a later server event updates the row.
 export const changeSubscriptionResponseSchema = z
@@ -81,7 +81,7 @@ export const billingSubscriptionResponseSchema = z
     openCheckout: z.boolean().optional(),
     openCheckoutTransactionId: z.string().optional()
   })
-  .strict();
+  .passthrough();
 
 // Minor units.
 export const billingPriceSchema = z
@@ -131,8 +131,9 @@ export const billingPayTransactionResponseSchema = z
   .object({
     kind: z.enum(["purchase", "recovery"]),
     confirmed: z.boolean(),
+    settled: z.boolean().optional(),
   })
-  .strict();
+  .passthrough();
 
 export type BillingPlanKey = z.infer<typeof billingPlanKeySchema>;
 export type BillingInterval = z.infer<typeof billingIntervalSchema>;

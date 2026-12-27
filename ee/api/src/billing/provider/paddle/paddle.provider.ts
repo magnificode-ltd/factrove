@@ -60,7 +60,7 @@ export type PaddleFetch = (
 const REQUEST_TIMEOUT_MS = 10_000;
 const MAX_SUBSCRIPTION_LIST_PAGES = 500;
 const MAX_TRANSACTION_LIST_PAGES = 500;
-const MAX_PORTAL_AUDIT_PAGES = 3;
+const MAX_PORTAL_AUDIT_PAGES = 20;
 const BASE_URLS: Record<PaddleConfig["environment"], string> = {
   sandbox: "https://sandbox-api.paddle.com",
   production: "https://api.paddle.com",
@@ -167,6 +167,14 @@ function customerOrganizationTag(customer: Record<string, unknown>): CustomerOrg
     organizationId:
       typeof organizationId === "string" && organizationId.length > 0 ? organizationId : null,
   };
+}
+
+function hasOrganizationMarker(customData: Record<string, unknown> | null, organizationId: string): boolean {
+  if (customData === null) return false;
+  const markers = ["organization_id", "organizationId"]
+    .filter((key) => Object.prototype.hasOwnProperty.call(customData, key))
+    .map((key) => customData[key]);
+  return markers.length > 0 && markers.every((value) => value === organizationId);
 }
 
 function requirePagination(raw: Record<string, unknown>, code: string): Record<string, unknown> {
@@ -668,28 +676,34 @@ export class PaddleProvider implements BillingProvider {
     };
   }
 
-  // Portal history is verified against server-owned IDs by the caller. Never
-  // authorize customer-wide access from transaction custom_data.
-  async auditPortalHistory(i: { providerCustomerId: string; transactionIds: readonly string[]; subscriptionIds: readonly string[] }): Promise<boolean> {
-    const { providerCustomerId, transactionIds: knownTransactionIds, subscriptionIds: knownSubscriptionIds } = i;
+  // Known server-owned IDs are accepted as before. Older records can also be
+  // recovered when Paddle itself carries an exact organization marker.
+  async auditPortalHistory(i: { organizationId: string; providerCustomerId: string; transactionIds: readonly string[]; subscriptionIds: readonly string[] }): Promise<false | { verified: true; transactionIds: string[]; subscriptionIds: string[] }> {
+    const { organizationId, providerCustomerId, transactionIds: knownTransactionIds, subscriptionIds: knownSubscriptionIds } = i;
     const deadline = this.clock() + 30_000;
     let url = `${this.baseUrl}/transactions?customer_id=${encodeURIComponent(providerCustomerId)}&per_page=100`;
     const knownTransactions = new Set(knownTransactionIds);
     const knownSubscriptions = new Set(knownSubscriptionIds);
+    const transactionRecords: Array<{ id: string; subscriptionId: string | null; taggedToOrganization: boolean }> = [];
+    const auditedTransactions = new Set<string>();
+    const auditedSubscriptions = new Set<string>();
     let transactionListComplete = false;
     for (let page = 0; page < MAX_PORTAL_AUDIT_PAGES; page += 1) {
       const raw = await this.request("GET", url, undefined, { deadline });
       if (!Array.isArray(raw.data)) throw new PaddleApiError(200, "invalid_transaction_list");
       for (const value of raw.data) {
         const transaction = asRecord(value);
+        if (transaction === null) return false;
         const id = stringField(transaction, "id");
         const subscriptionId = stringField(transaction, "subscription_id");
-        if (
-          id === null ||
-          stringField(transaction, "customer_id") !== providerCustomerId ||
-          (subscriptionId !== null && !knownSubscriptions.has(subscriptionId)) ||
-          (!knownTransactions.has(id) && subscriptionId === null)
-        ) return false;
+        if (id === null || stringField(transaction, "customer_id") !== providerCustomerId) return false;
+        const customData = asRecord(transaction.custom_data);
+        const taggedToOrganization = hasOrganizationMarker(customData, organizationId);
+        transactionRecords.push({ id, subscriptionId, taggedToOrganization });
+        if (taggedToOrganization) {
+          auditedTransactions.add(id);
+          if (subscriptionId !== null) auditedSubscriptions.add(subscriptionId);
+        }
       }
       const pagination = requirePagination(raw, "incomplete_transaction_list");
       if (!pagination.has_more) {
@@ -708,11 +722,24 @@ export class PaddleProvider implements BillingProvider {
       if (!Array.isArray(raw.data)) throw new PaddleApiError(200, "invalid_subscription_list");
       for (const value of raw.data) {
         const subscription = asRecord(value);
+        if (subscription === null) return false;
         const id = stringField(subscription, "id");
-        if (id === null || !knownSubscriptions.has(id) || stringField(subscription, "customer_id") !== providerCustomerId) return false;
+        if (id === null || stringField(subscription, "customer_id") !== providerCustomerId) return false;
+        const customData = asRecord(subscription.custom_data);
+        if (knownSubscriptions.has(id) || hasOrganizationMarker(customData, organizationId)) auditedSubscriptions.add(id);
+        else return false;
       }
       const pagination = requirePagination(raw, "incomplete_subscription_list");
-      if (!pagination.has_more) return true;
+      if (!pagination.has_more) {
+        for (const transaction of transactionRecords) {
+          const linkedToVerifiedSubscription = transaction.subscriptionId !== null && auditedSubscriptions.has(transaction.subscriptionId);
+          if (knownTransactions.has(transaction.id) || transaction.taggedToOrganization || linkedToVerifiedSubscription) {
+            auditedTransactions.add(transaction.id);
+            if (transaction.subscriptionId !== null) auditedSubscriptions.add(transaction.subscriptionId);
+          } else return false;
+        }
+        return { verified: true, transactionIds: [...auditedTransactions], subscriptionIds: [...auditedSubscriptions] };
+      }
       const next = stringField(pagination, "next");
       if (next === null) throw new PaddleApiError(200, "incomplete_subscription_list");
       this.validateApiUrl(next);

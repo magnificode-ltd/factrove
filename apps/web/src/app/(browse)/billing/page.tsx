@@ -133,13 +133,15 @@ export default function BillingPage() {
     window.location.assign(url);
   }, []);
 
-  const loadData = useCallback(async (options: { preserveDialog?: boolean } = {}) => {
+  const loadData = useCallback(async (options: { preserveDialog?: boolean; background?: boolean } = {}) => {
     const seq = ++loadSeqRef.current;
-    setOwnerOnly(false);
+    if (!options.background) setOwnerOnly(false);
     if (!options.preserveDialog) setChangeDialog(null);
-    if (initialLoadRef.current) setIsLoading(true);
-    setActionError(null);
-    setLoadFailedAfterEnabled(false);
+    if (initialLoadRef.current && !options.background) setIsLoading(true);
+    if (!options.background) {
+      setActionError(null);
+      setLoadFailedAfterEnabled(false);
+    }
 
     const client = createWebClient();
 
@@ -154,6 +156,7 @@ export default function BillingPage() {
       entitlementsResponse = entitlements;
     } catch (caught) {
       if (!mountedRef.current || seq !== loadSeqRef.current) return;
+      if (options.background && !(caught instanceof FactroveApiError && caught.status === 401)) return;
       if (caught instanceof FactroveApiError && caught.status === 401) {
         const enabled = await billingEnabledForInstance();
         if (!mountedRef.current || seq !== loadSeqRef.current) return;
@@ -220,11 +223,13 @@ export default function BillingPage() {
       const returnedTransactionId = checkoutTransactionRef.current ?? new URL(window.location.href).searchParams.get("_ptxn") ?? window.sessionStorage.getItem(checkoutTransactionStorageKey);
       let transactionConfirmed = true;
       let confirmedPurchase = false;
+      let transactionSettled = false;
       if (checkoutReturned && returnedTransactionId !== null) {
         try {
           const result = await client.getPayTransaction(returnedTransactionId);
           transactionConfirmed = result.confirmed;
-          confirmedPurchase = result.kind === "purchase" && result.confirmed;
+          confirmedPurchase = result.kind === "purchase" && (result.settled ?? result.confirmed);
+          transactionSettled = result.settled === true;
         } catch {
           transactionConfirmed = false;
         }
@@ -233,7 +238,8 @@ export default function BillingPage() {
       const subscriptionSignature = subscriptionResponse === null
         ? null
         : JSON.stringify(subscriptionResponse);
-      const confirmedCheckout = checkoutReturned && transactionConfirmed && checkoutReturnConfirmed({
+      const confirmedCheckout = checkoutReturned && transactionConfirmed && (
+        (returnedTransactionId !== null && transactionSettled) || checkoutReturnConfirmed({
         baseline: checkoutBaselineRef.current,
         current: subscriptionSignature,
         isActiveProviderSubscription:
@@ -243,8 +249,9 @@ export default function BillingPage() {
         hasConfirmedReturnTransaction: confirmedPurchase || (
           returnedTransactionId !== null && transactionConfirmed &&
           checkoutBaselineRef.current !== undefined && checkoutBaselineRef.current !== subscriptionSignature
-        ),
-      });
+        ) || (returnedTransactionId === null && checkoutReturned),
+        })
+      );
       if (checkoutReturned && checkoutBaselineRef.current === undefined && !confirmedCheckout) {
         checkoutBaselineRef.current = subscriptionSignature;
       }
@@ -283,17 +290,19 @@ export default function BillingPage() {
       if (caught instanceof FactroveApiError && caught.status === 403 && caught.code === "FORBIDDEN") {
         setSuspended(entitlementsResponse.status === "suspended");
         setOwnerOnly(true);
-      } else {
+      } else if (!options.background) {
         setLoadFailedAfterEnabled(true);
         handleActionError(caught);
       }
-      setChangeDialog(null);
-      setSubscription(null);
-      setOfferedPlans([]);
-      setEntitlements(null);
-      setOpenCheckout(false);
-      setOpenCheckoutTransactionId(null);
-      setIsLoading(false);
+      if (!options.background || (caught instanceof FactroveApiError && (caught.status === 401 || caught.status === 403))) {
+        setChangeDialog(null);
+        setSubscription(null);
+        setOfferedPlans([]);
+        setEntitlements(null);
+        setOpenCheckout(false);
+        setOpenCheckoutTransactionId(null);
+        setIsLoading(false);
+      }
     }
   }, [handleActionError]);
 
@@ -404,13 +413,22 @@ export default function BillingPage() {
       if (startedAt !== null && now - startedAt >= checkoutTrackingTimeoutMs) lastSlowCheckoutPollAtRef.current = now;
       if (pollInFlightRef.current) return;
       const id = checkoutTransactionRef.current ?? new URL(window.location.href).searchParams.get("_ptxn") ?? window.sessionStorage.getItem(checkoutTransactionStorageKey);
-      if (!id) return;
+      if (!id) {
+        pollInFlightRef.current = true;
+        try {
+          await loadData({ preserveDialog: true, background: true });
+        } finally {
+          pollInFlightRef.current = false;
+        }
+        return;
+      }
       pollInFlightRef.current = true;
       try {
         const client = createWebClient();
-        const confirmed = (await client.getPayTransaction(id)).confirmed;
+        const result = await client.getPayTransaction(id);
+        const confirmed = result.settled ?? result.confirmed;
         if (confirmed && mountedRef.current) {
-          await loadData({ preserveDialog: true });
+          await loadData({ preserveDialog: true, background: true });
         }
       } catch {
         // Keep the return marker and try again while the provider processes payment.

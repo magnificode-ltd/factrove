@@ -45,7 +45,7 @@ type PageState =
   | { status: "error"; message: string }
   | { status: "ready"; transactionId: string; recovery: boolean }
   | { status: "closed"; transactionId: string; recovery: boolean }
-  | { status: "completed" }
+  | { status: "completed"; transactionId: string }
   | { status: "canceled" };
 
 function getErrorMessage(error: unknown): string {
@@ -265,7 +265,7 @@ export default function BillingPayPage() {
           const handleEvent = (event: PaddleEvent) => {
             switch (event.name) {
               case "checkout.completed":
-                setState({ status: "completed" });
+                setState({ status: "completed", transactionId });
                 break;
               case "checkout.closed":
                 setState((current) =>
@@ -296,7 +296,7 @@ export default function BillingPayPage() {
                 token: clientToken,
                 checkout: {
                   settings: {
-                    successUrl: `${window.location.origin}/billing?checkout=completed`,
+                    successUrl: `${window.location.origin}/billing?checkout=completed&_ptxn=${encodeURIComponent(transactionId)}`,
                     allowLogout: false,
                   },
                 },
@@ -517,7 +517,7 @@ export default function BillingPayPage() {
             </p>
             <div className="flex flex-wrap items-center gap-3">
               <Button asChild variant="default">
-                <a href="/billing?checkout=completed">Return to billing</a>
+                <a href={`/billing?checkout=completed&_ptxn=${encodeURIComponent(state.transactionId)}`}>Return to billing</a>
               </Button>
             </div>
           </CardContent>

@@ -808,10 +808,10 @@ describe("BillingPayPage", () => {
       "text-muted-foreground",
     );
     expect(
-      container.querySelector('a[href="/billing?checkout=completed"]'),
+      container.querySelector('a[href="/billing?checkout=completed&_ptxn=txn_0123456789abcdefghjkmnpqrs"]'),
     ).not.toBeNull();
     expect(
-      container.querySelector('a[href="/billing?checkout=completed"]')
+      container.querySelector('a[href="/billing?checkout=completed&_ptxn=txn_0123456789abcdefghjkmnpqrs"]')
         ?.parentElement?.className,
     ).toContain("gap-3");
   });

@@ -1990,6 +1990,13 @@ describe("BillingService.recordAndApply", () => {
       providerSubscriptionId: "sub_new",
       status: "active",
     });
+    expect([...prisma.intents.values()]).toContainEqual(expect.objectContaining({
+      organizationId: "org_1",
+      providerTransactionId: "legacy-subscription:sub_old",
+      providerSubscriptionId: "sub_old",
+      providerCustomerId: "ct_1",
+      status: "completed",
+    }));
     expect(sent).toHaveLength(0);
   });
 
@@ -4959,6 +4966,7 @@ describe("BillingController.changeSubscription", () => {
       },
       billingCheckoutIntent: {
         findUnique: async () => null,
+        create: async ({ data }: { data: Record<string, unknown> }) => ({ id: "legacy-intent", ...data }),
       },
       billingEvent: {
         findUnique: async () => null,

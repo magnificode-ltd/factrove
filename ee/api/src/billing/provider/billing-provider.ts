@@ -158,7 +158,7 @@ export interface BillingProvider {
     providerCustomerId: string;
     attributableCustomerIds: readonly string[];
   }): Promise<CustomerBindingResult>;
-  auditPortalHistory?(i: { providerCustomerId: string; transactionIds: readonly string[]; subscriptionIds: readonly string[] }): Promise<boolean>;
+  auditPortalHistory?(i: { organizationId: string; providerCustomerId: string; transactionIds: readonly string[]; subscriptionIds: readonly string[] }): Promise<false | { verified: true; transactionIds: string[]; subscriptionIds: string[] }>;
   previewPlanChange(i: { providerSubscriptionId: string; plan: PlanKey; interval: Interval; extraSeats: number }): Promise<PlanChangePreview>;
   changePlan(
     i: { providerSubscriptionId: string; plan: PlanKey; interval: Interval; extraSeats: number },

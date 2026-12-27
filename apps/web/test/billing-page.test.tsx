@@ -688,6 +688,53 @@ it("confirms an active subscription on the real checkout return URL without _ptx
   expect(window.sessionStorage.getItem("factrove.checkout-return-transaction")).toBeNull();
 });
 
+it("refreshes billing and clears a return when the return URL has no transaction ID or stored ID", async () => {
+  window.location.search = "?checkout=completed";
+  window.location.href = `${window.location.origin}${window.location.pathname}?checkout=completed`;
+  const replaceState = vi.spyOn(window.history, "replaceState");
+  mockEnabledBilling({ subscription: activeProviderSubscription });
+
+  await renderBillingPage(billingProps("owner"));
+
+  expect(getBillingSubscription).toHaveBeenCalledOnce();
+  expect(getPayTransaction).not.toHaveBeenCalled();
+  expect(container.textContent).not.toContain("Checkout completed");
+  expect(replaceState).toHaveBeenCalled();
+});
+
+it("clears a settled recovery return when the subscription did not change", async () => {
+  setCheckoutCompleted();
+  mockEnabledBilling({ subscription: { ...activeProviderSubscription, status: "past_due" } });
+  getPayTransaction.mockResolvedValue({ kind: "recovery", confirmed: true, settled: true });
+  const replaceState = vi.spyOn(window.history, "replaceState");
+
+  await renderBillingPage(billingProps("owner"));
+
+  expect(container.textContent).not.toContain("Checkout completed");
+  expect(replaceState).toHaveBeenCalled();
+});
+
+it("keeps action feedback while background checkout retries refresh billing", async () => {
+  let poll: (() => void) | undefined;
+  vi.spyOn(window, "setInterval").mockImplementation(((callback: TimerHandler) => {
+    poll = callback as () => void;
+    return 1;
+  }) as typeof window.setInterval);
+  setCheckoutCompleted();
+  getPayTransaction.mockResolvedValue({ kind: "purchase", confirmed: false });
+  mockEnabledBilling({ subscription: activeProviderSubscription });
+  createPortalSession.mockRejectedValue(new Error("portal unavailable"));
+  await renderBillingPage(billingProps("owner"));
+
+  await clickButton("Manage Subscription");
+  expect(container.textContent).toContain("Action failed. Try again.");
+  getPayTransaction.mockResolvedValue({ kind: "purchase", confirmed: true });
+  await act(async () => { poll?.(); });
+  await flush();
+
+  expect(container.textContent).toContain("Action failed. Try again.");
+});
+
 it("keeps polling beyond the old timeout without replacing billing controls, then confirms the transaction", async () => {
   let now = Date.now();
   vi.spyOn(Date, "now").mockImplementation(() => now);

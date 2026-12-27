@@ -1025,7 +1025,7 @@ describe("BillingController.getPayTransaction", () => {
       { ...storedSubscription, status: "active" },
     );
     await expect(controller.getPayTransaction(request, transactionId)).resolves.toEqual({
-      kind: "recovery", confirmed: true,
+      kind: "recovery", confirmed: true, settled: true,
     });
   });
 
