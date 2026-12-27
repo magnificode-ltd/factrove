@@ -157,6 +157,7 @@ function createController(
     subscription: {
       findUnique: subscriptionFindUnique,
       findMany: subscriptionFindMany,
+      count: vi.fn(async () => 0),
     },
     member: { findUnique: memberFindUnique },
     billingCheckoutIntent: {
@@ -1046,11 +1047,42 @@ describe("BillingController.getPayTransaction", () => {
     });
   });
 
+  it("keeps the legacy recovery result when Paddle omits transaction customer_id", async () => {
+    const { provider } = providerWithTransaction(transactionDetails({
+      status: "ready",
+      providerCustomerId: null,
+      origin: "subscription_payment_method_change",
+    }));
+    const { controller } = createController(
+      sessionActor("org_active", "membership_owner"), "owner", provider, null, storedSubscription,
+    );
+    await expect(controller.getPayTransaction(request, transactionId))
+      .resolves.toEqual({ kind: "recovery" });
+  });
+
+  it("does not scan payment history or fail when the requested renewal lacks a billing period", async () => {
+    const getTransactionDetails = vi.fn(async () => transactionDetails({
+      status: "paid", origin: "subscription_recurring", collectionMode: "automatic",
+      billingPeriodEnd: null,
+    }));
+    const getLastPaidPeriodEnd = vi.fn(async () => { throw new Error("should not scan history"); });
+    const provider = { name: "paddle", getTransactionDetails, getLastPaidPeriodEnd } as unknown as BillingProvider;
+    const { controller } = createController(
+      sessionActor("org_active", "membership_owner"), "owner", provider, null,
+      { ...storedSubscription, currentPeriodEnd: new Date("2030-01-01T00:00:00.000Z") },
+    );
+    await expect(controller.getCheckoutConfirmation(request, transactionId))
+      .resolves.toEqual({ kind: "recovery", confirmed: false });
+    expect(getTransactionDetails).toHaveBeenCalledTimes(1);
+    expect(getLastPaidPeriodEnd).not.toHaveBeenCalled();
+  });
+
   it("rejects a paid renewal on the reopen route and confirms it after the stored period advances", async () => {
     const { provider } = providerWithTransaction(transactionDetails({
       status: "paid",
       origin: "subscription_recurring",
       collectionMode: "automatic",
+      billingPeriodEnd: new Date("2030-01-01T00:00:00.000Z"),
       providerCustomerId: storedSubscription.providerCustomerId,
       providerSubscriptionId: storedSubscription.providerSubscriptionId,
     }));

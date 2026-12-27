@@ -60,7 +60,6 @@ export type PaddleFetch = (
 const REQUEST_TIMEOUT_MS = 10_000;
 const MAX_SUBSCRIPTION_LIST_PAGES = 500;
 const MAX_TRANSACTION_LIST_PAGES = 500;
-const MAX_PORTAL_AUDIT_PAGES = 20;
 const BASE_URLS: Record<PaddleConfig["environment"], string> = {
   sandbox: "https://sandbox-api.paddle.com",
   production: "https://api.paddle.com",
@@ -670,107 +669,6 @@ export class PaddleProvider implements BillingProvider {
 
   // Known server-owned IDs are accepted as before. Older records can also be
   // recovered when Paddle itself carries an exact organization marker.
-  async auditPortalHistory(i: { organizationId: string; providerCustomerId: string; transactionIds: readonly string[]; subscriptionIds: readonly string[]; cursor?: import("../billing-provider.js").PortalHistoryAuditCursor }): Promise<false | { verified: true; transactionIds: string[]; subscriptionIds: string[] } | { inProgress: true; cursor: import("../billing-provider.js").PortalHistoryAuditCursor }> {
-    const { providerCustomerId, transactionIds: knownTransactionIds, subscriptionIds: knownSubscriptionIds } = i;
-    const deadline = this.clock() + 30_000;
-    const knownTransactions = new Set(knownTransactionIds);
-    const knownSubscriptions = new Set(knownSubscriptionIds);
-    const transactionRecords = i.cursor?.transactionRecords ?? [];
-    const auditedSubscriptions = new Set(i.cursor?.subscriptionIds ?? []);
-    let phase = i.cursor?.phase ?? "transactions";
-    let reconciling = i.cursor?.reconcile === true;
-    let detailIndex = i.cursor?.detailIndex;
-    let url = i.cursor?.nextUrl ?? `${this.baseUrl}/transactions?customer_id=${encodeURIComponent(providerCustomerId)}&per_page=100`;
-    const initialTransactionsUrl = `${this.baseUrl}/transactions?customer_id=${encodeURIComponent(providerCustomerId)}&per_page=100`;
-    const inProgress = (): { inProgress: true; cursor: import("../billing-provider.js").PortalHistoryAuditCursor } => ({
-      inProgress: true,
-      cursor: { phase, nextUrl: url, transactionRecords, subscriptionIds: [...auditedSubscriptions], reconcile: reconciling, ...(detailIndex === undefined ? {} : { detailIndex }) },
-    });
-    if (detailIndex !== undefined) {
-      const ids = [...auditedSubscriptions];
-      for (let index = detailIndex; index < ids.length; index += 1) {
-        try {
-          const current = unwrapData(await this.request("GET", `${this.baseUrl}/subscriptions/${encodeURIComponent(ids[index]!)}`, undefined, { deadline }));
-          if (stringField(current, "id") !== ids[index] || stringField(current, "customer_id") !== providerCustomerId) return false;
-        } catch (error) {
-          if (error instanceof PaddleApiError && error.status === 404) return false;
-          if (isDeadlineOrAbortError(error)) { detailIndex = index; return inProgress(); }
-          throw error;
-        }
-      }
-      detailIndex = undefined;
-      const auditedTransactions = new Set<string>();
-      for (const transaction of transactionRecords) {
-        if (knownTransactions.has(transaction.id) || (transaction.subscriptionId !== null && auditedSubscriptions.has(transaction.subscriptionId))) {
-          auditedTransactions.add(transaction.id);
-        } else return false;
-      }
-      return { verified: true, transactionIds: [...auditedTransactions], subscriptionIds: [...auditedSubscriptions] };
-    }
-    for (let page = 0; page < MAX_PORTAL_AUDIT_PAGES; page += 1) {
-      let raw: Record<string, unknown>;
-      try {
-        raw = await this.request("GET", url, undefined, { deadline });
-      } catch (error) {
-        if (isDeadlineOrAbortError(error)) return inProgress();
-        throw error;
-      }
-      if (!Array.isArray(raw.data)) throw new PaddleApiError(200, phase === "transactions" ? "invalid_transaction_list" : "invalid_subscription_list");
-      for (const value of raw.data) {
-        const record = asRecord(value);
-        if (record === null) return false;
-        const id = stringField(record, "id");
-        if (id === null || stringField(record, "customer_id") !== providerCustomerId) return false;
-        if (phase === "transactions") {
-          transactionRecords.push({ id, subscriptionId: stringField(record, "subscription_id") });
-        } else if (knownSubscriptions.has(id)) {
-          auditedSubscriptions.add(id);
-        } else return false;
-      }
-      const pagination = requirePagination(raw, phase === "transactions" ? "incomplete_transaction_list" : "incomplete_subscription_list");
-      if (pagination.has_more) {
-        const next = stringField(pagination, "next");
-        if (next === null) throw new PaddleApiError(200, "incomplete_transaction_list");
-        this.validateApiUrl(next);
-        url = next;
-      } else if (phase === "transactions") {
-        phase = "subscriptions";
-        url = `${this.baseUrl}/subscriptions?customer_id=${encodeURIComponent(providerCustomerId)}&per_page=100`;
-      } else {
-        if (!reconciling) {
-          // The first pass can span multiple calls. Start again from the newest
-          // provider records before trusting its cached results.
-          reconciling = true;
-          phase = "transactions";
-          url = initialTransactionsUrl;
-          continue;
-        }
-        // Paddle pages are ordered newest first and are not snapshot-isolated.
-        // Re-read both heads after the complete scans; a new provider-only row
-        // arriving behind a checkpoint changes the head and invalidates the view.
-        try {
-          const [transactionHead, subscriptionHead] = await Promise.all([
-            this.request("GET", initialTransactionsUrl, undefined, { deadline }),
-            this.request("GET", `${this.baseUrl}/subscriptions?customer_id=${encodeURIComponent(providerCustomerId)}&per_page=100`, undefined, { deadline }),
-          ]);
-          const txData = Array.isArray(transactionHead.data) ? transactionHead.data : [];
-          const subData = Array.isArray(subscriptionHead.data) ? subscriptionHead.data : [];
-          const firstTx = txData.length > 0 ? stringField(asRecord(txData[0]) ?? {}, "id") : null;
-          const firstSub = subData.length > 0 ? stringField(asRecord(subData[0]) ?? {}, "id") : null;
-          if (firstTx !== (transactionRecords[0]?.id ?? null) || firstSub !== ([...auditedSubscriptions][0] ?? null)) return false;
-        } catch (error) {
-          if (isDeadlineOrAbortError(error)) return inProgress();
-          throw error;
-        }
-        // Cached and newly observed subscription IDs must still belong to this
-        // customer at the time the portal token is issued.
-        detailIndex = 0;
-        return this.auditPortalHistory({ ...i, cursor: { phase, nextUrl: url, transactionRecords, subscriptionIds: [...auditedSubscriptions], reconcile: reconciling, detailIndex } });
-      }
-    }
-    return inProgress();
-  }
-
   async checkCustomerBound(i: {
     organizationId: string;
     providerCustomerId: string;
@@ -899,15 +797,21 @@ export class PaddleProvider implements BillingProvider {
 
   async createPortalSession(i: {
     providerCustomerId: string;
-    providerSubscriptionId: string;
+    providerSubscriptionIds: readonly string[];
   }): Promise<{ url: string }> {
     const raw = await this.request(
       "POST",
       `${this.baseUrl}/customers/${encodeURIComponent(i.providerCustomerId)}/portal-sessions`,
-      { subscription_ids: [i.providerSubscriptionId] },
+      { subscription_ids: [...new Set(i.providerSubscriptionIds)].slice(0, 25) },
     );
     const urls = asRecord(unwrapData(raw).urls);
-    const url = stringField(asRecord(urls?.general), "overview");
+    const subscriptions = Array.isArray(urls?.subscriptions) ? urls.subscriptions : [];
+    const requestedId = i.providerSubscriptionIds[0];
+    const entry = subscriptions.find((value) => {
+      const record = asRecord(value);
+      return stringField(record, "subscription_id") === requestedId || stringField(record, "id") === requestedId;
+    });
+    const url = stringField(asRecord(entry), "view_subscription");
     if (url === null) {
       throw new PaddleApiError(200, "missing_portal_url");
     }
@@ -1044,6 +948,8 @@ export class PaddleProvider implements BillingProvider {
     const items = transactionItems(transaction.items);
     const origin = stringField(transaction, "origin");
     const collectionMode = stringField(transaction, "collection_mode");
+    const periodEndValue = stringField(asRecord(transaction.billing_period), "ends_at");
+    const periodEnd = periodEndValue === null ? null : new Date(periodEndValue);
     return {
       status,
       providerCustomerId: stringField(transaction, "customer_id"),
@@ -1051,6 +957,7 @@ export class PaddleProvider implements BillingProvider {
       items,
       ...(origin === null ? {} : { origin }),
       ...(collectionMode === null ? {} : { collectionMode }),
+      ...(periodEnd !== null && Number.isFinite(periodEnd.getTime()) ? { billingPeriodEnd: periodEnd } : {}),
     };
   }
 

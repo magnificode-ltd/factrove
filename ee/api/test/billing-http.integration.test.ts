@@ -172,11 +172,7 @@ class FakeProvider implements BillingProvider {
   readonly previewRequests: PreviewPlanChangeInput[] = [];
   readonly changePlanRequests: ChangePlanInput[] = [];
   readonly portalRequests: PortalSessionInput[] = [];
-  readonly portalHistoryRequests: Parameters<NonNullable<BillingProvider["auditPortalHistory"]>>[0][] = [];
-  portalHistoryVerified = true;
-  portalHistoryInProgressOnce = false;
-  portalHistoryExtraTransactionIds: string[] = [];
-  portalHistoryExtraSubscriptionIds: string[] = [];
+  customerHistoryBound = true;
   paidPeriodEnd: Date | null = null;
   legacyCustomerUnbound = false;
   readonly customerBindingChecks: Parameters<BillingProvider["checkCustomerBound"]>[0][] = [];
@@ -190,7 +186,6 @@ class FakeProvider implements BillingProvider {
     this.previewRequests.length = 0;
     this.changePlanRequests.length = 0;
     this.portalRequests.length = 0;
-    this.portalHistoryRequests.length = 0;
     this.customerBindingChecks.length = 0;
     this.customerBindingWrites.length = 0;
     this.transactionIdsBySubscription.clear();
@@ -234,7 +229,7 @@ class FakeProvider implements BillingProvider {
           status: "bound",
           providerCustomerId: input.providerCustomerId,
           taggedOrganizationId: this.legacyCustomerUnbound ? null : input.organizationId,
-          ...(this.portalHistoryVerified
+          ...(this.customerHistoryBound
             ? { historyOrganizationId: input.organizationId }
             : {}),
         }
@@ -264,21 +259,6 @@ class FakeProvider implements BillingProvider {
         };
   }
 
-  async auditPortalHistory(input: Parameters<NonNullable<BillingProvider["auditPortalHistory"]>>[0]): ReturnType<NonNullable<BillingProvider["auditPortalHistory"]>> {
-    this.portalHistoryRequests.push(input);
-    if (this.portalHistoryInProgressOnce && input.cursor === undefined) {
-      return {
-        inProgress: true,
-        cursor: {
-          phase: "transactions",
-          nextUrl: "https://sandbox-api.paddle.com/transactions?page=21",
-          transactionRecords: [],
-          subscriptionIds: [],
-        },
-      };
-    }
-    return this.portalHistoryVerified ? { verified: true, transactionIds: [...input.transactionIds, ...this.portalHistoryExtraTransactionIds], subscriptionIds: [...input.subscriptionIds, ...this.portalHistoryExtraSubscriptionIds] } : false;
-  }
 
   async getLastPaidPeriodEnd(): Promise<Date | null> {
     return this.paidPeriodEnd;
@@ -1137,13 +1117,13 @@ describe("billing HTTP", () => {
     await expect(response.json()).resolves.toEqual({ url: "https://example.com/portal" });
     expect(provider.portalRequests).toContainEqual({
       providerCustomerId: "ctm_portal_session",
-      providerSubscriptionId: "sub_portal_session",
+      providerSubscriptionIds: ["sub_portal_session"],
     });
   });
 
-  it("persists bounded portal audit progress and resumes it on the next owner request", async () => {
+  it("creates a subscription-scoped portal link without relying on resumable provider history", async () => {
     const owner = await createOwnerOrganization(baseUrl, "portal-progress");
-    provider.portalHistoryInProgressOnce = true;
+
     await seedSubscription(owner.organizationId, {
       plan: "team", interval: "year", status: "active", extraSeats: 1,
       provider: "paddle", providerSubscriptionId: "sub_portal_progress",
@@ -1151,14 +1131,11 @@ describe("billing HTTP", () => {
       cancelAtPeriodEnd: false,
     });
     try {
-      const pending = await request(baseUrl, PORTAL_ROUTE, owner.cookie);
-      expect(pending.status).toBe(409);
-      await expect(pending.json()).resolves.toMatchObject({ error: { code: "BILLING_HISTORY_AUDIT_IN_PROGRESS" } });
       const completed = await request(baseUrl, PORTAL_ROUTE, owner.cookie);
       expect(completed.status).toBe(201);
-      expect(provider.portalHistoryRequests[1]?.cursor?.nextUrl).toContain("page=21");
+      expect(provider.portalRequests.at(-1)?.providerSubscriptionIds).toContain("sub_portal_progress");
     } finally {
-      provider.portalHistoryInProgressOnce = false;
+
     }
   });
 
@@ -1174,7 +1151,7 @@ describe("billing HTTP", () => {
       const response = await request(baseUrl, PORTAL_ROUTE, owner.cookie);
       expect(response.status).toBe(201);
       expect(provider.portalRequests).toContainEqual({
-        providerCustomerId: "ctm_legacy_portal", providerSubscriptionId: "sub_legacy_portal",
+        providerCustomerId: "ctm_legacy_portal", providerSubscriptionIds: ["sub_legacy_portal"],
       });
       expect(provider.customerBindingWrites).toContainEqual(expect.objectContaining({
         organizationId: owner.organizationId, providerCustomerId: "ctm_legacy_portal",
@@ -1227,7 +1204,7 @@ describe("billing HTTP", () => {
     expect(provider.portalRequests).toEqual([]);
   });
 
-  it("checks audited Paddle transaction IDs for foreign intents before binding or creating a portal", async () => {
+  it("keeps provider-only transaction history outside the scoped subscription portal link", async () => {
     const owner = await createOwnerOrganization(baseUrl, "portal-audited-transaction-conflict-owner");
     const other = await createOwnerOrganization(baseUrl, "portal-audited-transaction-conflict-other");
     const customerId = `ctm_audited_conflict_${randomUUID()}`;
@@ -1238,18 +1215,18 @@ describe("billing HTTP", () => {
     const foreignTransactionId = `txn_audited_conflict_${randomUUID()}`;
     await seedIntent({ organizationId: other.organizationId, providerTransactionId: foreignTransactionId,
       providerSubscriptionId: null, providerCustomerId: null, plan: "team", interval: "month" });
-    provider.portalHistoryExtraTransactionIds = [foreignTransactionId];
+
     try {
       const response = await request(baseUrl, PORTAL_ROUTE, owner.cookie);
-      await expectApiError(response, 409, "BILLING_CUSTOMER_SHARED", "Billing portal is unavailable for this customer.");
-      expect(provider.customerBindingWrites).toEqual([]);
-      expect(provider.portalRequests).toEqual([]);
+      expect(response.status).toBe(201);
+      expect(provider.portalRequests.at(-1)?.providerSubscriptionIds).toEqual(expect.arrayContaining([expect.stringMatching(/^sub_audited_conflict_/)]));
+      expect(provider.portalRequests.at(-1)?.providerSubscriptionIds).not.toContain(foreignTransactionId);
     } finally {
-      provider.portalHistoryExtraTransactionIds = [];
+
     }
   });
 
-  it("includes a completed same-organization historical subscription in portal audit ownership", async () => {
+  it("includes a completed same-organization historical subscription in scoped portal links", async () => {
     const owner = await createOwnerOrganization(baseUrl, "portal-resubscription-history");
     const customerId = `ctm_resubscribe_${randomUUID()}`;
     await seedSubscription(owner.organizationId, {
@@ -1268,12 +1245,13 @@ describe("billing HTTP", () => {
 
     const response = await request(baseUrl, PORTAL_ROUTE, owner.cookie);
     expect(response.status).toBe(201);
-    const audit = provider.portalHistoryRequests.at(-1);
-    expect(audit?.subscriptionIds).toContain(oldSubscriptionId);
-    expect(audit?.subscriptionIds).toContain(current.providerSubscriptionId);
+    expect(provider.portalRequests.at(-1)).toEqual({
+      providerCustomerId: customerId,
+      providerSubscriptionIds: [current.providerSubscriptionId, oldSubscriptionId],
+    });
   });
 
-  it("backfills a verifiable pre-intent legacy subscription after resubscription", async () => {
+  it("does not turn provider-only legacy history into local ownership during portal creation", async () => {
     const owner = await createOwnerOrganization(baseUrl, "portal-legacy-resubscribed");
     const customerId = `ctm_legacy_resub_${randomUUID()}`;
     const oldSubscriptionId = `sub_legacy_old_${randomUUID()}`;
@@ -1281,20 +1259,20 @@ describe("billing HTTP", () => {
       plan: "team", interval: "year", status: "active", provider: "paddle",
       providerSubscriptionId: `sub_legacy_current_${randomUUID()}`, providerCustomerId: customerId,
     });
-    provider.portalHistoryExtraSubscriptionIds = [oldSubscriptionId];
+
     try {
       const response = await request(baseUrl, PORTAL_ROUTE, owner.cookie);
       expect(response.status).toBe(201);
-      expect(provider.portalRequests).toContainEqual(expect.objectContaining({ providerCustomerId: customerId }));
+      expect(provider.portalRequests.at(-1)?.providerSubscriptionIds).not.toContain(oldSubscriptionId);
       await expect(prisma.billingCheckoutIntent.findUnique({
         where: { provider_providerSubscriptionId: { provider: "paddle", providerSubscriptionId: oldSubscriptionId } },
-      })).resolves.toMatchObject({ organizationId: owner.organizationId, status: "completed" });
+      })).resolves.toBeNull();
     } finally {
-      provider.portalHistoryExtraSubscriptionIds = [];
+
     }
   });
 
-  it("rejects a verified legacy subscription ID already claimed by another organization", async () => {
+  it("does not link a legacy subscription mapped to another organization", async () => {
     const owner = await createOwnerOrganization(baseUrl, "portal-legacy-conflict-owner");
     const other = await createOwnerOrganization(baseUrl, "portal-legacy-conflict-other");
     const customerId = `ctm_legacy_conflict_${randomUUID()}`;
@@ -1308,13 +1286,13 @@ describe("billing HTTP", () => {
       providerSubscriptionId: oldSubscriptionId, providerCustomerId: null,
       plan: "team", interval: "month", status: "completed",
     });
-    provider.portalHistoryExtraSubscriptionIds = [oldSubscriptionId];
+
     try {
       const response = await request(baseUrl, PORTAL_ROUTE, owner.cookie);
-      await expectApiError(response, 409, "BILLING_CUSTOMER_SHARED", "Billing portal is unavailable for this customer.");
-      expect(provider.portalRequests).toEqual([]);
+      expect(response.status).toBe(201);
+      expect(provider.portalRequests.at(-1)?.providerSubscriptionIds).not.toContain(oldSubscriptionId);
     } finally {
-      provider.portalHistoryExtraSubscriptionIds = [];
+
     }
   });
 
@@ -1324,7 +1302,7 @@ describe("billing HTTP", () => {
       plan: "team", interval: "month", status: "active", provider: "paddle",
       providerSubscriptionId: "sub_portal_limit", providerCustomerId: "ctm_portal_limit",
     });
-    provider.portalHistoryVerified = false;
+    provider.customerHistoryBound = false;
     let ownershipChecks = 0;
     const check = provider.checkCustomerBound;
     provider.checkCustomerBound = async (input) => {
@@ -1334,21 +1312,21 @@ describe("billing HTTP", () => {
     try {
       for (let count = 0; count < BILLING_RATE_LIMITS.portal.max; count += 1) {
         const response = await request(baseUrl, PORTAL_ROUTE, owner.cookie);
-        expect(response.status).toBe(409);
+        expect(response.status).toBe(201);
       }
       const limited = await request(baseUrl, PORTAL_ROUTE, owner.cookie);
       await expectApiError(limited, 429, "RATE_LIMITED", "Too many billing requests. Try again later.");
       expect(ownershipChecks).toBe(BILLING_RATE_LIMITS.portal.max);
-      expect(provider.portalRequests).toEqual([]);
+      expect(provider.portalRequests).toHaveLength(BILLING_RATE_LIMITS.portal.max);
     } finally {
       provider.checkCustomerBound = check;
-      provider.portalHistoryVerified = true;
+      provider.customerHistoryBound = true;
     }
   });
 
-  it("fails closed when a legacy customer has no provider history ownership marker", async () => {
+  it("uses locally owned subscription scope when customer-wide history is unverified", async () => {
     const owner = await createOwnerOrganization(baseUrl, "portal-history-unverified");
-    provider.portalHistoryVerified = false;
+    provider.customerHistoryBound = false;
     await seedSubscription(owner.organizationId, {
       plan: "team", interval: "month", status: "active",
       provider: "paddle", providerSubscriptionId: "sub_history_unverified",
@@ -1356,9 +1334,9 @@ describe("billing HTTP", () => {
     });
 
     const response = await request(baseUrl, PORTAL_ROUTE, owner.cookie);
-    await expectApiError(response, 409, "BILLING_CUSTOMER_HISTORY_UNVERIFIED", "Billing history could not be verified. Contact support to restore subscription management.");
-    expect(provider.portalRequests).toEqual([]);
-    provider.portalHistoryVerified = true;
+    expect(response.status).toBe(201);
+    expect(provider.portalRequests.at(-1)?.providerSubscriptionIds).toContain("sub_history_unverified");
+    provider.customerHistoryBound = true;
   });
 
   it("shows a suspended organization's subscription to owners only", async () => {
@@ -2047,6 +2025,7 @@ describe("billing HTTP", () => {
     const transactions = fakeTransactions();
     const providerSubscriptionId = `sub_${randomUUID().replace(/-/g, "")}`;
     const providerCustomerId = `customer_${randomUUID().replace(/-/g, "")}`;
+    const paidPeriodEnd = new Date(Date.now() + 86_400_000);
     const transactionId = () => `txn_${randomUUID().replace(/-/g, "").slice(0, 26)}`;
     const details = (overrides: Partial<{
       status: string;
@@ -2054,6 +2033,7 @@ describe("billing HTTP", () => {
       providerSubscriptionId: string | null;
       origin: string;
       collectionMode: string;
+      billingPeriodEnd: Date | null;
     }> = {}) => ({
       status: "billed",
       providerCustomerId,
@@ -2061,9 +2041,11 @@ describe("billing HTTP", () => {
       items: [],
       origin: "subscription_recurring",
       collectionMode: "automatic",
+      billingPeriodEnd: paidPeriodEnd,
       ...overrides,
     });
     const recovery = transactionId();
+    const nullCustomerRecovery = transactionId();
     const paidRecovery = transactionId();
     const completedRecovery = transactionId();
     const paymentMethodChange = transactionId();
@@ -2072,6 +2054,7 @@ describe("billing HTTP", () => {
     const unrelatedOrigin = transactionId();
     const listedTransactions: Record<string, ReturnType<typeof details>> = {
       [recovery]: details(),
+      [nullCustomerRecovery]: details({ providerCustomerId: null }),
       [paidRecovery]: details({ status: "paid" }),
       [completedRecovery]: details({ status: "completed" }),
       [paymentMethodChange]: details({ status: "ready", origin: "subscription_payment_method_change" }),
@@ -2090,11 +2073,10 @@ describe("billing HTTP", () => {
         providerSubscriptionId,
         providerCustomerId,
       });
-      const paidPeriodEnd = new Date(Date.now() + 86_400_000);
       provider.paidPeriodEnd = paidPeriodEnd;
       await prisma.subscription.update({ where: { organizationId: owner.organizationId }, data: { currentPeriodEnd: paidPeriodEnd } });
 
-      for (const accepted of [recovery, paymentMethodChange]) {
+      for (const accepted of [recovery, paymentMethodChange, nullCustomerRecovery]) {
         const response = await request(baseUrl, `GET /api/v1/billing/pay-transactions/${accepted}`, owner.cookie);
         expect(response.status).toBe(200);
         await expect(response.json()).resolves.toEqual({ kind: "recovery" });
@@ -2169,18 +2151,22 @@ describe("billing HTTP", () => {
     const missingId = transactionId();
     const recurringId = transactionId();
     const pastDueId = transactionId();
+    const claimedSubscriptionId = transactionId();
+    const claimedProviderSubscriptionId = `sub_${randomUUID().replace(/-/g, "")}`;
     const paidPeriodEnd = new Date(Date.now() + 86_400_000);
     provider.paidPeriodEnd = paidPeriodEnd;
     await seedSubscription(owner.organizationId, { plan: "team", interval: "month", status: "active", provider: "paddle", providerSubscriptionId, providerCustomerId });
     await prisma.subscription.update({ where: { organizationId: owner.organizationId }, data: { currentPeriodEnd: new Date(Date.now() - 86_400_000) } });
     await seedIntent({ organizationId: other.organizationId, providerTransactionId: foreignId, providerCustomerId: null, providerSubscriptionId: null, status: "completed", plan: "team", interval: "month" });
+    await seedIntent({ organizationId: other.organizationId, providerTransactionId: transactionId(), providerCustomerId: null, providerSubscriptionId: claimedProviderSubscriptionId, status: "completed", plan: "team", interval: "month" });
     const original = provider.getTransactionDetails;
-    provider.getTransactionDetails = async (id?: string) => id === foreignId || id === recurringId || id === pastDueId ? {
-      status: "paid", providerCustomerId, providerSubscriptionId, items: [], origin: "subscription_recurring", collectionMode: "automatic",
+    provider.getTransactionDetails = async (id?: string) => id === foreignId || id === recurringId || id === pastDueId || id === claimedSubscriptionId ? {
+      status: "paid", providerCustomerId, providerSubscriptionId: id === claimedSubscriptionId ? claimedProviderSubscriptionId : providerSubscriptionId, items: [], origin: "subscription_recurring", collectionMode: "automatic", billingPeriodEnd: paidPeriodEnd,
     } : null;
     try {
       await expectApiError(await request(baseUrl, `GET /api/v1/billing/checkout-confirmations/${foreignId}`, owner.cookie), 404, "CHECKOUT_NOT_FOUND", "No open checkout was found for that transaction.");
       await expectApiError(await request(baseUrl, `GET /api/v1/billing/checkout-confirmations/${missingId}`, owner.cookie), 404, "CHECKOUT_NOT_FOUND", "No open checkout was found for that transaction.");
+      await expectApiError(await request(baseUrl, `GET /api/v1/billing/checkout-confirmations/${claimedSubscriptionId}`, owner.cookie), 404, "CHECKOUT_NOT_FOUND", "No open checkout was found for that transaction.");
       const stale = await request(baseUrl, `GET /api/v1/billing/checkout-confirmations/${recurringId}`, owner.cookie);
       expect(await stale.json()).toEqual({ kind: "recovery", confirmed: false });
       await prisma.subscription.update({ where: { organizationId: owner.organizationId }, data: { status: "past_due", currentPeriodEnd: paidPeriodEnd } });
@@ -2218,6 +2204,7 @@ describe("billing HTTP", () => {
     const listedTransactions: Record<string, ReturnType<typeof details>> = {
       [recovery]: details(),
       [paymentMethodChange]: details({ status: "ready", origin: "subscription_payment_method_change" }),
+      [recovery + "_null_customer"]: details({ providerCustomerId: null }),
       [subscriptionMismatch]: details({ providerSubscriptionId: "sub_other" }),
       [customerMismatch]: details({ providerCustomerId: "ctm_other" }),
       [unrelatedOrigin]: details({ origin: "subscription_renewal" }),

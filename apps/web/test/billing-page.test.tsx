@@ -681,7 +681,7 @@ it("confirms an active subscription on the real checkout return URL without _ptx
 
   await renderBillingPage(billingProps("owner"));
 
-  expect(getBillingSubscription).toHaveBeenCalledOnce();
+  expect(getBillingSubscription).toHaveBeenCalledTimes(2);
   expect(getCheckoutConfirmation).toHaveBeenCalledWith(openCheckoutTransactionId);
   expect(container.textContent).not.toContain("Checkout completed");
   expect(replaceState).toHaveBeenCalledWith(window.history.state, "", window.location.pathname);
@@ -733,6 +733,22 @@ it("refreshes billing and keeps the notice for an older confirmation response", 
   await flush();
   expect(getBillingSubscription.mock.calls.length).toBeGreaterThan(2);
   expect(container.textContent).toContain("Checkout completed");
+});
+
+it("applies the post-confirmation subscription snapshot before clearing checkout notice", async () => {
+  setCheckoutCompleted();
+  getCheckoutConfirmation.mockResolvedValue({ kind: "recovery", confirmed: true, settled: true });
+  mockEnabledBilling({ subscription: { ...activeProviderSubscription, currentPeriodEnd: "2027-01-01T00:00:00.000Z" } });
+  getBillingSubscription
+    .mockResolvedValueOnce({ subscription: { ...activeProviderSubscription, currentPeriodEnd: "2027-01-01T00:00:00.000Z" }, canManage: true })
+    .mockResolvedValueOnce({ subscription: { ...activeProviderSubscription, interval: "year", currentPeriodEnd: "2028-01-01T00:00:00.000Z" }, canManage: true });
+
+  await renderBillingPage(billingProps("owner"));
+
+  expect(getCheckoutConfirmation).toHaveBeenCalled();
+  expect(getBillingSubscription).toHaveBeenCalledTimes(2);
+  expect(container.textContent).not.toContain("Checkout completed");
+  expect(container.textContent).toContain("Renews on 1 January 2028 UTC");
 });
 
 it("keeps the checkout notice while recovery is still rendered as past due", async () => {
@@ -798,13 +814,20 @@ it("keeps polling beyond the old timeout without replacing billing controls, the
   expect(window.location.search).toContain("checkout=completed");
   expect(container.textContent).toContain("Manage Subscription");
 
-  getCheckoutConfirmation.mockResolvedValue({ kind: "recovery", confirmed: true });
-  getBillingSubscription.mockResolvedValueOnce({
-    subscription: { ...activeProviderSubscription, interval: "year" },
-    canManage: true,
-    openCheckout: false,
-    openCheckoutTransactionId: null,
-  });
+  getCheckoutConfirmation.mockResolvedValue({ kind: "recovery", confirmed: true, settled: true });
+  getBillingSubscription
+    .mockResolvedValueOnce({
+      subscription: { ...activeProviderSubscription, interval: "year" },
+      canManage: true,
+      openCheckout: false,
+      openCheckoutTransactionId: null,
+    })
+    .mockResolvedValueOnce({
+      subscription: { ...activeProviderSubscription, interval: "year" },
+      canManage: true,
+      openCheckout: false,
+      openCheckoutTransactionId: null,
+    });
   now += 30_000;
   await act(async () => { poll?.(); });
   await flush();
@@ -888,7 +911,9 @@ it("moves focus from a checkout notice control to Plans when completion clears t
   await renderBillingPage(billingProps("owner"));
   container.querySelector<HTMLButtonElement>('button[aria-label="Dismiss checkout notice"]')?.focus();
   getCheckoutConfirmation.mockResolvedValue({ kind: "purchase", confirmed: true, settled: true });
-  getBillingSubscription.mockResolvedValueOnce({ subscription: activeProviderSubscription, canManage: true, openCheckout: false });
+  getBillingSubscription
+    .mockResolvedValueOnce({ subscription: activeProviderSubscription, canManage: true, openCheckout: false })
+    .mockResolvedValueOnce({ subscription: activeProviderSubscription, canManage: true, openCheckout: false });
   await act(async () => { poll?.(); });
   await flush();
   expect(container.textContent).not.toContain("Checkout completed");
@@ -1447,7 +1472,7 @@ it("fails closed when refreshing the subscription fails", async () => {
     entitlementsCallsBeforeRetry + 1,
   );
   expect(getBillingSubscription.mock.calls.length).toBe(
-    subscriptionCallsBeforeRetry + 1,
+    subscriptionCallsBeforeRetry + 2,
   );
   expect(listOfferedPlans.mock.calls.length).toBe(
     plansCallsBeforeRetry + 1,

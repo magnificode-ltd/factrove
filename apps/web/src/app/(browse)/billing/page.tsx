@@ -223,18 +223,16 @@ export default function BillingPage() {
       const checkoutReturned = checkoutTrackingRef.current || new URL(window.location.href).searchParams.get("checkout") === "completed";
       const returnedTransactionId = checkoutTransactionRef.current ?? new URL(window.location.href).searchParams.get("_ptxn") ?? window.sessionStorage.getItem(checkoutTransactionStorageKey);
       let transactionConfirmed = true;
-      let confirmedPurchase = false;
-      let confirmedUnsettledRecovery = false;
       let transactionSettled = false;
+      let confirmedSubscriptionResponse = subscriptionResponse;
       if (checkoutReturned && returnedTransactionId !== null) {
         try {
           const result = await client.getCheckoutConfirmation(returnedTransactionId);
           transactionConfirmed = result.confirmed === true;
-          confirmedPurchase = result.kind === "purchase" && (result.settled ?? result.confirmed) === true;
-          confirmedUnsettledRecovery = result.kind === "recovery" && result.confirmed === true && result.settled !== true;
-          transactionSettled = result.settled === true;
-          if (result.confirmed === undefined && mountedRef.current) {
-            await client.getBillingSubscription();
+          transactionSettled = result.settled === true || (result.confirmed === true && result.settled === undefined && subscriptionResponse?.source === "provider");
+          if (result.confirmed === undefined || result.settled === true || (result.confirmed === true && subscriptionResponse?.source === "provider")) {
+            confirmedSubscriptionResponse = (await client.getBillingSubscription()).subscription;
+            if (mountedRef.current && seq === loadSeqRef.current) setSubscription(confirmedSubscriptionResponse);
           }
         } catch (error) {
           transactionConfirmed = false;
@@ -244,27 +242,25 @@ export default function BillingPage() {
             const url = new URL(window.location.href);
             url.searchParams.delete("_ptxn");
             window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
-            await client.getBillingSubscription().catch(() => null);
+            confirmedSubscriptionResponse = (await client.getBillingSubscription().catch(() => ({ subscription: subscriptionResponse }))).subscription;
+            if (mountedRef.current && seq === loadSeqRef.current) setSubscription(confirmedSubscriptionResponse);
           }
         }
       }
       if (!mountedRef.current || seq !== loadSeqRef.current) return;
-      const subscriptionSignature = subscriptionResponse === null
+      const subscriptionSignature = confirmedSubscriptionResponse === null
         ? null
-        : JSON.stringify(subscriptionResponse);
+        : JSON.stringify(confirmedSubscriptionResponse);
       const confirmedCheckout = checkoutReturned && transactionConfirmed && (
-        (returnedTransactionId !== null && transactionSettled && subscriptionResponse?.status === "active") || checkoutReturnConfirmed({
+        (returnedTransactionId !== null && transactionConfirmed && transactionSettled && confirmedSubscriptionResponse?.status === "active") || (returnedTransactionId === null && checkoutReturnConfirmed({
         baseline: checkoutBaselineRef.current,
         current: subscriptionSignature,
         isActiveProviderSubscription:
           subscriptionResponse?.source === "provider" &&
           subscriptionResponse.status === "active",
         hasOpenCheckout: openCheckoutResponse === true,
-        hasConfirmedReturnTransaction: confirmedPurchase || (!confirmedUnsettledRecovery && (
-          returnedTransactionId !== null && transactionConfirmed &&
-          checkoutBaselineRef.current !== undefined && checkoutBaselineRef.current !== subscriptionSignature
-        )) || (returnedTransactionId === null && checkoutReturned),
-        })
+        hasConfirmedReturnTransaction: checkoutReturned,
+        }))
       );
       if (checkoutReturned && checkoutBaselineRef.current === undefined && !confirmedCheckout) {
         checkoutBaselineRef.current = subscriptionSignature;

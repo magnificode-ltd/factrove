@@ -84,14 +84,7 @@ export interface CustomerBindingResult {
   historyOrganizationId?: string | null;
 }
 
-export type PortalHistoryAuditCursor = {
-  phase: "transactions" | "subscriptions";
-  nextUrl: string;
-  transactionRecords: Array<{ id: string; subscriptionId: string | null }>;
-  subscriptionIds: string[];
-  reconcile?: boolean;
-  detailIndex?: number;
-};
+
 
 export interface TransactionItem {
   priceId: string;
@@ -105,6 +98,7 @@ export interface TransactionDetails {
   items: TransactionItem[];
   origin?: string | null;
   collectionMode?: string | null;
+  billingPeriodEnd?: Date | null;
 }
 
 export interface CustomerTransaction {
@@ -167,13 +161,12 @@ export interface BillingProvider {
     providerCustomerId: string;
     attributableCustomerIds: readonly string[];
   }): Promise<CustomerBindingResult>;
-  auditPortalHistory?(i: { organizationId: string; providerCustomerId: string; transactionIds: readonly string[]; subscriptionIds: readonly string[]; cursor?: PortalHistoryAuditCursor }): Promise<false | { verified: true; transactionIds: string[]; subscriptionIds: string[] } | { inProgress: true; cursor: PortalHistoryAuditCursor }>;
   previewPlanChange(i: { providerSubscriptionId: string; plan: PlanKey; interval: Interval; extraSeats: number }): Promise<PlanChangePreview>;
   changePlan(
     i: { providerSubscriptionId: string; plan: PlanKey; interval: Interval; extraSeats: number },
     options: ChangePlanOptions,
   ): Promise<void>;
-  createPortalSession(i: { providerCustomerId: string; providerSubscriptionId: string }): Promise<{ url: string }>;
+  createPortalSession(i: { providerCustomerId: string; providerSubscriptionIds: readonly string[] }): Promise<{ url: string }>;
   verifyWebhookEnvelope(
     rawBody: Uint8Array,
     headers: Record<string, string | string[] | undefined>,
