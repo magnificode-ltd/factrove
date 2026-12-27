@@ -164,6 +164,7 @@ type BillingErrorCode =
   | "PLAN_CHANGE_IN_PROGRESS"
   | "SUBSCRIPTION_EXISTS"
   | "SUBSCRIPTION_NOT_FOUND"
+  | "BILLING_CUSTOMER_SHARED"
   | "CHECKOUT_NOT_FOUND"
   | "PROVIDER_ERROR";
 
@@ -621,6 +622,26 @@ export class BillingController {
     const actor = await this.requireOwnerSession(request);
     const provider = this.configuredProvider();
     const subscription = await this.requireProviderSubscription(actor.actor.organization.id, true);
+    // Paddle's overview portal exposes customer-wide billing history. Legacy
+    // rows can share a customer id, so never mint a portal for an ambiguous id.
+    const [otherSubscriptions, otherIntents] = await Promise.all([
+      this.prisma.subscription.count({
+        where: {
+          providerCustomerId: subscription.providerCustomerId,
+          organizationId: { not: actor.actor.organization.id },
+        },
+      }),
+      this.prisma.billingCheckoutIntent.count({
+        where: {
+          provider: provider.name,
+          providerCustomerId: subscription.providerCustomerId,
+          organizationId: { not: actor.actor.organization.id },
+        },
+      }),
+    ]);
+    if (otherSubscriptions > 0 || otherIntents > 0) {
+      throw billingError(409, "BILLING_CUSTOMER_SHARED", "Billing portal is unavailable for this customer.");
+    }
     return this.limits.run(actor.actor.organization.id, "portal", async () => {
       try {
         const result = await provider.createPortalSession({

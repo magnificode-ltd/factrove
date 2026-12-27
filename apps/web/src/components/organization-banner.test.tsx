@@ -98,6 +98,25 @@ describe("organization banner", () => {
     expect(container.textContent).not.toContain("Trial ends soon");
     expect(getEntitlements).toHaveBeenCalledTimes(2);
   });
+
+  it("keeps the newest banner when entitlement requests resolve out of order", async () => {
+    let resolveInitial!: (value: { banner: { text: string } }) => void;
+    getEntitlements
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveInitial = resolve; }))
+      .mockResolvedValueOnce({ banner: null });
+    const container = await render(<OrganizationBanner />);
+    await act(async () => {
+      window.dispatchEvent(new Event("factrove:entitlements-refresh"));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(container.textContent).not.toContain("Trial ends soon");
+    await act(async () => {
+      resolveInitial({ banner: { text: "Trial ends soon" } });
+      await Promise.resolve();
+    });
+    expect(container.textContent).not.toContain("Trial ends soon");
+  });
 });
 
 async function render(node: ReactNode): Promise<HTMLElement> {

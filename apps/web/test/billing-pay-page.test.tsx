@@ -8,12 +8,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FactroveApiError } from "@factrove/api-client";
 
 const getEntitlements = vi.fn();
+const getContext = vi.fn();
 const getCheckoutConfig = vi.fn();
 const getPayTransaction = vi.fn();
 const cancelCheckoutSession = vi.fn();
 
 vi.mock("@/api/client", () => ({
   createWebClient: () => ({
+    getContext,
     getEntitlements,
     getCheckoutConfig,
     getPayTransaction,
@@ -101,6 +103,7 @@ async function firePaddleOnload() {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  getContext.mockResolvedValue({ organization: { id: "org-1", name: "Test organization" } });
   getPayTransaction.mockResolvedValue({ kind: "purchase" });
 });
 
@@ -120,6 +123,22 @@ afterEach(() => {
 });
 
 describe("BillingPayPage", () => {
+  it("sends a signed-in user without an organization to onboarding", async () => {
+    getContext.mockResolvedValueOnce({ organization: null });
+    const assign = vi.fn();
+    const originalAssign = window.location.assign;
+    Object.defineProperty(window.location, "assign", { configurable: true, value: assign });
+
+    try {
+      await renderPage("?_ptxn=txn_0123456789abcdefghjkmnpqrs");
+
+      expect(assign).toHaveBeenCalledWith("/onboarding");
+      expect(getEntitlements).not.toHaveBeenCalled();
+    } finally {
+      Object.defineProperty(window.location, "assign", { configurable: true, value: originalAssign });
+    }
+  });
+
   it("renders Page not found without checkout config or Paddle when billing is disabled", async () => {
     getEntitlements.mockResolvedValue({
       status: "active",

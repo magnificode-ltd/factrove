@@ -13,6 +13,9 @@ import { createWebClient } from "@/api/client";
 import { authPageHref } from "@/auth/return-path";
 import { billingEnabledForInstance } from "@/components/billing/availability";
 import { BillingChangeDialog } from "@/components/billing/billing-change-dialog";
+import { checkoutReturnConfirmed, focusAfterCheckoutNoticeDismissal } from "@/components/billing/checkout-notice";
+import { displayedExtraSeats } from "@/components/billing/plan-card";
+import { getEntitlementsForOrganization } from "@/components/billing/organization-entitlements";
 import {
   formatDateUtc,
   formatIntervalAdjective,
@@ -66,6 +69,8 @@ export default function BillingPage() {
   const loadSeqRef = useRef(0);
   const mountedRef = useRef(true);
   const initializedIntervalRef = useRef(false);
+  const checkoutBaselineRef = useRef<string | null | undefined>(undefined);
+  const plansHeadingRef = useRef<HTMLHeadingElement>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -133,28 +138,30 @@ export default function BillingPage() {
 
     let entitlementsResponse: EntitlementsResponse;
     try {
-      entitlementsResponse = await client.getEntitlements();
+      const entitlements = await getEntitlementsForOrganization(client);
+      if (!mountedRef.current || seq !== loadSeqRef.current) return;
+      if (entitlements === null) {
+        window.location.assign("/onboarding");
+        return;
+      }
+      entitlementsResponse = entitlements;
     } catch (caught) {
       if (!mountedRef.current || seq !== loadSeqRef.current) return;
-
       if (caught instanceof FactroveApiError && caught.status === 401) {
         const enabled = await billingEnabledForInstance();
         if (!mountedRef.current || seq !== loadSeqRef.current) return;
-
-        if (enabled) {
-          window.location.assign(authPageHref("login", "/billing"));
-          return;
-        }
+        if (enabled) window.location.assign(authPageHref("login", "/billing"));
+        else setDisabled(true);
+      } else {
+        setDisabled(true);
       }
-
-      setDisabled(true);
       setEntitlements(null);
       setSubscription(null);
       setOfferedPlans([]);
       setCanManage(false);
       setOpenCheckout(false);
       setOpenCheckoutTransactionId(null);
-      setActionError(null);
+      setChangeDialog(null);
       setIsLoading(false);
       return;
     }
@@ -203,11 +210,24 @@ export default function BillingPage() {
       setDisabled(false);
       setLoadFailedAfterEnabled(false);
       setIsLoading(false);
-      if (
-        subscriptionResponse?.source === "provider" &&
-        subscriptionResponse.status === "active"
-      ) {
+      const checkoutReturned = new URL(window.location.href).searchParams.get("checkout") === "completed";
+      const subscriptionSignature = subscriptionResponse === null
+        ? null
+        : JSON.stringify(subscriptionResponse);
+      const confirmedCheckout = checkoutReturned && checkoutReturnConfirmed({
+        baseline: checkoutBaselineRef.current,
+        current: subscriptionSignature,
+        isActiveProviderSubscription:
+          subscriptionResponse?.source === "provider" &&
+          subscriptionResponse.status === "active",
+        hasOpenCheckout: openCheckoutResponse === true,
+      });
+      if (checkoutReturned && checkoutBaselineRef.current === undefined && !confirmedCheckout) {
+        checkoutBaselineRef.current = subscriptionSignature;
+      }
+      if (confirmedCheckout) {
         setCheckoutCompleted(false);
+        checkoutBaselineRef.current = undefined;
         const url = new URL(window.location.href);
         if (url.searchParams.get("checkout") === "completed") {
           url.searchParams.delete("checkout");
@@ -325,6 +345,17 @@ export default function BillingPage() {
     void loadData();
   }, [loadData]);
 
+  useEffect(() => {
+    if (!checkoutCompleted) return;
+    let attempts = 0;
+    const timer = window.setInterval(() => {
+      attempts += 1;
+      void loadData();
+      if (attempts >= 6) window.clearInterval(timer);
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [checkoutCompleted, loadData]);
+
   // The Cancel checkout button is gone by now, so focus moves to the result.
   useEffect(() => {
     if (checkoutCanceled && !isLoading) {
@@ -386,6 +417,7 @@ export default function BillingPage() {
                 aria-label="Dismiss checkout notice"
                 onClick={() => {
                   setCheckoutCompleted(false);
+                  focusAfterCheckoutNoticeDismissal(plansHeadingRef.current);
                   const url = new URL(window.location.href);
                   url.searchParams.delete("checkout");
                   window.history.replaceState(
@@ -655,7 +687,7 @@ export default function BillingPage() {
               </Card>
 
               <section className="mt-10 space-y-6">
-                <h2 className="text-lg font-semibold text-foreground">Plans</h2>
+                <h2 ref={plansHeadingRef} tabIndex={-1} className="text-lg font-semibold text-foreground outline-none focus-visible:ring-2 focus-visible:ring-peri-d">Plans</h2>
 
                 {availableIntervals.length > 1 && (
                   <div className="flex flex-wrap items-center gap-2">
@@ -692,6 +724,11 @@ export default function BillingPage() {
                     const extraSeatsKey = `${plan.key}:${plan.interval}`;
                     const extraSeats =
                       extraSeatsByPlan[extraSeatsKey] ?? 0;
+                    const planExtraSeats = displayedExtraSeats({
+                      currentPlan,
+                      subscriptionExtraSeats: subscription?.extraSeats,
+                      draftExtraSeats: extraSeats,
+                    });
                     const inputId = `extra-seats-${plan.key}-${plan.interval}`;
                     const features = plan.features ?? [];
 
@@ -718,7 +755,7 @@ export default function BillingPage() {
                           <p className="text-2xl font-semibold text-foreground">
                             {formatMoney(
                               plan.price.amount +
-                                (plan.extraSeatPrice?.amount ?? 0) * extraSeats,
+                                (plan.extraSeatPrice?.amount ?? 0) * planExtraSeats,
                               plan.price.currency,
                             )}
                             <span className="text-sm font-normal text-muted-foreground">
@@ -763,7 +800,7 @@ export default function BillingPage() {
 
                           {plan.allowsExtraSeats && (
                             <p className="text-sm text-muted-foreground">
-                              Total seats: {plan.includedSeats + extraSeats}
+                              Total seats: {plan.includedSeats + planExtraSeats}
                             </p>
                           )}
 

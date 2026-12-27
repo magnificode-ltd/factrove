@@ -13,6 +13,7 @@ import { browserApiUrl } from "../src/public-config";
 import { expectSecondaryHeader } from "./secondary-header";
 
 const getEntitlements = vi.fn();
+const getContext = vi.fn();
 const getBillingSubscription = vi.fn();
 const listOfferedPlans = vi.fn();
 const createCheckoutSession = vi.fn();
@@ -23,6 +24,7 @@ const cancelCheckoutSession = vi.fn();
 
 vi.mock("@/api/client", () => ({
   createWebClient: () => ({
+    getContext,
     getEntitlements,
     getBillingSubscription,
     listOfferedPlans,
@@ -92,6 +94,7 @@ beforeEach(() => {
     },
   });
   vi.clearAllMocks();
+  getContext.mockResolvedValue({ organization: { id: "org-1", name: "Test organization" } });
 });
 
 afterEach(() => {
@@ -344,6 +347,15 @@ it("renders Page not found without fetching billing data when billing is disable
   ).toContain("px-5 py-10 sm:px-8");
   expect(getBillingSubscription).not.toHaveBeenCalled();
   expect(listOfferedPlans).not.toHaveBeenCalled();
+});
+
+it("sends a signed-in user without an organization to onboarding", async () => {
+  getContext.mockResolvedValueOnce({ organization: null });
+
+  await renderBillingPage(billingProps("owner"));
+
+  expect(assignSpy).toHaveBeenCalledWith("/onboarding");
+  expect(getEntitlements).not.toHaveBeenCalled();
 });
 
 it("renders trial billing with offered plans, interval toggle, and checkout flow", async () => {

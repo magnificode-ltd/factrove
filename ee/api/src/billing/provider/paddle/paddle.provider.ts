@@ -719,8 +719,9 @@ export class PaddleProvider implements BillingProvider {
       }
       amountDueNow = Number.parseInt(grandTotal, 10);
     }
-    // grand_total is the transaction balance after credits. The summary gives
-    // the net proration result, which may be a credit even when that is zero.
+    // Paddle's grand_total is the amount actually due after applying existing
+    // customer credits. The summary remains useful for credits earned by
+    // downgrades, but its charge amount omits credits already on the account.
     if (summaryAction !== null) {
       if (
         (summaryAction !== "credit" && summaryAction !== "charge") ||
@@ -729,8 +730,9 @@ export class PaddleProvider implements BillingProvider {
       ) {
         throw new PaddleApiError(200, "invalid_preview_total");
       }
-      const summaryValue = Number.parseInt(summaryAmount, 10);
-      amountDueNow = summaryAction === "credit" ? -summaryValue : summaryValue;
+      if (summaryAction === "credit") {
+        amountDueNow = -Number.parseInt(summaryAmount, 10);
+      }
     } else if (
       creditToBalance !== null &&
       /^\d+$/.test(creditToBalance) &&

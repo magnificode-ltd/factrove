@@ -1067,6 +1067,26 @@ describe("billing HTTP", () => {
     });
   });
 
+  it("does not create a portal session when the Paddle customer is shared", async () => {
+    const owner = await createOwnerOrganization(baseUrl, "portal-shared-owner");
+    const other = await createOwnerOrganization(baseUrl, "portal-shared-other");
+    const customerId = `ctm_shared_portal_${randomUUID()}`;
+    await seedSubscription(owner.organizationId, {
+      plan: "team", interval: "month", status: "active",
+      provider: "paddle", providerSubscriptionId: "sub_shared_portal_owner",
+      providerCustomerId: customerId,
+    });
+    await seedSubscription(other.organizationId, {
+      plan: "team", interval: "month", status: "canceled",
+      provider: "paddle", providerSubscriptionId: "sub_shared_portal_other",
+      providerCustomerId: customerId,
+    });
+
+    const response = await request(baseUrl, PORTAL_ROUTE, owner.cookie);
+    await expectApiError(response, 409, "BILLING_CUSTOMER_SHARED", "Billing portal is unavailable for this customer.");
+    expect(provider.portalRequests).toEqual([]);
+  });
+
   it("reports canManage for owners and members of a suspended organization", async () => {
     const owner = await createOwnerOrganization(baseUrl, "can-manage");
     await suspendOrganization(owner.organizationId);

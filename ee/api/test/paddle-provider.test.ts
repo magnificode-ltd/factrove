@@ -979,6 +979,25 @@ describe("previewPlanChange", () => {
     })).resolves.toMatchObject({ amountDueNow: -22537, currency: "USD" });
   });
 
+  it("uses tax-inclusive grand_total after existing customer credits for an upgrade charge", async () => {
+    const { fetchImpl } = makeFetch([
+      pricesRoute(),
+      (call) => call.method === "PATCH" && call.url.endsWith("/preview")
+        ? { status: 200, body: { data: {
+            immediate_transaction: { details: { totals: {
+              grand_total: "8100", currency_code: "USD", credit_to_balance: "2500",
+            } } },
+            next_transaction: null,
+            update_summary: { result: { action: "charge", amount: "10000", currency_code: "USD" } },
+          } } }
+        : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+    await expect(provider.previewPlanChange({
+      providerSubscriptionId: "sub_1", plan: "team", interval: "month", extraSeats: 0,
+    })).resolves.toMatchObject({ amountDueNow: 8100, currency: "USD" });
+  });
+
   it("maps immediate_transaction totals and next_transaction billing period", async () => {
     const { fetchImpl, calls } = makeFetch([
       pricesRoute(),

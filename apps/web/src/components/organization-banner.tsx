@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { isSameOriginPath, type EntitlementsResponse } from "@factrove/contracts";
@@ -11,19 +11,21 @@ type Banner = NonNullable<EntitlementsResponse["banner"]>;
 export function OrganizationBanner() {
   const [banner, setBanner] = useState<Banner | null>(null);
   const pathname = usePathname();
+  const latestRequest = useRef(0);
 
   useEffect(() => {
     let cancelled = false;
     const refresh = async () => {
+      const request = ++latestRequest.current;
       try {
         const client = createWebClient();
         const context = await client.getContext();
         if (!context.organization) {
-          if (!cancelled) setBanner(null);
+          if (!cancelled && request === latestRequest.current) setBanner(null);
           return;
         }
         const entitlements = await client.getEntitlements();
-        if (!cancelled) setBanner(entitlements.banner ?? null);
+        if (!cancelled && request === latestRequest.current) setBanner(entitlements.banner ?? null);
       } catch {
         // Signed out, suspended, or an unexpected failure: render nothing.
       }
