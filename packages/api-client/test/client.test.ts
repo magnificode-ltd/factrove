@@ -737,11 +737,11 @@ describe("Factrove API client", () => {
     const transactionId = "txn_0123456789abcdefghjkmnpqrs";
     const fetchStub = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       captured = { url: String(input), init };
-      return jsonResponse({ kind: "recovery" });
+      return jsonResponse({ kind: "recovery", confirmed: true });
     });
     const client = createFactroveClient({ baseUrl: "http://localhost:3001", cookie: "session=1", fetch: fetchStub as typeof fetch });
 
-    await expect(client.getPayTransaction(transactionId)).resolves.toEqual({ kind: "recovery" });
+    await expect(client.getPayTransaction(transactionId)).resolves.toEqual({ kind: "recovery", confirmed: true });
     expect(captured?.url).toBe(`http://localhost:3001/api/v1/billing/pay-transactions/${transactionId}`);
     expect(captured?.init?.method).toBe("GET");
   });

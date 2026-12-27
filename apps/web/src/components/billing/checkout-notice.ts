@@ -7,8 +7,10 @@ export function checkoutReturnConfirmed(input: {
   current: string | null;
   isActiveProviderSubscription: boolean;
   hasOpenCheckout: boolean;
+  hasConfirmedReturnTransaction?: boolean;
 }): boolean {
   return input.isActiveProviderSubscription && !input.hasOpenCheckout && (
-    input.baseline === undefined || input.baseline !== input.current
+    input.hasConfirmedReturnTransaction === true ||
+    (input.baseline !== undefined && input.baseline !== input.current)
   );
 }

@@ -173,6 +173,7 @@ class FakeProvider implements BillingProvider {
   readonly previewRequests: PreviewPlanChangeInput[] = [];
   readonly changePlanRequests: ChangePlanInput[] = [];
   readonly portalRequests: PortalSessionInput[] = [];
+  portalHistoryVerified = true;
   readonly customerBindingChecks: Parameters<BillingProvider["checkCustomerBound"]>[0][] = [];
   readonly customerBindingWrites: Parameters<BillingProvider["ensureCustomerBound"]>[0][] = [];
   readonly transactionIdsBySubscription = new Map<string, string[]>();
@@ -225,7 +226,10 @@ class FakeProvider implements BillingProvider {
       ? {
           status: "bound",
           providerCustomerId: input.providerCustomerId,
-          taggedOrganizationId: null,
+          taggedOrganizationId: input.organizationId,
+          ...(this.portalHistoryVerified
+            ? { historyOrganizationId: input.organizationId }
+            : {}),
         }
       : {
           status: "ambiguous",
@@ -1087,6 +1091,21 @@ describe("billing HTTP", () => {
     expect(provider.portalRequests).toEqual([]);
   });
 
+  it("fails closed when a legacy customer has no provider history ownership marker", async () => {
+    const owner = await createOwnerOrganization(baseUrl, "portal-history-unverified");
+    provider.portalHistoryVerified = false;
+    await seedSubscription(owner.organizationId, {
+      plan: "team", interval: "month", status: "active",
+      provider: "paddle", providerSubscriptionId: "sub_history_unverified",
+      providerCustomerId: `ctm_history_unverified_${randomUUID()}`,
+    });
+
+    const response = await request(baseUrl, PORTAL_ROUTE, owner.cookie);
+    await expectApiError(response, 409, "BILLING_CUSTOMER_HISTORY_UNVERIFIED", "Billing portal is unavailable for this customer.");
+    expect(provider.portalRequests).toEqual([]);
+    provider.portalHistoryVerified = true;
+  });
+
   it("reports canManage for owners and members of a suspended organization", async () => {
     const owner = await createOwnerOrganization(baseUrl, "can-manage");
     await suspendOrganization(owner.organizationId);
@@ -1514,7 +1533,7 @@ describe("billing HTTP", () => {
           owner.cookie,
         );
         expect(response.status).toBe(200);
-        expect(await response.json()).toEqual({ kind: "purchase" });
+        expect(await response.json()).toMatchObject({ kind: "purchase", confirmed: false });
       }
       const limited = await request(
         baseUrl,
@@ -1793,7 +1812,7 @@ describe("billing HTTP", () => {
       for (const accepted of [recovery, paymentMethodChange]) {
         const response = await request(baseUrl, `GET /api/v1/billing/pay-transactions/${accepted}`, owner.cookie);
         expect(response.status).toBe(200);
-        expect(await response.json()).toEqual({ kind: "recovery" });
+        expect(await response.json()).toMatchObject({ kind: "recovery" });
       }
       for (const rejected of [subscriptionMismatch, customerMismatch, unrelatedOrigin]) {
         const response = await request(baseUrl, `GET /api/v1/billing/pay-transactions/${rejected}`, owner.cookie);
@@ -1862,7 +1881,7 @@ describe("billing HTTP", () => {
       for (const accepted of [recovery, paymentMethodChange]) {
         const response = await request(baseUrl, `GET /api/v1/billing/pay-transactions/${accepted}`, owner.cookie);
         expect(response.status).toBe(200);
-        expect(await response.json()).toEqual({ kind: "recovery" });
+        expect(await response.json()).toMatchObject({ kind: "recovery" });
       }
       for (const rejected of [subscriptionMismatch, customerMismatch, unrelatedOrigin, manualRenewal]) {
         const response = await request(baseUrl, `GET /api/v1/billing/pay-transactions/${rejected}`, owner.cookie);
@@ -2113,7 +2132,7 @@ describe("billing HTTP", () => {
         owner.cookie,
       );
       expect(pay.status).toBe(200);
-      expect(await pay.json()).toEqual({ kind: "purchase" });
+      expect(await pay.json()).toMatchObject({ kind: "purchase", confirmed: false });
       expect(bindingChecks).toEqual([
         {
           organizationId: owner.organizationId,
@@ -2175,7 +2194,7 @@ describe("billing HTTP", () => {
         owner.cookie,
       );
       expect(pay.status).toBe(200);
-      expect(await pay.json()).toEqual({ kind: "purchase" });
+      expect(await pay.json()).toMatchObject({ kind: "purchase", confirmed: false });
       expect(bindingChecks).toEqual([
         {
           organizationId: owner.organizationId,

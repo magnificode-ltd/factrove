@@ -104,7 +104,7 @@ async function firePaddleOnload() {
 beforeEach(() => {
   vi.clearAllMocks();
   getContext.mockResolvedValue({ organization: { id: "org-1", name: "Test organization" } });
-  getPayTransaction.mockResolvedValue({ kind: "purchase" });
+  getPayTransaction.mockResolvedValue({ kind: "purchase", confirmed: false });
 });
 
 afterEach(() => {
@@ -483,7 +483,7 @@ describe("BillingPayPage", () => {
       limits: {},
       billing: { enabled: true },
     });
-    getPayTransaction.mockResolvedValue({ kind: "recovery" });
+    getPayTransaction.mockResolvedValue({ kind: "recovery", confirmed: false });
     getCheckoutConfig.mockResolvedValue({
       environment: "production",
       clientToken: "test_tok_123",
@@ -520,7 +520,7 @@ describe("BillingPayPage", () => {
       limits: {},
       billing: { enabled: true },
     });
-    getPayTransaction.mockResolvedValue({ kind: "purchase" });
+    getPayTransaction.mockResolvedValue({ kind: "purchase", confirmed: false });
     getCheckoutConfig.mockResolvedValue({
       environment: "production",
       clientToken: "test_tok_123",

@@ -127,7 +127,8 @@ export const checkoutConfigResponseSchema = z
 // Classifies a pay-page transaction for the caller's current organization.
 export const billingPayTransactionResponseSchema = z
   .object({
-    kind: z.enum(["purchase", "recovery"])
+    kind: z.enum(["purchase", "recovery"]),
+    confirmed: z.boolean(),
   })
   .strict();
 

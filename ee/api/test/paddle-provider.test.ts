@@ -177,7 +177,10 @@ describe("createCheckoutSession", () => {
     const customerCreate = findCall(calls, "POST", "/customers");
     expect(customerCreate?.body).toEqual({
       email: "user@example.com",
-      custom_data: { organization_id: "org_123" },
+      custom_data: {
+        organization_id: "org_123",
+        billing_history_organization_id: "org_123",
+      },
     });
     const transaction = findCall(calls, "POST", "/transactions");
     expect(transaction?.body).toEqual({
@@ -764,7 +767,11 @@ describe("ensureCustomerBound", () => {
               body: {
                 data: {
                   id: "ctm_bound",
-                  custom_data: { organization_id: "org_123", note: "keep" },
+                  custom_data: {
+                    organization_id: "org_123",
+                    billing_history_organization_id: "org_123",
+                    note: "keep",
+                  },
                 },
               },
             }
@@ -782,6 +789,7 @@ describe("ensureCustomerBound", () => {
       status: "bound",
       providerCustomerId: "ctm_bound",
       taggedOrganizationId: "org_123",
+      historyOrganizationId: "org_123",
     });
     expect(findCall(calls, "PATCH", "/customers/")).toBeUndefined();
   });
@@ -905,6 +913,23 @@ describe("ensureCustomerBound", () => {
 });
 
 describe("previewPlanChange", () => {
+  it("normalizes a signed summary credit when no immediate transaction totals exist", async () => {
+    const { fetchImpl } = makeFetch([
+      pricesRoute(),
+      (call) => call.method === "PATCH" && call.url.endsWith("/preview")
+        ? { status: 200, body: { data: {
+            immediate_transaction: null,
+            next_transaction: null,
+            update_summary: { result: { action: "credit", amount: "-9798", currency_code: "USD" } },
+            currency_code: "USD",
+          } } }
+        : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+    await expect(provider.previewPlanChange({
+      providerSubscriptionId: "sub_1", plan: "team", interval: "month", extraSeats: 0,
+    })).resolves.toMatchObject({ amountDueNow: -9798, currency: "USD" });
+  });
   it("reports a yearly to monthly downgrade credit from update_summary", async () => {
     const { fetchImpl } = makeFetch([
       pricesRoute(),

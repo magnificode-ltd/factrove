@@ -504,7 +504,12 @@ export class PaddleProvider implements BillingProvider {
     try {
       const created = await this.request("POST", this.baseUrl + "/customers", {
         email,
-        custom_data: { organization_id: organizationId },
+        // New customer IDs begin with an empty provider history. This durable
+        // marker lets the overview portal distinguish them from legacy IDs.
+        custom_data: {
+          organization_id: organizationId,
+          billing_history_organization_id: organizationId,
+        },
       });
       const id = stringField(asRecord(created.data), "id");
       if (id === null) {
@@ -627,11 +632,16 @@ export class PaddleProvider implements BillingProvider {
     }
     const customer = unwrapData(raw);
     const tag = customerOrganizationTag(customer);
+    const historyOrganizationId = stringField(
+      asRecord(customer.custom_data),
+      "billing_history_organization_id",
+    );
     if (tag.tagged && tag.organizationId === organizationId) {
       return {
         status: "bound",
         providerCustomerId,
         taggedOrganizationId: tag.organizationId,
+        ...(historyOrganizationId === null ? {} : { historyOrganizationId }),
       };
     }
     if (tag.tagged) {
@@ -726,17 +736,21 @@ export class PaddleProvider implements BillingProvider {
       if (
         (summaryAction !== "credit" && summaryAction !== "charge") ||
         summaryAmount === null ||
-        !/^\d+$/.test(summaryAmount)
+        !/^-?\d+$/.test(summaryAmount)
       ) {
         throw new PaddleApiError(200, "invalid_preview_total");
       }
-      if (summaryAction === "credit") {
-        amountDueNow = -Number.parseInt(summaryAmount, 10);
+      if (data.immediate_transaction === null && summaryAction === "credit") {
+        amountDueNow = -Math.abs(Number.parseInt(summaryAmount, 10));
+      } else if (data.immediate_transaction === null && summaryAction === "charge") {
+        amountDueNow = Math.abs(Number.parseInt(summaryAmount, 10));
       }
-    } else if (
+    }
+    if (
       creditToBalance !== null &&
       /^\d+$/.test(creditToBalance) &&
-      Number.parseInt(creditToBalance, 10) > 0
+      Number.parseInt(creditToBalance, 10) > 0 &&
+      amountDueNow === 0
     ) {
       amountDueNow = -Number.parseInt(creditToBalance, 10);
     }

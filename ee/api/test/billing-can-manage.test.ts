@@ -522,6 +522,7 @@ describe("BillingController.getPayTransaction", () => {
 
     await expect(controller.getPayTransaction(request, transactionId)).resolves.toEqual({
       kind: "purchase",
+      confirmed: false,
     });
     expect(billingCheckoutIntentFindFirst).toHaveBeenCalledWith({
       where: {
@@ -539,7 +540,7 @@ describe("BillingController.getPayTransaction", () => {
       attributableCustomerIds: ["ctm_open"],
     });
     expect(ensureCustomerBound).not.toHaveBeenCalled();
-    expect(getTransactionDetails).not.toHaveBeenCalled();
+    expect(getTransactionDetails).toHaveBeenCalledWith(transactionId);
   });
 
   it("rejects a purchase reclassify when the owner's email is unverified", async () => {
@@ -684,6 +685,7 @@ describe("BillingController.getPayTransaction", () => {
 
     await expect(controller.getPayTransaction(request, transactionId)).resolves.toEqual({
       kind: "purchase",
+      confirmed: false,
     });
     expect(checkCustomerBound).toHaveBeenCalledWith({
       organizationId: "org_active",
@@ -691,7 +693,7 @@ describe("BillingController.getPayTransaction", () => {
       attributableCustomerIds: ["ctm_legacy"],
     });
     expect(ensureCustomerBound).not.toHaveBeenCalled();
-    expect(getTransactionDetails).not.toHaveBeenCalled();
+    expect(getTransactionDetails).toHaveBeenCalledWith(transactionId);
   });
 
   it("does not expose a checkout whose intent and transaction customers differ", async () => {
@@ -800,6 +802,7 @@ describe("BillingController.getPayTransaction", () => {
 
     await expect(controller.getPayTransaction(request, transactionId)).resolves.toEqual({
       kind: "recovery",
+      confirmed: false,
     });
     expect(getTransactionDetails).toHaveBeenCalledWith(transactionId);
   });
@@ -816,6 +819,7 @@ describe("BillingController.getPayTransaction", () => {
 
     await expect(controller.getPayTransaction(request, transactionId)).resolves.toEqual({
       kind: "recovery",
+      confirmed: false,
     });
     expect(subscriptionFindUnique).toHaveBeenCalledWith({
       where: { organizationId: "org_active" },
@@ -904,6 +908,7 @@ describe("BillingController.getPayTransaction", () => {
 
       await expect(controller.getPayTransaction(request, transactionId)).resolves.toEqual({
         kind: "recovery",
+        confirmed: status === "billed",
       });
     },
   );
@@ -926,6 +931,7 @@ describe("BillingController.getPayTransaction", () => {
 
     await expect(controller.getPayTransaction(request, transactionId)).resolves.toEqual({
       kind: "recovery",
+      confirmed: false,
     });
     expect(getTransactionDetails).toHaveBeenCalledWith(transactionId);
   });

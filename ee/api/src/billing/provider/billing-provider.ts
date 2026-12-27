@@ -79,6 +79,7 @@ export interface CustomerBindingResult {
   status: CustomerBindingStatus;
   providerCustomerId: string;
   taggedOrganizationId: string | null;
+  historyOrganizationId?: string | null;
 }
 
 export interface TransactionItem {

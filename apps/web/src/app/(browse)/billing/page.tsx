@@ -40,6 +40,9 @@ type ChangeDialogTarget = {
   opener: HTMLElement | null;
 };
 
+const checkoutTransactionStorageKey = "factrove.checkout-return-transaction";
+const checkoutTrackingTimeoutMs = 3 * 60 * 1000;
+
 export default function BillingPage() {
   const [entitlements, setEntitlements] = useState<EntitlementsResponse | null>(
     null,
@@ -57,6 +60,7 @@ export default function BillingPage() {
   const [disabled, setDisabled] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [checkoutCompleted, setCheckoutCompleted] = useState(false);
+  const [trackingCheckout, setTrackingCheckout] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const [loadFailedAfterEnabled, setLoadFailedAfterEnabled] = useState(false);
   const [selectedInterval, setSelectedInterval] =
@@ -68,7 +72,12 @@ export default function BillingPage() {
     useState<ChangeDialogTarget | null>(null);
   const loadSeqRef = useRef(0);
   const mountedRef = useRef(true);
-  const initializedIntervalRef = useRef(false);
+  const userSelectedIntervalRef = useRef(false);
+  const initialLoadRef = useRef(true);
+  const checkoutTrackingRef = useRef(false);
+  const checkoutTransactionRef = useRef<string | null>(null);
+  const checkoutTrackingStartedAtRef = useRef<number | null>(null);
+  const paidBannerRefreshRef = useRef(false);
   const checkoutBaselineRef = useRef<string | null | undefined>(undefined);
   const plansHeadingRef = useRef<HTMLHeadingElement>(null);
 
@@ -130,7 +139,7 @@ export default function BillingPage() {
     const seq = ++loadSeqRef.current;
     setCanManage(false);
     setChangeDialog(null);
-    setIsLoading(true);
+    if (initialLoadRef.current) setIsLoading(true);
     setActionError(null);
     setLoadFailedAfterEnabled(false);
 
@@ -200,9 +209,8 @@ export default function BillingPage() {
       setEntitlements(entitlementsResponse);
       setSubscription(subscriptionResponse);
       setOfferedPlans(offeredPlansResponse);
-      if (subscriptionResponse !== null && !initializedIntervalRef.current) {
+      if (subscriptionResponse !== null && !userSelectedIntervalRef.current) {
         setSelectedInterval(subscriptionResponse.interval);
-        initializedIntervalRef.current = true;
       }
       setCanManage(canManageResponse === true);
       setOpenCheckout(openCheckoutResponse === true);
@@ -210,23 +218,40 @@ export default function BillingPage() {
       setDisabled(false);
       setLoadFailedAfterEnabled(false);
       setIsLoading(false);
-      const checkoutReturned = new URL(window.location.href).searchParams.get("checkout") === "completed";
+      initialLoadRef.current = false;
+      const checkoutReturned = checkoutTrackingRef.current || new URL(window.location.href).searchParams.get("checkout") === "completed";
+      const returnedTransactionId = checkoutTransactionRef.current ?? new URL(window.location.href).searchParams.get("_ptxn") ?? window.sessionStorage.getItem(checkoutTransactionStorageKey);
+      let transactionConfirmed = true;
+      if (checkoutReturned && returnedTransactionId !== null) {
+        try {
+          transactionConfirmed = (await client.getPayTransaction(returnedTransactionId)).confirmed;
+        } catch {
+          transactionConfirmed = false;
+        }
+      }
+      if (!mountedRef.current || seq !== loadSeqRef.current) return;
       const subscriptionSignature = subscriptionResponse === null
         ? null
         : JSON.stringify(subscriptionResponse);
-      const confirmedCheckout = checkoutReturned && checkoutReturnConfirmed({
+      const confirmedCheckout = checkoutReturned && transactionConfirmed && checkoutReturnConfirmed({
         baseline: checkoutBaselineRef.current,
         current: subscriptionSignature,
         isActiveProviderSubscription:
           subscriptionResponse?.source === "provider" &&
           subscriptionResponse.status === "active",
         hasOpenCheckout: openCheckoutResponse === true,
+        hasConfirmedReturnTransaction: returnedTransactionId !== null && transactionConfirmed,
       });
       if (checkoutReturned && checkoutBaselineRef.current === undefined && !confirmedCheckout) {
         checkoutBaselineRef.current = subscriptionSignature;
       }
       if (confirmedCheckout) {
         setCheckoutCompleted(false);
+        setTrackingCheckout(false);
+        checkoutTrackingRef.current = false;
+        checkoutTransactionRef.current = null;
+        window.sessionStorage.removeItem(checkoutTransactionStorageKey);
+        checkoutTrackingStartedAtRef.current = null;
         checkoutBaselineRef.current = undefined;
         const url = new URL(window.location.href);
         if (url.searchParams.get("checkout") === "completed") {
@@ -237,7 +262,16 @@ export default function BillingPage() {
             `${url.pathname}${url.search}${url.hash}`,
           );
         }
+        paidBannerRefreshRef.current = true;
         window.dispatchEvent(new Event("factrove:entitlements-refresh"));
+      }
+      if (subscriptionResponse?.source === "provider" && subscriptionResponse.status === "active") {
+        if (!paidBannerRefreshRef.current) {
+          paidBannerRefreshRef.current = true;
+          window.dispatchEvent(new Event("factrove:entitlements-refresh"));
+        }
+      } else {
+        paidBannerRefreshRef.current = false;
       }
     } catch (caught) {
       if (!mountedRef.current || seq !== loadSeqRef.current) return;
@@ -339,6 +373,13 @@ export default function BillingPage() {
   useEffect(() => {
     const query = new URLSearchParams(window.location.search);
     setCheckoutCompleted(query.get("checkout") === "completed");
+    checkoutTrackingRef.current = query.get("checkout") === "completed";
+    checkoutTransactionRef.current = query.get("_ptxn");
+    if (checkoutTransactionRef.current === null && query.get("checkout") === "completed") {
+      checkoutTransactionRef.current = window.sessionStorage.getItem(checkoutTransactionStorageKey);
+    }
+    checkoutTrackingStartedAtRef.current = query.get("checkout") === "completed" ? Date.now() : null;
+    setTrackingCheckout(query.get("checkout") === "completed");
   }, []);
 
   useEffect(() => {
@@ -346,15 +387,19 @@ export default function BillingPage() {
   }, [loadData]);
 
   useEffect(() => {
-    if (!checkoutCompleted) return;
-    let attempts = 0;
+    if (!trackingCheckout) return;
     const timer = window.setInterval(() => {
-      attempts += 1;
+      const startedAt = checkoutTrackingStartedAtRef.current;
+      if (startedAt !== null && Date.now() - startedAt >= checkoutTrackingTimeoutMs) {
+        window.clearInterval(timer);
+        setTrackingCheckout(false);
+        checkoutTrackingRef.current = false;
+        return;
+      }
       void loadData();
-      if (attempts >= 6) window.clearInterval(timer);
-    }, 2000);
+    }, 5000);
     return () => window.clearInterval(timer);
-  }, [checkoutCompleted, loadData]);
+  }, [trackingCheckout, loadData]);
 
   // The Cancel checkout button is gone by now, so focus moves to the result.
   useEffect(() => {
@@ -702,6 +747,7 @@ export default function BillingPage() {
                         aria-pressed={selectedInterval === interval}
                         onClick={() => {
                           setSelectedInterval(interval);
+                          userSelectedIntervalRef.current = true;
                         }}
                       >
                         {formatIntervalAdjective(interval)}
@@ -726,6 +772,7 @@ export default function BillingPage() {
                       extraSeatsByPlan[extraSeatsKey] ?? 0;
                     const planExtraSeats = displayedExtraSeats({
                       currentPlan,
+                      offersCheckout: canSubscribe,
                       subscriptionExtraSeats: subscription?.extraSeats,
                       draftExtraSeats: extraSeats,
                     });

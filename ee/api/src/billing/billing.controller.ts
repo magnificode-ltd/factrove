@@ -165,6 +165,7 @@ type BillingErrorCode =
   | "SUBSCRIPTION_EXISTS"
   | "SUBSCRIPTION_NOT_FOUND"
   | "BILLING_CUSTOMER_SHARED"
+  | "BILLING_CUSTOMER_HISTORY_UNVERIFIED"
   | "CHECKOUT_NOT_FOUND"
   | "PROVIDER_ERROR";
 
@@ -434,7 +435,16 @@ export class BillingController {
           ) {
             throw billingError(404, "CHECKOUT_NOT_FOUND", CHECKOUT_NOT_FOUND_MESSAGE);
           }
-          return billingPayTransactionResponseSchema.parse({ kind: "purchase" });
+          let transaction: TransactionDetails | null;
+          try {
+            transaction = await provider.getTransactionDetails(transactionId);
+          } catch {
+            throw providerError();
+          }
+          return billingPayTransactionResponseSchema.parse({
+            kind: "purchase",
+            confirmed: transaction !== null && ["paid", "completed", "billed"].includes(transaction.status),
+          });
         }
       }
       let transaction: TransactionDetails | null;
@@ -464,7 +474,10 @@ export class BillingController {
       ) {
         throw billingError(404, "CHECKOUT_NOT_FOUND", CHECKOUT_NOT_FOUND_MESSAGE);
       }
-      return billingPayTransactionResponseSchema.parse({ kind: "recovery" });
+      return billingPayTransactionResponseSchema.parse({
+        kind: "recovery",
+        confirmed: ["paid", "completed", "billed"].includes(transaction.status),
+      });
     });
   }
 
@@ -622,8 +635,8 @@ export class BillingController {
     const actor = await this.requireOwnerSession(request);
     const provider = this.configuredProvider();
     const subscription = await this.requireProviderSubscription(actor.actor.organization.id, true);
-    // Paddle's overview portal exposes customer-wide billing history. Legacy
-    // rows can share a customer id, so never mint a portal for an ambiguous id.
+    // Check our own records first so known cross-organization reuse gets the
+    // more specific refusal, even when the provider history marker is absent.
     const [otherSubscriptions, otherIntents] = await Promise.all([
       this.prisma.subscription.count({
         where: {
@@ -642,6 +655,30 @@ export class BillingController {
     if (otherSubscriptions > 0 || otherIntents > 0) {
       throw billingError(409, "BILLING_CUSTOMER_SHARED", "Billing portal is unavailable for this customer.");
     }
+    let customerBinding;
+    try {
+      customerBinding = await provider.checkCustomerBound({
+        organizationId: actor.actor.organization.id,
+        providerCustomerId: subscription.providerCustomerId as string,
+        attributableCustomerIds: await this.attributableCustomerIdsForOwnership(
+          actor.actor.organization.id,
+          provider.name,
+          [subscription.providerCustomerId],
+        ),
+      });
+    } catch {
+      throw providerError();
+    }
+    if (
+      customerBinding.status !== "bound" ||
+      customerBinding.taggedOrganizationId !== actor.actor.organization.id ||
+      customerBinding.historyOrganizationId !== actor.actor.organization.id
+    ) {
+      throw billingError(409, "BILLING_CUSTOMER_HISTORY_UNVERIFIED", "Billing portal is unavailable for this customer.");
+    }
+    // Paddle's overview portal exposes customer-wide billing history. A
+    // locally exclusive legacy row does not prove that older provider-side
+    // history is exclusive too, so require the provider's history marker.
     return this.limits.run(actor.actor.organization.id, "portal", async () => {
       try {
         const result = await provider.createPortalSession({

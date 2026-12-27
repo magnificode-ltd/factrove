@@ -108,6 +108,9 @@ export default function BillingPayPage() {
       const transactionId =
         rawValues.length === 1 ? rawValues[0] ?? "" : "";
       const hasValidTransactionId = /^txn_[a-z0-9]{26}$/.test(transactionId);
+      if (hasValidTransactionId) {
+        window.sessionStorage.setItem("factrove.checkout-return-transaction", transactionId);
+      }
 
       try {
         const client = createWebClient();

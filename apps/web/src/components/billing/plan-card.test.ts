@@ -17,4 +17,13 @@ describe("displayedExtraSeats", () => {
       draftExtraSeats: 2,
     })).toBe(2);
   });
+
+  it("uses the editable draft when a complimentary current plan can convert to checkout", () => {
+    expect(displayedExtraSeats({
+      currentPlan: true,
+      offersCheckout: true,
+      subscriptionExtraSeats: 3,
+      draftExtraSeats: 7,
+    })).toBe(7);
+  });
 });

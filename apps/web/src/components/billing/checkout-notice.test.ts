@@ -36,12 +36,22 @@ describe("checkout notice dismissal", () => {
     })).toBe(false);
   });
 
-  it("confirms an active subscription on the first read after checkout returns", () => {
+  it("does not clear a stale active row before a returning transaction is confirmed", () => {
     expect(checkoutReturnConfirmed({
       baseline: undefined,
       current: '{"status":"active"}',
       isActiveProviderSubscription: true,
       hasOpenCheckout: false,
+    })).toBe(false);
+  });
+
+  it("confirms an active recovery subscription after its transaction is confirmed", () => {
+    expect(checkoutReturnConfirmed({
+      baseline: '{"status":"active"}',
+      current: '{"status":"active"}',
+      isActiveProviderSubscription: true,
+      hasOpenCheckout: false,
+      hasConfirmedReturnTransaction: true,
     })).toBe(true);
   });
 });
