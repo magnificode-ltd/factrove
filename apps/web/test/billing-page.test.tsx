@@ -273,7 +273,9 @@ function mockEnabledBilling({
 }
 
 async function renderBillingPage(props: Record<string, unknown>) {
-  root.render(<BillingPage {...props} />);
+  act(() => {
+    root.render(<BillingPage {...props} />);
+  });
   await flush();
 }
 
@@ -546,19 +548,28 @@ it("updates Team plan totals live for monthly and yearly extra seats", async () 
   const updateSeats = async (interval: "month" | "year", value: string) => {
     const input = container.querySelector<HTMLInputElement>(`#extra-seats-amber_guild-${interval}`);
     expect(input).toBeTruthy();
+    input?.focus();
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, value);
     input?.dispatchEvent(new Event("input", { bubbles: true }));
     input?.dispatchEvent(new Event("change", { bubbles: true }));
     await flush();
+    return input;
   };
 
   expect(container.textContent).toContain("€63.00 / month");
-  await updateSeats("month", "1");
+  const monthlyInput = await updateSeats("month", "1");
   expect(container.textContent).toContain("€72.00 / month");
   expect(container.textContent).toContain("Total seats: 13");
+  expect(document.activeElement).toBe(monthlyInput);
+  const monthlyLiveRegion = container.querySelector('[aria-live="polite"]');
+  expect(monthlyLiveRegion?.getAttribute("aria-atomic")).toBe("true");
+  expect(monthlyLiveRegion?.textContent).toContain("€72.00 / month");
+  expect(monthlyLiveRegion?.textContent).toContain("Total seats: 13");
   await updateSeats("month", "2");
   expect(container.textContent).toContain("€81.00 / month");
   expect(container.textContent).toContain("Total seats: 14");
+  expect(container.querySelector('[aria-live="polite"]')?.textContent).toContain("€81.00 / month");
+  expect(container.querySelector('[aria-live="polite"]')?.textContent).toContain("Total seats: 14");
   await updateSeats("month", "");
   expect(container.textContent).toContain("€63.00 / month");
 
@@ -688,7 +699,7 @@ it("confirms an active subscription on the real checkout return URL without _ptx
   expect(window.sessionStorage.getItem("factrove.checkout-return-transaction")).toBeNull();
 });
 
-it("refreshes billing and clears a return when the return URL has no transaction ID or stored ID", async () => {
+it("keeps the checkout notice for an ID-less return until the subscription changes", async () => {
   window.location.search = "?checkout=completed";
   window.location.href = `${window.location.origin}${window.location.pathname}?checkout=completed`;
   const replaceState = vi.spyOn(window.history, "replaceState");
@@ -698,8 +709,15 @@ it("refreshes billing and clears a return when the return URL has no transaction
 
   expect(getBillingSubscription).toHaveBeenCalledOnce();
   expect(getCheckoutConfirmation).not.toHaveBeenCalled();
+  expect(container.textContent).toContain("Checkout completed");
+  expect(replaceState).not.toHaveBeenCalled();
+
+  getBillingSubscription.mockResolvedValueOnce({
+    subscription: { ...activeProviderSubscription, extraSeats: 1 },
+    canManage: true,
+  });
+  await clickButton("Refresh");
   expect(container.textContent).not.toContain("Checkout completed");
-  expect(replaceState).toHaveBeenCalled();
 });
 
 it("falls back to billing refresh when a stored return transaction is rejected as missing", async () => {
@@ -845,6 +863,69 @@ it("keeps polling beyond the old timeout without replacing billing controls, the
   expect(container.textContent).not.toContain("Cancel checkout");
   expect(buttonByText("Yearly")?.getAttribute("aria-pressed")).toBe("true");
   expect(buttonByText("Monthly")?.getAttribute("aria-pressed")).toBe("false");
+});
+
+it("retains a pending checkout transaction ID until settlement", async () => {
+  let poll: (() => void) | undefined;
+  vi.spyOn(window, "setInterval").mockImplementation(((callback: TimerHandler) => {
+    poll = callback as () => void;
+    return 1;
+  }) as typeof window.setInterval);
+  setCheckoutCompleted();
+  getCheckoutConfirmation.mockResolvedValue({ kind: "purchase", confirmed: false });
+  mockEnabledBilling({ subscription: null });
+  await renderBillingPage(billingProps("owner"));
+
+  expect(getCheckoutConfirmation).toHaveBeenCalledWith(openCheckoutTransactionId);
+  expect(window.sessionStorage.getItem("factrove.checkout-return-transaction")).toBe(openCheckoutTransactionId);
+  expect(window.location.search).toContain(`_ptxn=${openCheckoutTransactionId}`);
+  expect(container.textContent).toContain("Checkout completed");
+
+  await act(async () => { poll?.(); });
+  await flush();
+  expect(window.sessionStorage.getItem("factrove.checkout-return-transaction")).toBe(openCheckoutTransactionId);
+
+  // The webhook lands before the next subscription read, then confirmation settles.
+  getCheckoutConfirmation.mockResolvedValue({ kind: "purchase", confirmed: true, settled: true });
+  getBillingSubscription.mockResolvedValue({
+    subscription: activeProviderSubscription,
+    canManage: true,
+    openCheckout: false,
+    openCheckoutTransactionId: null,
+  });
+  await act(async () => { poll?.(); });
+  await flush();
+  expect(window.sessionStorage.getItem("factrove.checkout-return-transaction")).toBeNull();
+  expect(container.textContent).not.toContain("Checkout completed");
+});
+
+it("keeps a rejected checkout transaction rejected across reload after _ptxn is stripped", async () => {
+  const originalReplaceState = window.history.replaceState.bind(window.history);
+  const replaceState = vi.spyOn(window.history, "replaceState").mockImplementation((state, title, url) => {
+    originalReplaceState(state, title, url);
+  });
+  setCheckoutCompleted();
+  mockEnabledBilling({ subscription: activeProviderSubscription });
+  getCheckoutConfirmation.mockRejectedValue(new FactroveApiError("missing", { status: 404, code: "CHECKOUT_NOT_FOUND" }));
+  await renderBillingPage(billingProps("owner"));
+
+  expect(window.sessionStorage.getItem("factrove.checkout-return-rejected")).toBe("1");
+  expect(window.sessionStorage.getItem("factrove.checkout-return-transaction")).toBeNull();
+  expect(replaceState.mock.calls.some(([, , url]) => typeof url === "string" && !url.includes("_ptxn"))).toBe(true);
+  expect(container.textContent).toContain("Checkout completed");
+  window.location.search = "?checkout=completed";
+  window.location.href = `${window.location.origin}${window.location.pathname}?checkout=completed`;
+  const callsBeforeReload = getCheckoutConfirmation.mock.calls.length;
+
+  act(() => {
+    root.unmount();
+  });
+  root = createRoot(container);
+  mockEnabledBilling({ subscription: activeProviderSubscription });
+  await renderBillingPage(billingProps("owner"));
+  expect(getCheckoutConfirmation.mock.calls.length).toBe(callsBeforeReload);
+  expect(window.sessionStorage.getItem("factrove.checkout-return-rejected")).toBe("1");
+  expect(container.textContent).toContain("Checkout completed");
 });
 
 it("keeps transaction tracking after the notice is dismissed", async () => {
@@ -1095,6 +1176,7 @@ it("formats zero-decimal JPY plan prices and preview amounts without dividing by
 
   const extraSeatsInput = dialog?.querySelector<HTMLInputElement>("input");
   await act(async () => {
+    extraSeatsInput?.focus();
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(extraSeatsInput, "2");
     extraSeatsInput?.dispatchEvent(new Event("input", { bubbles: true }));
     extraSeatsInput?.dispatchEvent(new Event("change", { bubbles: true }));
@@ -1102,6 +1184,11 @@ it("formats zero-decimal JPY plan prices and preview amounts without dividing by
   await flush();
   expect(dialog?.textContent).toContain("¥3,300");
   expect(dialog?.textContent).toContain("Total seats: 14");
+  expect(document.activeElement).toBe(extraSeatsInput);
+  const dialogLiveRegion = dialog?.querySelector('[aria-live="polite"]');
+  expect(dialogLiveRegion?.getAttribute("aria-atomic")).toBe("true");
+  expect(dialogLiveRegion?.textContent).toContain("¥3,300");
+  expect(dialogLiveRegion?.textContent).toContain("Total seats: 14");
 });
 
 it("renders Page not found without redirecting or fetching billing data when entitlements fail", async () => {

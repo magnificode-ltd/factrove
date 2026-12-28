@@ -33,6 +33,7 @@ import {
   type WebhookResult,
 } from "../src/billing/provider/billing-provider.js";
 import { verifyPaddleSignature } from "../src/billing/provider/paddle/paddle-signature.js";
+import { recordVerifiedBillingHistory } from "../src/scripts/backfill-ownership.js";
 import {
   createFirstOrganization,
   TEST_AUTH_SECRET,
@@ -210,7 +211,7 @@ class FakeProvider implements BillingProvider {
       items.push({ priceId: `pri_01hv${input.plan}_${input.interval}_seat`, quantity: input.extraSeats });
     }
     const providerCustomerId = `ctm_${randomUUID()}`;
-    await input.onCustomerResolved?.(providerCustomerId);
+    await input.onCustomerResolved?.(providerCustomerId, true);
     await input.onBeforeTransactionCreate?.();
     return {
       url: "https://example.com/checkout",
@@ -555,6 +556,44 @@ async function seedSubscription(organizationId: string, input: SubscriptionSeed)
       providerCustomerId,
       providerSubscriptionId,
       providerUpdatedAt: input.providerUpdatedAt ?? clock.current,
+    },
+  });
+}
+
+async function seedCustomerOwnership(
+  organizationId: string,
+  input: {
+    providerCustomerId: string;
+    provider?: string;
+    source?: "server_checkout" | "operator_review";
+  },
+): Promise<void> {
+  await prisma.billingCustomerOwnership.create({
+    data: {
+      organizationId,
+      provider: input.provider ?? "paddle",
+      providerCustomerId: input.providerCustomerId,
+      source: input.source ?? "server_checkout",
+    },
+  });
+}
+
+async function seedVerifiedHistory(
+  organizationId: string,
+  input: {
+    providerCustomerId: string;
+    providerTransactionId: string;
+    providerSubscriptionId?: string | null;
+    provider?: string;
+  },
+): Promise<void> {
+  await prisma.billingVerifiedHistory.create({
+    data: {
+      organizationId,
+      provider: input.provider ?? "paddle",
+      providerTransactionId: input.providerTransactionId,
+      providerCustomerId: input.providerCustomerId,
+      providerSubscriptionId: input.providerSubscriptionId ?? null,
     },
   });
 }
@@ -1116,6 +1155,7 @@ describe("billing HTTP", () => {
       currentPeriodEnd: new Date("2027-12-13T00:00:00Z"),
       cancelAtPeriodEnd: false,
     });
+    await seedCustomerOwnership(owner.organizationId, { providerCustomerId: "ctm_portal_session" });
 
     const response = await request(baseUrl, PORTAL_ROUTE, owner.cookie);
     expect(response.status).toBe(201);
@@ -1135,6 +1175,7 @@ describe("billing HTTP", () => {
       providerCustomerId: "ctm_portal_progress", currentPeriodEnd: new Date("2027-12-13T00:00:00Z"),
       cancelAtPeriodEnd: false,
     });
+    await seedCustomerOwnership(owner.organizationId, { providerCustomerId: "ctm_portal_progress" });
     try {
       const completed = await request(baseUrl, PORTAL_ROUTE, owner.cookie);
       expect(completed.status).toBe(201);
@@ -1151,6 +1192,10 @@ describe("billing HTTP", () => {
       plan: "team", interval: "month", status: "past_due",
       provider: "paddle", providerSubscriptionId: "sub_legacy_portal",
       providerCustomerId: "ctm_legacy_portal",
+    });
+    await seedCustomerOwnership(owner.organizationId, {
+      providerCustomerId: "ctm_legacy_portal",
+      source: "operator_review",
     });
     try {
       const response = await request(baseUrl, PORTAL_ROUTE, owner.cookie);
@@ -1235,6 +1280,7 @@ describe("billing HTTP", () => {
       plan: "team", interval: "month", status: "active", provider: "paddle",
       providerSubscriptionId: `sub_audited_conflict_${randomUUID()}`, providerCustomerId: customerId,
     });
+    await seedCustomerOwnership(owner.organizationId, { providerCustomerId: customerId });
     const foreignTransactionId = `txn_audited_conflict_${randomUUID()}`;
     await seedIntent({ organizationId: other.organizationId, providerTransactionId: foreignTransactionId,
       providerSubscriptionId: null, providerCustomerId: null, plan: "team", interval: "month" });
@@ -1256,6 +1302,7 @@ describe("billing HTTP", () => {
       plan: "team", interval: "year", status: "active", provider: "paddle",
       providerSubscriptionId: `sub_resubscribed_${randomUUID()}`, providerCustomerId: customerId,
     });
+    await seedCustomerOwnership(owner.organizationId, { providerCustomerId: customerId });
     const current = await prisma.subscription.findFirstOrThrow({ where: { organizationId: owner.organizationId } });
     const oldSubscriptionId = `sub_canceled_old_${randomUUID()}`;
     await seedIntent({
@@ -1282,6 +1329,7 @@ describe("billing HTTP", () => {
       plan: "team", interval: "year", status: "active", provider: "paddle",
       providerSubscriptionId: `sub_legacy_current_${randomUUID()}`, providerCustomerId: customerId,
     });
+    await seedCustomerOwnership(owner.organizationId, { providerCustomerId: customerId });
 
     try {
       const response = await request(baseUrl, PORTAL_ROUTE, owner.cookie);
@@ -1304,6 +1352,7 @@ describe("billing HTTP", () => {
       plan: "team", interval: "year", status: "active", provider: "paddle",
       providerSubscriptionId: `sub_legacy_current_${randomUUID()}`, providerCustomerId: customerId,
     });
+    await seedCustomerOwnership(owner.organizationId, { providerCustomerId: customerId });
     await seedIntent({
       organizationId: other.organizationId, providerTransactionId: `txn_conflict_${randomUUID()}`,
       providerSubscriptionId: oldSubscriptionId, providerCustomerId: null,
@@ -1319,12 +1368,67 @@ describe("billing HTTP", () => {
     }
   });
 
+  it("links operator-verified legacy cancel-and-resubscribe history in the authenticated portal", async () => {
+    const owner = await createOwnerOrganization(baseUrl, "portal-verified-resubscription");
+    const customerId = `ctm_verified_resub_${randomUUID()}`;
+    const currentSubscriptionId = `sub_verified_resub_current_${randomUUID()}`;
+    const oldSubscriptionId = `sub_verified_resub_old_${randomUUID()}`;
+    await seedSubscription(owner.organizationId, {
+      plan: "team", interval: "year", status: "active", provider: "paddle",
+      providerSubscriptionId: currentSubscriptionId, providerCustomerId: customerId,
+    });
+    await seedCustomerOwnership(owner.organizationId, {
+      providerCustomerId: customerId,
+      source: "operator_review",
+    });
+    await seedVerifiedHistory(owner.organizationId, {
+      providerCustomerId: customerId,
+      providerTransactionId: `legacy-subscription:${oldSubscriptionId}`,
+      providerSubscriptionId: oldSubscriptionId,
+    });
+    await seedVerifiedHistory(owner.organizationId, {
+      providerCustomerId: customerId,
+      providerTransactionId: `txn_verified_resub_${randomUUID().replace(/-/g, "").slice(0, 20)}`,
+    });
+
+    const response = await request(baseUrl, PORTAL_ROUTE, owner.cookie);
+    expect(response.status).toBe(201);
+    await expect(response.json()).resolves.toEqual({ url: "https://example.com/portal" });
+    expect(provider.portalRequests.at(-1)).toEqual({
+      providerCustomerId: customerId,
+      providerSubscriptionIds: [currentSubscriptionId, oldSubscriptionId],
+    });
+  });
+
+  it("refuses portal creation when verified history claims the customer in another organization", async () => {
+    const owner = await createOwnerOrganization(baseUrl, "portal-history-conflict-owner");
+    const other = await createOwnerOrganization(baseUrl, "portal-history-conflict-other");
+    const customerId = `ctm_history_conflict_${randomUUID()}`;
+    await seedSubscription(owner.organizationId, {
+      plan: "team", interval: "month", status: "active", provider: "paddle",
+      providerSubscriptionId: `sub_history_conflict_${randomUUID()}`, providerCustomerId: customerId,
+    });
+    await seedCustomerOwnership(owner.organizationId, {
+      providerCustomerId: customerId,
+      source: "operator_review",
+    });
+    await seedVerifiedHistory(other.organizationId, {
+      providerCustomerId: customerId,
+      providerTransactionId: `txn_history_conflict_${randomUUID().replace(/-/g, "").slice(0, 20)}`,
+    });
+
+    const response = await request(baseUrl, PORTAL_ROUTE, owner.cookie);
+    await expectApiError(response, 409, "BILLING_CUSTOMER_SHARED", "Billing portal is unavailable for this customer.");
+    expect(provider.portalRequests).toEqual([]);
+  });
+
   it("runs portal ownership checks under the limiter", async () => {
     const owner = await createOwnerOrganization(baseUrl, "portal-limit-ownership");
     await seedSubscription(owner.organizationId, {
       plan: "team", interval: "month", status: "active", provider: "paddle",
       providerSubscriptionId: "sub_portal_limit", providerCustomerId: "ctm_portal_limit",
     });
+    await seedCustomerOwnership(owner.organizationId, { providerCustomerId: "ctm_portal_limit" });
     provider.customerHistoryBound = false;
     let ownershipChecks = 0;
     const check = provider.checkCustomerBound;
@@ -1347,19 +1451,36 @@ describe("billing HTTP", () => {
     }
   });
 
-  it("uses locally owned subscription scope when customer-wide history is unverified", async () => {
+  it("refuses an unverified customer, then opens the authenticated overview after operator verification", async () => {
     const owner = await createOwnerOrganization(baseUrl, "portal-history-unverified");
     provider.customerHistoryBound = false;
+    const customerId = `ctm_history_unverified_${randomUUID()}`;
     await seedSubscription(owner.organizationId, {
       plan: "team", interval: "month", status: "active",
       provider: "paddle", providerSubscriptionId: "sub_history_unverified",
-      providerCustomerId: `ctm_history_unverified_${randomUUID()}`,
+      providerCustomerId: customerId,
     });
 
-    const response = await request(baseUrl, PORTAL_ROUTE, owner.cookie);
-    expect(response.status).toBe(201);
-    expect(provider.portalRequests.at(-1)?.providerSubscriptionIds).toContain("sub_history_unverified");
-    provider.customerHistoryBound = true;
+    try {
+      const refused = await request(baseUrl, PORTAL_ROUTE, owner.cookie);
+      await expectApiError(
+        refused,
+        409,
+        "BILLING_CUSTOMER_HISTORY_UNVERIFIED",
+        "Billing history could not be verified. Contact support to restore subscription management.",
+      );
+      expect(provider.portalRequests).toEqual([]);
+
+      await seedCustomerOwnership(owner.organizationId, {
+        providerCustomerId: customerId,
+        source: "operator_review",
+      });
+      const verified = await request(baseUrl, PORTAL_ROUTE, owner.cookie);
+      expect(verified.status).toBe(201);
+      expect(provider.portalRequests.at(-1)?.providerSubscriptionIds).toContain("sub_history_unverified");
+    } finally {
+      provider.customerHistoryBound = true;
+    }
   });
 
   it("shows a suspended organization's subscription to owners only", async () => {
@@ -1564,6 +1685,20 @@ describe("billing HTTP", () => {
     expect(intent?.expectedItems).toEqual([
       { priceId: "pri_01hvteam_month_base", quantity: 1 },
     ]);
+    const ownership = await prisma.billingCustomerOwnership.findUnique({
+      where: {
+        provider_providerCustomerId: {
+          provider: "paddle",
+          providerCustomerId: intent!.providerCustomerId!,
+        },
+      },
+    });
+    expect(ownership).toMatchObject({
+      organizationId: owner.organizationId,
+      provider: "paddle",
+      providerCustomerId: intent!.providerCustomerId,
+      source: "server_checkout",
+    });
   });
 
   // The sign-up limit counts client addresses, and the tests above already spent this one's.
@@ -2127,6 +2262,204 @@ describe("billing HTTP", () => {
       provider.getTransactionDetails = originalGetTransactionDetails;
       provider.paidPeriodEnd = null;
       transactions.restore();
+    }
+  });
+
+  it("keeps operator-verified legacy history out of purchase intents through a subsequent webhook", async () => {
+    const owner = await createOwnerFromNewAddress("verified-history-webhook");
+    const customerId = `ctm_verified_${randomUUID()}`;
+    const subscriptionId = `sub_verified_${randomUUID()}`;
+    const transactionId = `txn_${randomUUID().replace(/-/g, "").slice(0, 26)}`;
+    await seedSubscription(owner.organizationId, {
+      plan: "team", interval: "year", status: "active", extraSeats: 3, provider: "paddle",
+      providerSubscriptionId: subscriptionId, providerCustomerId: customerId,
+      providerUpdatedAt: new Date("2026-01-01T00:00:00Z"),
+    });
+    await prisma.$transaction(async (tx) => {
+      await recordVerifiedBillingHistory(tx, {
+        organizationId: owner.organizationId,
+        providerCustomerId: customerId,
+        providerSubscriptionId: subscriptionId,
+        transactionIds: [transactionId],
+      });
+    });
+    expect(await prisma.billingCustomerOwnership.findUnique({
+      where: { provider_providerCustomerId: { provider: "paddle", providerCustomerId: customerId } },
+    })).toMatchObject({
+      organizationId: owner.organizationId,
+      provider: "paddle",
+      providerCustomerId: customerId,
+      source: "operator_review",
+    });
+    expect(await prisma.billingVerifiedHistory.findMany({ where: { organizationId: owner.organizationId } })).toHaveLength(2);
+    expect(await prisma.billingCheckoutIntent.findMany({ where: { organizationId: owner.organizationId } })).toEqual([]);
+
+    const fixturePath = fileURLToPath(
+      new URL("./fixtures/paddle/subscription-created-team-yearly-3-seats.json", import.meta.url),
+    );
+    const fixture = JSON.parse(readFileSync(fixturePath, "utf8")) as PaddleSubscriptionEvent;
+    fixture.event_id = `evt_${randomUUID()}`;
+    fixture.data.id = subscriptionId;
+    fixture.data.customer_id = customerId;
+    fixture.data.transaction_id = transactionId;
+    fixture.data.custom_data = { organizationId: owner.organizationId };
+    const rawBody = new TextEncoder().encode(JSON.stringify(fixture));
+    const ts = String(Math.floor(clock.now().getTime() / 1000));
+    const signature = await signWebhook(WEBHOOK_SECRET, ts, rawBody);
+    const applied = await request(baseUrl, WEBHOOK_ROUTE, undefined, {
+      "paddle-signature": `ts=${ts};h1=${signature}`,
+    }, rawBody);
+    expect(applied.status).toBe(200);
+    await waitForProcessedEvent(fixture.event_id);
+
+    expect(await prisma.subscription.findUniqueOrThrow({ where: { organizationId: owner.organizationId } })).toMatchObject({
+      providerSubscriptionId: subscriptionId,
+      providerCustomerId: customerId,
+      extraSeats: 3,
+      status: "active",
+    });
+    expect(await prisma.billingVerifiedHistory.findMany({ where: { organizationId: owner.organizationId } })).toHaveLength(2);
+    expect(await prisma.billingCheckoutIntent.findMany({ where: { organizationId: owner.organizationId } })).toEqual([]);
+
+    const original = provider.getTransactionDetails;
+    provider.getTransactionDetails = async (id?: string) => id === transactionId ? {
+      status: "paid", providerCustomerId: customerId, providerSubscriptionId: subscriptionId, items: [], origin: "api",
+    } : null;
+    try {
+      const confirmation = await request(baseUrl, `GET /api/v1/billing/checkout-confirmations/${transactionId}`, owner.cookie);
+      expect(confirmation.status).toBe(200);
+      await expect(confirmation.json()).resolves.toEqual({ kind: "recovery", confirmed: true, settled: true });
+    } finally {
+      provider.getTransactionDetails = original;
+    }
+  });
+
+  it("returns pending for an attributable open intent and settles after its webhook", async () => {
+    const owner = await createOwnerFromNewAddress("pending-open-confirmation");
+    const transactionId = `txn_${randomUUID().replace(/-/g, "").slice(0, 26)}`;
+    const providerSubscriptionId = `sub_${randomUUID().replace(/-/g, "")}`;
+    const providerCustomerId = `ctm_${randomUUID().replace(/-/g, "")}`;
+    await seedIntent({
+      organizationId: owner.organizationId,
+      providerTransactionId: transactionId,
+      providerCustomerId,
+      providerSubscriptionId: null,
+      plan: "team", interval: "year", extraSeats: 3, status: "open",
+    });
+    const original = provider.getTransactionDetails;
+    provider.getTransactionDetails = async () => null;
+    try {
+      const pending = await request(baseUrl, `GET /api/v1/billing/checkout-confirmations/${transactionId}`, owner.cookie);
+      expect(pending.status).toBe(200);
+      await expect(pending.json()).resolves.toEqual({ kind: "purchase", confirmed: false });
+
+      const other = await createOwnerFromNewAddress("pending-open-foreign");
+      const foreign = await request(baseUrl, `GET /api/v1/billing/checkout-confirmations/${transactionId}`, other.cookie);
+      await expectApiError(foreign, 404, "CHECKOUT_NOT_FOUND", "No open checkout was found for that transaction.");
+
+      provider.getTransactionDetails = async (id?: string) => id === transactionId ? {
+        status: "ready", providerCustomerId, providerSubscriptionId: null, items: [],
+      } : null;
+      const ready = await request(baseUrl, `GET /api/v1/billing/checkout-confirmations/${transactionId}`, owner.cookie);
+      expect(ready.status).toBe(200);
+      await expect(ready.json()).resolves.toEqual({ kind: "purchase", confirmed: false });
+
+      provider.getTransactionDetails = async (id?: string) => id === transactionId ? {
+        status: "completed", providerCustomerId, providerSubscriptionId,
+        items: [
+          { priceId: "pri_01hvteam_year_base", quantity: 1 },
+          { priceId: "pri_01hvteam_year_seat", quantity: 3 },
+        ],
+      } : null;
+      const fixturePath = fileURLToPath(
+        new URL("./fixtures/paddle/subscription-created-team-yearly-3-seats.json", import.meta.url),
+      );
+      const fixture = JSON.parse(readFileSync(fixturePath, "utf8")) as PaddleSubscriptionEvent;
+      fixture.event_id = `evt_${randomUUID()}`;
+      fixture.data.id = providerSubscriptionId;
+      fixture.data.customer_id = providerCustomerId;
+      fixture.data.transaction_id = transactionId;
+      fixture.data.custom_data = { organizationId: owner.organizationId };
+      const rawBody = new TextEncoder().encode(JSON.stringify(fixture));
+      const ts = String(Math.floor(clock.now().getTime() / 1000));
+      const signature = await signWebhook(WEBHOOK_SECRET, ts, rawBody);
+      const applied = await request(baseUrl, WEBHOOK_ROUTE, undefined, {
+        "paddle-signature": `ts=${ts};h1=${signature}`,
+      }, rawBody);
+      expect(applied.status).toBe(200);
+      await waitForProcessedEvent(fixture.event_id);
+
+      const intent = await prisma.billingCheckoutIntent.findUniqueOrThrow({
+        where: { provider_providerTransactionId: { provider: "paddle", providerTransactionId: transactionId } },
+      });
+      expect(intent.status).toBe("completed");
+      expect(intent.providerSubscriptionId).toBe(providerSubscriptionId);
+      expect(await prisma.subscription.findUniqueOrThrow({ where: { organizationId: owner.organizationId } }))
+        .toMatchObject({ providerSubscriptionId, providerCustomerId, status: "active" });
+
+      const settled = await request(baseUrl, `GET /api/v1/billing/checkout-confirmations/${transactionId}`, owner.cookie);
+      expect(settled.status).toBe(200);
+      await expect(settled.json()).resolves.toEqual({ kind: "purchase", confirmed: true, settled: true });
+    } finally {
+      provider.getTransactionDetails = original;
+    }
+  });
+
+  it("rejects a completed purchase intent whose transaction targets a different subscription", async () => {
+    const owner = await createOwnerFromNewAddress("completed-intent-subscription-mismatch");
+    const transactionId = `txn_${randomUUID().replace(/-/g, "").slice(0, 26)}`;
+    const providerSubscriptionId = `sub_${randomUUID().replace(/-/g, "")}`;
+    const providerCustomerId = `ctm_${randomUUID().replace(/-/g, "")}`;
+    const currentSubscriptionId = `sub_${randomUUID().replace(/-/g, "")}`;
+    await seedSubscription(owner.organizationId, {
+      plan: "team", interval: "month", status: "active", provider: "paddle",
+      providerSubscriptionId: currentSubscriptionId, providerCustomerId,
+    });
+    await seedIntent({
+      organizationId: owner.organizationId,
+      providerTransactionId: transactionId,
+      providerCustomerId,
+      providerSubscriptionId,
+      plan: "team", interval: "month", status: "completed",
+    });
+    const original = provider.getTransactionDetails;
+    provider.getTransactionDetails = async (id?: string) => id === transactionId ? {
+      status: "paid", providerCustomerId, providerSubscriptionId, items: [], origin: "api",
+    } : null;
+    try {
+      const response = await request(baseUrl, `GET /api/v1/billing/checkout-confirmations/${transactionId}`, owner.cookie);
+      await expectApiError(response, 404, "CHECKOUT_NOT_FOUND", "No open checkout was found for that transaction.");
+    } finally {
+      provider.getTransactionDetails = original;
+    }
+  });
+
+  it("rejects a completed purchase intent whose customer does not match the current subscription", async () => {
+    const owner = await createOwnerFromNewAddress("completed-intent-customer-mismatch");
+    const transactionId = `txn_${randomUUID().replace(/-/g, "").slice(0, 26)}`;
+    const currentSubscriptionId = `sub_${randomUUID().replace(/-/g, "")}`;
+    const providerCustomerId = `ctm_${randomUUID().replace(/-/g, "")}`;
+    const foreignCustomerId = `ctm_${randomUUID().replace(/-/g, "")}`;
+    await seedSubscription(owner.organizationId, {
+      plan: "team", interval: "month", status: "active", provider: "paddle",
+      providerSubscriptionId: currentSubscriptionId, providerCustomerId,
+    });
+    await seedIntent({
+      organizationId: owner.organizationId,
+      providerTransactionId: transactionId,
+      providerCustomerId: foreignCustomerId,
+      providerSubscriptionId: currentSubscriptionId,
+      plan: "team", interval: "month", status: "completed",
+    });
+    const original = provider.getTransactionDetails;
+    provider.getTransactionDetails = async (id?: string) => id === transactionId ? {
+      status: "paid", providerCustomerId: null, providerSubscriptionId: currentSubscriptionId, items: [], origin: "api",
+    } : null;
+    try {
+      const response = await request(baseUrl, `GET /api/v1/billing/checkout-confirmations/${transactionId}`, owner.cookie);
+      await expectApiError(response, 404, "CHECKOUT_NOT_FOUND", "No open checkout was found for that transaction.");
+    } finally {
+      provider.getTransactionDetails = original;
     }
   });
 

@@ -1,0 +1,76 @@
+import type { Prisma } from "@prisma/client";
+
+// Durable customer-level ownership evidence. Provider customer metadata is never
+// accepted as proof; only a customer created by this server or reviewed by an
+// operator against Paddle's full legacy history can establish ownership.
+export const SERVER_CUSTOMER_OWNERSHIP_SOURCE = "server_checkout";
+export const OPERATOR_CUSTOMER_OWNERSHIP_SOURCE = "operator_review";
+
+type OwnershipDb = Pick<Prisma.TransactionClient, "billingCustomerOwnership">;
+
+export async function recordServerCustomerOwnership(
+  db: OwnershipDb,
+  organizationId: string,
+  provider: string,
+  providerCustomerId: string,
+): Promise<boolean> {
+  try {
+    await db.billingCustomerOwnership.create({
+      data: {
+        organizationId,
+        provider,
+        providerCustomerId,
+        source: SERVER_CUSTOMER_OWNERSHIP_SOURCE,
+      },
+    });
+    return true;
+  } catch (error) {
+    if (typeof error === "object" && error !== null && (error as { code?: unknown }).code === "P2002") {
+      const existing = await db.billingCustomerOwnership.findUnique({
+        where: {
+          provider_providerCustomerId: {
+            provider,
+            providerCustomerId,
+          },
+        },
+      });
+      return existing !== null && existing.organizationId === organizationId;
+    }
+    throw error;
+  }
+}
+
+export async function recordOperatorCustomerOwnership(
+  db: OwnershipDb,
+  organizationId: string,
+  provider: string,
+  providerCustomerId: string,
+): Promise<void> {
+  await db.billingCustomerOwnership.upsert({
+    where: {
+      provider_providerCustomerId: {
+        provider,
+        providerCustomerId,
+      },
+    },
+    create: {
+      organizationId,
+      provider,
+      providerCustomerId,
+      source: OPERATOR_CUSTOMER_OWNERSHIP_SOURCE,
+    },
+    update: {},
+  });
+}
+
+export function hasVerifiedCustomerOwnership(
+  ownership: { organizationId: string; providerCustomerId: string; source: string } | null,
+  organizationId: string,
+  providerCustomerId: string,
+): boolean {
+  return ownership !== null &&
+    ownership.organizationId === organizationId &&
+    ownership.providerCustomerId === providerCustomerId &&
+    (ownership.source === SERVER_CUSTOMER_OWNERSHIP_SOURCE ||
+      ownership.source === OPERATOR_CUSTOMER_OWNERSHIP_SOURCE);
+}

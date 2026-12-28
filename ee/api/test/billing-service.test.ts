@@ -13,6 +13,7 @@ import {
   CHECKOUT_INTENT_OPERATOR_STATE,
   CHECKOUT_INTENT_REFUSED_STATE,
   CHECKOUT_SEND_DEADLINE_MS,
+  bindSnapshotIntent,
   completeSnapshotIntent,
 } from "../src/billing/checkout-intents.js";
 import { BillingWebhookController } from "../src/billing/webhook.js";
@@ -334,6 +335,18 @@ class FakePrisma {
   readonly organization = {
     findUnique: async ({ where }: { where: { id: string } }) =>
       this.organizations.has(where.id) ? { id: where.id } : null,
+  };
+
+  readonly billingCustomerOwnership = {
+    findMany: async () => [],
+    findUnique: async () => null,
+    count: async () => 0,
+  };
+
+  readonly billingVerifiedHistory = {
+    findMany: async () => [],
+    findUnique: async () => null,
+    count: async () => 0,
   };
 
   readonly billingCheckoutIntent = {
@@ -758,6 +771,20 @@ describe("BillingService quarantined checkout intents", () => {
       completeSnapshotIntent(prisma.asService(), "paddle", "org_1", "sub_1"),
     ).resolves.toBe(false);
     expect(intent.status).toBe(CHECKOUT_INTENT_OPERATOR_STATE);
+  });
+
+  it("never binds or completes a legacy ownership_verified intent", async () => {
+    const { prisma } = makeService();
+    prisma.organizations.add("org_1");
+    const intent = seedIntent(prisma, { status: "ownership_verified", providerSubscriptionId: "sub_1" });
+
+    await expect(
+      bindSnapshotIntent(prisma.asService(), { intentId: intent.id, providerSubscriptionId: "sub_1" }),
+    ).resolves.toBe(false);
+    await expect(
+      completeSnapshotIntent(prisma.asService(), "paddle", "org_1", "sub_1"),
+    ).resolves.toBe(false);
+    expect(intent.status).toBe("ownership_verified");
   });
 
   it.each([null, "org_1"])(
@@ -2341,6 +2368,28 @@ describe("BillingService checkout intent attribution", () => {
     });
   });
 
+  it("ignores legacy ownership_verified intents during attribution", async () => {
+    const { prisma, service, provider } = makeService();
+    prisma.organizations.add("org_1");
+    seedIntent(prisma, { providerSubscriptionId: "sub_1", status: "ownership_verified" });
+    provider.transactionIdsBySubscription.set("sub_1", []);
+
+    expect(await service.applySnapshot("paddle", unattributed())).toBe("ignored_no_organization");
+    expect(prisma.intents.get("intent_1")?.status).toBe("ownership_verified");
+    expect(prisma.subscriptions.get("org_1")).toBeUndefined();
+
+    seedIntent(prisma, {
+      id: "intent_2",
+      providerTransactionId: "txn_2",
+      status: "ownership_verified",
+    });
+    provider.transactionDetails.set("txn_2", transactionDetails());
+    expect(await service.applySnapshot("paddle", unattributed({ originTransactionId: "txn_2" })))
+      .toBe("ignored_no_organization");
+    expect(prisma.intents.get("intent_2")?.status).toBe("ownership_verified");
+    expect(prisma.subscriptions.get("org_1")).toBeUndefined();
+  });
+
   it("attributes by origin transaction when subscription terms changed after checkout", async () => {
     const { prisma, sent, service, provider } = makeService();
     prisma.organizations.add("org_1");
@@ -2801,6 +2850,16 @@ describe("BillingController.createCheckoutSession", () => {
             return true;
           });
         },
+      },
+      billingCustomerOwnership: {
+        findMany: async () => [],
+        findUnique: async () => null,
+        count: async () => 0,
+      },
+      billingVerifiedHistory: {
+        findMany: async () => [],
+        findUnique: async () => null,
+        count: async () => 0,
       },
       billingCheckoutIntent: {
         findMany: async ({
@@ -4963,6 +5022,16 @@ describe("BillingController.changeSubscription", () => {
     const rawPrisma = {
       organization: {
         findUnique: async () => ({ id: "org_1" }),
+      },
+      billingCustomerOwnership: {
+        findMany: async () => [],
+        findUnique: async () => null,
+        count: async () => 0,
+      },
+      billingVerifiedHistory: {
+        findMany: async () => [],
+        findUnique: async () => null,
+        count: async () => 0,
       },
       billingCheckoutIntent: {
         findUnique: async () => null,

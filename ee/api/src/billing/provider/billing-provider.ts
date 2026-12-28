@@ -139,7 +139,9 @@ export interface BillingProvider {
     extraSeats: number;
     attemptId: string;
     attributableCustomerIds?: readonly string[];
-    onCustomerResolved?: (providerCustomerId: string) => Promise<void>;
+    // The second argument is true only when the adapter created the customer
+    // through the server-controlled customer API for this organization.
+    onCustomerResolved?: (providerCustomerId: string, serverCreated?: boolean) => Promise<void>;
     // Must commit before POST /transactions; if it rejects, the transaction POST must not be sent.
     onBeforeTransactionCreate?: () => Promise<void>;
     // Milliseconds since epoch. The caller fills this from onBeforeTransactionCreate; the adapter

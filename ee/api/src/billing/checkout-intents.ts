@@ -118,7 +118,7 @@ export type SnapshotAttribution =
     }
   | { organizationId: null; alert?: AttributionAlert; retry?: true };
 
-type IntentDb = Pick<Prisma.TransactionClient, "billingCheckoutIntent" | "subscription">;
+type IntentDb = Pick<Prisma.TransactionClient, "billingCheckoutIntent" | "subscription" | "billingCustomerOwnership" | "billingVerifiedHistory">;
 
 type IntentRow = {
   id: string;
@@ -247,7 +247,7 @@ export async function attributeSnapshot(
     return { organizationId: snapshot.organizationId };
   }
 
-  const bound = await db.billingCheckoutIntent.findUnique({
+  const storedBound = await db.billingCheckoutIntent.findUnique({
     where: {
       provider_providerSubscriptionId: {
         provider: providerName,
@@ -255,6 +255,9 @@ export async function attributeSnapshot(
       },
     },
   });
+  // Legacy ownership records live outside purchase intents. Ignore any stray
+  // ownership_verified row during attribution, binding, and completion.
+  const bound = storedBound !== null && storedBound.status !== "ownership_verified" ? storedBound : null;
   const storedSubscriptionMapping = () =>
     db.subscription.findUnique({
       where: {
@@ -309,7 +312,7 @@ export async function attributeSnapshot(
           },
         },
       });
-      if (match !== null) {
+      if (match !== null && match.status !== "ownership_verified") {
         found.push(match);
       }
     }
@@ -462,7 +465,7 @@ export async function bindSnapshotIntent(
     where: { id: binding.intentId },
     select: { providerSubscriptionId: true, status: true },
   });
-  if (intent === null || intent.status === "creating" || isHeldCheckoutIntent(intent.status)) {
+  if (intent === null || intent.status === "creating" || intent.status === "ownership_verified" || isHeldCheckoutIntent(intent.status)) {
     return false;
   }
   if (
@@ -507,6 +510,7 @@ export async function completeSnapshotIntent(
     intent.organizationId !== organizationId ||
     intent.providerSubscriptionId !== providerSubscriptionId ||
     intent.status === "creating" ||
+    intent.status === "ownership_verified" ||
     isHeldCheckoutIntent(intent.status)
   ) {
     return false;
@@ -932,7 +936,7 @@ async function attributableCustomerIdsForRecovery(
     return [];
   }
   const customerIds = [...owned];
-  const [otherSubscriptions, otherIntents] = await Promise.all([
+  const [otherSubscriptions, otherIntents, otherOwnerships, otherHistory] = await Promise.all([
     db.subscription.findMany({
       where: {
         providerCustomerId: { in: customerIds },
@@ -941,6 +945,20 @@ async function attributableCustomerIdsForRecovery(
       select: { providerCustomerId: true },
     }),
     db.billingCheckoutIntent.findMany({
+      where: {
+        providerCustomerId: { in: customerIds },
+        organizationId: { not: organizationId },
+      },
+      select: { providerCustomerId: true },
+    }),
+    db.billingCustomerOwnership.findMany({
+      where: {
+        providerCustomerId: { in: customerIds },
+        organizationId: { not: organizationId },
+      },
+      select: { providerCustomerId: true },
+    }),
+    db.billingVerifiedHistory.findMany({
       where: {
         providerCustomerId: { in: customerIds },
         organizationId: { not: organizationId },
@@ -957,6 +975,16 @@ async function attributableCustomerIdsForRecovery(
   for (const intent of otherIntents) {
     if (intent.providerCustomerId !== null) {
       shared.add(intent.providerCustomerId);
+    }
+  }
+  for (const ownership of otherOwnerships) {
+    if (ownership.providerCustomerId !== null) {
+      shared.add(ownership.providerCustomerId);
+    }
+  }
+  for (const history of otherHistory) {
+    if (history.providerCustomerId !== null) {
+      shared.add(history.providerCustomerId);
     }
   }
   return customerIds.filter((providerCustomerId) => !shared.has(providerCustomerId));

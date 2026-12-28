@@ -30,6 +30,14 @@ type SubscriptionRecord = {
 type ControllerOptions = {
   emailVerified?: boolean;
   otherSubscriptions?: Array<SubscriptionRecord & { organizationId: string }>;
+  ownershipRows?: Array<{ organizationId: string; provider?: string; providerCustomerId: string; source?: string }>;
+  historyRows?: Array<{
+    organizationId: string;
+    provider?: string;
+    providerCustomerId: string;
+    providerTransactionId: string;
+    providerSubscriptionId?: string | null;
+  }>;
 };
 
 function sessionActor(organizationId: string, membershipId: string | null): ActorWithOrganization {
@@ -47,7 +55,11 @@ function createController(
   actor: ActorWithOrganization,
   memberRole: "owner" | "member" | null,
   provider: BillingProvider = {} as unknown as BillingProvider,
-  openCheckoutIntent: { providerTransactionId: string; providerCustomerId?: string | null } | null = null,
+  openCheckoutIntent: {
+    providerTransactionId: string;
+    providerCustomerId?: string | null;
+    providerSubscriptionId?: string | null;
+  } | null = null,
   subscription: SubscriptionRecord | null = null,
   options: ControllerOptions = {},
 ) {
@@ -70,7 +82,16 @@ function createController(
       providerTransactionId?: string;
     };
   }) => {
-    if (openCheckoutIntent === null || where.status === "completed") {
+    if (openCheckoutIntent === null) {
+      return null;
+    }
+    const statuses =
+      typeof where.status === "string"
+        ? [where.status]
+        : Array.isArray(where.status)
+          ? where.status
+          : where.status.in;
+    if (!statuses.includes("open")) {
       return null;
     }
     if (
@@ -82,6 +103,8 @@ function createController(
     return {
       providerTransactionId: openCheckoutIntent.providerTransactionId,
       providerCustomerId: openCheckoutIntent.providerCustomerId ?? null,
+      providerSubscriptionId: openCheckoutIntent.providerSubscriptionId ?? null,
+      status: "open",
     };
   });
   const openIntentRows = openCheckoutIntent === null
@@ -91,6 +114,7 @@ function createController(
         provider: provider.name ?? "paddle",
         providerTransactionId: openCheckoutIntent.providerTransactionId,
         providerCustomerId: openCheckoutIntent.providerCustomerId ?? null,
+        providerSubscriptionId: openCheckoutIntent.providerSubscriptionId ?? null,
         status: "open",
       }];
   const subscriptionRows = [
@@ -131,6 +155,84 @@ function createController(
       matchesCustomerIds(subscriptionRow.providerCustomerId, where),
     ),
   );
+  type TableFilter = {
+    organizationId?: string | { not: string };
+    provider?: string;
+    providerCustomerId?: string | { in: string[] };
+    providerTransactionId?: string;
+    providerSubscriptionId?: string | null;
+    OR?: TableFilter[];
+  };
+  const matchesTableFilter = (
+    row: {
+      organizationId: string;
+      provider: string;
+      providerCustomerId?: string | null;
+      providerTransactionId?: string | null;
+      providerSubscriptionId?: string | null;
+    },
+    where: TableFilter,
+  ): boolean => {
+    if (typeof where.organizationId === "string" && row.organizationId !== where.organizationId) {
+      return false;
+    }
+    if (
+      typeof where.organizationId === "object" &&
+      row.organizationId === where.organizationId.not
+    ) {
+      return false;
+    }
+    if (where.provider !== undefined && row.provider !== where.provider) {
+      return false;
+    }
+    if (where.providerCustomerId !== undefined) {
+      if (typeof where.providerCustomerId === "string") {
+        if (row.providerCustomerId !== where.providerCustomerId) return false;
+      } else if (!where.providerCustomerId.in.includes(row.providerCustomerId ?? "")) {
+        return false;
+      }
+    }
+    if (where.providerTransactionId !== undefined && row.providerTransactionId !== where.providerTransactionId) {
+      return false;
+    }
+    if (where.providerSubscriptionId !== undefined && row.providerSubscriptionId !== where.providerSubscriptionId) {
+      return false;
+    }
+    if (where.OR !== undefined && !where.OR.some((clause) => matchesTableFilter(row, clause))) {
+      return false;
+    }
+    return true;
+  };
+  const ownershipRows = (options.ownershipRows ?? []).map((row) => ({
+    provider: "paddle",
+    ...row,
+  }));
+  const historyRows = (options.historyRows ?? []).map((row) => ({
+    provider: "paddle",
+    providerSubscriptionId: null,
+    ...row,
+  }));
+  const billingCustomerOwnershipFindUnique = vi.fn(async ({ where }: {
+    where?: { provider_providerCustomerId?: { provider: string; providerCustomerId: string } };
+  }) => {
+    const key = where?.provider_providerCustomerId;
+    if (key === undefined) return null;
+    return ownershipRows.find((row) =>
+      row.provider === key.provider && row.providerCustomerId === key.providerCustomerId,
+    ) ?? null;
+  });
+  const billingCustomerOwnershipFindMany = vi.fn(async ({ where }: { where?: TableFilter }) =>
+    ownershipRows.filter((row) => matchesTableFilter(row, where ?? {})),
+  );
+  const billingCustomerOwnershipCount = vi.fn(async ({ where }: { where?: TableFilter }) =>
+    ownershipRows.filter((row) => matchesTableFilter(row, where ?? {})).length,
+  );
+  const billingVerifiedHistoryFindMany = vi.fn(async ({ where }: { where?: TableFilter }) =>
+    historyRows.filter((row) => matchesTableFilter(row, where ?? {})),
+  );
+  const billingVerifiedHistoryCount = vi.fn(async ({ where }: { where?: TableFilter }) =>
+    historyRows.filter((row) => matchesTableFilter(row, where ?? {})).length,
+  );
   const billingCheckoutIntentFindMany = vi.fn(async ({ where }: { where: Filter }) =>
     openIntentRows.filter((intent) => {
       if (!matchesOrganizationAndProvider(intent, where)) {
@@ -166,6 +268,15 @@ function createController(
       findMany: billingCheckoutIntentFindMany,
       count: vi.fn(async () => 0),
     },
+    billingCustomerOwnership: {
+      findUnique: billingCustomerOwnershipFindUnique,
+      findMany: billingCustomerOwnershipFindMany,
+      count: billingCustomerOwnershipCount,
+    },
+    billingVerifiedHistory: {
+      findMany: billingVerifiedHistoryFindMany,
+      count: billingVerifiedHistoryCount,
+    },
   } as unknown as PrismaService;
   const controller = new BillingController(
     actors,
@@ -182,6 +293,8 @@ function createController(
     subscriptionCount,
     billingCheckoutIntentFindFirst,
     billingCheckoutIntentFindMany,
+    billingCustomerOwnershipCount,
+    billingVerifiedHistoryCount,
   };
 }
 
@@ -532,17 +645,16 @@ describe("BillingController.getPayTransaction", () => {
     const { controller, billingCheckoutIntentFindFirst } = createController(
       sessionActor("org_active", "membership_owner"), "owner", provider, null,
       { ...storedSubscription, status: "active", currentPeriodEnd: new Date("2030-01-01T00:00:00.000Z") },
+      {
+        historyRows: [{
+          organizationId: "org_active",
+          providerCustomerId: "ctm_stored",
+          providerTransactionId: transactionId,
+        }],
+      },
     );
     billingCheckoutIntentFindFirst.mockImplementation(async ({ where }) => {
       if (where.status === "completed") return null;
-      if (typeof where.status === "object" && where.status.in.includes("ownership_verified")) {
-        return {
-          providerTransactionId: transactionId,
-          providerCustomerId: "ctm_stored",
-          providerSubscriptionId: null,
-          status: "ownership_verified",
-        };
-      }
       return null;
     });
 
@@ -552,6 +664,72 @@ describe("BillingController.getPayTransaction", () => {
     await expect(controller.getCheckoutConfirmation(request, transactionId)).resolves.toEqual({
       kind: "recovery", confirmed: true, settled: true,
     });
+  });
+
+  it("returns pending for an attributable open intent when provider details are unavailable", async () => {
+    const { provider } = providerWithPurchase();
+    const { controller, billingCheckoutIntentFindFirst } = createController(
+      sessionActor("org_active", "membership_owner"),
+      "owner",
+      provider,
+      { providerTransactionId: transactionId, providerCustomerId: "ctm_open" },
+    );
+
+    await expect(controller.getCheckoutConfirmation(request, transactionId))
+      .resolves.toEqual({ kind: "purchase", confirmed: false });
+    expect(billingCheckoutIntentFindFirst).toHaveBeenCalledWith({
+      where: {
+        organizationId: "org_active",
+        provider: "paddle",
+        providerTransactionId: transactionId,
+        status: { in: ["open", "completed"] },
+      },
+      select: {
+        providerTransactionId: true,
+        providerCustomerId: true,
+        providerSubscriptionId: true,
+        status: true,
+      },
+    });
+  });
+
+  it("rejects a completed intent whose transaction targets a subscription other than the live one", async () => {
+    const currentSubscription = { ...storedSubscription, providerSubscriptionId: "sub_current" };
+    const { provider } = providerWithTransaction(transactionDetails({
+      status: "paid",
+      providerSubscriptionId: "sub_other",
+    }));
+    const { controller, billingCheckoutIntentFindFirst } = createController(
+      sessionActor("org_active", "membership_owner"), "owner", provider, null, currentSubscription,
+    );
+    billingCheckoutIntentFindFirst.mockImplementation(async () => ({
+      providerTransactionId: transactionId,
+      providerCustomerId: "ctm_stored",
+      providerSubscriptionId: "sub_other",
+      status: "completed",
+    }));
+
+    await expect(controller.getCheckoutConfirmation(request, transactionId))
+      .rejects.toMatchObject({ status: 404, code: "CHECKOUT_NOT_FOUND" });
+  });
+
+  it("rejects a completed intent whose customer does not match the live subscription", async () => {
+    const { provider } = providerWithTransaction(transactionDetails({
+      status: "paid",
+      providerCustomerId: null,
+    }));
+    const { controller, billingCheckoutIntentFindFirst } = createController(
+      sessionActor("org_active", "membership_owner"), "owner", provider, null, storedSubscription,
+    );
+    billingCheckoutIntentFindFirst.mockImplementation(async () => ({
+      providerTransactionId: transactionId,
+      providerCustomerId: "ctm_other",
+      providerSubscriptionId: "sub_stored",
+      status: "completed",
+    }));
+
+    await expect(controller.getCheckoutConfirmation(request, transactionId))
+      .rejects.toMatchObject({ status: 404, code: "CHECKOUT_NOT_FOUND" });
   });
 
   function providerWithTransaction(transaction: TransactionDetails | null | Error) {

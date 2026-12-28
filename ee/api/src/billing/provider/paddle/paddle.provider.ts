@@ -439,19 +439,20 @@ export class PaddleProvider implements BillingProvider {
     extraSeats: number;
     attemptId: string;
     attributableCustomerIds?: readonly string[];
-    onCustomerResolved?: (providerCustomerId: string) => Promise<void>;
+    onCustomerResolved?: (providerCustomerId: string, serverCreated?: boolean) => Promise<void>;
     onBeforeTransactionCreate?: () => Promise<void>;
     deadline?: number;
   }): Promise<CheckoutSessionResult> {
     const items = await this.buildItems(i.plan, i.interval, i.extraSeats);
-    const customerId = await this.findOrCreateCustomer(
+    const customer = await this.findOrCreateCustomer(
       i.email,
       i.organizationId,
       i.attributableCustomerIds ?? [],
     );
+    const customerId = customer.providerCustomerId;
     // Persisting the customer before creating the transaction lets a lost transaction response be reconciled.
     if (typeof i.onCustomerResolved === "function") {
-      await i.onCustomerResolved(customerId);
+      await i.onCustomerResolved(customerId, customer.serverCreated);
     }
     // Committing the dispatch mark before the POST distinguishes attempts that may have reached
     // Paddle from attempts that can be retired safely. A failed mark prevents sending the POST.
@@ -494,12 +495,12 @@ export class PaddleProvider implements BillingProvider {
     email: string,
     organizationId: string,
     attributableCustomerIds: readonly string[],
-  ): Promise<string> {
+  ): Promise<{ providerCustomerId: string; serverCreated: boolean }> {
     const attributable = new Set(attributableCustomerIds);
     const existing = await this.customersByEmail(email);
     const resolved = await this.resolveEmailCustomer(existing, organizationId, attributable);
     if (resolved !== null) {
-      return resolved;
+      return { providerCustomerId: resolved, serverCreated: false };
     }
     try {
       const created = await this.request("POST", this.baseUrl + "/customers", {
@@ -515,7 +516,7 @@ export class PaddleProvider implements BillingProvider {
       if (id === null) {
         throw new PaddleApiError(200, "missing_customer_id");
       }
-      return id;
+      return { providerCustomerId: id, serverCreated: true };
     } catch (error) {
       if (
         error instanceof PaddleApiError &&
@@ -525,7 +526,7 @@ export class PaddleProvider implements BillingProvider {
         const raced = await this.customersByEmail(email);
         const resolvedRace = await this.resolveEmailCustomer(raced, organizationId, attributable);
         if (resolvedRace !== null) {
-          return resolvedRace;
+          return { providerCustomerId: resolvedRace, serverCreated: false };
         }
         throw this.customerConflict();
       }

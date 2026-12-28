@@ -88,6 +88,12 @@ class FakePrisma {
   readonly subscriptions = new Map<string, SubscriptionRow>();
   readonly events: EventRow[] = [];
   readonly intents = new Map<string, IntentRow>();
+  readonly billingCustomerOwnership = {
+    findMany: async (): Promise<Array<{ providerCustomerId: string | null }>> => [],
+  };
+  readonly billingVerifiedHistory = {
+    findMany: async (): Promise<Array<{ providerCustomerId: string | null }>> => [],
+  };
   readonly organizations = new Set<string>();
   transactionHook?: () => void;
   seatUsage?: { members: number; pending: number };

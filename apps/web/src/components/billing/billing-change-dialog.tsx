@@ -401,6 +401,17 @@ export function BillingChangeDialog({
               )}
               <p>Included seats: {selectedPlan.includedSeats}</p>
               <p>Total seats: {selectedPlan.includedSeats + extraSeats}</p>
+              {selectedPlan.allowsExtraSeats && (
+                <span className="sr-only" aria-live="polite" aria-atomic="true">
+                  {formatMoney(
+                    selectedPlan.price.amount +
+                      (selectedPlan.extraSeatPrice?.amount ?? 0) * extraSeats,
+                    selectedPlan.price.currency,
+                  )}{" / "}
+                  {selectedPlan.interval}. Total seats:{" "}
+                  {selectedPlan.includedSeats + extraSeats}.
+                </span>
+              )}
             </section>
           )}
 

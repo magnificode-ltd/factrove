@@ -20,6 +20,7 @@ import { BILLING_PROVIDER, type BillingProvider, type ChangePlanOptions, type Ch
 import { BillingAlerts } from "./alerts.js";
 import { BillingRateLimiter } from "./billing-rate-limit.js";
 import { CLOCK, type Clock } from "./clock.js";
+import { hasVerifiedCustomerOwnership, recordServerCustomerOwnership } from "./customer-ownership.js";
 import { BillingService, isKnownUnsentMarker, PENDING_CHANGE_SETTLE_MS } from "./billing.service.js";
 import { countSeatsInUse } from "./plan-entitlements.js";
 import { lockOrganization } from "./purge-port.js";
@@ -491,45 +492,87 @@ export class BillingController {
     return this.limits.run(organizationId, "payTransaction", async () => {
       const [row, intent] = await Promise.all([
         this.prisma.subscription.findUnique({ where: { organizationId }, select: { status: true, provider: true, providerSubscriptionId: true, providerCustomerId: true, currentPeriodEnd: true } }),
-        this.prisma.billingCheckoutIntent.findFirst({ where: { organizationId, provider: provider.name, providerTransactionId: transactionId, status: { in: ["completed", "ownership_verified"] } } }),
+        this.prisma.billingCheckoutIntent.findFirst({
+          where: { organizationId, provider: provider.name, providerTransactionId: transactionId, status: { in: ["open", "completed"] } },
+          select: { providerTransactionId: true, providerCustomerId: true, providerSubscriptionId: true, status: true },
+        }),
       ]);
       // Avoid a Paddle lookup unless local ownership can potentially attribute
       // this ID to the caller. A current subscription is independent evidence
       // for a renewal whose transaction customer_id is null.
-      if (intent === null && (row === null || row.provider === "grant" || row.providerSubscriptionId === null)) {
+      if (intent === null && (row === null || row.provider !== provider.name || row.providerSubscriptionId === null)) {
         throw billingError(404, "CHECKOUT_NOT_FOUND", CHECKOUT_NOT_FOUND_MESSAGE);
       }
       let transaction: TransactionDetails | null;
       try { transaction = await provider.getTransactionDetails(transactionId); } catch { throw providerError(); }
-      if (transaction === null) throw billingError(404, "CHECKOUT_NOT_FOUND", CHECKOUT_NOT_FOUND_MESSAGE);
-      const attributedByIntent = intent !== null && row !== null && hasLiveSubscription(row) &&
-        intent.providerSubscriptionId !== null && transaction.providerSubscriptionId === intent.providerSubscriptionId &&
-        (transaction.providerCustomerId === null || intent.providerCustomerId === transaction.providerCustomerId);
-      const attributedBySubscription = row !== null && row.provider !== "grant" && row.providerSubscriptionId !== null &&
-        transaction.providerSubscriptionId === row.providerSubscriptionId &&
-        (transaction.providerCustomerId === null || transaction.providerCustomerId === row.providerCustomerId);
-      if (!attributedByIntent && !attributedBySubscription) {
-        throw billingError(404, "CHECKOUT_NOT_FOUND", CHECKOUT_NOT_FOUND_MESSAGE);
-      }
+      const customerIds = [...new Set([
+        transaction?.providerCustomerId ?? null,
+        intent?.providerCustomerId ?? null,
+      ].filter((id): id is string => id !== null))];
+      const subscriptionIds = [...new Set([
+        transaction?.providerSubscriptionId ?? null,
+        intent?.providerSubscriptionId ?? null,
+      ].filter((id): id is string => id !== null))];
       const conflictWhere: Prisma.BillingCheckoutIntentWhereInput[] = [
         { provider: provider.name, providerTransactionId: transactionId, organizationId: { not: organizationId } },
-        ...(transaction.providerCustomerId === null ? [] : [{ provider: provider.name, providerCustomerId: transaction.providerCustomerId, organizationId: { not: organizationId } }]),
-        ...(transaction.providerSubscriptionId === null ? [] : [{ provider: provider.name, providerSubscriptionId: transaction.providerSubscriptionId, organizationId: { not: organizationId } }]),
+        ...customerIds.map((providerCustomerId) => ({ provider: provider.name, providerCustomerId, organizationId: { not: organizationId } })),
+        ...subscriptionIds.map((providerSubscriptionId) => ({ provider: provider.name, providerSubscriptionId, organizationId: { not: organizationId } })),
       ];
-      const [foreignIntentCount, foreignSubscriptionCount] = await Promise.all([
+      const historyConflictWhere: Prisma.BillingVerifiedHistoryWhereInput[] = [
+        { provider: provider.name, providerTransactionId: transactionId, organizationId: { not: organizationId } },
+        ...customerIds.map((providerCustomerId) => ({ provider: provider.name, providerCustomerId, organizationId: { not: organizationId } })),
+        ...subscriptionIds.map((providerSubscriptionId) => ({ provider: provider.name, providerSubscriptionId, organizationId: { not: organizationId } })),
+      ];
+      const subscriptionConflictWhere: Prisma.SubscriptionWhereInput[] = [
+        ...customerIds.map((providerCustomerId) => ({ providerCustomerId })),
+        ...subscriptionIds.map((providerSubscriptionId) => ({ providerSubscriptionId })),
+      ];
+      const [foreignIntentCount, foreignSubscriptionCount, foreignOwnershipCount, foreignHistoryCount] = await Promise.all([
         this.prisma.billingCheckoutIntent.count({ where: { OR: conflictWhere } }),
-        this.prisma.subscription.count({ where: {
-          provider: provider.name, organizationId: { not: organizationId }, OR: [
-            ...(transaction.providerSubscriptionId === null ? [] : [{ providerSubscriptionId: transaction.providerSubscriptionId }]),
-            ...(transaction.providerCustomerId === null ? [] : [{ providerCustomerId: transaction.providerCustomerId }]),
-          ],
+        subscriptionConflictWhere.length === 0 ? Promise.resolve(0) : this.prisma.subscription.count({ where: {
+          provider: provider.name, organizationId: { not: organizationId }, OR: subscriptionConflictWhere,
         } }),
+        customerIds.length === 0 ? Promise.resolve(0) : this.prisma.billingCustomerOwnership.count({
+          where: { provider: provider.name, organizationId: { not: organizationId }, providerCustomerId: { in: customerIds } },
+        }),
+        this.prisma.billingVerifiedHistory.count({ where: { OR: historyConflictWhere } }),
       ]);
-      if (foreignIntentCount > 0 || foreignSubscriptionCount > 0) {
+      if (foreignIntentCount > 0 || foreignSubscriptionCount > 0 || foreignOwnershipCount > 0 || foreignHistoryCount > 0) {
+        throw billingError(404, "CHECKOUT_NOT_FOUND", CHECKOUT_NOT_FOUND_MESSAGE);
+      }
+      if (intent !== null && intent.status === "open") {
+        if (transaction !== null) {
+          const intentMatchesTransaction =
+            (intent.providerCustomerId === null || transaction.providerCustomerId === null || intent.providerCustomerId === transaction.providerCustomerId) &&
+            (intent.providerSubscriptionId === null || transaction.providerSubscriptionId === null || intent.providerSubscriptionId === transaction.providerSubscriptionId);
+          if (!intentMatchesTransaction) {
+            throw billingError(404, "CHECKOUT_NOT_FOUND", CHECKOUT_NOT_FOUND_MESSAGE);
+          }
+        }
+        return billingPayTransactionResponseSchema.parse({ kind: "purchase", confirmed: false });
+      }
+      if (transaction === null) throw billingError(404, "CHECKOUT_NOT_FOUND", CHECKOUT_NOT_FOUND_MESSAGE);
+      const transactionMatchesCurrentSubscription = row !== null &&
+        row.provider === provider.name &&
+        hasLiveSubscription(row) &&
+        row.providerSubscriptionId !== null &&
+        transaction.providerSubscriptionId === row.providerSubscriptionId &&
+        (transaction.providerCustomerId === null || transaction.providerCustomerId === row.providerCustomerId);
+      const attributedByIntent = intent !== null && intent.status === "completed" &&
+        intent.providerSubscriptionId !== null &&
+        transaction.providerSubscriptionId === intent.providerSubscriptionId &&
+        transactionMatchesCurrentSubscription &&
+        (intent.providerCustomerId === null || intent.providerCustomerId === row!.providerCustomerId) &&
+        (transaction.providerCustomerId === null || intent.providerCustomerId === transaction.providerCustomerId);
+      if (intent !== null) {
+        if (!attributedByIntent) {
+          throw billingError(404, "CHECKOUT_NOT_FOUND", CHECKOUT_NOT_FOUND_MESSAGE);
+        }
+      } else if (!transactionMatchesCurrentSubscription) {
         throw billingError(404, "CHECKOUT_NOT_FOUND", CHECKOUT_NOT_FOUND_MESSAGE);
       }
       const settled = ["paid", "completed"].includes(transaction.status) &&
-        (intent?.status === "ownership_verified" ? attributedBySubscription : intent !== null ? attributedByIntent : attributedBySubscription) &&
+        (intent !== null ? attributedByIntent : transactionMatchesCurrentSubscription) &&
         (transaction.origin !== "subscription_recurring" || (
           transaction.billingPeriodEnd !== null && transaction.billingPeriodEnd !== undefined &&
           row !== null && row.currentPeriodEnd !== null && row.currentPeriodEnd >= transaction.billingPeriodEnd
@@ -691,109 +734,155 @@ export class BillingController {
   async createPortalSession(@Req() request: JsonRequest): Promise<unknown> {
     const actor = await this.requireOwnerSession(request);
     const provider = this.configuredProvider();
-    return this.limits.run(actor.actor.organization.id, "portal", async () => {
-    const subscription = await this.requireProviderSubscription(actor.actor.organization.id, true);
-    // Check our own records first so known cross-organization reuse gets the
-    // more specific refusal, even when the provider history marker is absent.
-    const [otherSubscriptions, otherIntents] = await Promise.all([
-      this.prisma.subscription.count({
-        where: {
-          providerCustomerId: subscription.providerCustomerId,
-          organizationId: { not: actor.actor.organization.id },
-        },
-      }),
-      this.prisma.billingCheckoutIntent.count({
-        where: {
-          provider: provider.name,
-          providerCustomerId: subscription.providerCustomerId,
-          organizationId: { not: actor.actor.organization.id },
-        },
-      }),
-    ]);
-    if (otherSubscriptions > 0 || otherIntents > 0) {
-      throw billingError(409, "BILLING_CUSTOMER_SHARED", "Billing portal is unavailable for this customer.");
-    }
-    let customerBinding;
-    try {
-      customerBinding = await provider.checkCustomerBound({
-        organizationId: actor.actor.organization.id,
-        providerCustomerId: subscription.providerCustomerId as string,
-        // The current server-owned subscription row is the independent proof.
-        // Do not let provider metadata or this request's lazy bind create proof.
-        attributableCustomerIds: [subscription.providerCustomerId as string],
-      });
-    } catch {
-      throw providerError();
-    }
-    if (customerBinding.status === "foreign") {
-      throw billingError(409, "BILLING_CUSTOMER_SHARED", "Billing portal is unavailable for this customer.");
-    }
-    const [ownedIntents, ownedSubscriptions] = await Promise.all([
-      this.prisma.billingCheckoutIntent.findMany({
-        where: { provider: provider.name, providerCustomerId: subscription.providerCustomerId, organizationId: actor.actor.organization.id, status: { in: ["completed", "ownership_verified"] } },
-        select: { providerTransactionId: true, providerSubscriptionId: true, status: true },
-      }),
-      this.prisma.subscription.findMany({
-        where: { provider: provider.name, providerCustomerId: subscription.providerCustomerId, organizationId: actor.actor.organization.id },
-        select: { providerSubscriptionId: true },
-      }),
-    ]);
-    const transactionIds = ownedIntents.map((intent) => intent.providerTransactionId);
-    const historicalSubscriptionIds = ownedIntents
-      .filter((intent) => ["completed", "ownership_verified"].includes(intent.status) && intent.providerSubscriptionId !== null)
-      .map((intent) => intent.providerSubscriptionId as string);
-    const subscriptionIds = [...new Set([
-      ...ownedSubscriptions.flatMap((owned) => owned.providerSubscriptionId === null ? [] : [owned.providerSubscriptionId]),
-      ...historicalSubscriptionIds,
-    ])];
-    // Checkout intent IDs are ownership evidence only if no other organization
-    // has recorded the same provider object, including records without a customer binding.
-    const [foreignIntents, foreignSubscriptions] = await Promise.all([
-      transactionIds.length === 0 && subscriptionIds.length === 0 ? Promise.resolve(0) :
+    const organizationId = actor.actor.organization.id;
+    return this.limits.run(organizationId, "portal", async () => {
+      const subscription = await this.requireProviderSubscription(organizationId, true);
+      const providerCustomerId = subscription.providerCustomerId as string;
+      // Check our own records first so known cross-organization reuse gets the
+      // more specific refusal, even when the provider history marker is absent.
+      const [otherSubscriptions, otherIntents, otherOwnerships, otherHistory] = await Promise.all([
+        this.prisma.subscription.count({
+          where: {
+            providerCustomerId,
+            organizationId: { not: organizationId },
+          },
+        }),
         this.prisma.billingCheckoutIntent.count({
           where: {
             provider: provider.name,
-            organizationId: { not: actor.actor.organization.id },
-            OR: [
-              ...(transactionIds.length ? [{ providerTransactionId: { in: transactionIds } }] : []),
-              ...(subscriptionIds.length ? [{ providerSubscriptionId: { in: subscriptionIds } }] : []),
-            ],
+            providerCustomerId,
+            organizationId: { not: organizationId },
           },
         }),
-      subscriptionIds.length === 0 ? Promise.resolve(0) : this.prisma.subscription.count({
-        where: {
-          provider: provider.name,
-          organizationId: { not: actor.actor.organization.id },
-          providerSubscriptionId: { in: subscriptionIds },
-        },
-      }),
-    ]);
-    if (foreignIntents > 0 || foreignSubscriptions > 0) {
-      throw billingError(409, "BILLING_CUSTOMER_SHARED", "Billing portal is unavailable for this customer.");
-    }
-    // Paddle portal sessions expose all customer history. Require durable local
-    // ownership evidence before minting one; provider tags and lazy writes are
-    // not ownership evidence.
-    if (!subscriptionIds.includes(subscription.providerSubscriptionId)) {
-      throw billingError(409, "BILLING_CUSTOMER_HISTORY_UNVERIFIED", "Billing history could not be verified. Contact support to restore subscription management.");
-    }
-    if (customerBinding.taggedOrganizationId === null) {
+        this.prisma.billingCustomerOwnership.count({
+          where: {
+            provider: provider.name,
+            providerCustomerId,
+            organizationId: { not: organizationId },
+          },
+        }),
+        this.prisma.billingVerifiedHistory.count({
+          where: {
+            provider: provider.name,
+            providerCustomerId,
+            organizationId: { not: organizationId },
+          },
+        }),
+      ]);
+      if (otherSubscriptions > 0 || otherIntents > 0 || otherOwnerships > 0 || otherHistory > 0) {
+        throw billingError(409, "BILLING_CUSTOMER_SHARED", "Billing portal is unavailable for this customer.");
+      }
+      let customerBinding;
       try {
-        customerBinding = await provider.ensureCustomerBound({
-          organizationId: actor.actor.organization.id,
-          providerCustomerId: subscription.providerCustomerId as string,
-          attributableCustomerIds: [subscription.providerCustomerId as string],
+        customerBinding = await provider.checkCustomerBound({
+          organizationId,
+          providerCustomerId,
+          attributableCustomerIds: [providerCustomerId],
         });
       } catch {
         throw providerError();
       }
-      if (customerBinding.status !== "bound" || customerBinding.taggedOrganizationId !== actor.actor.organization.id) {
+      if (customerBinding.status === "foreign") {
+        throw billingError(409, "BILLING_CUSTOMER_SHARED", "Billing portal is unavailable for this customer.");
+      }
+      const [ownedIntents, ownedSubscriptions, ownedHistory] = await Promise.all([
+        this.prisma.billingCheckoutIntent.findMany({
+          where: { provider: provider.name, providerCustomerId, organizationId, status: "completed" },
+          select: { providerTransactionId: true, providerSubscriptionId: true },
+        }),
+        this.prisma.subscription.findMany({
+          where: { provider: provider.name, providerCustomerId, organizationId },
+          select: { providerSubscriptionId: true },
+        }),
+        this.prisma.billingVerifiedHistory.findMany({
+          where: { provider: provider.name, providerCustomerId, organizationId },
+          select: { providerTransactionId: true, providerSubscriptionId: true },
+        }),
+      ]);
+      const transactionIds = [...new Set([
+        ...ownedIntents.map((intent) => intent.providerTransactionId),
+        ...ownedHistory.map((history) => history.providerTransactionId),
+      ])];
+      const historicalSubscriptionIds = [...ownedIntents, ...ownedHistory]
+        .flatMap((record) => record.providerSubscriptionId === null ? [] : [record.providerSubscriptionId]);
+      const subscriptionIds = [...new Set([
+        ...ownedSubscriptions.flatMap((owned) => owned.providerSubscriptionId === null ? [] : [owned.providerSubscriptionId]),
+        ...historicalSubscriptionIds,
+      ])];
+      // Recheck every recorded claim before minting an authenticated session.
+      const foreignIntentWhere: Prisma.BillingCheckoutIntentWhereInput[] = [
+        { provider: provider.name, providerCustomerId, organizationId: { not: organizationId } },
+        ...transactionIds.map((providerTransactionId) => ({ providerTransactionId, organizationId: { not: organizationId } })),
+        ...subscriptionIds.map((providerSubscriptionId) => ({ providerSubscriptionId, organizationId: { not: organizationId } })),
+      ];
+      const foreignHistoryWhere: Prisma.BillingVerifiedHistoryWhereInput[] = [
+        { provider: provider.name, providerCustomerId, organizationId: { not: organizationId } },
+        ...transactionIds.map((providerTransactionId) => ({ providerTransactionId, organizationId: { not: organizationId } })),
+        ...subscriptionIds.map((providerSubscriptionId) => ({ providerSubscriptionId, organizationId: { not: organizationId } })),
+      ];
+      const [foreignIntents, foreignSubscriptions, foreignOwnerships, foreignHistory] = await Promise.all([
+        this.prisma.billingCheckoutIntent.count({
+          where: { provider: provider.name, organizationId: { not: organizationId }, OR: foreignIntentWhere },
+        }),
+        this.prisma.subscription.count({
+          where: {
+            provider: provider.name,
+            organizationId: { not: organizationId },
+            OR: [
+              { providerCustomerId },
+              ...subscriptionIds.map((providerSubscriptionId) => ({ providerSubscriptionId })),
+            ],
+          },
+        }),
+        this.prisma.billingCustomerOwnership.count({
+          where: { provider: provider.name, providerCustomerId, organizationId: { not: organizationId } },
+        }),
+        this.prisma.billingVerifiedHistory.count({
+          where: { provider: provider.name, organizationId: { not: organizationId }, OR: foreignHistoryWhere },
+        }),
+      ]);
+      if (foreignIntents > 0 || foreignSubscriptions > 0 || foreignOwnerships > 0 || foreignHistory > 0) {
+        throw billingError(409, "BILLING_CUSTOMER_SHARED", "Billing portal is unavailable for this customer.");
+      }
+      // Paddle portal sessions expose the customer's entire history. Provider
+      // tags and lazy writes are never ownership evidence; require durable
+      // customer-level ownership recorded at server customer creation or
+      // operator review of the full legacy history. Check foreign claims first
+      // so a known conflict keeps the more specific shared-customer refusal.
+      const ownership = await this.prisma.billingCustomerOwnership.findUnique({
+        where: {
+          provider_providerCustomerId: {
+            provider: provider.name,
+            providerCustomerId,
+          },
+        },
+      });
+      if (!hasVerifiedCustomerOwnership(ownership, organizationId, providerCustomerId)) {
         throw billingError(409, "BILLING_CUSTOMER_HISTORY_UNVERIFIED", "Billing history could not be verified. Contact support to restore subscription management.");
       }
-    }
+      if (!subscriptionIds.includes(subscription.providerSubscriptionId)) {
+        throw billingError(409, "BILLING_CUSTOMER_HISTORY_UNVERIFIED", "Billing history could not be verified. Contact support to restore subscription management.");
+      }
+      if (customerBinding.taggedOrganizationId === null) {
+        try {
+          customerBinding = await provider.ensureCustomerBound({
+            organizationId,
+            providerCustomerId,
+            attributableCustomerIds: [providerCustomerId],
+          });
+        } catch {
+          throw providerError();
+        }
+        if (customerBinding.status === "foreign") {
+          throw billingError(409, "BILLING_CUSTOMER_SHARED", "Billing portal is unavailable for this customer.");
+        }
+        if (customerBinding.status !== "bound" || customerBinding.taggedOrganizationId !== organizationId) {
+          throw billingError(409, "BILLING_CUSTOMER_HISTORY_UNVERIFIED", "Billing history could not be verified. Contact support to restore subscription management.");
+        }
+      }
       try {
         const result = await provider.createPortalSession({
-          providerCustomerId: subscription.providerCustomerId as string,
+          providerCustomerId,
           providerSubscriptionIds: subscriptionIds,
         });
         return billingRedirectResponseSchema.parse(result);
@@ -1329,7 +1418,7 @@ export class BillingController {
       attemptId: attempt.providerTransactionId,
       attributableCustomerIds,
       deadline: undefined,
-      onCustomerResolved: async (providerCustomerId) => {
+      onCustomerResolved: async (providerCustomerId, serverCreated) => {
         const updated = await updateCreatingAttempt(
           this.prisma,
           {
@@ -1342,6 +1431,25 @@ export class BillingController {
         );
         if (updated !== "updated") {
           throw providerError();
+        }
+        if (serverCreated === true) {
+          let recorded = false;
+          try {
+            recorded = await recordServerCustomerOwnership(
+              this.prisma,
+              organizationId,
+              provider.name,
+              providerCustomerId,
+            );
+          } catch (error) {
+            if (error instanceof ApiErrorException) throw error;
+            await this.sendCustomerBindingAlert(organizationId);
+            throw providerError();
+          }
+          if (!recorded) {
+            await this.sendCustomerBindingAlert(organizationId);
+            throw providerError();
+          }
         }
       },
       onBeforeTransactionCreate: async () => {
@@ -1585,18 +1693,27 @@ export class BillingController {
     for (const providerCustomerId of ownedCustomerIds) {
       addOwned(providerCustomerId);
     }
-    const organizationIntents = await this.prisma.billingCheckoutIntent.findMany({
-      where: { organizationId, provider: providerName },
-      select: { providerCustomerId: true },
-    });
+    const [organizationIntents, organizationOwnerships] = await Promise.all([
+      this.prisma.billingCheckoutIntent.findMany({
+        where: { organizationId, provider: providerName },
+        select: { providerCustomerId: true },
+      }),
+      this.prisma.billingCustomerOwnership.findMany({
+        where: { organizationId, provider: providerName },
+        select: { providerCustomerId: true },
+      }),
+    ]);
     for (const intent of organizationIntents) {
       addOwned(intent.providerCustomerId);
+    }
+    for (const ownership of organizationOwnerships) {
+      addOwned(ownership.providerCustomerId);
     }
     if (owned.size === 0) {
       return [];
     }
     const customerIds = [...owned];
-    const [otherSubscriptions, otherIntents] = await Promise.all([
+    const [otherSubscriptions, otherIntents, otherOwnerships, otherHistory] = await Promise.all([
       this.prisma.subscription.findMany({
         where: {
           providerCustomerId: { in: customerIds },
@@ -1605,6 +1722,20 @@ export class BillingController {
         select: { providerCustomerId: true },
       }),
       this.prisma.billingCheckoutIntent.findMany({
+        where: {
+          providerCustomerId: { in: customerIds },
+          organizationId: { not: organizationId },
+        },
+        select: { providerCustomerId: true },
+      }),
+      this.prisma.billingCustomerOwnership.findMany({
+        where: {
+          providerCustomerId: { in: customerIds },
+          organizationId: { not: organizationId },
+        },
+        select: { providerCustomerId: true },
+      }),
+      this.prisma.billingVerifiedHistory.findMany({
         where: {
           providerCustomerId: { in: customerIds },
           organizationId: { not: organizationId },
@@ -1623,6 +1754,12 @@ export class BillingController {
     }
     for (const intent of otherIntents) {
       addShared(intent.providerCustomerId);
+    }
+    for (const ownership of otherOwnerships) {
+      addShared(ownership.providerCustomerId);
+    }
+    for (const history of otherHistory) {
+      addShared(history.providerCustomerId);
     }
     return customerIds.filter((providerCustomerId) => !shared.has(providerCustomerId));
   }

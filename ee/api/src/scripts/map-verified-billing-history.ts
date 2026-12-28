@@ -1,7 +1,7 @@
 // Operator-only recovery tool. Supply only Paddle IDs independently verified in the Paddle
 // dashboard and against the organization's billing records. This is intentionally not an API.
 import { PrismaClient } from "@prisma/client";
-import { assertPaddleBackfillOwnership } from "./backfill-ownership.js";
+import { assertPaddleBackfillOwnership, recordVerifiedBillingHistory } from "./backfill-ownership.js";
 
 const runtimeProcess = (globalThis as { process?: { argv?: string[] } }).process;
 
@@ -28,22 +28,12 @@ try {
     const current = await tx.subscription.findUnique({ where: { organizationId } });
     if (!current) throw new Error("Organization has no subscription row; verify and establish its current billing record first.");
     await assertPaddleBackfillOwnership(tx, { organizationId, providerCustomerId, providerSubscriptionId, transactionIds });
-    const existingSubscriptionMapping = await tx.billingCheckoutIntent.findFirst({
-      where: { provider: "paddle", organizationId, providerCustomerId, providerSubscriptionId },
-      select: { id: true },
+    return recordVerifiedBillingHistory(tx, {
+      organizationId,
+      providerCustomerId,
+      providerSubscriptionId,
+      transactionIds,
     });
-    const rows = [
-      ...(existingSubscriptionMapping ? [] : [{ organizationId, provider: "paddle", providerTransactionId: `legacy-subscription:${providerSubscriptionId}`, providerCustomerId, providerSubscriptionId, plan: current.plan, interval: current.interval, extraSeats: current.extraSeats, status: "ownership_verified" }]),
-      ...transactionIds.map((providerTransactionId) => ({ organizationId, provider: "paddle", providerTransactionId, providerCustomerId, providerSubscriptionId: null, plan: current.plan, interval: current.interval, extraSeats: current.extraSeats, status: "ownership_verified" })),
-    ];
-    for (const row of rows) {
-      await tx.billingCheckoutIntent.upsert({
-        where: { provider_providerTransactionId: { provider: "paddle", providerTransactionId: row.providerTransactionId } },
-        create: row,
-        update: {},
-      });
-    }
-    return rows.length;
   }, { isolationLevel: "Serializable" });
   console.log(`Recorded ${count} verified Paddle history mappings for organization ${organizationId}.`);
 } finally {

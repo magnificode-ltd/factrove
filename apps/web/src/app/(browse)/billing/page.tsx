@@ -41,6 +41,7 @@ type ChangeDialogTarget = {
 };
 
 const checkoutTransactionStorageKey = "factrove.checkout-return-transaction";
+const checkoutRejectedStorageKey = "factrove.checkout-return-rejected";
 const checkoutTrackingTimeoutMs = 3 * 60 * 1000;
 
 export default function BillingPage() {
@@ -231,6 +232,9 @@ export default function BillingPage() {
           const result = await client.getCheckoutConfirmation(returnedTransactionId);
           transactionConfirmed = result.confirmed === true;
           transactionSettled = result.settled === true || (result.confirmed === true && result.settled === undefined && subscriptionResponse?.source === "provider");
+          rejectedCheckoutTransactionRef.current = false;
+          window.sessionStorage.removeItem(checkoutRejectedStorageKey);
+          window.sessionStorage.setItem(checkoutTransactionStorageKey, returnedTransactionId);
           if (result.confirmed === undefined || result.settled === true || (result.confirmed === true && subscriptionResponse?.source === "provider")) {
             confirmedSubscriptionResponse = (await client.getBillingSubscription()).subscription;
             if (mountedRef.current && seq === loadSeqRef.current) {
@@ -245,6 +249,7 @@ export default function BillingPage() {
           if (error instanceof FactroveApiError && (error.status === 400 || error.status === 404)) {
             rejectedCheckoutTransactionRef.current = true;
             checkoutTransactionRef.current = null;
+            window.sessionStorage.setItem(checkoutRejectedStorageKey, "1");
             window.sessionStorage.removeItem(checkoutTransactionStorageKey);
             const url = new URL(window.location.href);
             url.searchParams.delete("_ptxn");
@@ -263,15 +268,15 @@ export default function BillingPage() {
       const subscriptionSignature = confirmedSubscriptionResponse === null
         ? null
         : JSON.stringify(confirmedSubscriptionResponse);
-      const confirmedCheckout = checkoutReturned && transactionConfirmed && (
+      const confirmedCheckout = checkoutReturned && transactionConfirmed && !rejectedCheckoutTransactionRef.current && (
         (returnedTransactionId !== null && transactionConfirmed && transactionSettled && confirmedSubscriptionResponse?.status === "active") || (returnedTransactionId === null && checkoutReturnConfirmed({
-        baseline: checkoutBaselineRef.current,
-        current: subscriptionSignature,
-        isActiveProviderSubscription:
-          subscriptionResponse?.source === "provider" &&
-          subscriptionResponse.status === "active",
-        hasOpenCheckout: openCheckoutResponse === true,
-        hasConfirmedReturnTransaction: checkoutReturned && !rejectedCheckoutTransactionRef.current,
+          baseline: checkoutBaselineRef.current,
+          current: subscriptionSignature,
+          isActiveProviderSubscription:
+            subscriptionResponse?.source === "provider" &&
+            subscriptionResponse.status === "active",
+          hasOpenCheckout: openCheckoutResponse === true,
+          hasConfirmedReturnTransaction: false,
         }))
       );
       if (checkoutReturned && checkoutBaselineRef.current === undefined && !confirmedCheckout) {
@@ -287,6 +292,7 @@ export default function BillingPage() {
         checkoutTransactionRef.current = null;
         rejectedCheckoutTransactionRef.current = false;
         window.sessionStorage.removeItem(checkoutTransactionStorageKey);
+        window.sessionStorage.removeItem(checkoutRejectedStorageKey);
         checkoutTrackingStartedAtRef.current = null;
         checkoutBaselineRef.current = undefined;
         const url = new URL(window.location.href);
@@ -412,8 +418,15 @@ export default function BillingPage() {
     setCheckoutCompleted(query.get("checkout") === "completed");
     checkoutTrackingRef.current = query.get("checkout") === "completed";
     checkoutTransactionRef.current = query.get("_ptxn");
+    rejectedCheckoutTransactionRef.current =
+      window.sessionStorage.getItem(checkoutRejectedStorageKey) === "1";
     if (checkoutTransactionRef.current === null && query.get("checkout") === "completed") {
       checkoutTransactionRef.current = window.sessionStorage.getItem(checkoutTransactionStorageKey);
+    }
+    if (checkoutTransactionRef.current !== null) {
+      rejectedCheckoutTransactionRef.current = false;
+      window.sessionStorage.removeItem(checkoutRejectedStorageKey);
+      window.sessionStorage.setItem(checkoutTransactionStorageKey, checkoutTransactionRef.current);
     }
     checkoutTrackingStartedAtRef.current = query.get("checkout") === "completed" ? Date.now() : null;
     lastSlowCheckoutPollAtRef.current = null;
@@ -460,6 +473,7 @@ export default function BillingPage() {
         if (error instanceof FactroveApiError && (error.status === 400 || error.status === 404) && mountedRef.current) {
           rejectedCheckoutTransactionRef.current = true;
           checkoutTransactionRef.current = null;
+          window.sessionStorage.setItem(checkoutRejectedStorageKey, "1");
           window.sessionStorage.removeItem(checkoutTransactionStorageKey);
           const url = new URL(window.location.href);
           url.searchParams.delete("_ptxn");
@@ -890,6 +904,21 @@ export default function BillingPage() {
                               {` / ${plan.interval}`}
                             </span>
                           </p>
+                          {plan.allowsExtraSeats && (
+                            <span
+                              className="sr-only"
+                              aria-live="polite"
+                              aria-atomic="true"
+                            >
+                              {formatMoney(
+                                plan.price.amount +
+                                  (plan.extraSeatPrice?.amount ?? 0) * planExtraSeats,
+                                plan.price.currency,
+                              )}{" / "}
+                              {plan.interval}. Total seats:{" "}
+                              {plan.includedSeats + planExtraSeats}.
+                            </span>
+                          )}
                           {plan.allowsExtraSeats && plan.extraSeatPrice && (
                             <p className="-mt-4 text-sm text-muted-foreground">
                               Base{" "}

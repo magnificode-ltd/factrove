@@ -148,6 +148,7 @@ describe("createCheckoutSession", () => {
     ]);
     const provider = new PaddleProvider(CONFIG, fetchImpl);
     let resolvedCustomerId: string | null = null;
+    let resolvedServerCreated: boolean | undefined;
     let resolvedBeforeTransaction = false;
 
     const result = await provider.createCheckoutSession({
@@ -157,14 +158,16 @@ describe("createCheckoutSession", () => {
       interval: "year",
       extraSeats: 3,
       attemptId: "creating_test",
-      onCustomerResolved: async (providerCustomerId) => {
+      onCustomerResolved: async (providerCustomerId, serverCreated) => {
         resolvedCustomerId = providerCustomerId;
+        resolvedServerCreated = serverCreated;
         resolvedBeforeTransaction =
           calls.some((call) => call.method === "POST" && call.url.endsWith("/customers")) &&
           !calls.some((call) => call.method === "POST" && call.url.endsWith("/transactions"));
       },
     });
 
+    expect(resolvedServerCreated).toBe(true);
     expect(result).toEqual({
       url: "https://pay.example.com/checkout?_ptxn=txn_1",
       providerTransactionId: "txn_1",
@@ -339,6 +342,7 @@ describe("createCheckoutSession", () => {
           : undefined,
     ]);
     const provider = new PaddleProvider(CONFIG, fetchImpl);
+    let resolvedServerCreated: boolean | undefined;
 
     await provider.createCheckoutSession({
       organizationId: "org_123",
@@ -347,8 +351,12 @@ describe("createCheckoutSession", () => {
       interval: "month",
       extraSeats: 2,
       attemptId: "creating_test",
+      onCustomerResolved: async (_providerCustomerId, serverCreated) => {
+        resolvedServerCreated = serverCreated;
+      },
     });
 
+    expect(resolvedServerCreated).toBe(false);
     const transaction = findCall(calls, "POST", "/transactions");
     expect(transaction?.body).toMatchObject({
       items: [{ price_id: "pri_01hvstandard_month_base", quantity: 1 }],
@@ -415,6 +423,7 @@ describe("createCheckoutSession", () => {
           : undefined,
     ]);
     const provider = new PaddleProvider(CONFIG, fetchImpl);
+    let resolvedServerCreated: boolean | undefined;
 
     const result = await provider.createCheckoutSession({
       organizationId: "org_123",
@@ -423,8 +432,12 @@ describe("createCheckoutSession", () => {
       interval: "month",
       extraSeats: 0,
       attemptId: "creating_test",
+      onCustomerResolved: async (_providerCustomerId, serverCreated) => {
+        resolvedServerCreated = serverCreated;
+      },
     });
 
+    expect(resolvedServerCreated).toBe(false);
     expect(findCall(calls, "POST", "/customers")).toBeUndefined();
     expect(findCall(calls, "PATCH", "/customers/")).toBeUndefined();
     expect(findCall(calls, "POST", "/transactions")?.body).toMatchObject({
@@ -460,6 +473,7 @@ describe("createCheckoutSession", () => {
           : undefined,
     ]);
     const provider = new PaddleProvider(CONFIG, fetchImpl);
+    let resolvedServerCreated: boolean | undefined;
 
     const result = await provider.createCheckoutSession({
       organizationId: "org_123",
@@ -469,8 +483,12 @@ describe("createCheckoutSession", () => {
       extraSeats: 0,
       attemptId: "creating_test",
       attributableCustomerIds: ["ctm_legacy"],
+      onCustomerResolved: async (_providerCustomerId, serverCreated) => {
+        resolvedServerCreated = serverCreated;
+      },
     });
 
+    expect(resolvedServerCreated).toBe(false);
     const patch = findCall(calls, "PATCH", "/customers/ctm_legacy");
     expect(patch?.body).toEqual({
       custom_data: { note: "keep", region: "EU", organization_id: "org_123" },
@@ -625,6 +643,7 @@ describe("createCheckoutSession", () => {
           : undefined,
     ]);
     const provider = new PaddleProvider(CONFIG, fetchImpl);
+    let resolvedServerCreated: boolean | undefined;
 
     await provider.createCheckoutSession({
       organizationId: "org_123",
@@ -633,8 +652,12 @@ describe("createCheckoutSession", () => {
       interval: "month",
       extraSeats: 0,
       attemptId: "creating_test",
+      onCustomerResolved: async (_providerCustomerId, serverCreated) => {
+        resolvedServerCreated = serverCreated;
+      },
     });
 
+    expect(resolvedServerCreated).toBe(false);
     expect(customerLookups).toBe(2);
     const transaction = findCall(calls, "POST", "/transactions");
     expect(transaction?.body).toMatchObject({ customer_id: "ctm_raced" });
