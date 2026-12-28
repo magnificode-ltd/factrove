@@ -1099,6 +1099,85 @@ it("keeps a rejected return pending across reload when an older purchase is comp
   expect(container.textContent).toContain("Checkout completed");
 });
 
+it("keeps a rejected checkout return tied to its transaction when storage is unavailable and an older purchase is completed", async () => {
+  let poll: (() => void) | undefined;
+  vi.spyOn(window, "setInterval").mockImplementation(((callback: TimerHandler) => {
+    poll = callback as () => void;
+    return 1;
+  }) as typeof window.setInterval);
+  const olderCompletedTransactionId = "txn_0123456789abcdefghjkmnpqrz";
+  const originalReplaceState = window.history.replaceState.bind(window.history);
+  vi.spyOn(window.history, "replaceState").mockImplementation((state, title, url) => {
+    originalReplaceState(state, title, url);
+  });
+  setCheckoutCompleted();
+  mockEnabledBilling({ subscription: activeProviderSubscription });
+  vi.mocked(getBillingSubscription).mockResolvedValue({
+    subscription: activeProviderSubscription,
+    canManage: true,
+    completedCheckoutTransactionId: olderCompletedTransactionId,
+  });
+  getCheckoutConfirmation.mockRejectedValue(new FactroveApiError("missing", { status: 404, code: "CHECKOUT_NOT_FOUND" }));
+  const restoreStorage = blockSessionStorage();
+  try {
+    await renderBillingPage(billingProps("owner"));
+    expect(getCheckoutConfirmation).toHaveBeenCalledWith(openCheckoutTransactionId);
+    expect(getCheckoutConfirmation).not.toHaveBeenCalledWith(olderCompletedTransactionId);
+    expect(window.location.search).toContain(`_ptxn=${openCheckoutTransactionId}`);
+    expect(container.textContent).toContain("Checkout completed");
+
+    await clickButton("Refresh");
+    expect(getCheckoutConfirmation).not.toHaveBeenCalledWith(olderCompletedTransactionId);
+    expect(container.textContent).toContain("Checkout completed");
+
+    await act(async () => { poll?.(); });
+    await flush();
+    expect(getCheckoutConfirmation).not.toHaveBeenCalledWith(olderCompletedTransactionId);
+    expect(container.textContent).toContain("Checkout completed");
+
+    const callsBeforeReload = getCheckoutConfirmation.mock.calls.length;
+    act(() => {
+      root.unmount();
+    });
+    root = createRoot(container);
+    mockEnabledBilling({ subscription: activeProviderSubscription });
+    vi.mocked(getBillingSubscription).mockResolvedValue({
+      subscription: activeProviderSubscription,
+      canManage: true,
+      completedCheckoutTransactionId: olderCompletedTransactionId,
+    });
+    await renderBillingPage(billingProps("owner"));
+    expect(getCheckoutConfirmation.mock.calls.length).toBe(callsBeforeReload + 1);
+    expect(getCheckoutConfirmation).toHaveBeenLastCalledWith(openCheckoutTransactionId);
+    expect(getCheckoutConfirmation).not.toHaveBeenCalledWith(olderCompletedTransactionId);
+    expect(container.textContent).toContain("Checkout completed");
+  } finally {
+    restoreStorage();
+  }
+});
+
+it("keeps an ID-less checkout return dismissible when no transaction identifier matches", async () => {
+  window.location.search = "?checkout=completed";
+  window.location.href = `${window.location.origin}${window.location.pathname}?checkout=completed`;
+  mockEnabledBilling({ subscription: activeProviderSubscription });
+  vi.mocked(getBillingSubscription).mockResolvedValue({
+    subscription: activeProviderSubscription,
+    canManage: true,
+  });
+  const restoreStorage = blockSessionStorage();
+  try {
+    await renderBillingPage(billingProps("owner"));
+    expect(getCheckoutConfirmation).not.toHaveBeenCalled();
+    expect(container.textContent).toContain("Checkout completed");
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[aria-label="Dismiss checkout notice"]')?.click();
+    });
+    expect(container.textContent).not.toContain("Checkout completed");
+  } finally {
+    restoreStorage();
+  }
+});
+
 it("renders billing on an ordinary visit when sessionStorage is unavailable", async () => {
   mockEnabledBilling({ subscription: activeProviderSubscription });
   const restoreStorage = blockSessionStorage();

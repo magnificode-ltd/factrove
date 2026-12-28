@@ -20,7 +20,11 @@ import { BILLING_PROVIDER, type BillingProvider, type ChangePlanOptions, type Ch
 import { BillingAlerts } from "./alerts.js";
 import { BillingRateLimiter } from "./billing-rate-limit.js";
 import { CLOCK, type Clock } from "./clock.js";
-import { hasVerifiedCustomerOwnership, recordServerCustomerOwnership } from "./customer-ownership.js";
+import {
+  hasCheckoutCustomerOwnership,
+  hasVerifiedCustomerOwnership,
+  recordServerCustomerOwnership,
+} from "./customer-ownership.js";
 import { BillingService, isKnownUnsentMarker, PENDING_CHANGE_SETTLE_MS } from "./billing.service.js";
 import { countSeatsInUse } from "./plan-entitlements.js";
 import { lockOrganization } from "./purge-port.js";
@@ -403,7 +407,7 @@ export class BillingController {
         cancelAtPeriodEnd: true,
         provider: true,
         providerSubscriptionId: true,
-        pendingOperationId: true,
+        pendingRecoveryTransactionId: true,
       },
     });
     const liveSubscription = hasLiveSubscription(row);
@@ -423,9 +427,9 @@ export class BillingController {
       liveSubscription &&
       row?.provider === provider.name &&
       row.providerSubscriptionId !== null &&
-      row.pendingOperationId !== null &&
-      CHECKOUT_TRANSACTION_ID_PATTERN.test(row.pendingOperationId)
-        ? row.pendingOperationId
+      row.pendingRecoveryTransactionId !== null &&
+      CHECKOUT_TRANSACTION_ID_PATTERN.test(row.pendingRecoveryTransactionId)
+        ? row.pendingRecoveryTransactionId
         : null;
     const completedIntent =
       liveSubscription &&
@@ -486,6 +490,33 @@ export class BillingController {
       throw new ApiErrorException(400, "INVALID_REQUEST", INVALID_CHECKOUT_TRANSACTION_MESSAGE);
     }
     const provider = this.configuredProvider();
+    return this.classifyPayTransaction(owner, provider, transactionId, extensions, false);
+  }
+
+  @Post("billing/pay-transactions/:transactionId")
+  async registerPayTransactionRecovery(
+    @Req() request: JsonRequest,
+    @Param("transactionId") transactionId: unknown,
+    @Query("extensions") extensions?: unknown,
+  ): Promise<unknown> {
+    const owner = await this.requireOwnerSession(request);
+    if (
+      typeof transactionId !== "string" ||
+      !CHECKOUT_TRANSACTION_ID_PATTERN.test(transactionId)
+    ) {
+      throw new ApiErrorException(400, "INVALID_REQUEST", INVALID_CHECKOUT_TRANSACTION_MESSAGE);
+    }
+    const provider = this.configuredProvider();
+    return this.classifyPayTransaction(owner, provider, transactionId, extensions, true);
+  }
+
+  private async classifyPayTransaction(
+    owner: { actor: ActorWithOrganization; emailVerified: boolean },
+    provider: BillingProvider,
+    transactionId: string,
+    extensions: unknown,
+    registerRecovery: boolean,
+  ): Promise<unknown> {
     const organizationId = owner.actor.organization.id;
     return this.limits.run(organizationId, "payTransaction", async () => {
       const row = await this.prisma.subscription.findUnique({
@@ -549,15 +580,14 @@ export class BillingController {
       ) {
         throw billingError(404, "CHECKOUT_NOT_FOUND", CHECKOUT_NOT_FOUND_MESSAGE);
       }
-      if (extensions === "v2") {
+      if (registerRecovery) {
         await this.prisma.subscription.updateMany({
           where: {
             organizationId,
             provider: provider.name,
             providerSubscriptionId: row.providerSubscriptionId,
-            pendingSeatLimit: null,
           },
-          data: { pendingOperationId: transactionId },
+          data: { pendingRecoveryTransactionId: transactionId },
         });
       }
       return billingPayTransactionResponseSchema.parse(extensions === "v2" ? {
@@ -1575,7 +1605,7 @@ export class BillingController {
           },
           select: { organizationId: true, providerCustomerId: true, source: true },
         });
-        if (!hasVerifiedCustomerOwnership(ownership, organizationId, providerCustomerId)) {
+        if (!hasCheckoutCustomerOwnership(ownership, organizationId, providerCustomerId)) {
           throw customerProvisioningUnresolved(providerError());
         }
       },
@@ -1767,7 +1797,7 @@ export class BillingController {
     if (ownership !== null && ownership.organizationId !== organizationId) {
       return "foreign";
     }
-    if (!hasVerifiedCustomerOwnership(ownership, organizationId, providerCustomerId)) {
+    if (!hasCheckoutCustomerOwnership(ownership, organizationId, providerCustomerId)) {
       return "ownership_unverified";
     }
     return "bound";
@@ -2115,7 +2145,7 @@ export class BillingController {
         },
         select: { organizationId: true, providerCustomerId: true, source: true },
       });
-      if (!hasVerifiedCustomerOwnership(ownership, organizationId, attempt.providerCustomerId)) {
+      if (!hasCheckoutCustomerOwnership(ownership, organizationId, attempt.providerCustomerId)) {
         return "recovery_pending";
       }
       const closed = await db.billingCheckoutIntent.updateMany({

@@ -732,7 +732,7 @@ describe("Factrove API client", () => {
     expect(captured?.init?.method).toBe("GET");
   });
 
-  it("classifies a pay transaction through its transaction route", async () => {
+  it("classifies and registers payment recovery through the pay transaction route", async () => {
     let captured: { url: string; init?: RequestInit } | undefined;
     const transactionId = "txn_0123456789abcdefghjkmnpqrs";
     const fetchStub = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -743,7 +743,7 @@ describe("Factrove API client", () => {
 
     await expect(client.getPayTransaction(transactionId)).resolves.toEqual({ kind: "recovery", confirmed: true });
     expect(captured?.url).toBe(`http://localhost:3001/api/v1/billing/pay-transactions/${transactionId}?extensions=v2`);
-    expect(captured?.init?.method).toBe("GET");
+    expect(captured?.init?.method).toBe("POST");
   });
 
   it("checks checkout returns through the dedicated confirmation route", async () => {

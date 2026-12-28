@@ -735,6 +735,15 @@ describe("billing HTTP", () => {
     const mirrored = mirrorStoredSubscription();
     const owner = sharedOwner;
     const checkoutBody = JSON.stringify({ plan: "team", interval: "month", extraSeats: 1 });
+    const recoveryTransactionId = `txn_${randomUUID().replace(/-/g, "").slice(0, 26)}`;
+
+    const foreignRecovery = await request(
+      baseUrl,
+      `POST /api/v1/billing/pay-transactions/${recoveryTransactionId}`,
+      owner.cookie,
+      { origin: "https://evil.example" },
+    );
+    await expectApiError(foreignRecovery, 403, "FORBIDDEN", "This request origin is not allowed.");
 
     const foreignPost = await request(
       baseUrl,

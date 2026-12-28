@@ -99,9 +99,9 @@ WHERE intent."status" = 'completed'
   );
 
 -- Operator-audited migration for legacy invoice mappings written by the previous
--- operator tool as completed purchase intents with no subscription ID. Only rows
--- without checkout dispatch evidence are moved; genuine recovered purchases from a
--- dispatched checkout attempt remain purchases.
+-- operator tool as completed purchase intents with no subscription ID or checkout items.
+-- Only rows without checkout dispatch evidence are moved; genuine recovered purchases from
+-- a dispatched checkout attempt remain purchases.
 WITH copied_legacy_invoice_mappings AS (
     INSERT INTO "billing_verified_history" ("id", "organization_id", "provider", "provider_transaction_id", "provider_customer_id", "provider_subscription_id", "created_at")
     SELECT md5("organization_id" || "provider" || "provider_transaction_id"), "organization_id", "provider", "provider_transaction_id", "provider_customer_id", "provider_subscription_id", CURRENT_TIMESTAMP
@@ -111,6 +111,7 @@ WITH copied_legacy_invoice_mappings AS (
       AND "provider_customer_id" IS NOT NULL
       AND "provider_transaction_id" LIKE 'txn_%'
       AND "transaction_dispatched" = false
+      AND "expected_items" IS NULL
     ON CONFLICT DO NOTHING
     RETURNING "organization_id", "provider", "provider_transaction_id", "provider_customer_id", "provider_subscription_id"
 )
@@ -120,6 +121,7 @@ WHERE intent."status" = 'completed'
   AND intent."provider_customer_id" IS NOT NULL
   AND intent."provider_transaction_id" LIKE 'txn_%'
   AND intent."transaction_dispatched" = false
+  AND intent."expected_items" IS NULL
   AND EXISTS (
     SELECT 1
     FROM copied_legacy_invoice_mappings AS copied

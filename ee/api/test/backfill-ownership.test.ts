@@ -288,7 +288,19 @@ describe("verified billing history backfill ownership", () => {
     expect(migration).toContain("WITH copied_legacy_invoice_mappings AS (");
     expect(migration).toContain('intent."provider_subscription_id" IS NULL');
     expect(migration).toContain('intent."transaction_dispatched" = false');
+    expect(migration).toContain('intent."expected_items" IS NULL');
     expect(migration).toContain("FROM copied_legacy_invoice_mappings AS copied");
+
+    const dispatchMigration = readFileSync(
+      new URL(
+        "../../../apps/api/prisma/migrations/20261223130000_checkout_transaction_dispatch/migration.sql",
+        import.meta.url,
+      ),
+      "utf8",
+    );
+    expect(dispatchMigration).toContain('"status" = \'completed\'');
+    expect(dispatchMigration).toContain('"provider_subscription_id" IS NOT NULL');
+    expect(dispatchMigration).toContain('"expected_items" IS NOT NULL');
   });
 
   it("rejects an exact customer, subscription, or transaction already assigned to another organization", async () => {
@@ -342,14 +354,16 @@ describe("verified billing history backfill ownership", () => {
   });
 
   it("records verified history without granting portal access by default", async () => {
+    const ownershipUpdateMany = vi.fn(async () => ({ count: 0 }));
     const ownershipUpsert = vi.fn(async ({ create }: { create: Record<string, unknown> }) => create);
     const historyUpsert = vi.fn(async ({ create }: { create: Record<string, unknown> }) => create);
     const db = {
-      billingCustomerOwnership: { upsert: ownershipUpsert },
+      billingCustomerOwnership: { upsert: ownershipUpsert, updateMany: ownershipUpdateMany },
       billingVerifiedHistory: { upsert: historyUpsert },
     } as unknown as Prisma.TransactionClient;
 
     await expect(recordVerifiedBillingHistory(db, input)).resolves.toBe(2);
+    expect(ownershipUpdateMany).not.toHaveBeenCalled();
     expect(ownershipUpsert).not.toHaveBeenCalled();
     expect(historyUpsert).toHaveBeenCalledTimes(2);
     expect(historyUpsert.mock.calls[0]?.[0]).toMatchObject({
@@ -373,15 +387,17 @@ describe("verified billing history backfill ownership", () => {
   });
 
   it("requires an explicit full-history review before granting portal access", async () => {
+    const ownershipUpdateMany = vi.fn(async () => ({ count: 0 }));
     const ownershipUpsert = vi.fn(async ({ create }: { create: Record<string, unknown> }) => create);
     const historyUpsert = vi.fn(async ({ create }: { create: Record<string, unknown> }) => create);
     const db = {
-      billingCustomerOwnership: { upsert: ownershipUpsert },
+      billingCustomerOwnership: { upsert: ownershipUpsert, updateMany: ownershipUpdateMany },
       billingVerifiedHistory: { upsert: historyUpsert },
     } as unknown as Prisma.TransactionClient;
 
     await expect(recordVerifiedBillingHistory(db, input, { approveCustomerPortal: true }))
       .rejects.toThrow(/full Paddle history/);
+    expect(ownershipUpdateMany).not.toHaveBeenCalled();
     expect(ownershipUpsert).not.toHaveBeenCalled();
     expect(historyUpsert).not.toHaveBeenCalled();
 
@@ -389,6 +405,55 @@ describe("verified billing history backfill ownership", () => {
       approveCustomerPortal: true,
       reviewedFullCustomerHistory: true,
     })).resolves.toBe(2);
+    expect(ownershipUpdateMany).toHaveBeenCalledWith({
+      where: {
+        organizationId: "org_target",
+        provider: "paddle",
+        providerCustomerId: "ctm_target",
+        source: "checkout_recovery",
+      },
+      data: { source: "operator_review" },
+    });
+    expect(ownershipUpsert).toHaveBeenCalledWith({
+      where: {
+        provider_providerCustomerId: {
+          provider: "paddle",
+          providerCustomerId: "ctm_target",
+        },
+      },
+      create: {
+        organizationId: "org_target",
+        provider: "paddle",
+        providerCustomerId: "ctm_target",
+        source: "operator_review",
+      },
+      update: {},
+    });
+  });
+
+  it("promotes same-organization checkout recovery evidence after full-history approval", async () => {
+    const ownershipUpdateMany = vi.fn(async () => ({ count: 1 }));
+    const ownershipUpsert = vi.fn(async () => undefined);
+    const historyUpsert = vi.fn(async () => undefined);
+    const db = {
+      billingCustomerOwnership: { upsert: ownershipUpsert, updateMany: ownershipUpdateMany },
+      billingVerifiedHistory: { upsert: historyUpsert },
+    } as unknown as Prisma.TransactionClient;
+
+    await recordVerifiedBillingHistory(db, input, {
+      approveCustomerPortal: true,
+      reviewedFullCustomerHistory: true,
+    });
+
+    expect(ownershipUpdateMany).toHaveBeenCalledWith({
+      where: {
+        organizationId: "org_target",
+        provider: "paddle",
+        providerCustomerId: "ctm_target",
+        source: "checkout_recovery",
+      },
+      data: { source: "operator_review" },
+    });
     expect(ownershipUpsert).toHaveBeenCalledWith({
       where: {
         provider_providerCustomerId: {

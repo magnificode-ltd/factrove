@@ -162,6 +162,7 @@ describe("PostgreSQL artifact persistence", () => {
       "20261223160000_subscription_pending_dispatch_may_have_sent",
       "20261223170000_checkout_transaction_send_refused",
       "20261228120000_add_customer_ownership",
+      "20261228130000_subscription_pending_recovery_transaction",
     ]);
   });
 
@@ -838,13 +839,16 @@ describe("billing tables on an existing database", () => {
         .sort();
       const billingMigration = "20261213150000_add_billing_tables";
       const checkoutMigration = "20261220050000_add_checkout_intents_and_paused_at";
+      const dispatchMigration = "20261223130000_checkout_transaction_dispatch";
       const customerOwnershipMigration = "20261228120000_add_customer_ownership";
       const billingIndex = names.indexOf(billingMigration);
       const checkoutIndex = names.indexOf(checkoutMigration);
+      const dispatchIndex = names.indexOf(dispatchMigration);
       const customerOwnershipIndex = names.indexOf(customerOwnershipMigration);
       expect(billingIndex).toBeGreaterThanOrEqual(0);
       expect(checkoutIndex).toBeGreaterThan(billingIndex);
-      expect(customerOwnershipIndex).toBeGreaterThan(checkoutIndex);
+      expect(dispatchIndex).toBeGreaterThan(checkoutIndex);
+      expect(customerOwnershipIndex).toBeGreaterThan(dispatchIndex);
 
       const applyMigration = async (name: string) => {
         const sql = await readFile(fileURLToPath(new URL(`../prisma/migrations/${name}/migration.sql`, import.meta.url)), "utf8");
@@ -874,7 +878,7 @@ describe("billing tables on an existing database", () => {
          )`,
       );
 
-      for (const name of names.slice(billingIndex, customerOwnershipIndex)) {
+      for (const name of names.slice(billingIndex, dispatchIndex)) {
         await applyMigration(name);
       }
 
@@ -910,6 +914,46 @@ describe("billing tables on an existing database", () => {
          WHERE table_schema = 'public' AND table_name = 'subscription' AND column_name = 'paused_at'`,
       );
       expect(pausedAt.rows).toEqual([{ data_type: "timestamp with time zone" }]);
+
+      await client.query(
+        `INSERT INTO "billing_checkout_intent" (
+           "id", "organization_id", "provider", "provider_transaction_id",
+           "provider_customer_id", "provider_subscription_id", "plan", "interval",
+           "extra_seats", "expected_items", "status", "created_at", "updated_at"
+         ) VALUES
+           ('legacy-invoice-mapping', 'billing-existing-org', 'paddle', 'txn_legacy_invoice',
+            'ctm_existing', NULL, 'standard', 'month', 0, NULL, 'completed', NOW(), NOW()),
+           ('genuine-completed-purchase', 'billing-existing-org', 'paddle', 'txn_genuine_purchase',
+            'ctm_existing', 'sub_genuine', 'standard', 'month', 0,
+            '[{"priceId":"pri_01hvstandard_month_base","quantity":1}]'::jsonb, 'completed', NOW(), NOW()),
+           ('genuine-recovered-purchase', 'billing-existing-org', 'paddle', 'txn_recovered_purchase',
+            'ctm_existing', NULL, 'standard', 'month', 0,
+            '[{"priceId":"pri_01hvstandard_month_base","quantity":1}]'::jsonb, 'completed', NOW(), NOW())`,
+      );
+      await applyMigration(dispatchMigration);
+      const dispatched = await client.query<{
+        provider_transaction_id: string;
+        transaction_dispatched: boolean;
+      }>(
+        `SELECT "provider_transaction_id", "transaction_dispatched"
+         FROM "billing_checkout_intent"
+         ORDER BY "id"`,
+      );
+      expect(dispatched.rows).toEqual([
+        { provider_transaction_id: "txn_genuine_purchase", transaction_dispatched: true },
+        { provider_transaction_id: "txn_recovered_purchase", transaction_dispatched: true },
+        { provider_transaction_id: "txn_legacy_invoice", transaction_dispatched: false },
+      ]);
+      await client.query(
+        `UPDATE "billing_checkout_intent"
+         SET "provider_subscription_id" = NULL, "transaction_dispatched" = true, "updated_at" = NOW()
+         WHERE "provider" = 'paddle' AND "provider_subscription_id" = 'sub_genuine'
+           AND "id" <> 'legacy-invoice-mapping' AND "status" = 'completed'
+           AND "organization_id" = 'billing-existing-org'`,
+      );
+      for (const name of names.slice(dispatchIndex + 1, customerOwnershipIndex)) {
+        await applyMigration(name);
+      }
       const pendingColumns = await client.query<{ column_name: string; data_type: string }>(
         `SELECT column_name, data_type FROM information_schema.columns
          WHERE table_schema = 'public' AND table_name = 'subscription'
@@ -938,20 +982,6 @@ describe("billing tables on an existing database", () => {
         { column_name: "transaction_dispatched", data_type: "boolean" },
         { column_name: "transaction_send_refused", data_type: "boolean" },
       ]);
-
-      await client.query(
-        `INSERT INTO "billing_checkout_intent" (
-           "id", "organization_id", "provider", "provider_transaction_id",
-           "provider_customer_id", "provider_subscription_id", "plan", "interval",
-           "extra_seats", "status", "transaction_dispatched", "created_at", "updated_at"
-         ) VALUES
-           ('legacy-invoice-mapping', 'billing-existing-org', 'paddle', 'txn_legacy_invoice',
-            'ctm_existing', NULL, 'standard', 'month', 0, 'completed', false, NOW(), NOW()),
-           ('genuine-completed-purchase', 'billing-existing-org', 'paddle', 'txn_genuine_purchase',
-            'ctm_existing', 'sub_genuine', 'standard', 'month', 0, 'completed', false, NOW(), NOW()),
-           ('genuine-recovered-purchase', 'billing-existing-org', 'paddle', 'txn_recovered_purchase',
-            'ctm_existing', NULL, 'standard', 'month', 0, 'completed', true, NOW(), NOW())`,
-      );
       for (const name of names.slice(customerOwnershipIndex)) {
         await applyMigration(name);
       }
@@ -962,19 +992,22 @@ describe("billing tables on an existing database", () => {
       const purchaseIntents = await client.query<{
         provider_transaction_id: string;
         provider_subscription_id: string | null;
+        transaction_dispatched: boolean;
       }>(
-        `SELECT "provider_transaction_id", "provider_subscription_id"
+        `SELECT "provider_transaction_id", "provider_subscription_id", "transaction_dispatched"
          FROM "billing_checkout_intent"
          ORDER BY "id"`,
       );
       expect(purchaseIntents.rows).toEqual([
         {
           provider_transaction_id: "txn_genuine_purchase",
-          provider_subscription_id: "sub_genuine",
+          provider_subscription_id: null,
+          transaction_dispatched: true,
         },
         {
           provider_transaction_id: "txn_recovered_purchase",
           provider_subscription_id: null,
+          transaction_dispatched: true,
         },
       ]);
       const verifiedHistory = await client.query<{

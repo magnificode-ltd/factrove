@@ -47,6 +47,15 @@ export async function recordOperatorCustomerOwnership(
   provider: string,
   providerCustomerId: string,
 ): Promise<void> {
+  await db.billingCustomerOwnership.updateMany({
+    where: {
+      organizationId,
+      provider,
+      providerCustomerId,
+      source: CHECKOUT_RECOVERY_CUSTOMER_OWNERSHIP_SOURCE,
+    },
+    data: { source: OPERATOR_CUSTOMER_OWNERSHIP_SOURCE },
+  });
   await db.billingCustomerOwnership.upsert({
     where: {
       provider_providerCustomerId: {
@@ -64,14 +73,33 @@ export async function recordOperatorCustomerOwnership(
   });
 }
 
+function matchesCustomerOwnership(
+  ownership: { organizationId: string; providerCustomerId: string; source: string } | null,
+  organizationId: string,
+  providerCustomerId: string,
+): ownership is { organizationId: string; providerCustomerId: string; source: string } {
+  return ownership !== null &&
+    ownership.organizationId === organizationId &&
+    ownership.providerCustomerId === providerCustomerId;
+}
+
 export function hasVerifiedCustomerOwnership(
   ownership: { organizationId: string; providerCustomerId: string; source: string } | null,
   organizationId: string,
   providerCustomerId: string,
 ): boolean {
-  return ownership !== null &&
-    ownership.organizationId === organizationId &&
-    ownership.providerCustomerId === providerCustomerId &&
+  return matchesCustomerOwnership(ownership, organizationId, providerCustomerId) &&
     (ownership.source === SERVER_CUSTOMER_OWNERSHIP_SOURCE ||
       ownership.source === OPERATOR_CUSTOMER_OWNERSHIP_SOURCE);
+}
+
+export function hasCheckoutCustomerOwnership(
+  ownership: { organizationId: string; providerCustomerId: string; source: string } | null,
+  organizationId: string,
+  providerCustomerId: string,
+): boolean {
+  return matchesCustomerOwnership(ownership, organizationId, providerCustomerId) &&
+    (ownership.source === SERVER_CUSTOMER_OWNERSHIP_SOURCE ||
+      ownership.source === OPERATOR_CUSTOMER_OWNERSHIP_SOURCE ||
+      ownership.source === CHECKOUT_RECOVERY_CUSTOMER_OWNERSHIP_SOURCE);
 }

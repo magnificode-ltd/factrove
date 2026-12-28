@@ -109,7 +109,7 @@ export interface FactroveClient {
   listOfferedPlans(): Promise<OfferedPlansResponse>;
   /** Client-side checkout configuration. Session only. */
   getCheckoutConfig(): Promise<CheckoutConfigResponse>;
-  /** Classifies a pay-page transaction for the caller's current organization. Session owner only. */
+  /** Classifies a pay-page transaction and records payment recovery for the caller's current organization. Session owner only. */
   getPayTransaction(transactionId: string): Promise<BillingPayTransactionResponse>;
   getCheckoutConfirmation(transactionId: string): Promise<BillingPayTransactionResponse>;
   /** Creates a checkout session for the caller's current organization. Session owner only. */
@@ -331,7 +331,7 @@ export function createFactroveClient(options: FactroveClientOptions): FactroveCl
     getPayTransaction: (transactionId: string) =>
       request(
         `/billing/pay-transactions/${encodeURIComponent(transactionId)}?extensions=v2`,
-        { method: "GET" },
+        { method: "POST" },
         billingPayTransactionResponseSchema
       ),
     getCheckoutConfirmation: (transactionId: string) =>

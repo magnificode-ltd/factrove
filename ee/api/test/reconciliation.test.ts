@@ -43,6 +43,7 @@ type SubscriptionRow = {
   verifiedPaidThrough?: Date | null;
   deletesAt?: Date | null;
   pendingOperationId?: string | null;
+  pendingRecoveryTransactionId?: string | null;
   pendingSettledAt?: Date | null;
   pendingSeatLimit?: number | null;
   pendingSeatLimitAt?: Date | null;
@@ -899,6 +900,26 @@ describe("BillingReconciliation.reconcileAll", () => {
       providerUpdatedAt: snapshot().occurredAt,
     });
     expect(sent).toEqual([]);
+  });
+
+  it("applies a paid renewal after payment recovery opens", async () => {
+    const provider = new FakeProvider();
+    const { prisma, reconciliation } = makeReconciliationWithService(provider);
+    prisma.organizations.add("org_1");
+    prisma.subscriptions.set("org_1", {
+      ...subscriptionRow("org_1"),
+      pendingRecoveryTransactionId: "txn_0123456789abcdefghjkmnpqrw",
+    });
+    provider.replies.set("sub_1", snapshot({ status: "active" }));
+
+    const result = await reconciliation.reconcileAll();
+
+    expect(result).toEqual({ checked: 1, repaired: 1, failed: 0, truncated: false });
+    expect(prisma.subscriptions.get("org_1")).toMatchObject({
+      status: "active",
+      pendingOperationId: null,
+      pendingRecoveryTransactionId: "txn_0123456789abcdefghjkmnpqrw",
+    });
   });
 
   it("clears a pending seat limit when reconciliation reads the requested provider terms within the limit", async () => {

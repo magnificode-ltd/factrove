@@ -34,6 +34,7 @@ type SubscriptionRecord = {
   currentPeriodEnd?: Date | null;
   cancelAtPeriodEnd?: boolean;
   pendingOperationId?: string | null;
+  pendingRecoveryTransactionId?: string | null;
   pendingSeatLimit?: number | null;
 };
 
@@ -90,10 +91,27 @@ function createController(
   const subscriptionFindUnique = vi.fn(async () => subscriptionRow);
   const subscriptionCount = vi.fn(async () => 0);
   const subscriptionUpdateMany = vi.fn(async ({ where, data }: {
-    where: { organizationId?: string; pendingSeatLimit?: null | number };
-    data: { pendingOperationId?: string | null };
+    where: {
+      organizationId?: string;
+      provider?: string;
+      providerSubscriptionId?: string | null;
+      pendingSeatLimit?: null | number;
+    };
+    data: {
+      pendingOperationId?: string | null;
+      pendingRecoveryTransactionId?: string | null;
+    };
   }) => {
     if (subscriptionRow === null || (where.organizationId !== undefined && subscriptionRow.organizationId !== where.organizationId)) {
+      return { count: 0 };
+    }
+    if (where.provider !== undefined && subscriptionRow.provider !== where.provider) {
+      return { count: 0 };
+    }
+    if (
+      where.providerSubscriptionId !== undefined &&
+      (subscriptionRow.providerSubscriptionId ?? null) !== where.providerSubscriptionId
+    ) {
       return { count: 0 };
     }
     if (where.pendingSeatLimit === null && (subscriptionRow.pendingSeatLimit ?? null) !== null) {
@@ -916,6 +934,37 @@ describe("BillingController.createPortalSession", () => {
     });
     expect(createPortalSession).not.toHaveBeenCalled();
   });
+
+  it("allows portal access after operator approval promotes checkout recovery ownership", async () => {
+    const base = providerWithPurchase();
+    const createPortalSession = vi.fn(async () => ({ url: "https://example.com/portal" }));
+    const provider = {
+      ...base.provider,
+      createPortalSession,
+    } as unknown as BillingProvider;
+    const { controller } = createController(
+      sessionActor("org_active", "membership_owner"),
+      "owner",
+      provider,
+      null,
+      storedSubscription,
+      {
+        ownershipRows: [{
+          organizationId: "org_active",
+          providerCustomerId: "ctm_stored",
+          source: "operator_review",
+        }],
+      },
+    );
+
+    await expect(controller.createPortalSession(request)).resolves.toEqual({
+      url: "https://example.com/portal",
+    });
+    expect(createPortalSession).toHaveBeenCalledWith({
+      providerCustomerId: "ctm_stored",
+      providerSubscriptionIds: ["sub_stored"],
+    });
+  });
 });
 
 describe("BillingController.getPayTransaction", () => {
@@ -1368,7 +1417,9 @@ describe("BillingController.getPayTransaction", () => {
     expect(ensureCustomerBound).not.toHaveBeenCalled();
   });
 
-  it("reopens a legacy checkout whose customer is uniquely attributable", async () => {
+  it.each(["operator_review", "checkout_recovery"])(
+    "reopens a legacy checkout whose customer has %s ownership",
+    async (source) => {
     const {
       provider,
       getTransactionDetails,
@@ -1402,7 +1453,7 @@ describe("BillingController.getPayTransaction", () => {
         ownershipRows: [{
           organizationId: "org_active",
           providerCustomerId: "ctm_legacy",
-          source: "operator_review",
+          source,
         }],
       },
     );
@@ -1418,7 +1469,8 @@ describe("BillingController.getPayTransaction", () => {
     });
     expect(ensureCustomerBound).not.toHaveBeenCalled();
     expect(getTransactionDetails).not.toHaveBeenCalled();
-  });
+    },
+  );
 
   it("does not expose a checkout whose intent and transaction customers differ", async () => {
     const {
@@ -1603,14 +1655,17 @@ describe("BillingController.getPayTransaction", () => {
 
     await expect(controller.getPayTransaction(request, renewalTransactionId, "v2"))
       .resolves.toEqual({ kind: "recovery", confirmed: false });
+    expect(subscriptionUpdateMany).not.toHaveBeenCalled();
+
+    await expect(controller.registerPayTransactionRecovery(request, renewalTransactionId, "v2"))
+      .resolves.toEqual({ kind: "recovery", confirmed: false });
     expect(subscriptionUpdateMany).toHaveBeenCalledWith({
       where: {
         organizationId: "org_active",
         provider: "paddle",
         providerSubscriptionId: "sub_stored",
-        pendingSeatLimit: null,
       },
-      data: { pendingOperationId: renewalTransactionId },
+      data: { pendingRecoveryTransactionId: renewalTransactionId },
     });
 
     await expect(controller.getSubscription(request, "v2")).resolves.toEqual({

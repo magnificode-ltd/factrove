@@ -3916,6 +3916,23 @@ describe("BillingController.createCheckoutSession", () => {
     ]);
   });
 
+  it("checks out with a reused customer backed by checkout recovery ownership", async () => {
+    const { controller, transactionPostState } = setup(null, {
+      customerServerCreated: false,
+      ownerships: [{
+        organizationId: "org_1",
+        provider: "paddle",
+        providerCustomerId: "ctm_checkout",
+        source: "checkout_recovery",
+      }],
+    });
+
+    await expect(controller.createCheckoutSession(request)).resolves.toEqual({
+      url: "https://example.com/checkout",
+    });
+    expect(transactionPostState.count).toBe(1);
+  });
+
   it("surfaces unresolved provisioning when recording ownership fails", async () => {
     const {
       controller,
@@ -3946,7 +3963,9 @@ describe("BillingController.createCheckoutSession", () => {
     ]);
   });
 
-  it("closes an unresolved provisioning attempt once durable ownership is verified", async () => {
+  it.each(["server_checkout", "checkout_recovery"])(
+    "closes an unresolved provisioning attempt once %s ownership is verified",
+    async (source) => {
     const unresolvedAttempt = openIntent({
       id: "intent_unresolved",
       providerTransactionId: "creating_lost",
@@ -3967,7 +3986,7 @@ describe("BillingController.createCheckoutSession", () => {
         organizationId: "org_1",
         provider: "paddle",
         providerCustomerId: "ctm_checkout",
-        source: "server_checkout",
+        source,
       }],
     });
 
@@ -3977,7 +3996,8 @@ describe("BillingController.createCheckoutSession", () => {
     expect(intents.get(unresolvedAttempt.id)?.status).toBe("closed");
     expect(checkoutRequests).toHaveLength(1);
     expect(transactionPostState.count).toBe(1);
-  });
+    },
+  );
 
   it("closes an undispatched attempt after a customer lookup failure, then retries checkout", async () => {
     const timeout = Object.assign(new Error("customer lookup timed out"), { name: "AbortError" });
@@ -4893,7 +4913,9 @@ describe("BillingController.createCheckoutSession", () => {
     expect(intentRequests).toHaveLength(1);
   });
 
-  it("reuses the url from an open payable checkout intent without creating another transaction", async () => {
+  it.each(["server_checkout", "checkout_recovery"])(
+    "reuses the url from an open payable checkout intent with %s ownership",
+    async (source) => {
     const { controller, checkoutRequests, intentRequests, intents } = setup(null, {
       intents: [openIntent()],
       transactions: {
@@ -4903,7 +4925,7 @@ describe("BillingController.createCheckoutSession", () => {
         organizationId: "org_1",
         provider: "paddle",
         providerCustomerId: "ctm_open",
-        source: "server_checkout",
+        source,
       }],
     });
     await expect(controller.createCheckoutSession(request)).resolves.toEqual({
@@ -4912,7 +4934,8 @@ describe("BillingController.createCheckoutSession", () => {
     expect(checkoutRequests).toEqual([]);
     expect(intentRequests).toEqual([]);
     expect(intents.get("intent_1")?.status).toBe("open");
-  });
+    },
+  );
 
   it("passes only uniquely attributable subscription and intent customers into checkout", async () => {
     const { controller, checkoutRequests, sent } = setup(
