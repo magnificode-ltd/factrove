@@ -101,35 +101,3 @@ WHERE intent."status" = 'completed'
       AND copied."provider_customer_id" = intent."provider_customer_id"
       AND copied."provider_subscription_id" IS NOT DISTINCT FROM intent."provider_subscription_id"
   );
-
--- Operator-audited migration for legacy invoice mappings written by the previous
--- operator tool as completed purchase intents with no subscription ID or checkout items.
--- Ambiguous rows are moved only when their transaction ID is explicitly audited; genuine
--- detached purchases remain checkout intents and keep their dispatch guard.
-WITH audited_legacy_invoice_transactions ("provider_transaction_id") AS (
-    VALUES ('txn_legacy_invoice')
-),
-copied_legacy_invoice_mappings AS (
-    INSERT INTO "billing_verified_history" ("id", "organization_id", "provider", "provider_transaction_id", "provider_customer_id", "provider_subscription_id", "created_at")
-    SELECT md5(intent."organization_id" || intent."provider" || intent."provider_transaction_id"), intent."organization_id", intent."provider", intent."provider_transaction_id", intent."provider_customer_id", intent."provider_subscription_id", CURRENT_TIMESTAMP
-    FROM "billing_checkout_intent" AS intent
-    JOIN audited_legacy_invoice_transactions AS audited
-      ON audited."provider_transaction_id" = intent."provider_transaction_id"
-    WHERE intent."status" = 'completed'
-      AND intent."provider_subscription_id" IS NULL
-      AND intent."provider_customer_id" IS NOT NULL
-      AND intent."transaction_dispatched" = false
-      AND intent."expected_items" IS NULL
-    ON CONFLICT DO NOTHING
-    RETURNING "organization_id", "provider", "provider_transaction_id", "provider_customer_id", "provider_subscription_id"
-)
-DELETE FROM "billing_checkout_intent" AS intent
-WHERE EXISTS (
-    SELECT 1
-    FROM copied_legacy_invoice_mappings AS copied
-    WHERE copied."organization_id" = intent."organization_id"
-      AND copied."provider" = intent."provider"
-      AND copied."provider_transaction_id" = intent."provider_transaction_id"
-      AND copied."provider_customer_id" = intent."provider_customer_id"
-      AND copied."provider_subscription_id" IS NOT DISTINCT FROM intent."provider_subscription_id"
-  );

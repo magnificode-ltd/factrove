@@ -318,6 +318,7 @@ class FakePrisma {
         providerUpdatedAt: Date;
         pendingOperationId?: string | null;
         pendingSeatLimitAt?: Date | null;
+        pendingRecoveryTransactionId?: string | null;
       };
       data: Partial<SubscriptionRow>;
     }): Promise<{ count: number }> => {
@@ -334,6 +335,12 @@ class FakePrisma {
       if (
         where.pendingOperationId !== undefined &&
         (existing.pendingOperationId ?? null) !== where.pendingOperationId
+      ) {
+        return { count: 0 };
+      }
+      if (
+        where.pendingRecoveryTransactionId !== undefined &&
+        (existing.pendingRecoveryTransactionId ?? null) !== where.pendingRecoveryTransactionId
       ) {
         return { count: 0 };
       }
@@ -902,7 +909,7 @@ describe("BillingReconciliation.reconcileAll", () => {
     expect(sent).toEqual([]);
   });
 
-  it("applies a paid renewal after payment recovery opens", async () => {
+  it("keeps a recovery marker when an unrelated past_due update is applied", async () => {
     const provider = new FakeProvider();
     const { prisma, reconciliation } = makeReconciliationWithService(provider);
     prisma.organizations.add("org_1");
@@ -910,6 +917,31 @@ describe("BillingReconciliation.reconcileAll", () => {
       ...subscriptionRow("org_1"),
       pendingRecoveryTransactionId: "txn_0123456789abcdefghjkmnpqrw",
     });
+    provider.replies.set("sub_1", snapshot({ status: "past_due" }));
+
+    const result = await reconciliation.reconcileAll();
+
+    expect(result).toEqual({ checked: 1, repaired: 1, failed: 0, truncated: false });
+    expect(prisma.subscriptions.get("org_1")).toMatchObject({
+      status: "past_due",
+      pendingOperationId: null,
+      pendingRecoveryTransactionId: "txn_0123456789abcdefghjkmnpqrw",
+    });
+  });
+
+  it("clears a recovery marker when reconciliation verifies its exact transaction settled", async () => {
+    const provider = new FakeProvider();
+    const { prisma, reconciliation } = makeReconciliationWithService(provider);
+    prisma.organizations.add("org_1");
+    prisma.subscriptions.set("org_1", {
+      ...subscriptionRow("org_1"),
+      providerCustomerId: "ct_1",
+      pendingRecoveryTransactionId: "txn_0123456789abcdefghjkmnpqrw",
+    });
+    provider.transactionDetailsReplies.set(
+      "txn_0123456789abcdefghjkmnpqrw",
+      transactionDetails({ status: "paid", providerCustomerId: "ct_1", providerSubscriptionId: "sub_1" }),
+    );
     provider.replies.set("sub_1", snapshot({ status: "active" }));
 
     const result = await reconciliation.reconcileAll();

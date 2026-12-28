@@ -230,7 +230,6 @@ export default function BillingPage() {
           canManage: canManageResponse,
           openCheckout: openCheckoutResponse,
           openCheckoutTransactionId: openCheckoutTransactionIdResponse,
-          pendingRecoveryTransactionId: pendingRecoveryTransactionIdResponse,
         },
         { plans: offeredPlansResponse },
       ] = await Promise.all([
@@ -256,12 +255,8 @@ export default function BillingPage() {
       initialLoadRef.current = false;
       const checkoutReturned = checkoutTrackingRef.current || new URL(window.location.href).searchParams.get("checkout") === "completed";
       const urlTransactionId = checkoutReturned ? new URL(window.location.href).searchParams.get("_ptxn") : null;
-      const storedTransactionId = checkoutReturned && urlTransactionId === null
-        ? readSessionStorage(checkoutTransactionStorageKey)
-        : null;
-      const pendingRecoveryTransactionId = pendingRecoveryTransactionIdResponse ?? null;
       const returnedTransactionId = checkoutReturned
-        ? urlTransactionId ?? checkoutTransactionRef.current ?? storedTransactionId ?? pendingRecoveryTransactionId ?? null
+        ? urlTransactionId ?? checkoutTransactionRef.current ?? null
         : null;
       const organizationId = organizationIdRef.current;
       const rejectedCurrentReturn = checkoutTransactionRef.current !== null &&
@@ -272,7 +267,6 @@ export default function BillingPage() {
           (returnedTransactionId !== null &&
             readSessionStorage(checkoutRejectedStorageKey(organizationId, returnedTransactionId)) === "1") ||
           (urlTransactionId === null &&
-            pendingRecoveryTransactionId === null &&
             readSessionStorage(checkoutRejectedStorageKey(organizationId, "pending-return")) === "1")
         );
       rejectedCheckoutTransactionRef.current = checkoutReturned &&
@@ -480,9 +474,6 @@ export default function BillingPage() {
     checkoutTrackingRef.current = checkoutReturned;
     checkoutTransactionRef.current = checkoutReturned ? query.get("_ptxn") : null;
     rejectedCheckoutTransactionRef.current = false;
-    if (checkoutReturned && checkoutTransactionRef.current === null) {
-      checkoutTransactionRef.current = readSessionStorage(checkoutTransactionStorageKey);
-    }
     if (checkoutTransactionRef.current !== null) {
       writeSessionStorage(checkoutTransactionStorageKey, checkoutTransactionRef.current);
     }
@@ -509,7 +500,7 @@ export default function BillingPage() {
       })) return;
       if (startedAt !== null && now - startedAt >= checkoutTrackingTimeoutMs) lastSlowCheckoutPollAtRef.current = now;
       if (pollInFlightRef.current) return;
-      const id = checkoutTransactionRef.current ?? new URL(window.location.href).searchParams.get("_ptxn") ?? readSessionStorage(checkoutTransactionStorageKey);
+      const id = checkoutTransactionRef.current ?? new URL(window.location.href).searchParams.get("_ptxn");
       if (!id || rejectedCheckoutTransactionRef.current) {
         pollInFlightRef.current = true;
         try {
@@ -631,6 +622,9 @@ export default function BillingPage() {
                 aria-label="Dismiss checkout notice"
                 onClick={() => {
                   setCheckoutNoticeDismissed(true);
+                  if (checkoutTransactionRef.current === null) {
+                    setCheckoutCompleted(false);
+                  }
                   focusAfterCheckoutNoticeDismissal(plansHeadingRef.current);
                   const url = new URL(window.location.href);
                   url.searchParams.delete("checkout");

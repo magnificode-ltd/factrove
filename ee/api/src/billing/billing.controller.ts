@@ -573,6 +573,8 @@ export class BillingController {
           status: true,
           providerSubscriptionId: true,
           providerCustomerId: true,
+          providerUpdatedAt: true,
+          pendingRecoveryTransactionId: true,
           pendingOperationId: true,
           pendingSeatLimit: true,
         },
@@ -627,10 +629,11 @@ export class BillingController {
       ) {
         throw billingError(404, "CHECKOUT_NOT_FOUND", CHECKOUT_NOT_FOUND_MESSAGE);
       }
-      const settled = ["paid", "completed"].includes(transaction.status) && row.status !== "past_due";
+      const transactionSettled = ["paid", "completed"].includes(transaction.status);
+      const settled = transactionSettled && row.status !== "past_due";
       await this.assertNoForeignBillingClaims(organizationId, provider, transactionId, transaction, null);
       if (registerRecovery) {
-        if (settled) {
+        if (transactionSettled) {
           await this.prisma.subscription.updateMany({
             where: {
               organizationId,
@@ -648,6 +651,9 @@ export class BillingController {
               provider: provider.name,
               providerSubscriptionId: row.providerSubscriptionId,
               providerCustomerId: row.providerCustomerId,
+              status: row.status,
+              providerUpdatedAt: row.providerUpdatedAt,
+              pendingRecoveryTransactionId: row.pendingRecoveryTransactionId,
             },
             data: { pendingRecoveryTransactionId: transactionId },
           });
@@ -679,7 +685,7 @@ export class BillingController {
       const [row, intent] = await this.prisma.$transaction(async (tx) => {
         const row = await tx.subscription.findUnique({
           where: { organizationId },
-          select: { status: true, provider: true, providerSubscriptionId: true, providerCustomerId: true, currentPeriodEnd: true, pendingRecoveryTransactionId: true },
+          select: { status: true, provider: true, providerSubscriptionId: true, providerCustomerId: true, currentPeriodEnd: true },
         });
         const intent = await tx.billingCheckoutIntent.findFirst({
           where: { organizationId, provider: provider.name, providerTransactionId: transactionId, status: { in: ["open", "completed"] } },
@@ -736,17 +742,6 @@ export class BillingController {
           transaction.billingPeriodEnd !== null && transaction.billingPeriodEnd !== undefined &&
           row !== null && row.currentPeriodEnd !== null && row.currentPeriodEnd >= transaction.billingPeriodEnd
         ));
-      if (settled && row !== null && row.pendingRecoveryTransactionId === transactionId) {
-        await this.prisma.subscription.updateMany({
-          where: {
-            organizationId,
-            provider: provider.name,
-            providerSubscriptionId: row.providerSubscriptionId,
-            pendingRecoveryTransactionId: transactionId,
-          },
-          data: { pendingRecoveryTransactionId: null },
-        });
-      }
       return billingPayTransactionResponseSchema.parse({ kind: intent?.status === "completed" ? "purchase" : "recovery", confirmed: settled, ...(settled ? { settled: true } : {}) });
     });
   }
@@ -1090,7 +1085,13 @@ export class BillingController {
           amountDueNow: preview.amountDueNow,
           currency: preview.currency,
           nextBilledAt: preview.nextBilledAt === null ? null : preview.nextBilledAt.toISOString(),
-          ...(extensions === "v2" ? { creditToBalance: preview.creditToBalance, creditKind: preview.creditKind } : {}),
+          ...(extensions === "v2"
+            ? {
+                creditToBalance: preview.creditToBalance,
+                creditKind: preview.creditKind,
+                ...(preview.prorationCredit === undefined ? {} : { prorationCredit: preview.prorationCredit }),
+              }
+            : {}),
         };
         return planChangePreviewResponseSchema.parse(response);
       } catch {

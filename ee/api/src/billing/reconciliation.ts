@@ -535,7 +535,9 @@ export class BillingReconciliation {
       where: { provider: { not: "grant" }, providerSubscriptionId: { not: null } },
       select: {
         organizationId: true,
+        providerCustomerId: true,
         providerSubscriptionId: true,
+        pendingRecoveryTransactionId: true,
         pendingOperationId: true,
         pendingSeatLimitAt: true,
         pendingDispatchDeadlineAt: true,
@@ -622,6 +624,10 @@ export class BillingReconciliation {
         if (deadlinePassed()) {
           return stop();
         }
+        const settledRecoveryTransactionId = await this.settledRecoveryTransaction(row, options.deadline);
+        if (deadlinePassed()) {
+          return stop();
+        }
         const outcome = await this.billing.applySnapshot(
           this.provider.name,
           resolved,
@@ -629,6 +635,8 @@ export class BillingReconciliation {
           readAt,
           options.deadline,
           pendingReads.get(row.organizationId) ?? null,
+          undefined,
+          settledRecoveryTransactionId,
         );
         if (outcome === "applied") {
           result.repaired += 1;
@@ -1430,6 +1438,39 @@ export class BillingReconciliation {
       await this.alerts.send(resolved.alert.condition, resolved.alert.subjectId, resolved.alert.details);
     }
     return resolved;
+  }
+
+  private async settledRecoveryTransaction(
+    row: {
+      providerSubscriptionId: string | null;
+      providerCustomerId: string | null;
+      pendingRecoveryTransactionId: string | null;
+    },
+    deadline?: number,
+  ): Promise<string | null> {
+    const marker = row.pendingRecoveryTransactionId ?? null;
+    if (marker === null || row.providerSubscriptionId === null || this.provider === null) {
+      return null;
+    }
+    let transaction;
+    try {
+      transaction = await this.provider.getTransactionDetails(
+        marker,
+        deadline === undefined ? undefined : { deadline },
+      );
+    } catch {
+      return null;
+    }
+    if (
+      transaction === null ||
+      !["paid", "completed"].includes(transaction.status) ||
+      transaction.providerSubscriptionId !== row.providerSubscriptionId ||
+      !(transaction.providerCustomerId === null ||
+        (row.providerCustomerId !== null && transaction.providerCustomerId === row.providerCustomerId))
+    ) {
+      return null;
+    }
+    return marker;
   }
 
   async checkUnprocessed(): Promise<number> {

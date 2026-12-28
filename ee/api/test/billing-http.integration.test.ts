@@ -1100,7 +1100,7 @@ describe("billing HTTP", () => {
     expect(provider.previewRequests).toEqual([]);
   });
 
-  it("preserves a negative provider proration credit in the preview response", async () => {
+  it("preserves an applied proration credit in the preview response", async () => {
     const owner = await createOwnerOrganization(baseUrl, "preview-credit");
     await seedSubscription(owner.organizationId, {
       plan: "team",
@@ -1115,7 +1115,9 @@ describe("billing HTTP", () => {
     });
     provider.previewResult = {
       amountDueNow: 0,
-      creditToBalance: 22537,
+      creditToBalance: 0,
+      creditKind: "proration",
+      prorationCredit: 22537,
       currency: "USD",
       nextBilledAt: new Date("2027-01-01T00:00:00Z"),
     };
@@ -1145,7 +1147,9 @@ describe("billing HTTP", () => {
     expect(response.status).toBe(200);
     await expect(response.json()).resolves.toEqual({
       amountDueNow: 0,
-      creditToBalance: 22537,
+      creditToBalance: 0,
+      creditKind: "proration",
+      prorationCredit: 22537,
       currency: "USD",
       nextBilledAt: "2027-01-01T00:00:00.000Z",
     });
@@ -2317,6 +2321,159 @@ describe("billing HTTP", () => {
     }
   });
 
+  it("keeps a recovery marker intact when checkout confirmation reports settlement", async () => {
+    const owner = await createOwnerFromNewAddress("confirmation-read-only-marker");
+    const transactionId = `txn_${randomUUID().replace(/-/g, "").slice(0, 26)}`;
+    const providerSubscriptionId = `sub_${randomUUID().replace(/-/g, "")}`;
+    const providerCustomerId = `ctm_${randomUUID().replace(/-/g, "")}`;
+    const currentPeriodEnd = new Date(clock.current.getTime() + 86_400_000);
+    const billingPeriodEnd = new Date(clock.current.getTime());
+    await seedSubscription(owner.organizationId, {
+      plan: "team",
+      interval: "month",
+      status: "past_due",
+      provider: "paddle",
+      providerSubscriptionId,
+      providerCustomerId,
+      currentPeriodEnd,
+    });
+    await prisma.subscription.update({
+      where: { organizationId: owner.organizationId },
+      data: { pendingRecoveryTransactionId: transactionId },
+    });
+    const original = provider.getTransactionDetails;
+    provider.getTransactionDetails = async (id?: string) => id === transactionId ? {
+      status: "paid",
+      providerCustomerId,
+      providerSubscriptionId,
+      items: [],
+      origin: "subscription_recurring",
+      collectionMode: "automatic",
+      billingPeriodEnd,
+    } : null;
+    try {
+      const response = await request(baseUrl, `GET /api/v1/billing/checkout-confirmations/${transactionId}`, owner.cookie);
+      expect(response.status).toBe(200);
+      await expect(response.json()).resolves.toEqual({ kind: "recovery", confirmed: true, settled: true });
+      const marker = await prisma.subscription.findUnique({
+        where: { organizationId: owner.organizationId },
+        select: { pendingRecoveryTransactionId: true },
+      });
+      expect(marker?.pendingRecoveryTransactionId).toBe(transactionId);
+    } finally {
+      provider.getTransactionDetails = original;
+    }
+  });
+
+  it("does not let a recovery registration recreate a marker after reconciliation settles it", async () => {
+    const owner = await createOwnerFromNewAddress("registration-settlement-race");
+    const transactionId = `txn_${randomUUID().replace(/-/g, "").slice(0, 26)}`;
+    const providerSubscriptionId = `sub_${randomUUID().replace(/-/g, "")}`;
+    const providerCustomerId = `ctm_${randomUUID().replace(/-/g, "")}`;
+    await seedSubscription(owner.organizationId, {
+      plan: "team",
+      interval: "month",
+      status: "active",
+      provider: "paddle",
+      providerSubscriptionId,
+      providerCustomerId,
+      providerUpdatedAt: clock.current,
+    });
+    await prisma.subscription.update({
+      where: { organizationId: owner.organizationId },
+      data: { pendingRecoveryTransactionId: transactionId },
+    });
+    expect(await prisma.subscription.findUnique({
+      where: { organizationId: owner.organizationId },
+      select: { pendingRecoveryTransactionId: true },
+    })).toEqual({ pendingRecoveryTransactionId: transactionId });
+    const unpaid = {
+      status: "past_due",
+      providerCustomerId,
+      providerSubscriptionId,
+      items: [],
+      origin: "subscription_recurring",
+      collectionMode: "automatic",
+    };
+    const settled = {
+      status: "paid",
+      providerCustomerId,
+      providerSubscriptionId,
+      items: [],
+      origin: "subscription_recurring",
+      collectionMode: "automatic",
+    };
+    let notifyReadStarted!: () => void;
+    const readStarted = new Promise<void>((resolve) => {
+      notifyReadStarted = resolve;
+    });
+    let releaseRegistration!: () => void;
+    const registrationReleased = new Promise<void>((resolve) => {
+      releaseRegistration = resolve;
+    });
+    let transactionReads = 0;
+    const originalGetTransactionDetails = provider.getTransactionDetails;
+    const originalGetSubscription = provider.getSubscription;
+    provider.getSubscription = async (id?: string) => id === providerSubscriptionId ? {
+      providerSubscriptionId,
+      providerCustomerId,
+      organizationId: owner.organizationId,
+      originTransactionId: null,
+      plan: "team",
+      interval: "month",
+      status: "active",
+      currentPeriodEnd: null,
+      cancelAtPeriodEnd: false,
+      extraSeats: 0,
+      occurredAt: new Date(clock.current.getTime() + 60_000),
+    } : null;
+    provider.getTransactionDetails = async (id?: string) => {
+      if (id !== transactionId) return null;
+      transactionReads += 1;
+      if (transactionReads === 1) {
+        notifyReadStarted();
+        await registrationReleased;
+        return unpaid;
+      }
+      return settled;
+    };
+    let registration: Promise<Response> | undefined;
+    try {
+      registration = request(
+        baseUrl,
+        `POST /api/v1/billing/pay-transactions/${transactionId}`,
+        owner.cookie,
+      );
+      await readStarted;
+      await app.get(BillingReconciliation).reconcileAll();
+      const settledMarker = await prisma.subscription.findUnique({
+        where: { organizationId: owner.organizationId },
+        select: { pendingRecoveryTransactionId: true },
+      });
+      expect(settledMarker?.pendingRecoveryTransactionId).toBeNull();
+      releaseRegistration();
+      await expectApiError(
+        await registration,
+        404,
+        "CHECKOUT_NOT_FOUND",
+        "No open checkout was found for that transaction.",
+      );
+      const finalMarker = await prisma.subscription.findUnique({
+        where: { organizationId: owner.organizationId },
+        select: { pendingRecoveryTransactionId: true },
+      });
+      expect(finalMarker?.pendingRecoveryTransactionId).toBeNull();
+    } finally {
+      releaseRegistration();
+      if (registration !== undefined) {
+        const response = await registration.catch(() => undefined);
+        await response?.text().catch(() => undefined);
+      }
+      provider.getTransactionDetails = originalGetTransactionDetails;
+      provider.getSubscription = originalGetSubscription;
+    }
+  });
+
   it("keeps operator-verified legacy history out of purchase intents through a subsequent webhook", async () => {
     const owner = await createOwnerFromNewAddress("verified-history-webhook");
     const customerId = `ctm_verified_${randomUUID()}`;
@@ -2553,7 +2710,7 @@ describe("billing HTTP", () => {
     }
   });
 
-  it("rejects foreign or missing confirmation IDs and does not settle a stale active renewal", async () => {
+  it("rejects a foreign claim on an eligible past_due renewal and does not settle a stale active renewal", async () => {
     const owner = await createOwnerFromNewAddress("confirmation-ownership-recheck");
     const other = await createOwnerFromNewAddress("confirmation-foreign-intent");
     const transactionId = () => `txn_${randomUUID().replace(/-/g, "").slice(0, 26)}`;
@@ -2576,7 +2733,7 @@ describe("billing HTTP", () => {
     await seedIntent({ organizationId: other.organizationId, providerTransactionId: transactionId(), providerCustomerId: null, providerSubscriptionId: claimedProviderSubscriptionId, status: "completed", plan: "team", interval: "month" });
     const original = provider.getTransactionDetails;
     provider.getTransactionDetails = async (id?: string) => id === foreignId || id === recurringId || id === pastDueId || id === claimedSubscriptionId ? {
-      status: "paid", providerCustomerId, providerSubscriptionId: id === claimedSubscriptionId ? claimedProviderSubscriptionId : providerSubscriptionId, items: [], origin: "subscription_recurring", collectionMode: "automatic", billingPeriodEnd: paidPeriodEnd,
+      status: id === foreignId ? "past_due" : "paid", providerCustomerId, providerSubscriptionId: id === claimedSubscriptionId ? claimedProviderSubscriptionId : providerSubscriptionId, items: [], origin: "subscription_recurring", collectionMode: "automatic", billingPeriodEnd: paidPeriodEnd,
     } : null;
     try {
       await expectApiError(

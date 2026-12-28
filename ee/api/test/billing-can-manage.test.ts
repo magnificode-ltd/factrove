@@ -28,6 +28,7 @@ type SubscriptionRecord = {
   status: string;
   providerSubscriptionId: string | null;
   providerCustomerId: string | null;
+  providerUpdatedAt?: Date;
   plan?: string;
   interval?: string;
   extraSeats?: number;
@@ -95,6 +96,10 @@ function createController(
       organizationId?: string;
       provider?: string;
       providerSubscriptionId?: string | null;
+      providerCustomerId?: string | null;
+      status?: string;
+      providerUpdatedAt?: Date;
+      pendingRecoveryTransactionId?: string | null;
       pendingSeatLimit?: null | number;
     };
     data: {
@@ -111,6 +116,28 @@ function createController(
     if (
       where.providerSubscriptionId !== undefined &&
       (subscriptionRow.providerSubscriptionId ?? null) !== where.providerSubscriptionId
+    ) {
+      return { count: 0 };
+    }
+    if (
+      where.providerCustomerId !== undefined &&
+      (subscriptionRow.providerCustomerId ?? null) !== where.providerCustomerId
+    ) {
+      return { count: 0 };
+    }
+    if (where.status !== undefined && subscriptionRow.status !== where.status) {
+      return { count: 0 };
+    }
+    if (
+      where.providerUpdatedAt !== undefined &&
+      (!(subscriptionRow.providerUpdatedAt instanceof Date) ||
+        subscriptionRow.providerUpdatedAt.getTime() !== where.providerUpdatedAt.getTime())
+    ) {
+      return { count: 0 };
+    }
+    if (
+      where.pendingRecoveryTransactionId !== undefined &&
+      (subscriptionRow.pendingRecoveryTransactionId ?? null) !== where.pendingRecoveryTransactionId
     ) {
       return { count: 0 };
     }
@@ -844,6 +871,8 @@ describe("BillingController.createPortalSession", () => {
     status: "active",
     providerSubscriptionId: "sub_stored",
     providerCustomerId: "ctm_stored",
+    providerUpdatedAt: new Date("2026-01-01T00:00:00.000Z"),
+    pendingRecoveryTransactionId: null,
   };
 
   it("keeps a witness subscription in portal scope without treating its synthetic transaction id as a purchase transaction", async () => {
@@ -974,6 +1003,8 @@ describe("BillingController.getPayTransaction", () => {
     status: "active",
     providerSubscriptionId: "sub_stored",
     providerCustomerId: "ctm_stored",
+    providerUpdatedAt: new Date("2026-01-01T00:00:00.000Z"),
+    pendingRecoveryTransactionId: null,
   };
 
   it("keeps completed purchases off the reopen lookup", async () => {
@@ -1604,6 +1635,8 @@ describe("BillingController.getPayTransaction", () => {
         status: true,
         providerSubscriptionId: true,
         providerCustomerId: true,
+        providerUpdatedAt: true,
+        pendingRecoveryTransactionId: true,
         pendingOperationId: true,
         pendingSeatLimit: true,
       },
@@ -1619,6 +1652,8 @@ describe("BillingController.getPayTransaction", () => {
       status: "active",
       providerSubscriptionId: "sub_stored",
       providerCustomerId: "ctm_stored",
+      providerUpdatedAt: new Date("2026-01-01T00:00:00.000Z"),
+      pendingRecoveryTransactionId: null,
       plan: "team",
       interval: "month",
       extraSeats: 0,
@@ -1665,6 +1700,9 @@ describe("BillingController.getPayTransaction", () => {
         provider: "paddle",
         providerSubscriptionId: "sub_stored",
         providerCustomerId: "ctm_stored",
+        status: "active",
+        providerUpdatedAt: new Date("2026-01-01T00:00:00.000Z"),
+        pendingRecoveryTransactionId: null,
       },
       data: { pendingRecoveryTransactionId: renewalTransactionId },
     });

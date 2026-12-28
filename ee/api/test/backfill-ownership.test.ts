@@ -285,15 +285,8 @@ describe("verified billing history backfill ownership", () => {
     expect(migration).toContain("WITH copied_subscription_witnesses AS (");
     expect(migration).toContain("LIKE 'legacy-subscription:%'");
     expect(migration).toContain("FROM copied_subscription_witnesses AS copied");
-    expect(migration).toContain('WITH audited_legacy_invoice_transactions ("provider_transaction_id") AS (');
-    expect(migration).toContain("VALUES ('txn_legacy_invoice')");
-    expect(migration).toContain("copied_legacy_invoice_mappings AS (");
-    expect(migration).toContain('intent."provider_subscription_id" IS NULL');
-    expect(migration).toContain('intent."transaction_dispatched" = false');
-    expect(migration).toContain('intent."expected_items" IS NULL');
-    expect(migration).toContain("FROM copied_legacy_invoice_mappings AS copied");
-    expect(migration).toContain("audited_legacy_invoice_transactions");
-    expect(migration).toContain("JOIN audited_legacy_invoice_transactions AS audited");
+    expect(migration).not.toContain("txn_legacy_invoice");
+    expect(migration).not.toContain("audited_legacy_invoice_transactions");
 
     const dispatchMigration = readFileSync(
       new URL(
@@ -303,7 +296,7 @@ describe("verified billing history backfill ownership", () => {
       "utf8",
     );
     expect(dispatchMigration.trimEnd()).toBe(
-      '-- AlterTable\nALTER TABLE "billing_checkout_intent" ADD COLUMN "transaction_dispatched" BOOLEAN NOT NULL DEFAULT false;',
+      '-- AlterTable\nALTER TABLE "billing_checkout_intent" ADD COLUMN "transaction_dispatched" BOOLEAN NOT NULL DEFAULT false;\n\n-- Creating attempts written before dispatch tracking may have reached Paddle when a customer\n-- was persisted or a real transaction id was stored. Only a missing customer plus a placeholder\n-- attempt id proves no transaction POST was sent.\nUPDATE "billing_checkout_intent"\nSET "transaction_dispatched" = true\nWHERE "status" = \'creating\'\n  AND (\n    "provider_customer_id" IS NOT NULL\n    OR LEFT("provider_transaction_id", 9) <> \'creating_\'\n  );',
     );
     const dispatchBackfillMigration = readFileSync(
       new URL(
@@ -313,6 +306,7 @@ describe("verified billing history backfill ownership", () => {
       "utf8",
     );
     expect(dispatchBackfillMigration).toContain('UPDATE "billing_checkout_intent"');
+    expect(dispatchBackfillMigration).not.toContain('"status" = \'creating\'');
     expect(dispatchBackfillMigration).toContain('"status" = \'completed\'');
     expect(dispatchBackfillMigration).toContain('"provider_subscription_id" IS NOT NULL');
     expect(dispatchBackfillMigration).toContain('"expected_items" IS NOT NULL');

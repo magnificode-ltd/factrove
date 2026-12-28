@@ -931,7 +931,9 @@ describe("billing tables on an existing database", () => {
             'ctm_existing', NULL, 'standard', 'month', 0,
             '[{"priceId":"pri_01hvstandard_month_base","quantity":1}]'::jsonb, 'completed', NOW(), NOW()),
            ('genuine-detached-purchase', 'billing-existing-org', 'paddle', 'txn_genuine_detached_purchase',
-            'ctm_existing', NULL, 'standard', 'month', 0, NULL, 'completed', NOW(), NOW())`,
+            'ctm_existing', NULL, 'standard', 'month', 0, NULL, 'completed', NOW(), NOW()),
+           ('pre-dispatch-creating', 'billing-existing-org', 'paddle', 'txn_pre_dispatch',
+            'ctm_existing', NULL, 'standard', 'month', 0, NULL, 'creating', NOW(), NOW())`,
       );
       // Simulate an existing database that has already applied the shipped dispatch migration.
       await applyMigration(dispatchMigration);
@@ -948,7 +950,17 @@ describe("billing tables on an existing database", () => {
         { provider_transaction_id: "txn_genuine_detached_purchase", transaction_dispatched: false },
         { provider_transaction_id: "txn_recovered_purchase", transaction_dispatched: false },
         { provider_transaction_id: "txn_legacy_invoice", transaction_dispatched: false },
+        { provider_transaction_id: "txn_pre_dispatch", transaction_dispatched: true },
       ]);
+      await client.query(
+        `INSERT INTO "billing_checkout_intent" (
+           "id", "organization_id", "provider", "provider_transaction_id",
+           "provider_customer_id", "provider_subscription_id", "plan", "interval",
+           "extra_seats", "expected_items", "status", "created_at", "updated_at"
+         ) VALUES
+           ('post-dispatch-creating', 'billing-existing-org', 'paddle', 'txn_post_dispatch',
+            'ctm_existing', NULL, 'standard', 'month', 0, NULL, 'creating', NOW(), NOW())`,
+      );
       await client.query(
         `UPDATE "billing_checkout_intent"
          SET "provider_subscription_id" = NULL, "transaction_dispatched" = true, "updated_at" = NOW()
@@ -972,6 +984,8 @@ describe("billing tables on an existing database", () => {
         { provider_transaction_id: "txn_genuine_detached_purchase", transaction_dispatched: false },
         { provider_transaction_id: "txn_recovered_purchase", transaction_dispatched: true },
         { provider_transaction_id: "txn_legacy_invoice", transaction_dispatched: false },
+        { provider_transaction_id: "txn_post_dispatch", transaction_dispatched: false },
+        { provider_transaction_id: "txn_pre_dispatch", transaction_dispatched: true },
       ]);
       const pendingColumns = await client.query<{ column_name: string; data_type: string }>(
         `SELECT column_name, data_type FROM information_schema.columns
@@ -1033,6 +1047,21 @@ describe("billing tables on an existing database", () => {
           provider_subscription_id: null,
           transaction_dispatched: true,
         },
+        {
+          provider_transaction_id: "txn_legacy_invoice",
+          provider_subscription_id: null,
+          transaction_dispatched: false,
+        },
+        {
+          provider_transaction_id: "txn_post_dispatch",
+          provider_subscription_id: null,
+          transaction_dispatched: false,
+        },
+        {
+          provider_transaction_id: "txn_pre_dispatch",
+          provider_subscription_id: null,
+          transaction_dispatched: true,
+        },
       ]);
       const verifiedHistory = await client.query<{
         provider_transaction_id: string;
@@ -1042,12 +1071,7 @@ describe("billing tables on an existing database", () => {
          FROM "billing_verified_history"
          WHERE "provider_transaction_id" = 'txn_legacy_invoice'`,
       );
-      expect(verifiedHistory.rows).toEqual([
-        {
-          provider_transaction_id: "txn_legacy_invoice",
-          provider_subscription_id: null,
-        },
-      ]);
+      expect(verifiedHistory.rows).toEqual([]);
     } finally {
       await client.end();
       const cleanup = new Client({ connectionString: withDatabase(baseUrl, "postgres") });

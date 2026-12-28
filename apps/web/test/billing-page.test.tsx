@@ -696,7 +696,7 @@ it("clears the checkout banner after the refreshed subscription is active", asyn
   expect(container.textContent).not.toContain("Checkout completed");
 });
 
-it("confirms an active subscription on the real checkout return URL without _ptxn", async () => {
+it("does not confirm an ID-less checkout return from a tab-wide stored transaction id", async () => {
   window.sessionStorage.setItem(
     "factrove.checkout-return-transaction",
     openCheckoutTransactionId,
@@ -705,14 +705,14 @@ it("confirms an active subscription on the real checkout return URL without _ptx
   window.location.href = `${window.location.origin}${window.location.pathname}?checkout=completed`;
   const replaceState = vi.spyOn(window.history, "replaceState");
   mockEnabledBilling({ subscription: activeProviderSubscription });
+  getCheckoutConfirmation.mockResolvedValue({ kind: "purchase", confirmed: true, settled: true });
 
   await renderBillingPage(billingProps("owner"));
 
-  expect(getBillingSubscription).toHaveBeenCalledTimes(2);
-  expect(getCheckoutConfirmation).toHaveBeenCalledWith(openCheckoutTransactionId);
-  expect(container.textContent).not.toContain("Checkout completed");
-  expect(replaceState).toHaveBeenCalledWith(window.history.state, "", window.location.pathname);
-  expect(window.sessionStorage.getItem("factrove.checkout-return-transaction")).toBeNull();
+  expect(getBillingSubscription).toHaveBeenCalledTimes(1);
+  expect(getCheckoutConfirmation).not.toHaveBeenCalled();
+  expect(container.textContent).toContain("Checkout completed");
+  expect(replaceState).not.toHaveBeenCalled();
 });
 
 it("keeps an ID-less return dismissible when the server only records an older completed purchase", async () => {
@@ -739,7 +739,7 @@ it("keeps an ID-less return dismissible when the server only records an older co
   expect(replaceState).toHaveBeenCalledWith(window.history.state, "", window.location.pathname);
 });
 
-it("carries a pending renewal return identifier instead of confirming an older completed purchase", async () => {
+it("does not confirm an ID-less return from an older recovery marker", async () => {
   const olderCompletedTransactionId = "txn_0123456789abcdefghjkmnpqrz";
   const pendingRecoveryTransactionId = "txn_0123456789abcdefghjkmnpqrw";
   window.location.search = "?checkout=completed";
@@ -751,12 +751,11 @@ it("carries a pending renewal return identifier instead of confirming an older c
     completedCheckoutTransactionId: olderCompletedTransactionId,
     pendingRecoveryTransactionId,
   });
-  getCheckoutConfirmation.mockResolvedValue({ kind: "recovery", confirmed: false });
+  getCheckoutConfirmation.mockResolvedValue({ kind: "recovery", confirmed: true, settled: true });
 
   await renderBillingPage(billingProps("owner"));
 
-  expect(getCheckoutConfirmation).toHaveBeenCalledWith(pendingRecoveryTransactionId);
-  expect(getCheckoutConfirmation).not.toHaveBeenCalledWith(olderCompletedTransactionId);
+  expect(getCheckoutConfirmation).not.toHaveBeenCalled();
   expect(container.textContent).toContain("Checkout completed");
 });
 
@@ -1160,23 +1159,28 @@ it("keeps a rejected checkout return tied to its transaction when storage is una
   }
 });
 
-it("keeps an ID-less checkout return dismissible when no transaction identifier matches", async () => {
+it("keeps an uncorrelated ID-less checkout return dismissible and cancellable", async () => {
   window.location.search = "?checkout=completed";
   window.location.href = `${window.location.origin}${window.location.pathname}?checkout=completed`;
-  mockEnabledBilling({ subscription: activeProviderSubscription });
+  mockEnabledBilling({ subscription: null });
   vi.mocked(getBillingSubscription).mockResolvedValue({
-    subscription: activeProviderSubscription,
+    subscription: null,
     canManage: true,
+    openCheckout: true,
+    openCheckoutTransactionId,
   });
   const restoreStorage = blockSessionStorage();
   try {
     await renderBillingPage(billingProps("owner"));
     expect(getCheckoutConfirmation).not.toHaveBeenCalled();
     expect(container.textContent).toContain("Checkout completed");
+    expect(hasButton("Cancel checkout")).toBe(false);
     await act(async () => {
       document.querySelector<HTMLButtonElement>('[aria-label="Dismiss checkout notice"]')?.click();
     });
+    await flush();
     expect(container.textContent).not.toContain("Checkout completed");
+    expect(hasButton("Cancel checkout")).toBe(true);
   } finally {
     restoreStorage();
   }
@@ -1211,8 +1215,9 @@ it("confirms a checkout return when sessionStorage is unavailable", async () => 
   }
 });
 
-it("keeps an ID-less server-recorded checkout return dismissible when sessionStorage is unavailable", async () => {
+it("keeps an uncorrelated ID-less checkout return dismissible when storage is unavailable and an older recovery marker is present", async () => {
   const olderCompletedTransactionId = "txn_0123456789abcdefghjkmnpqrz";
+  const pendingRecoveryTransactionId = "txn_0123456789abcdefghjkmnpqrw";
   window.location.search = "?checkout=completed";
   window.location.href = `${window.location.origin}${window.location.pathname}?checkout=completed`;
   const replaceState = vi.spyOn(window.history, "replaceState");
@@ -1221,8 +1226,9 @@ it("keeps an ID-less server-recorded checkout return dismissible when sessionSto
     subscription: activeProviderSubscription,
     canManage: true,
     completedCheckoutTransactionId: olderCompletedTransactionId,
+    pendingRecoveryTransactionId,
   });
-  getCheckoutConfirmation.mockResolvedValue({ kind: "purchase", confirmed: true, settled: true });
+  getCheckoutConfirmation.mockResolvedValue({ kind: "recovery", confirmed: true, settled: true });
   const restoreStorage = blockSessionStorage();
   try {
     await renderBillingPage(billingProps("owner"));
@@ -1238,16 +1244,12 @@ it("keeps an ID-less server-recorded checkout return dismissible when sessionSto
   }
 });
 
-it("does not carry a rejected checkout transaction over to a later ID-less return", async () => {
+it("does not confirm a later ID-less return from a recovery marker after a rejected checkout", async () => {
   let poll: (() => void) | undefined;
   vi.spyOn(window, "setInterval").mockImplementation(((callback: TimerHandler) => {
     poll = callback as () => void;
     return 1;
   }) as typeof window.setInterval);
-  const originalReplaceState = window.history.replaceState.bind(window.history);
-  const replaceState = vi.spyOn(window.history, "replaceState").mockImplementation((state, title, url) => {
-    originalReplaceState(state, title, url);
-  });
   setCheckoutCompleted();
   mockEnabledBilling({ subscription: null });
   getCheckoutConfirmation.mockRejectedValue(new FactroveApiError("missing", { status: 404, code: "CHECKOUT_NOT_FOUND" }));
@@ -1283,10 +1285,9 @@ it("does not carry a rejected checkout transaction over to a later ID-less retur
     poll?.();
   });
   await flush();
-  expect(getCheckoutConfirmation).toHaveBeenCalledWith(laterTransactionId);
+  expect(getCheckoutConfirmation).not.toHaveBeenCalled();
   expect(window.sessionStorage.getItem(rejectedKey)).toBe("1");
-  expect(container.textContent).not.toContain("Checkout completed");
-  expect(replaceState.mock.calls.some(([, , url]) => typeof url === "string" && !url.includes("checkout"))).toBe(true);
+  expect(container.textContent).toContain("Checkout completed");
 });
 
 it("keeps transaction tracking after the notice is dismissed", async () => {
@@ -1298,11 +1299,18 @@ it("keeps transaction tracking after the notice is dismissed", async () => {
   setCheckoutCompleted();
   getCheckoutConfirmation.mockResolvedValue({ kind: "purchase", confirmed: false });
   mockEnabledBilling({ subscription: activeProviderSubscription });
+  vi.mocked(getBillingSubscription).mockResolvedValue({
+    subscription: activeProviderSubscription,
+    canManage: true,
+    openCheckout: true,
+    openCheckoutTransactionId,
+  });
   await renderBillingPage(billingProps("owner"));
   await act(async () => {
     document.querySelector<HTMLButtonElement>('[aria-label="Dismiss checkout notice"]')?.click();
   });
   expect(container.textContent).not.toContain("Checkout completed.");
+  expect(hasButton("Cancel checkout")).toBe(false);
   const callsBeforePolling = getCheckoutConfirmation.mock.calls.length;
   for (let attempt = 0; attempt < 7; attempt += 1) {
     await act(async () => { poll?.(); });

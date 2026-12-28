@@ -78,6 +78,7 @@ const INITIAL_PAID_HISTORY_SCAN_CURSOR: PaidHistoryScanCursor = {
 };
 const ACTIVE_STATUSES: readonly string[] = ["active", "trialing", "past_due"];
 const LIVE_STATUSES: readonly string[] = [...ACTIVE_STATUSES, "paused"];
+const SETTLED_RECOVERY_STATUSES: readonly string[] = ["active", "trialing"];
 
 // How long after a pending marker is written a change may still be dispatched. The provider adapter
 // refuses to send the PATCH once this deadline passes. Settled markers also wait this long before a
@@ -1285,6 +1286,7 @@ export class BillingService {
     deadlineMs?: number,
     pendingRead?: PendingChangeBinding | null,
     repair?: UnrevisedRepair,
+    settledRecoveryTransactionId: string | null = null,
   ): Promise<ApplyOutcome> {
     const verifiedPaidEnd = await this.verifyCanceledPaidThrough(snapshot, deadlineMs);
     let preAttribution: SnapshotAttribution | undefined;
@@ -1321,6 +1323,7 @@ export class BillingService {
         preReplacementConfirmation,
         pendingRead,
         repair,
+        settledRecoveryTransactionId,
       ),
     );
     if (settled.alert) {
@@ -1483,6 +1486,7 @@ export class BillingService {
     preReplacementConfirmation?: PreReplacementConfirmation,
     pendingRead?: PendingChangeBinding | null,
     repair?: UnrevisedRepair,
+    settledRecoveryTransactionId: string | null = null,
   ): Promise<TransactionResult> {
     let organizationId: string;
     let binding: SnapshotIntentBinding | undefined;
@@ -1653,6 +1657,24 @@ export class BillingService {
         });
       }
       if (
+        row.pendingRecoveryTransactionId !== null &&
+        row.providerSubscriptionId === s.providerSubscriptionId &&
+        (row.pendingRecoveryTransactionId === settledRecoveryTransactionId ||
+          (s.originTransactionId === row.pendingRecoveryTransactionId && SETTLED_RECOVERY_STATUSES.includes(s.status)))
+      ) {
+        await tx.subscription.updateMany({
+          where: {
+            organizationId,
+            provider,
+            providerSubscriptionId: s.providerSubscriptionId,
+            status: row.status,
+            providerUpdatedAt: row.providerUpdatedAt,
+            pendingRecoveryTransactionId: row.pendingRecoveryTransactionId,
+          },
+          data: { pendingRecoveryTransactionId: null },
+        });
+      }
+      if (
         s.status === "canceled" &&
         row.status === "canceled" &&
         row.providerSubscriptionId === s.providerSubscriptionId &&
@@ -1802,7 +1824,11 @@ export class BillingService {
         : NO_PENDING_CHANGE;
     const recoveryMarkerRetired =
       row !== null &&
-      (row.providerSubscriptionId !== s.providerSubscriptionId || ACTIVE_STATUSES.includes(s.status));
+      (row.providerSubscriptionId !== s.providerSubscriptionId ||
+        (row.pendingRecoveryTransactionId !== null &&
+          row.providerSubscriptionId === s.providerSubscriptionId &&
+          (row.pendingRecoveryTransactionId === settledRecoveryTransactionId ||
+            (s.originTransactionId === row.pendingRecoveryTransactionId && SETTLED_RECOVERY_STATUSES.includes(s.status)))));
     const data = {
       plan: s.plan,
       interval: s.interval,
