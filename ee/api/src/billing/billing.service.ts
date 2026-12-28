@@ -1824,11 +1824,12 @@ export class BillingService {
         : NO_PENDING_CHANGE;
     const recoveryMarkerRetired =
       row !== null &&
-      (row.providerSubscriptionId !== s.providerSubscriptionId ||
-        (row.pendingRecoveryTransactionId !== null &&
-          row.providerSubscriptionId === s.providerSubscriptionId &&
-          (row.pendingRecoveryTransactionId === settledRecoveryTransactionId ||
-            (s.originTransactionId === row.pendingRecoveryTransactionId && SETTLED_RECOVERY_STATUSES.includes(s.status)))));
+      row.providerSubscriptionId === s.providerSubscriptionId &&
+      row.pendingRecoveryTransactionId !== null &&
+      (row.pendingRecoveryTransactionId === settledRecoveryTransactionId ||
+        (s.originTransactionId === row.pendingRecoveryTransactionId && SETTLED_RECOVERY_STATUSES.includes(s.status)));
+    const replacingSubscription =
+      row !== null && row.providerSubscriptionId !== s.providerSubscriptionId;
     const data = {
       plan: s.plan,
       interval: s.interval,
@@ -1843,6 +1844,7 @@ export class BillingService {
       providerUpdatedAt: s.occurredAt,
       pausedAt,
       deletesAt,
+      ...(replacingSubscription ? { pendingRecoveryTransactionId: null } : {}),
       ...pending,
     };
     if (row === null) {
@@ -1896,7 +1898,7 @@ export class BillingService {
       if (updated.count !== 1) {
         return { outcome: "stale" };
       }
-      if (recoveryMarkerRetired && row.pendingRecoveryTransactionId !== null) {
+      if (recoveryMarkerRetired) {
         await tx.subscription.updateMany({
           where: {
             organizationId,

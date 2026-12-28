@@ -1031,6 +1031,37 @@ describe("BillingReconciliation.reconcileAll", () => {
     });
   });
 
+  it("clears a recovery marker registered for the replaced subscription during replacement", async () => {
+    const provider = new FakeProvider();
+    const { prisma, reconciliation } = makeReconciliationWithService(provider);
+    prisma.organizations.add("org_1");
+    const lateTransaction = "txn_0123456789abcdefghjkmnpqrw";
+    prisma.subscriptions.set("org_1", {
+      ...subscriptionRow("org_1", null),
+      status: "canceled",
+    });
+    seedIntent(prisma, { organizationId: "org_1", providerSubscriptionId: "sub_new" });
+    provider.replies.set(
+      "sub_new",
+      snapshot({ providerSubscriptionId: "sub_new", status: "active" }),
+    );
+    provider.listReplies.push(
+      snapshot({ providerSubscriptionId: "sub_new", status: "active" }),
+    );
+    prisma.transactionSubscriptionReadHook = (row) => {
+      row.pendingRecoveryTransactionId = lateTransaction;
+    };
+
+    const result = await reconciliation.reconcileAll();
+
+    expect(result).toEqual({ checked: 0, repaired: 1, failed: 0, truncated: false });
+    expect(prisma.subscriptions.get("org_1")).toMatchObject({
+      providerSubscriptionId: "sub_new",
+      status: "active",
+      pendingRecoveryTransactionId: null,
+    });
+  });
+
   it("clears a pending seat limit when reconciliation reads the requested provider terms within the limit", async () => {
     const provider = new FakeProvider();
     const { prisma, sent, reconciliation } = makeReconciliationWithService(provider);

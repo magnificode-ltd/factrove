@@ -581,6 +581,14 @@ export default function BillingPage() {
     subscription.status !== "past_due" &&
     subscription.status !== "paused" &&
     !subscription.cancelAtPeriodEnd;
+  const returnTracksOpenCheckout =
+    openCheckout &&
+    checkoutTransactionRef.current !== null &&
+    checkoutTransactionRef.current === openCheckoutTransactionId;
+  const showCancelCheckout =
+    openCheckout &&
+    (!checkoutCompleted ||
+      (checkoutNoticeDismissed && !returnTracksOpenCheckout));
   const mainClassName = disabled || ownerOnly ? secondaryPageMainClassNoPadding : undefined;
 
   return (
@@ -622,10 +630,6 @@ export default function BillingPage() {
                 aria-label="Dismiss checkout notice"
                 onClick={() => {
                   setCheckoutNoticeDismissed(true);
-                  const returnTracksOpenCheckout =
-                    openCheckout &&
-                    checkoutTransactionRef.current !== null &&
-                    checkoutTransactionRef.current === openCheckoutTransactionId;
                   if (!returnTracksOpenCheckout) {
                     setCheckoutCompleted(false);
                   }
@@ -871,7 +875,7 @@ export default function BillingPage() {
                       </p>
                     )}
 
-                  {openCheckout && !checkoutCompleted && (
+                  {showCancelCheckout && (
                     <div className="flex flex-wrap items-center gap-3">
                       <p className="text-sm text-muted-foreground">
                         A checkout is still open. Until you pay or cancel it, seats are limited to its plan.

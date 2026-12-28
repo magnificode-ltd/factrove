@@ -630,8 +630,8 @@ export class BillingController {
       ) {
         throw billingError(404, "CHECKOUT_NOT_FOUND", CHECKOUT_NOT_FOUND_MESSAGE);
       }
-      const transactionSettled = ["paid", "completed"].includes(transaction.status);
-      const settled = transactionSettled && row.status !== "past_due";
+      let transactionSettled = ["paid", "completed"].includes(transaction.status);
+      let settled = transactionSettled && row.status !== "past_due";
       await this.assertNoForeignBillingClaims(organizationId, provider, transactionId, transaction, null);
       if (registerRecovery) {
         if (transactionSettled) {
@@ -660,38 +660,61 @@ export class BillingController {
           });
           if (registration.count !== 1) {
             const refreshedRow = await readSubscription();
+            let refreshedTransaction: TransactionDetails | null;
+            try {
+              refreshedTransaction = await provider.getTransactionDetails(transactionId);
+            } catch {
+              throw providerError();
+            }
             if (
+              refreshedTransaction === null ||
               refreshedRow === null ||
               refreshedRow.provider === "grant" ||
               refreshedRow.providerSubscriptionId === null ||
-              transaction.providerSubscriptionId !== refreshedRow.providerSubscriptionId ||
-              (transaction.providerCustomerId !== null &&
-                transaction.providerCustomerId !== refreshedRow.providerCustomerId) ||
-              !hasEligibleRecoveryOrigin(transaction, refreshedRow)
+              refreshedTransaction.providerSubscriptionId !== refreshedRow.providerSubscriptionId ||
+              (refreshedTransaction.providerCustomerId !== null &&
+                refreshedTransaction.providerCustomerId !== refreshedRow.providerCustomerId) ||
+              !hasEligibleRecoveryOrigin(refreshedTransaction, refreshedRow)
             ) {
               throw billingError(404, "CHECKOUT_NOT_FOUND", CHECKOUT_NOT_FOUND_MESSAGE);
             }
-            await this.assertNoForeignBillingClaims(organizationId, provider, transactionId, transaction, null);
+            await this.assertNoForeignBillingClaims(organizationId, provider, transactionId, refreshedTransaction, null);
             if (
               row.pendingRecoveryTransactionId === transactionId &&
               refreshedRow.pendingRecoveryTransactionId !== transactionId
             ) {
               throw billingError(404, "CHECKOUT_NOT_FOUND", CHECKOUT_NOT_FOUND_MESSAGE);
             }
-            const retried = await this.prisma.subscription.updateMany({
-              where: {
-                organizationId,
-                provider: provider.name,
-                providerSubscriptionId: refreshedRow.providerSubscriptionId,
-                providerCustomerId: refreshedRow.providerCustomerId,
-                status: refreshedRow.status,
-                providerUpdatedAt: refreshedRow.providerUpdatedAt,
-                pendingRecoveryTransactionId: refreshedRow.pendingRecoveryTransactionId,
-              },
-              data: { pendingRecoveryTransactionId: transactionId },
-            });
-            if (retried.count !== 1) {
-              throw billingError(404, "CHECKOUT_NOT_FOUND", CHECKOUT_NOT_FOUND_MESSAGE);
+            transaction = refreshedTransaction;
+            transactionSettled = ["paid", "completed"].includes(transaction.status);
+            settled = transactionSettled && refreshedRow.status !== "past_due";
+            if (transactionSettled) {
+              await this.prisma.subscription.updateMany({
+                where: {
+                  organizationId,
+                  provider: provider.name,
+                  providerSubscriptionId: refreshedRow.providerSubscriptionId,
+                  providerCustomerId: refreshedRow.providerCustomerId,
+                  pendingRecoveryTransactionId: transactionId,
+                },
+                data: { pendingRecoveryTransactionId: null },
+              });
+            } else {
+              const retried = await this.prisma.subscription.updateMany({
+                where: {
+                  organizationId,
+                  provider: provider.name,
+                  providerSubscriptionId: refreshedRow.providerSubscriptionId,
+                  providerCustomerId: refreshedRow.providerCustomerId,
+                  status: refreshedRow.status,
+                  providerUpdatedAt: refreshedRow.providerUpdatedAt,
+                  pendingRecoveryTransactionId: refreshedRow.pendingRecoveryTransactionId,
+                },
+                data: { pendingRecoveryTransactionId: transactionId },
+              });
+              if (retried.count !== 1) {
+                throw billingError(404, "CHECKOUT_NOT_FOUND", CHECKOUT_NOT_FOUND_MESSAGE);
+              }
             }
           }
         }

@@ -1806,6 +1806,80 @@ describe("BillingController.getPayTransaction", () => {
     expect(subscriptionRow.pendingRecoveryTransactionId).toBe(renewalTransactionId);
   });
 
+  it("does not register a renewal that settles while the first registration loses compare-and-set", async () => {
+    const renewalTransactionId = "txn_0123456789abcdefghjkmnpqrw";
+    const initialRevision = new Date("2026-01-01T00:00:00.000Z");
+    const settledRevision = new Date("2026-01-01T00:00:02.000Z");
+    const unpaidRenewal = transactionDetails({
+      status: "past_due",
+      origin: "subscription_recurring",
+      collectionMode: "automatic",
+    });
+    const settledRenewal = transactionDetails({
+      status: "paid",
+      origin: "subscription_recurring",
+      collectionMode: "automatic",
+    });
+    const { provider, getTransactionDetails } = providerWithTransaction(unpaidRenewal);
+    let subscriptionRow = {
+      ...storedSubscription,
+      organizationId: "org_active",
+      status: "active",
+      providerUpdatedAt: initialRevision,
+      pendingRecoveryTransactionId: null,
+    };
+    const {
+      controller,
+      subscriptionFindUnique,
+      subscriptionUpdateMany,
+    } = createController(
+      sessionActor("org_active", "membership_owner"),
+      "owner",
+      provider,
+      null,
+      subscriptionRow,
+    );
+    subscriptionFindUnique.mockImplementation(async () => subscriptionRow);
+    subscriptionUpdateMany.mockImplementation(async ({ where, data }) => {
+      if (
+        subscriptionRow.organizationId !== where.organizationId ||
+        subscriptionRow.provider !== where.provider ||
+        subscriptionRow.providerSubscriptionId !== where.providerSubscriptionId ||
+        subscriptionRow.providerCustomerId !== where.providerCustomerId ||
+        subscriptionRow.status !== where.status ||
+        subscriptionRow.providerUpdatedAt?.getTime() !== where.providerUpdatedAt?.getTime() ||
+        subscriptionRow.pendingRecoveryTransactionId !== where.pendingRecoveryTransactionId
+      ) {
+        return { count: 0 };
+      }
+      Object.assign(subscriptionRow, data);
+      return { count: 1 };
+    });
+    let transactionReads = 0;
+    getTransactionDetails.mockImplementation(async () => {
+      transactionReads += 1;
+      if (transactionReads === 1) {
+        subscriptionRow = {
+          ...subscriptionRow,
+          providerUpdatedAt: settledRevision,
+        };
+        return unpaidRenewal;
+      }
+      return settledRenewal;
+    });
+
+    await expect(controller.registerPayTransactionRecovery(request, renewalTransactionId, "v2"))
+      .rejects.toMatchObject({
+        status: 404,
+        code: "CHECKOUT_NOT_FOUND",
+        message: "No open checkout was found for that transaction.",
+      });
+    expect(getTransactionDetails).toHaveBeenCalledTimes(2);
+    expect(subscriptionFindUnique).toHaveBeenCalledTimes(2);
+    expect(subscriptionUpdateMany).toHaveBeenCalledTimes(1);
+    expect(subscriptionRow.pendingRecoveryTransactionId).toBeNull();
+  });
+
   it("returns 404 for a transaction attached to another organization's subscription", async () => {
     const { provider } = providerWithTransaction(
       transactionDetails({ providerSubscriptionId: "sub_other" }),

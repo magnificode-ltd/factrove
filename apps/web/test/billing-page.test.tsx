@@ -1361,6 +1361,51 @@ it("keeps transaction tracking after the notice is dismissed", async () => {
   expect(container.textContent).toContain("Manage Subscription");
 });
 
+it("shows Cancel checkout after dismissal when a different checkout replaces the tracked return", async () => {
+  let poll: (() => void) | undefined;
+  vi.spyOn(window, "setInterval").mockImplementation(((callback: TimerHandler) => {
+    poll = callback as () => void;
+    return 1;
+  }) as typeof window.setInterval);
+  const replacementTransactionId = "txn_0123456789abcdefghjkmnpqrz";
+  setCheckoutCompleted();
+  getCheckoutConfirmation.mockResolvedValue({ kind: "purchase", confirmed: false });
+  mockEnabledBilling({ subscription: activeProviderSubscription });
+  vi.mocked(getBillingSubscription).mockResolvedValue({
+    subscription: activeProviderSubscription,
+    canManage: true,
+    openCheckout: true,
+    openCheckoutTransactionId,
+  });
+  await renderBillingPage(billingProps("owner"));
+  await act(async () => {
+    document.querySelector<HTMLButtonElement>('[aria-label="Dismiss checkout notice"]')?.click();
+  });
+  await flush();
+  expect(hasButton("Cancel checkout")).toBe(false);
+
+  getCheckoutConfirmation.mockRejectedValue(new FactroveApiError("missing", { status: 404, code: "CHECKOUT_NOT_FOUND" }));
+  vi.mocked(getBillingSubscription).mockResolvedValueOnce({
+    subscription: activeProviderSubscription,
+    canManage: true,
+    openCheckout: true,
+    openCheckoutTransactionId: replacementTransactionId,
+  });
+  await act(async () => { poll?.(); });
+  await flush();
+  expect(hasButton("Cancel checkout")).toBe(true);
+
+  cancelCheckoutSession.mockResolvedValue(undefined);
+  vi.mocked(getBillingSubscription).mockResolvedValue({
+    subscription: activeProviderSubscription,
+    canManage: true,
+    openCheckout: false,
+    openCheckoutTransactionId: null,
+  });
+  await act(async () => { await clickButton("Cancel checkout"); });
+  expect(cancelCheckoutSession).toHaveBeenCalledWith(replacementTransactionId);
+});
+
 it("preserves a manual interval choice and an open plan dialog during checkout refresh", async () => {
   let poll: (() => void) | undefined;
   vi.spyOn(window, "setInterval").mockImplementation(((callback: TimerHandler) => {
