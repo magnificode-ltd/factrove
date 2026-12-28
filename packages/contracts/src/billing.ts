@@ -47,6 +47,9 @@ export const billingRedirectResponseSchema = z
 export const planChangePreviewResponseSchema = z
   .object({
     amountDueNow: z.number().int(),
+    creditToBalance: z.number().int().optional(),
+    creditKind: z.enum(["balance", "proration"]).optional(),
+    prorationCredit: z.number().int().optional(),
     currency: z.string().regex(/^[A-Z]{3}$/),
     nextBilledAt: z.string().datetime().nullable()
   })
@@ -77,7 +80,11 @@ export const billingSubscriptionResponseSchema = z
     canManage: z.boolean(),
     // Present, and true, only for an owner while an unpaid checkout can be canceled.
     openCheckout: z.boolean().optional(),
-    openCheckoutTransactionId: z.string().optional()
+    openCheckoutTransactionId: z.string().optional(),
+    // Present when this subscription has a server-recorded completed checkout.
+    completedCheckoutTransactionId: z.string().optional(),
+    // Present when a payment recovery return is pending for this subscription.
+    pendingRecoveryTransactionId: z.string().optional()
   })
   .strict();
 
@@ -127,7 +134,9 @@ export const checkoutConfigResponseSchema = z
 // Classifies a pay-page transaction for the caller's current organization.
 export const billingPayTransactionResponseSchema = z
   .object({
-    kind: z.enum(["purchase", "recovery"])
+    kind: z.enum(["purchase", "recovery"]),
+    confirmed: z.boolean().optional(),
+    settled: z.boolean().optional(),
   })
   .strict();
 

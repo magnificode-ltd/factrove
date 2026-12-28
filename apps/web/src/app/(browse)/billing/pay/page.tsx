@@ -6,6 +6,8 @@ import { createWebClient } from "@/api/client";
 import { authPageHref } from "@/auth/return-path";
 import { SecondaryPageShell, secondaryPageMainClassNoPadding } from "@/components/chrome";
 import { billingEnabledForInstance } from "@/components/billing/availability";
+import { writeSessionStorage } from "@/components/billing/browser-storage";
+import { getEntitlementsForOrganization } from "@/components/billing/organization-entitlements";
 import { NotFoundNotice } from "@/components/not-found-notice";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -44,7 +46,7 @@ type PageState =
   | { status: "error"; message: string }
   | { status: "ready"; transactionId: string; recovery: boolean }
   | { status: "closed"; transactionId: string; recovery: boolean }
-  | { status: "completed" }
+  | { status: "completed"; transactionId: string }
   | { status: "canceled" };
 
 function getErrorMessage(error: unknown): string {
@@ -109,9 +111,10 @@ export default function BillingPayPage() {
       const hasValidTransactionId = /^txn_[a-z0-9]{26}$/.test(transactionId);
 
       try {
+        const client = createWebClient();
         let entitlements;
         try {
-          entitlements = await createWebClient().getEntitlements();
+          entitlements = await getEntitlementsForOrganization(client);
         } catch (error) {
           if (cancelled) {
             return;
@@ -148,6 +151,11 @@ export default function BillingPayPage() {
         }
 
         if (cancelled) {
+          return;
+        }
+
+        if (!entitlements) {
+          window.location.assign("/onboarding");
           return;
         }
 
@@ -255,7 +263,8 @@ export default function BillingPayPage() {
           const handleEvent = (event: PaddleEvent) => {
             switch (event.name) {
               case "checkout.completed":
-                setState({ status: "completed" });
+                writeSessionStorage("factrove.checkout-return-transaction", transactionId);
+                setState({ status: "completed", transactionId });
                 break;
               case "checkout.closed":
                 setState((current) =>
@@ -286,7 +295,7 @@ export default function BillingPayPage() {
                 token: clientToken,
                 checkout: {
                   settings: {
-                    successUrl: `${window.location.origin}/billing?checkout=completed`,
+                    successUrl: `${window.location.origin}/billing?checkout=completed&_ptxn=${encodeURIComponent(transactionId)}`,
                     allowLogout: false,
                   },
                 },
@@ -507,7 +516,7 @@ export default function BillingPayPage() {
             </p>
             <div className="flex flex-wrap items-center gap-3">
               <Button asChild variant="default">
-                <a href="/billing?checkout=completed">Return to billing</a>
+                <a href={`/billing?checkout=completed&_ptxn=${encodeURIComponent(state.transactionId)}`}>Return to billing</a>
               </Button>
             </div>
           </CardContent>
