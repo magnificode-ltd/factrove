@@ -16,7 +16,7 @@ import { jsonBody } from "@factrove/api/dist/controllers/json-body.js";
 import { ActorService, type ActorWithOrganization } from "@factrove/api/dist/auth/actor.service.js";
 import { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
 import { ApiErrorException, type ApiErrorCode } from "@factrove/api/dist/services/api-error.js";
-import { BILLING_PROVIDER, type BillingProvider, type ChangePlanOptions, type CheckoutSessionResult, type CheckoutTransaction, type SubscriptionLifecycle, type SubscriptionSnapshot, type TransactionDetails, type TransactionItem } from "./provider/billing-provider.js";
+import { BILLING_PROVIDER, type BillingProvider, type ChangePlanOptions, type CheckoutSessionResult, type CheckoutTransaction, type CustomerBindingResult, type SubscriptionLifecycle, type SubscriptionSnapshot, type TransactionDetails, type TransactionItem } from "./provider/billing-provider.js";
 import { BillingAlerts } from "./alerts.js";
 import { BillingRateLimiter } from "./billing-rate-limit.js";
 import { CLOCK, type Clock } from "./clock.js";
@@ -170,6 +170,7 @@ type BillingErrorCode =
   | "SUBSCRIPTION_NOT_FOUND"
   | "BILLING_CUSTOMER_SHARED"
   | "BILLING_CUSTOMER_HISTORY_UNVERIFIED"
+  | "BILLING_CUSTOMER_PROVISIONING_RECOVERY_PENDING"
   | "BILLING_HISTORY_AUDIT_IN_PROGRESS"
   | "CHECKOUT_NOT_FOUND"
   | "PROVIDER_ERROR";
@@ -186,6 +187,8 @@ const PREVIOUS_PLAN_CHANGE_MESSAGE = "A previous subscription change is still be
 const SUBSCRIPTION_CHANGED_MESSAGE = "The subscription has changed. Review it and try again.";
 const SEATS_FULL_MESSAGE = "This change does not include enough seats for the organization.";
 const PROVIDER_ERROR_MESSAGE = "Billing provider request failed. Try again.";
+const CUSTOMER_PROVISIONING_RECOVERY_PENDING_MESSAGE =
+  "Paddle customer setup recovery is pending. Verify and attach the existing Paddle customer or close the unsent checkout attempt, then retry.";
 const EMAIL_VERIFICATION_REQUIRED_MESSAGE = "Verify your email address before starting checkout.";
 
 function billingError(status: number, code: BillingErrorCode, message: string): ApiErrorException {
@@ -383,7 +386,10 @@ export class BillingController {
   }
 
   @Get("billing/subscription")
-  async getSubscription(@Req() request: JsonRequest): Promise<unknown> {
+  async getSubscription(
+    @Req() request: JsonRequest,
+    @Query("extensions") extensions?: unknown,
+  ): Promise<unknown> {
     const { actor } = await this.requireOwnerSession(request);
     const provider = this.configuredProvider();
     const row = await this.prisma.subscription.findUnique({
@@ -404,19 +410,21 @@ export class BillingController {
       !liveSubscription
         ? await this.openCheckoutIntent(actor.organization.id, provider.name)
         : null;
+    const latestIntent = await this.prisma.billingCheckoutIntent.findFirst({
+      where: {
+        organizationId: actor.organization.id,
+        provider: provider.name,
+      },
+      orderBy: { createdAt: "desc" },
+      select: { status: true, providerSubscriptionId: true, providerTransactionId: true },
+    });
     const completedIntent =
       liveSubscription &&
       row?.provider === provider.name &&
-      row.providerSubscriptionId !== null
-        ? await this.prisma.billingCheckoutIntent.findFirst({
-            where: {
-              organizationId: actor.organization.id,
-              provider: provider.name,
-              providerSubscriptionId: row.providerSubscriptionId,
-              status: "completed",
-            },
-            select: { providerTransactionId: true },
-          })
+      row.providerSubscriptionId !== null &&
+      latestIntent?.status === "completed" &&
+      latestIntent.providerSubscriptionId === row.providerSubscriptionId
+        ? latestIntent
         : null;
     const openCheckoutTransactionId =
       openIntent !== null &&
@@ -445,7 +453,7 @@ export class BillingController {
       ...(openCheckoutTransactionId === null
         ? {}
         : { openCheckout: true, openCheckoutTransactionId }),
-      ...(completedCheckoutTransactionId === null
+      ...(extensions !== "v2" || completedCheckoutTransactionId === null
         ? {}
         : { completedCheckoutTransactionId }),
     });
@@ -1380,6 +1388,10 @@ export class BillingController {
         await this.sendCustomerBindingAlert(organizationId);
         return settle({ result: "provider_error" });
       }
+      if (bindingStatus === "ownership_unverified") {
+        await this.sendCustomerBindingAlert(organizationId);
+        throw billingError(409, "BILLING_CUSTOMER_HISTORY_UNVERIFIED", "Billing history could not be verified. Contact support to restore subscription management.");
+      }
       if (bindingStatus !== "bound") {
         await this.sendCustomerBindingAlert(organizationId);
         const cancellation = await cancelProviderCheckout(provider, intent.providerTransactionId);
@@ -1447,7 +1459,19 @@ export class BillingController {
         if (checkoutStateChanged(seen, current, canceled)) {
           return { result: "stale" };
         }
-        if (await this.unresolvedCreatingAttemptExists(tx, organizationId, provider.name)) {
+        const unresolvedAttempt = await this.unresolvedCreatingAttemptState(
+          tx,
+          organizationId,
+          provider.name,
+        );
+        if (unresolvedAttempt === "recovery_pending") {
+          throw billingError(
+            409,
+            "BILLING_CUSTOMER_PROVISIONING_RECOVERY_PENDING",
+            CUSTOMER_PROVISIONING_RECOVERY_PENDING_MESSAGE,
+          );
+        }
+        if (unresolvedAttempt === "blocked") {
           return { result: "stale" };
         }
         if (!(await this.hasSeatCapacity(organizationId, change.plan, change.extraSeats, tx))) {
@@ -1575,7 +1599,11 @@ export class BillingController {
             { organizationId },
           ).catch(() => undefined);
         }
-        return settle({ result: "provider_error" });
+        throw billingError(
+          409,
+          "BILLING_CUSTOMER_PROVISIONING_RECOVERY_PENDING",
+          CUSTOMER_PROVISIONING_RECOVERY_PENDING_MESSAGE,
+        );
       }
       // The dispatch mark commits immediately before POST /transactions. If dispatch was never
       // committed, or the adapter rejected the request before sending it, record a definitive
@@ -1668,7 +1696,7 @@ export class BillingController {
     transactionCustomerId: string | null,
     attributableCustomerIds: readonly string[],
     bindLegacy: boolean,
-  ): Promise<"bound" | "foreign" | "ambiguous" | "provider_error"> {
+  ): Promise<"bound" | "foreign" | "ownership_unverified" | "ambiguous" | "provider_error"> {
     const customerMismatch =
       intentCustomerId !== null &&
       transactionCustomerId !== null &&
@@ -1683,8 +1711,9 @@ export class BillingController {
     if (providerCustomerId === null || typeof binding !== "function") {
       return "ambiguous";
     }
+    let bindingStatus: CustomerBindingResult["status"];
     try {
-      return (
+      bindingStatus = (
         await binding.call(provider, {
           organizationId,
           providerCustomerId,
@@ -1694,6 +1723,28 @@ export class BillingController {
     } catch {
       return "provider_error";
     }
+    if (bindingStatus === "foreign") {
+      return "foreign";
+    }
+    if (bindingStatus !== "bound") {
+      return bindingStatus === "ambiguous" ? "ambiguous" : "provider_error";
+    }
+    const ownership = await this.prisma.billingCustomerOwnership.findUnique({
+      where: {
+        provider_providerCustomerId: {
+          provider: provider.name,
+          providerCustomerId,
+        },
+      },
+      select: { organizationId: true, providerCustomerId: true, source: true },
+    });
+    if (ownership !== null && ownership.organizationId !== organizationId) {
+      return "foreign";
+    }
+    if (!hasVerifiedCustomerOwnership(ownership, organizationId, providerCustomerId)) {
+      return "ownership_unverified";
+    }
+    return "bound";
   }
 
   private async existingPurchaseIsReopenable(
@@ -1734,6 +1785,10 @@ export class BillingController {
     if (bindingStatus === "provider_error") {
       await this.sendCustomerBindingAlert(organizationId);
       throw providerError();
+    }
+    if (bindingStatus === "ownership_unverified") {
+      await this.sendCustomerBindingAlert(organizationId);
+      throw billingError(409, "BILLING_CUSTOMER_HISTORY_UNVERIFIED", "Billing history could not be verified. Contact support to restore subscription management.");
     }
     if (bindingStatus !== "bound") {
       await this.sendCustomerBindingAlert(organizationId);
@@ -1936,7 +1991,9 @@ export class BillingController {
       },
       { maxWait: 10_000, timeout: 20_000 },
     );
-    return commit.catch(() => {
+    return commit.catch((error) => {
+      // ApiErrorException carries deliberate owner-facing billing refusals; preserve them.
+      if (error instanceof ApiErrorException) throw error;
       throw providerError();
     });
   }
@@ -1993,11 +2050,11 @@ export class BillingController {
     }));
   }
 
-  private async unresolvedCreatingAttemptExists(
+  private async unresolvedCreatingAttemptState(
     db: Pick<Prisma.TransactionClient, "billingCheckoutIntent" | "billingCustomerOwnership">,
     organizationId: string,
     providerName: string,
-  ): Promise<boolean> {
+  ): Promise<"none" | "blocked" | "recovery_pending"> {
     const attempts = await db.billingCheckoutIntent.findMany({
       where: {
         organizationId,
@@ -2014,14 +2071,14 @@ export class BillingController {
     });
     for (const attempt of attempts) {
       if (attempt.status === "creating") {
-        return true;
+        return "blocked";
       }
       if (
         attempt.transactionSendRefused !== true ||
         attempt.transactionDispatched !== false ||
         attempt.providerCustomerId === null
       ) {
-        return true;
+        return "recovery_pending";
       }
       const ownership = await db.billingCustomerOwnership.findUnique({
         where: {
@@ -2033,7 +2090,7 @@ export class BillingController {
         select: { organizationId: true, providerCustomerId: true, source: true },
       });
       if (!hasVerifiedCustomerOwnership(ownership, organizationId, attempt.providerCustomerId)) {
-        return true;
+        return "recovery_pending";
       }
       const closed = await db.billingCheckoutIntent.updateMany({
         where: {
@@ -2048,10 +2105,10 @@ export class BillingController {
         data: { status: "closed" },
       });
       if (closed.count !== 1) {
-        return true;
+        return "blocked";
       }
     }
-    return false;
+    return "none";
   }
 
   private async persistReturnedSession(

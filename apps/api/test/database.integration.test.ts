@@ -161,6 +161,7 @@ describe("PostgreSQL artifact persistence", () => {
       "20261223150000_checkout_intent_send_deadline",
       "20261223160000_subscription_pending_dispatch_may_have_sent",
       "20261223170000_checkout_transaction_send_refused",
+      "20261228120000_add_customer_ownership",
     ]);
   });
 
@@ -188,9 +189,11 @@ describe("PostgreSQL artifact persistence", () => {
       "artifact",
       "artifact_deletion_audit",
       "billing_checkout_intent",
+      "billing_customer_ownership",
       "billing_event",
       "billing_grant_run",
       "billing_notice",
+      "billing_verified_history",
       "invitation",
       "member",
       "member_removal_audit",
@@ -835,40 +838,20 @@ describe("billing tables on an existing database", () => {
         .sort();
       const billingMigration = "20261213150000_add_billing_tables";
       const checkoutMigration = "20261220050000_add_checkout_intents_and_paused_at";
-      const noticeMigration = "20261222190000_billing_notice_delivered_at";
-      const pendingOperationMigration = "20261223120000_subscription_pending_operation";
-      const dispatchMigration = "20261223130000_checkout_transaction_dispatch";
-      const pendingDispatchDeadlineMigration = "20261223140000_subscription_pending_dispatch_deadline";
-      const checkoutSendDeadlineMigration = "20261223150000_checkout_intent_send_deadline";
-      const pendingDispatchMayHaveSentMigration =
-        "20261223160000_subscription_pending_dispatch_may_have_sent";
-      const checkoutTransactionSendRefusedMigration =
-        "20261223170000_checkout_transaction_send_refused";
-      expect(names).toContain(billingMigration);
-      expect(names).toContain(checkoutMigration);
-      expect(names).toContain(noticeMigration);
-      expect(names).toContain(pendingOperationMigration);
-      expect(names).toContain(dispatchMigration);
-      expect(names).toContain(pendingDispatchDeadlineMigration);
-      expect(names).toContain(checkoutSendDeadlineMigration);
-      expect(names).toContain(pendingDispatchMayHaveSentMigration);
-      expect(names).toContain(checkoutTransactionSendRefusedMigration);
-      for (const name of names) {
-        if (
-          name === billingMigration ||
-          name === checkoutMigration ||
-          name === noticeMigration ||
-          name === pendingOperationMigration ||
-          name === dispatchMigration ||
-          name === pendingDispatchDeadlineMigration ||
-          name === checkoutSendDeadlineMigration ||
-          name === pendingDispatchMayHaveSentMigration ||
-          name === checkoutTransactionSendRefusedMigration
-        ) {
-          continue;
-        }
+      const customerOwnershipMigration = "20261228120000_add_customer_ownership";
+      const billingIndex = names.indexOf(billingMigration);
+      const checkoutIndex = names.indexOf(checkoutMigration);
+      const customerOwnershipIndex = names.indexOf(customerOwnershipMigration);
+      expect(billingIndex).toBeGreaterThanOrEqual(0);
+      expect(checkoutIndex).toBeGreaterThan(billingIndex);
+      expect(customerOwnershipIndex).toBeGreaterThan(checkoutIndex);
+
+      const applyMigration = async (name: string) => {
         const sql = await readFile(fileURLToPath(new URL(`../prisma/migrations/${name}/migration.sql`, import.meta.url)), "utf8");
         await client.query(sql);
+      };
+      for (const name of names.slice(0, billingIndex)) {
+        await applyMigration(name);
       }
 
       await client.query(
@@ -891,51 +874,9 @@ describe("billing tables on an existing database", () => {
          )`,
       );
 
-      const billingSql = await readFile(
-        fileURLToPath(new URL(`../prisma/migrations/${billingMigration}/migration.sql`, import.meta.url)),
-        "utf8",
-      );
-      await client.query(billingSql);
-      const checkoutSql = await readFile(
-        fileURLToPath(new URL(`../prisma/migrations/${checkoutMigration}/migration.sql`, import.meta.url)),
-        "utf8",
-      );
-      await client.query(checkoutSql);
-      const noticeSql = await readFile(
-        fileURLToPath(new URL(`../prisma/migrations/${noticeMigration}/migration.sql`, import.meta.url)),
-        "utf8",
-      );
-      await client.query(noticeSql);
-      const pendingOperationSql = await readFile(
-        fileURLToPath(new URL(`../prisma/migrations/${pendingOperationMigration}/migration.sql`, import.meta.url)),
-        "utf8",
-      );
-      await client.query(pendingOperationSql);
-      const dispatchSql = await readFile(
-        fileURLToPath(new URL(`../prisma/migrations/${dispatchMigration}/migration.sql`, import.meta.url)),
-        "utf8",
-      );
-      await client.query(dispatchSql);
-      const pendingDispatchDeadlineSql = await readFile(
-        fileURLToPath(new URL(`../prisma/migrations/${pendingDispatchDeadlineMigration}/migration.sql`, import.meta.url)),
-        "utf8",
-      );
-      await client.query(pendingDispatchDeadlineSql);
-      const checkoutSendDeadlineSql = await readFile(
-        fileURLToPath(new URL(`../prisma/migrations/${checkoutSendDeadlineMigration}/migration.sql`, import.meta.url)),
-        "utf8",
-      );
-      await client.query(checkoutSendDeadlineSql);
-      const pendingDispatchMayHaveSentSql = await readFile(
-        fileURLToPath(new URL(`../prisma/migrations/${pendingDispatchMayHaveSentMigration}/migration.sql`, import.meta.url)),
-        "utf8",
-      );
-      await client.query(pendingDispatchMayHaveSentSql);
-      const checkoutTransactionSendRefusedSql = await readFile(
-        fileURLToPath(new URL(`../prisma/migrations/${checkoutTransactionSendRefusedMigration}/migration.sql`, import.meta.url)),
-        "utf8",
-      );
-      await client.query(checkoutTransactionSendRefusedSql);
+      for (const name of names.slice(billingIndex, customerOwnershipIndex)) {
+        await applyMigration(name);
+      }
 
       const artifact = await client.query<{ object_key: string; mime_type: string; type: string }>(
         `SELECT "object_key", "mime_type", "type"::text AS type FROM "artifact" WHERE "id" = '00000000-0000-4000-8000-000000000099'`,
@@ -996,6 +937,53 @@ describe("billing tables on an existing database", () => {
         { column_name: "send_deadline_at", data_type: "timestamp with time zone" },
         { column_name: "transaction_dispatched", data_type: "boolean" },
         { column_name: "transaction_send_refused", data_type: "boolean" },
+      ]);
+
+      await client.query(
+        `INSERT INTO "billing_checkout_intent" (
+           "id", "organization_id", "provider", "provider_transaction_id",
+           "provider_customer_id", "provider_subscription_id", "plan", "interval",
+           "extra_seats", "status", "created_at", "updated_at"
+         ) VALUES
+           ('legacy-invoice-mapping', 'billing-existing-org', 'paddle', 'txn_legacy_invoice',
+            'ctm_existing', NULL, 'standard', 'month', 0, 'completed', NOW(), NOW()),
+           ('genuine-completed-purchase', 'billing-existing-org', 'paddle', 'txn_genuine_purchase',
+            'ctm_existing', 'sub_genuine', 'standard', 'month', 0, 'completed', NOW(), NOW())`,
+      );
+      for (const name of names.slice(customerOwnershipIndex)) {
+        await applyMigration(name);
+      }
+      const ownershipRows = await client.query<{ count: string }>(
+        `SELECT COUNT(*)::text AS count FROM "billing_customer_ownership"`,
+      );
+      expect(ownershipRows.rows[0]?.count).toBe("0");
+      const purchaseIntents = await client.query<{
+        provider_transaction_id: string;
+        provider_subscription_id: string | null;
+      }>(
+        `SELECT "provider_transaction_id", "provider_subscription_id"
+         FROM "billing_checkout_intent"
+         ORDER BY "id"`,
+      );
+      expect(purchaseIntents.rows).toEqual([
+        {
+          provider_transaction_id: "txn_genuine_purchase",
+          provider_subscription_id: "sub_genuine",
+        },
+      ]);
+      const verifiedHistory = await client.query<{
+        provider_transaction_id: string;
+        provider_subscription_id: string | null;
+      }>(
+        `SELECT "provider_transaction_id", "provider_subscription_id"
+         FROM "billing_verified_history"
+         WHERE "provider_transaction_id" = 'txn_legacy_invoice'`,
+      );
+      expect(verifiedHistory.rows).toEqual([
+        {
+          provider_transaction_id: "txn_legacy_invoice",
+          provider_subscription_id: null,
+        },
       ]);
     } finally {
       await client.end();

@@ -992,6 +992,51 @@ it("keeps a rejected checkout transaction rejected across reload after _ptxn is 
   expect(container.textContent).toContain("Checkout completed");
 });
 
+it("keeps a rejected return pending across reload when an older purchase is completed", async () => {
+  const originalReplaceState = window.history.replaceState.bind(window.history);
+  const replaceState = vi.spyOn(window.history, "replaceState").mockImplementation((state, title, url) => {
+    originalReplaceState(state, title, url);
+  });
+  const olderCompletedTransactionId = "txn_0123456789abcdefghjkmnpqrz";
+  setCheckoutCompleted();
+  mockEnabledBilling({ subscription: activeProviderSubscription });
+  vi.mocked(getBillingSubscription).mockResolvedValue({
+    subscription: activeProviderSubscription,
+    canManage: true,
+    completedCheckoutTransactionId: olderCompletedTransactionId,
+  });
+  getCheckoutConfirmation.mockRejectedValue(new FactroveApiError("missing", { status: 404, code: "CHECKOUT_NOT_FOUND" }));
+  await renderBillingPage(billingProps("owner"));
+
+  const rejectedKey = `factrove.checkout-return-rejected:${encodeURIComponent("org-1")}:${encodeURIComponent(openCheckoutTransactionId)}`;
+  const pendingReturnKey = `factrove.checkout-return-rejected:${encodeURIComponent("org-1")}:${encodeURIComponent("pending-return")}`;
+  expect(window.sessionStorage.getItem(rejectedKey)).toBe("1");
+  expect(window.sessionStorage.getItem(pendingReturnKey)).toBe("1");
+  expect(window.sessionStorage.getItem("factrove.checkout-return-transaction")).toBeNull();
+  expect(replaceState.mock.calls.some(([, , url]) => typeof url === "string" && !url.includes("_ptxn"))).toBe(true);
+  expect(container.textContent).toContain("Checkout completed");
+  expect(getCheckoutConfirmation).not.toHaveBeenCalledWith(olderCompletedTransactionId);
+  const confirmationCalls = getCheckoutConfirmation.mock.calls.length;
+
+  window.location.search = "?checkout=completed";
+  window.location.href = `${window.location.origin}${window.location.pathname}?checkout=completed`;
+  act(() => {
+    root.unmount();
+  });
+  root = createRoot(container);
+  mockEnabledBilling({ subscription: activeProviderSubscription });
+  vi.mocked(getBillingSubscription).mockResolvedValue({
+    subscription: activeProviderSubscription,
+    canManage: true,
+    completedCheckoutTransactionId: olderCompletedTransactionId,
+  });
+  await renderBillingPage(billingProps("owner"));
+
+  expect(getCheckoutConfirmation.mock.calls.length).toBe(confirmationCalls);
+  expect(window.sessionStorage.getItem(pendingReturnKey)).toBe("1");
+  expect(container.textContent).toContain("Checkout completed");
+});
+
 it("renders billing on an ordinary visit when sessionStorage is unavailable", async () => {
   mockEnabledBilling({ subscription: activeProviderSubscription });
   const restoreStorage = blockSessionStorage();

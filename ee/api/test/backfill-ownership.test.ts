@@ -1,7 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import type { Prisma } from "@prisma/client";
 import { readFileSync } from "node:fs";
-import { assertPaddleBackfillOwnership, recordVerifiedBillingHistory } from "../src/scripts/backfill-ownership.js";
+import {
+  assertPaddleBackfillOwnership,
+  recoverCheckoutAttempt,
+  recordVerifiedBillingHistory,
+} from "../src/scripts/backfill-ownership.js";
 
 const input = {
   organizationId: "org_target",
@@ -24,7 +28,183 @@ function tx(
   } as unknown as Prisma.TransactionClient;
 }
 
+function recoveryTx(
+  attempt: Record<string, unknown>,
+  ownership: Record<string, unknown> | null = null,
+  updateCount = 1,
+) {
+  const ownershipUpsert = vi.fn(async () => undefined);
+  const ownershipUpdate = vi.fn(async () => undefined);
+  const intentUpdateMany = vi.fn(async () => ({ count: updateCount }));
+  const transaction = {
+    billingCheckoutIntent: {
+      findFirst: vi.fn(async () => attempt),
+      updateMany: intentUpdateMany,
+    },
+    billingCustomerOwnership: {
+      findUnique: vi.fn(async () => ownership),
+      upsert: ownershipUpsert,
+      update: ownershipUpdate,
+    },
+  } as unknown as Prisma.TransactionClient;
+  return { transaction, ownershipUpsert, ownershipUpdate, intentUpdateMany };
+}
+
 describe("verified billing history backfill ownership", () => {
+  const unresolvedAttempt = {
+    id: "intent_unresolved",
+    status: "customer_provisioning_unresolved",
+    providerCustomerId: null,
+    transactionDispatched: false,
+    transactionSendRefused: true,
+  };
+
+  it("attaches verified customer evidence to a null-customer attempt without a subscription row", async () => {
+    const { transaction, ownershipUpsert, intentUpdateMany } = recoveryTx(unresolvedAttempt);
+
+    await expect(recoverCheckoutAttempt(transaction, {
+      organizationId: "org_target",
+      attemptId: unresolvedAttempt.id,
+      providerCustomerId: "ctm_target",
+      attachVerifiedCustomer: true,
+    })).resolves.toBe("attached verified customer evidence");
+    expect(ownershipUpsert).toHaveBeenCalledWith({
+      where: {
+        provider_providerCustomerId: {
+          provider: "paddle",
+          providerCustomerId: "ctm_target",
+        },
+      },
+      create: {
+        organizationId: "org_target",
+        provider: "paddle",
+        providerCustomerId: "ctm_target",
+        source: "operator_review",
+      },
+      update: {},
+    });
+    expect(intentUpdateMany).toHaveBeenCalledWith({
+      where: {
+        id: unresolvedAttempt.id,
+        organizationId: "org_target",
+        provider: "paddle",
+        status: unresolvedAttempt.status,
+        providerCustomerId: unresolvedAttempt.providerCustomerId,
+        transactionDispatched: unresolvedAttempt.transactionDispatched,
+        transactionSendRefused: unresolvedAttempt.transactionSendRefused,
+      },
+      data: { providerCustomerId: "ctm_target" },
+    });
+  });
+
+  it("adopts a legacy open draft with verified customer ownership", async () => {
+    const attempt = {
+      id: "intent_draft",
+      status: "open",
+      providerCustomerId: "ctm_target",
+      transactionDispatched: true,
+      transactionSendRefused: false,
+    };
+    const { transaction, ownershipUpsert, intentUpdateMany } = recoveryTx(attempt);
+
+    await expect(recoverCheckoutAttempt(transaction, {
+      organizationId: "org_target",
+      attemptId: attempt.id,
+      providerCustomerId: "ctm_target",
+      adoptLegacyDraft: true,
+    })).resolves.toBe("adopted the legacy draft with verified customer evidence");
+    expect(ownershipUpsert).toHaveBeenCalledTimes(1);
+    expect(intentUpdateMany).toHaveBeenCalledWith({
+      where: {
+        id: attempt.id,
+        organizationId: "org_target",
+        provider: "paddle",
+        status: "open",
+        providerCustomerId: "ctm_target",
+        transactionDispatched: true,
+        transactionSendRefused: false,
+      },
+      data: { providerCustomerId: "ctm_target" },
+    });
+  });
+
+  it("closes an attempt only after confirming no transaction was sent", async () => {
+    const { transaction, ownershipUpsert, intentUpdateMany } = recoveryTx(unresolvedAttempt);
+
+    await expect(recoverCheckoutAttempt(transaction, {
+      organizationId: "org_target",
+      attemptId: unresolvedAttempt.id,
+      confirmNoTransactionSent: true,
+    })).resolves.toBe("closed the confirmed unsent attempt");
+    expect(ownershipUpsert).not.toHaveBeenCalled();
+    expect(intentUpdateMany).toHaveBeenCalledWith({
+      where: {
+        id: unresolvedAttempt.id,
+        organizationId: "org_target",
+        provider: "paddle",
+        status: unresolvedAttempt.status,
+        providerCustomerId: null,
+        transactionDispatched: false,
+        transactionSendRefused: true,
+      },
+      data: { status: "closed" },
+    });
+  });
+
+  it("refuses to close an attempt whose send status is not definitively unsent", async () => {
+    const dispatchedAttempt = { ...unresolvedAttempt, transactionDispatched: true, transactionSendRefused: false };
+    const { transaction, intentUpdateMany } = recoveryTx(dispatchedAttempt);
+
+    await expect(recoverCheckoutAttempt(transaction, {
+      organizationId: "org_target",
+      attemptId: dispatchedAttempt.id,
+      confirmNoTransactionSent: true,
+    })).rejects.toThrow(/definitively unsent/);
+    expect(intentUpdateMany).not.toHaveBeenCalled();
+  });
+
+  it("refuses verified customer evidence owned by another organization", async () => {
+    const { transaction, ownershipUpsert, intentUpdateMany } = recoveryTx(unresolvedAttempt, {
+      organizationId: "org_other",
+      providerCustomerId: "ctm_target",
+      source: "server_checkout",
+    });
+
+    await expect(recoverCheckoutAttempt(transaction, {
+      organizationId: "org_target",
+      attemptId: unresolvedAttempt.id,
+      providerCustomerId: "ctm_target",
+      attachVerifiedCustomer: true,
+    })).rejects.toThrow(/another organization/);
+    expect(ownershipUpsert).not.toHaveBeenCalled();
+    expect(intentUpdateMany).not.toHaveBeenCalled();
+  });
+
+  it("rejects legacy adoption when the draft is no longer open and rolls back failed atomic updates", async () => {
+    const closedAttempt = { ...unresolvedAttempt, status: "closed" };
+    await expect(recoverCheckoutAttempt(recoveryTx(closedAttempt).transaction, {
+      organizationId: "org_target",
+      attemptId: closedAttempt.id,
+      providerCustomerId: "ctm_target",
+      adoptLegacyDraft: true,
+    })).rejects.toThrow(/already closed/);
+
+    const nonOpenAttempt = { ...unresolvedAttempt, status: "creating" };
+    await expect(recoverCheckoutAttempt(recoveryTx(nonOpenAttempt).transaction, {
+      organizationId: "org_target",
+      attemptId: nonOpenAttempt.id,
+      providerCustomerId: "ctm_target",
+      adoptLegacyDraft: true,
+    })).rejects.toThrow(/open legacy checkout draft/);
+
+    await expect(recoverCheckoutAttempt(recoveryTx(unresolvedAttempt, null, 0).transaction, {
+      organizationId: "org_target",
+      attemptId: unresolvedAttempt.id,
+      providerCustomerId: "ctm_target",
+      attachVerifiedCustomer: true,
+    })).rejects.toThrow(/committed atomically/);
+  });
+
   it("migrates legacy mappings atomically without granting customer portal access", () => {
     const migration = readFileSync(
       new URL(
@@ -41,6 +221,9 @@ describe("verified billing history backfill ownership", () => {
     expect(migration).toContain("WITH copied_subscription_witnesses AS (");
     expect(migration).toContain("LIKE 'legacy-subscription:%'");
     expect(migration).toContain("FROM copied_subscription_witnesses AS copied");
+    expect(migration).toContain("WITH copied_legacy_invoice_mappings AS (");
+    expect(migration).toContain('intent."provider_subscription_id" IS NULL');
+    expect(migration).toContain("FROM copied_legacy_invoice_mappings AS copied");
   });
 
   it("rejects an exact customer, subscription, or transaction already assigned to another organization", async () => {

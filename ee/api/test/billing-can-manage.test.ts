@@ -1,9 +1,14 @@
 import "reflect-metadata";
 import { describe, expect, it, vi } from "vitest";
+import { billingSubscriptionResponseSchema } from "@factrove/contracts";
 import type { ActorService, ActorWithOrganization } from "@factrove/api/dist/auth/actor.service.js";
 import type { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
 import { BillingController } from "../src/billing/billing.controller.js";
-import { CHECKOUT_INTENT_OPERATOR_STATE, CHECKOUT_INTENT_REFUSED_STATE } from "../src/billing/checkout-intents.js";
+import {
+  CHECKOUT_INTENT_OPERATOR_STATE,
+  CHECKOUT_INTENT_PROVISIONING_UNRESOLVED_STATE,
+  CHECKOUT_INTENT_REFUSED_STATE,
+} from "../src/billing/checkout-intents.js";
 import type { Clock } from "../src/billing/clock.js";
 import type {
   BillingProvider,
@@ -14,6 +19,9 @@ import type {
 } from "../src/billing/provider/billing-provider.js";
 
 const request = { headers: {} };
+const originMainSubscriptionResponseSchema = billingSubscriptionResponseSchema
+  .omit({ completedCheckoutTransactionId: true })
+  .strict();
 
 type SubscriptionRecord = {
   provider: string;
@@ -89,13 +97,14 @@ function createController(
     if (openCheckoutIntent === null) {
       return null;
     }
-    const statuses =
-      typeof where.status === "string"
+    const statuses = where.status === undefined
+      ? []
+      : typeof where.status === "string"
         ? [where.status]
         : Array.isArray(where.status)
           ? where.status
           : where.status.in;
-    if (!statuses.includes("open")) {
+    if (where.status !== undefined && !statuses.includes("open")) {
       return null;
     }
     if (
@@ -563,6 +572,13 @@ describe("BillingController.getSubscription canManage", () => {
         currentPeriodEnd: null,
         cancelAtPeriodEnd: false,
       },
+      {
+        ownershipRows: [{
+          organizationId: "org_active",
+          providerCustomerId: "ctm_legacy",
+          source: "operator_review",
+        }],
+      },
     );
 
     const result = await controller.getSubscription(request);
@@ -617,12 +633,17 @@ describe("BillingController.getSubscription canManage", () => {
       subscription,
     );
     billingCheckoutIntentFindFirst.mockImplementation(async ({ where }) =>
-      where.status === "completed"
-        ? { providerTransactionId: transactionId, providerCustomerId: "ctm_stored" }
+      where.status === undefined
+        ? {
+            status: "completed",
+            providerSubscriptionId: "sub_stored",
+            providerTransactionId: transactionId,
+            providerCustomerId: "ctm_stored",
+          }
         : null,
     );
 
-    const result = await controller.getSubscription(request);
+    const result = await controller.getSubscription(request, "v2");
 
     expect(result).toEqual({
       subscription: {
@@ -641,10 +662,97 @@ describe("BillingController.getSubscription canManage", () => {
       where: {
         organizationId: "org_active",
         provider: "paddle",
-        providerSubscriptionId: "sub_stored",
-        status: "completed",
       },
-      select: { providerTransactionId: true },
+      orderBy: { createdAt: "desc" },
+      select: { status: true, providerSubscriptionId: true, providerTransactionId: true },
+    });
+  });
+
+  it("keeps the actual default subscription response compatible with older decoders", async () => {
+    const transactionId = "txn_0123456789abcdefghjkmnpqrs";
+    const subscription = {
+      provider: "paddle",
+      status: "active",
+      providerSubscriptionId: "sub_stored",
+      providerCustomerId: "ctm_stored",
+      plan: "team",
+      interval: "month",
+      extraSeats: 1,
+      currentPeriodEnd: new Date("2030-01-01T00:00:00.000Z"),
+      cancelAtPeriodEnd: false,
+    };
+    const { provider } = providerWithPurchase();
+    const { controller, billingCheckoutIntentFindFirst } = createController(
+      sessionActor("org_active", "membership_owner"),
+      "owner",
+      provider,
+      null,
+      subscription,
+    );
+    billingCheckoutIntentFindFirst.mockResolvedValue({
+      status: "completed",
+      providerSubscriptionId: "sub_stored",
+      providerTransactionId: transactionId,
+      providerCustomerId: "ctm_stored",
+    });
+
+    const result = await controller.getSubscription(request);
+
+    expect(originMainSubscriptionResponseSchema.parse(result)).toEqual(result);
+    expect(result).toEqual({
+      subscription: {
+        plan: "team",
+        interval: "month",
+        status: "active",
+        extraSeats: 1,
+        currentPeriodEnd: "2030-01-01T00:00:00.000Z",
+        cancelAtPeriodEnd: false,
+        source: "provider",
+      },
+      canManage: true,
+    });
+  });
+
+  it("does not expose an older completed purchase while a newer recovery attempt is pending", async () => {
+    const subscription = {
+      provider: "paddle",
+      status: "active",
+      providerSubscriptionId: "sub_stored",
+      providerCustomerId: "ctm_stored",
+      plan: "team",
+      interval: "month",
+      extraSeats: 0,
+      currentPeriodEnd: null,
+      cancelAtPeriodEnd: false,
+    };
+    const { provider } = providerWithPurchase();
+    const { controller, billingCheckoutIntentFindFirst } = createController(
+      sessionActor("org_active", "membership_owner"),
+      "owner",
+      provider,
+      null,
+      subscription,
+    );
+    billingCheckoutIntentFindFirst.mockResolvedValue({
+      status: CHECKOUT_INTENT_PROVISIONING_UNRESOLVED_STATE,
+      providerSubscriptionId: null,
+      providerTransactionId: "txn_newer_recovery",
+      providerCustomerId: null,
+    });
+
+    const result = await controller.getSubscription(request, "v2");
+
+    expect(result).toEqual({
+      subscription: {
+        plan: "team",
+        interval: "month",
+        status: "active",
+        extraSeats: 0,
+        currentPeriodEnd: null,
+        cancelAtPeriodEnd: false,
+        source: "provider",
+      },
+      canManage: true,
     });
   });
 
@@ -669,12 +777,17 @@ describe("BillingController.getSubscription canManage", () => {
       subscription,
     );
     billingCheckoutIntentFindFirst.mockImplementation(async ({ where }) =>
-      where.status === "completed"
-        ? { providerTransactionId: "legacy-subscription:sub_stored", providerCustomerId: "ctm_stored" }
+      where.status === undefined
+        ? {
+            status: "completed",
+            providerSubscriptionId: "sub_stored",
+            providerTransactionId: "legacy-subscription:sub_stored",
+            providerCustomerId: "ctm_stored",
+          }
         : null,
     );
 
-    const result = await controller.getSubscription(request);
+    const result = await controller.getSubscription(request, "v2");
 
     expect(result).toEqual({
       subscription: {
@@ -1040,6 +1153,13 @@ describe("BillingController.getPayTransaction", () => {
       provider,
       { providerTransactionId: transactionId, providerCustomerId: "ctm_open" },
       null,
+      {
+        ownershipRows: [{
+          organizationId: "org_active",
+          providerCustomerId: "ctm_open",
+          source: "server_checkout",
+        }],
+      },
     );
 
     await expect(controller.getPayTransaction(request, transactionId, "v2")).resolves.toEqual({
@@ -1064,6 +1184,35 @@ describe("BillingController.getPayTransaction", () => {
     });
     expect(ensureCustomerBound).not.toHaveBeenCalled();
     expect(getTransactionDetails).not.toHaveBeenCalled();
+  });
+
+  it("refuses a legacy checkout draft without durable customer ownership", async () => {
+    const { provider, checkCustomerBound, ensureCustomerBound } = providerWithPurchase({
+      transaction: {
+        status: "ready",
+        url: "https://example.com/checkout",
+        providerSubscriptionId: null,
+        providerCustomerId: "ctm_unowned",
+      },
+    });
+    const { controller } = createController(
+      sessionActor("org_active", "membership_owner"),
+      "owner",
+      provider,
+      { providerTransactionId: transactionId, providerCustomerId: null },
+      null,
+    );
+
+    await expect(controller.getPayTransaction(request, transactionId, "v2")).rejects.toMatchObject({
+      status: 409,
+      code: "BILLING_CUSTOMER_HISTORY_UNVERIFIED",
+    });
+    expect(checkCustomerBound).toHaveBeenCalledWith({
+      organizationId: "org_active",
+      providerCustomerId: "ctm_unowned",
+      attributableCustomerIds: [],
+    });
+    expect(ensureCustomerBound).not.toHaveBeenCalled();
   });
 
   it("rejects a purchase reclassify when the owner's email is unverified", async () => {
@@ -1203,6 +1352,13 @@ describe("BillingController.getPayTransaction", () => {
         extraSeats: 0,
         currentPeriodEnd: null,
         cancelAtPeriodEnd: false,
+      },
+      {
+        ownershipRows: [{
+          organizationId: "org_active",
+          providerCustomerId: "ctm_legacy",
+          source: "operator_review",
+        }],
       },
     );
 

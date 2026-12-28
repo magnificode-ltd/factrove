@@ -5,6 +5,10 @@ import {
   billingSubscriptionResponseSchema,
 } from "@factrove/contracts";
 
+const originMainSubscriptionResponseSchema = billingSubscriptionResponseSchema
+  .omit({ completedCheckoutTransactionId: true })
+  .strict();
+
 describe("billing response rollout compatibility", () => {
   it("lets this web parse responses from the origin/main API", () => {
     const oldPreviewResponse = { amountDueNow: 1200, currency: "USD", nextBilledAt: null };
@@ -25,9 +29,11 @@ describe("billing response rollout compatibility", () => {
 
     expect(Object.keys(defaultPreviewResponse).sort()).toEqual(["amountDueNow", "currency", "nextBilledAt"]);
     expect(Object.keys(defaultPayResponse)).toEqual(["kind"]);
-    expect(Object.keys(defaultSubscriptionResponse).sort()).toEqual([
-      "canManage", "openCheckout", "openCheckoutTransactionId", "subscription",
-    ]);
+    expect(originMainSubscriptionResponseSchema.parse(defaultSubscriptionResponse)).toEqual(defaultSubscriptionResponse);
+    expect(() => originMainSubscriptionResponseSchema.parse({
+      ...defaultSubscriptionResponse,
+      completedCheckoutTransactionId: "txn_0123456789abcdefghijklmnop",
+    })).toThrow();
     expect(defaultPreviewResponse).toMatchObject({ amountDueNow: 1200, currency: "USD", nextBilledAt: null });
     expect(defaultPayResponse).toMatchObject({ kind: "purchase" });
     expect(defaultSubscriptionResponse).toMatchObject({ openCheckout: true });

@@ -653,7 +653,7 @@ describe("Factrove API client", () => {
     });
 
     expect(calls.map((call) => `${call.init?.method} ${call.url}`)).toEqual([
-      "GET http://localhost:3001/api/v1/billing/subscription",
+      "GET http://localhost:3001/api/v1/billing/subscription?extensions=v2",
       "GET http://localhost:3001/api/v1/billing/plans?display=1"
     ]);
   });
@@ -765,7 +765,7 @@ describe("Factrove API client", () => {
       if (url.includes("/billing/plan-change-previews?extensions=v2")) {
         return jsonResponse({ amountDueNow: 1200, creditToBalance: 0, currency: "USD", nextBilledAt: "2027-01-16T00:00:00.000Z" });
       }
-      if (url.endsWith("/billing/subscription")) {
+      if (url.includes("/billing/subscription")) {
         return jsonResponse({ status: "pending" }, 202);
       }
       return jsonResponse({ url: "https://checkout.example.com/session/1" }, 201);
@@ -811,7 +811,7 @@ describe("Factrove API client", () => {
   it("rejects billing responses with unknown fields or a bad shape", async () => {
     const fetchStub = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.endsWith("/billing/subscription")) {
+      if (url.includes("/billing/subscription")) {
         return jsonResponse({ subscription: null, secret: "extra" });
       }
       if (new URL(url).pathname.endsWith("/billing/plans")) {

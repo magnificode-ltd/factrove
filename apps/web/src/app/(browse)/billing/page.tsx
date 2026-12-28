@@ -247,8 +247,12 @@ export default function BillingPage() {
         : null;
       const organizationId = organizationIdRef.current;
       rejectedCheckoutTransactionRef.current = checkoutReturned && organizationId !== null &&
-        returnedTransactionId !== null && urlTransactionId === null &&
-        readSessionStorage(checkoutRejectedStorageKey(organizationId, returnedTransactionId)) === "1";
+        urlTransactionId === null &&
+        (
+          (returnedTransactionId !== null &&
+            readSessionStorage(checkoutRejectedStorageKey(organizationId, returnedTransactionId)) === "1") ||
+          readSessionStorage(checkoutRejectedStorageKey(organizationId, "pending-return")) === "1"
+        );
       let transactionConfirmed = true;
       let transactionSettled = false;
       let confirmedSubscriptionResponse = subscriptionResponse;
@@ -278,6 +282,9 @@ export default function BillingPage() {
             checkoutTransactionRef.current = null;
             if (organizationId !== null) {
               writeSessionStorage(checkoutRejectedStorageKey(organizationId, returnedTransactionId), "1");
+              if (subscriptionResponse?.source === "provider" && subscriptionResponse.status !== "canceled") {
+                writeSessionStorage(checkoutRejectedStorageKey(organizationId, "pending-return"), "1");
+              }
             }
             removeSessionStorage(checkoutTransactionStorageKey);
             const url = new URL(window.location.href);
@@ -310,8 +317,11 @@ export default function BillingPage() {
         checkoutTrackingRef.current = false;
         checkoutTransactionRef.current = null;
         rejectedCheckoutTransactionRef.current = false;
-        if (organizationId !== null && returnedTransactionId !== null) {
-          removeSessionStorage(checkoutRejectedStorageKey(organizationId, returnedTransactionId));
+        if (organizationId !== null) {
+          if (returnedTransactionId !== null) {
+            removeSessionStorage(checkoutRejectedStorageKey(organizationId, returnedTransactionId));
+          }
+          removeSessionStorage(checkoutRejectedStorageKey(organizationId, "pending-return"));
         }
         removeSessionStorage(checkoutTransactionStorageKey);
         checkoutTrackingStartedAtRef.current = null;
@@ -384,6 +394,9 @@ export default function BillingPage() {
           extraSeats,
         });
 
+        if (organizationIdRef.current !== null) {
+          removeSessionStorage(checkoutRejectedStorageKey(organizationIdRef.current, "pending-return"));
+        }
         redirectToSafeUrl(response.url);
       } catch (caught) {
         await handleFailedAction(caught);
@@ -493,6 +506,9 @@ export default function BillingPage() {
           checkoutTransactionRef.current = null;
           if (organizationIdRef.current !== null && id !== null) {
             writeSessionStorage(checkoutRejectedStorageKey(organizationIdRef.current, id), "1");
+            if (subscription?.source === "provider" && subscription.status !== "canceled") {
+              writeSessionStorage(checkoutRejectedStorageKey(organizationIdRef.current, "pending-return"), "1");
+            }
           }
           removeSessionStorage(checkoutTransactionStorageKey);
           const url = new URL(window.location.href);

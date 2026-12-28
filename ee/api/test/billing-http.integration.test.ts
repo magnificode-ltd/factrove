@@ -1896,6 +1896,7 @@ describe("billing HTTP", () => {
       interval: "month",
       status: "open",
     });
+    await seedCustomerOwnership(owner.organizationId, { providerCustomerId: "ctm_pay_limit" });
     const originalGetCheckoutTransaction = provider.getCheckoutTransaction;
     const originalEnsureCustomerBound = provider.ensureCustomerBound;
     let transactionLookups = 0;
@@ -1974,6 +1975,7 @@ describe("billing HTTP", () => {
       interval: "month",
       status: "open",
     });
+    await seedCustomerOwnership(owner.organizationId, { providerCustomerId: "ctm_pay_in_flight" });
     const release = gate();
     const originalGetCheckoutTransaction = provider.getCheckoutTransaction;
     const originalEnsureCustomerBound = provider.ensureCustomerBound;
@@ -2800,6 +2802,10 @@ describe("billing HTTP", () => {
       interval: "month",
       status: "open",
     });
+    await seedCustomerOwnership(owner.organizationId, {
+      providerCustomerId: "ctm_legacy_unique",
+      source: "operator_review",
+    });
     const originalGetCheckoutTransaction = provider.getCheckoutTransaction;
     const originalCheckCustomerBound = provider.checkCustomerBound;
     const bindingChecks: Parameters<BillingProvider["checkCustomerBound"]>[0][] = [];
@@ -2862,6 +2868,7 @@ describe("billing HTTP", () => {
       interval: "month",
       status: "open",
     });
+    await seedCustomerOwnership(owner.organizationId, { providerCustomerId: "ctm_bound" });
     const originalGetCheckoutTransaction = provider.getCheckoutTransaction;
     const originalCheckCustomerBound = provider.checkCustomerBound;
     const bindingChecks: Parameters<BillingProvider["checkCustomerBound"]>[0][] = [];

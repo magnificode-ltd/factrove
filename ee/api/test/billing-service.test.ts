@@ -3840,8 +3840,8 @@ describe("BillingController.createCheckoutSession", () => {
     } = setup(null, { lostCustomerCreationResponse: true });
 
     await expect(controller.createCheckoutSession(request)).rejects.toMatchObject({
-      status: 502,
-      code: "PROVIDER_ERROR",
+      status: 409,
+      code: "BILLING_CUSTOMER_PROVISIONING_RECOVERY_PENDING",
     });
     const unresolved = [...intents.values()].find(
       (intent) => intent.status === CHECKOUT_INTENT_PROVISIONING_UNRESOLVED_STATE,
@@ -3863,8 +3863,8 @@ describe("BillingController.createCheckoutSession", () => {
 
     unresolved!.createdAt = new Date(clockNow().getTime() - 25 * 60 * 60 * 1000);
     await expect(controller.createCheckoutSession(request)).rejects.toMatchObject({
-      status: 502,
-      code: "PROVIDER_ERROR",
+      status: 409,
+      code: "BILLING_CUSTOMER_PROVISIONING_RECOVERY_PENDING",
     });
     expect(intents.get(unresolved!.id)?.status).toBe(CHECKOUT_INTENT_PROVISIONING_UNRESOLVED_STATE);
     expect(checkoutRequests).toHaveLength(1);
@@ -3896,8 +3896,8 @@ describe("BillingController.createCheckoutSession", () => {
     } = setup(null, { customerServerCreated: false });
 
     await expect(controller.createCheckoutSession(request)).rejects.toMatchObject({
-      status: 502,
-      code: "PROVIDER_ERROR",
+      status: 409,
+      code: "BILLING_CUSTOMER_PROVISIONING_RECOVERY_PENDING",
     });
     const unresolved = [...intents.values()].find(
       (intent) => intent.status === CHECKOUT_INTENT_PROVISIONING_UNRESOLVED_STATE,
@@ -3926,8 +3926,8 @@ describe("BillingController.createCheckoutSession", () => {
     } = setup(null, { failOwnershipRecord: true });
 
     await expect(controller.createCheckoutSession(request)).rejects.toMatchObject({
-      status: 502,
-      code: "PROVIDER_ERROR",
+      status: 409,
+      code: "BILLING_CUSTOMER_PROVISIONING_RECOVERY_PENDING",
     });
     const unresolved = [...intents.values()].find(
       (intent) => intent.status === CHECKOUT_INTENT_PROVISIONING_UNRESOLVED_STATE,
@@ -4639,6 +4639,12 @@ describe("BillingController.createCheckoutSession", () => {
       transactions: {
         txn_open: { status: "ready", url: "https://example.com/reused", providerSubscriptionId: null },
       },
+      ownerships: [{
+        organizationId: "org_1",
+        provider: "paddle",
+        providerCustomerId: "ctm_open",
+        source: "server_checkout",
+      }],
       purgeClaimed: true,
     });
     await expect(controller.createCheckoutSession(request)).rejects.toMatchObject({
@@ -4712,6 +4718,12 @@ describe("BillingController.createCheckoutSession", () => {
     const recent = setup(null, {
       intents: [openIntent({ createdAt: hoursOld(22) })],
       transactions: { txn_open: ready },
+      ownerships: [{
+        organizationId: "org_1",
+        provider: "paddle",
+        providerCustomerId: "ctm_open",
+        source: "server_checkout",
+      }],
     });
     await expect(recent.controller.createCheckoutSession(request)).resolves.toEqual({
       url: "https://example.com/reused",
@@ -4723,7 +4735,17 @@ describe("BillingController.createCheckoutSession", () => {
     ["closing after a failed checkout", { transactions: { txn_open: null }, failCheckout: true }],
     ["reusing a checkout", { transactions: { txn_open: ready } }],
   ])("reports a provider error when the database fails while %s", async (_name, options) => {
-    const { controller } = setup(null, { ...options, intents: [openIntent()], failCommit: true });
+    const { controller } = setup(null, {
+      ...options,
+      intents: [openIntent()],
+      failCommit: true,
+      ownerships: [{
+        organizationId: "org_1",
+        provider: "paddle",
+        providerCustomerId: "ctm_open",
+        source: "server_checkout",
+      }],
+    });
     await expect(controller.createCheckoutSession(request)).rejects.toMatchObject({
       status: 502,
       code: "PROVIDER_ERROR",
@@ -4760,6 +4782,12 @@ describe("BillingController.createCheckoutSession", () => {
       transactions: {
         txn_other: { status: "ready", url: "https://example.com/other", providerSubscriptionId: null },
       },
+      ownerships: [{
+        organizationId: "org_1",
+        provider: "paddle",
+        providerCustomerId: "ctm_open",
+        source: "server_checkout",
+      }],
     });
     await expect(controller.createCheckoutSession(request)).resolves.toEqual({ url: "https://example.com/other" });
     expect(checkoutRequests).toHaveLength(1);
@@ -4831,6 +4859,12 @@ describe("BillingController.createCheckoutSession", () => {
       transactions: {
         txn_open: { status: "ready", url: "https://example.com/reused", providerSubscriptionId: null },
       },
+      ownerships: [{
+        organizationId: "org_1",
+        provider: "paddle",
+        providerCustomerId: "ctm_open",
+        source: "server_checkout",
+      }],
     });
     await expect(controller.createCheckoutSession(request)).resolves.toEqual({
       url: "https://example.com/reused",
@@ -4865,6 +4899,12 @@ describe("BillingController.createCheckoutSession", () => {
       transactions: {
         txn_open: { status: "ready", url: "https://example.com/reused", providerSubscriptionId: null },
       },
+      ownerships: [{
+        organizationId: "org_1",
+        provider: "paddle",
+        providerCustomerId: "ctm_open",
+        source: "server_checkout",
+      }],
     });
     await expect(controller.createCheckoutSession(request)).resolves.toEqual({
       url: "https://example.com/reused",
@@ -5068,6 +5108,12 @@ describe("BillingController.createCheckoutSession", () => {
             providerCustomerId: "ctm_legacy",
           },
         },
+        ownerships: [{
+          organizationId: "org_1",
+          provider: "paddle",
+          providerCustomerId: "ctm_legacy",
+          source: "operator_review",
+        }],
       },
     );
     await expect(controller.createCheckoutSession(request)).resolves.toEqual({
@@ -5088,6 +5134,12 @@ describe("BillingController.createCheckoutSession", () => {
           providerCustomerId: "ctm_bound",
         },
       },
+      ownerships: [{
+        organizationId: "org_1",
+        provider: "paddle",
+        providerCustomerId: "ctm_bound",
+        source: "server_checkout",
+      }],
       customerBindings: {
         ctm_bound: {
           status: "bound",
@@ -5103,6 +5155,34 @@ describe("BillingController.createCheckoutSession", () => {
     expect(checkoutRequests).toEqual([]);
     expect(intents.get("intent_1")?.status).toBe("open");
     expect(sent).toEqual([]);
+  });
+
+  it("refuses to reopen an unowned draft before payment", async () => {
+    const { controller, cancelRequests, checkoutRequests, intents } = setup(null, {
+      intents: [openIntent({ providerCustomerId: "ctm_unowned" })],
+      transactions: {
+        txn_open: {
+          ...ready,
+          url: "https://example.com/reused",
+          providerCustomerId: "ctm_unowned",
+        },
+      },
+      customerBindings: {
+        ctm_unowned: {
+          status: "bound",
+          providerCustomerId: "ctm_unowned",
+          taggedOrganizationId: "org_1",
+        },
+      },
+    });
+
+    await expect(controller.createCheckoutSession(request)).rejects.toMatchObject({
+      status: 409,
+      code: "BILLING_CUSTOMER_HISTORY_UNVERIFIED",
+    });
+    expect(cancelRequests).toEqual([]);
+    expect(checkoutRequests).toEqual([]);
+    expect(intents.get("intent_1")?.status).toBe("open");
   });
 
   it.each(["paid", "completed", "billed"])(

@@ -97,3 +97,32 @@ WHERE intent."status" = 'completed'
       AND copied."provider_customer_id" = intent."provider_customer_id"
       AND copied."provider_subscription_id" IS NOT DISTINCT FROM intent."provider_subscription_id"
   );
+
+-- Operator-audited migration for legacy invoice mappings written by the previous
+-- operator tool as completed purchase intents with no subscription ID. Only rows
+-- with a null subscription are moved; genuine completed purchases remain purchases.
+WITH copied_legacy_invoice_mappings AS (
+    INSERT INTO "billing_verified_history" ("id", "organization_id", "provider", "provider_transaction_id", "provider_customer_id", "provider_subscription_id", "created_at")
+    SELECT md5("organization_id" || "provider" || "provider_transaction_id"), "organization_id", "provider", "provider_transaction_id", "provider_customer_id", "provider_subscription_id", CURRENT_TIMESTAMP
+    FROM "billing_checkout_intent"
+    WHERE "status" = 'completed'
+      AND "provider_subscription_id" IS NULL
+      AND "provider_customer_id" IS NOT NULL
+      AND "provider_transaction_id" LIKE 'txn_%'
+    ON CONFLICT DO NOTHING
+    RETURNING "organization_id", "provider", "provider_transaction_id", "provider_customer_id", "provider_subscription_id"
+)
+DELETE FROM "billing_checkout_intent" AS intent
+WHERE intent."status" = 'completed'
+  AND intent."provider_subscription_id" IS NULL
+  AND intent."provider_customer_id" IS NOT NULL
+  AND intent."provider_transaction_id" LIKE 'txn_%'
+  AND EXISTS (
+    SELECT 1
+    FROM copied_legacy_invoice_mappings AS copied
+    WHERE copied."organization_id" = intent."organization_id"
+      AND copied."provider" = intent."provider"
+      AND copied."provider_transaction_id" = intent."provider_transaction_id"
+      AND copied."provider_customer_id" = intent."provider_customer_id"
+      AND copied."provider_subscription_id" IS NOT DISTINCT FROM intent."provider_subscription_id"
+  );

@@ -76,22 +76,22 @@ model Verification {
 }
 
 model Organization {
-  id                     String                  @id
-  name                   String
-  slug                   String
-  logo                   String?
-  createdAt              DateTime
-  metadata               String?
-  members                Member[]
-  invitations            Invitation[]
-  artifacts              Artifact[]
-  apiKeys                Apikey[]
-  subscription           Subscription?
-  billingNotices         BillingNotice[]
-  billingCheckoutIntents BillingCheckoutIntent[]
+  id                        String                     @id
+  name                      String
+  slug                      String
+  logo                      String?
+  createdAt                 DateTime
+  metadata                  String?
+  members                   Member[]
+  invitations               Invitation[]
+  artifacts                 Artifact[]
+  apiKeys                   Apikey[]
+  subscription              Subscription?
+  billingNotices            BillingNotice[]
+  billingCheckoutIntents    BillingCheckoutIntent[]
   billingCustomerOwnerships BillingCustomerOwnership[]
-  billingVerifiedHistory BillingVerifiedHistory[]
-  memberRemovals         MemberRemovalAudit[]
+  billingVerifiedHistory    BillingVerifiedHistory[]
+  memberRemovals            MemberRemovalAudit[]
 
   @@unique([slug])
   @@map("organization")

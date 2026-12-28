@@ -321,7 +321,11 @@ export function createFactroveClient(options: FactroveClientOptions): FactroveCl
   return {
     getContext: () => request("/context", { method: "GET" }, contextEnvelopeSchema),
     getEntitlements: () => request("/entitlements", { method: "GET" }, entitlementsSchema),
-    getBillingSubscription: () => request("/billing/subscription", { method: "GET" }, billingSubscriptionResponseSchema),
+    getBillingSubscription: () => request(
+      "/billing/subscription?extensions=v2",
+      { method: "GET" },
+      billingSubscriptionResponseSchema,
+    ),
     listOfferedPlans: () => request("/billing/plans?display=1", { method: "GET" }, offeredPlansResponseSchema),
     getCheckoutConfig: () => request("/billing/checkout-config", { method: "GET" }, checkoutConfigResponseSchema),
     getPayTransaction: (transactionId: string) =>
