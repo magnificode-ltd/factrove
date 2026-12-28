@@ -63,13 +63,14 @@ export class CoreOrgPurge implements OrgPurge {
                 }
                 // The claim runs in this transaction, so it holds the organization lock until the claim is committed.
                 const claimed = await claimOrganizationArtifactsForPurge(tx, { organizationId: id, token: newToken() });
-                // The claim may have waited on row locks. Check again before the commit makes it final.
-                if (!(await recheck(tx))) {
-                  throw new ClaimRolledBack();
-                }
                 // Projects are deleted in the same locked transaction so a rejected recheck cannot
                 // remove them or clear artifact links, and their foreign key is gone atomically.
                 await tx.project.deleteMany({ where: { organizationId: id } });
+                // The claim and project delete may have waited on row locks. Check again before
+                // the commit makes either final; losing eligibility rolls both back.
+                if (!(await recheck(tx))) {
+                  throw new ClaimRolledBack();
+                }
                 return claimed;
               },
               { maxWait: 10_000, timeout: 60_000 },

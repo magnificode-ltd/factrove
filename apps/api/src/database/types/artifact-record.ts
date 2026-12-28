@@ -39,6 +39,7 @@ export type CreateArtifactInput = {
   // for the same user does not pass.
   membership?: {
     memberId: string;
+    sessionId: string | null;
     apiKeyId: string | null;
   };
 };

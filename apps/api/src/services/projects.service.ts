@@ -159,8 +159,8 @@ export class ProjectsService {
   }
 }
 
-function membershipOf(actor: ActorWithOrganization): { memberId: string; apiKeyId: string | null } {
-  return { memberId: actor.membershipId!, apiKeyId: actor.apiKey?.id ?? null };
+function membershipOf(actor: ActorWithOrganization): { memberId: string; sessionId: string | null; apiKeyId: string | null } {
+  return { memberId: actor.membershipId!, sessionId: actor.sessionId, apiKeyId: actor.apiKey?.id ?? null };
 }
 
 function readCreateProjectBody(body: unknown): CreateProjectRequest {

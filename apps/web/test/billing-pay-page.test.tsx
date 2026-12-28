@@ -8,12 +8,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { FactroveApiError } from "@factrove/api-client";
 
 const getEntitlements = vi.fn();
+const getContext = vi.fn();
 const getCheckoutConfig = vi.fn();
 const getPayTransaction = vi.fn();
 const cancelCheckoutSession = vi.fn();
 
 vi.mock("@/api/client", () => ({
   createWebClient: () => ({
+    getContext,
     getEntitlements,
     getCheckoutConfig,
     getPayTransaction,
@@ -101,7 +103,8 @@ async function firePaddleOnload() {
 
 beforeEach(() => {
   vi.clearAllMocks();
-  getPayTransaction.mockResolvedValue({ kind: "purchase" });
+  getContext.mockResolvedValue({ organization: { id: "org-1", name: "Test organization" } });
+  getPayTransaction.mockResolvedValue({ kind: "purchase", confirmed: false });
 });
 
 afterEach(() => {
@@ -120,6 +123,22 @@ afterEach(() => {
 });
 
 describe("BillingPayPage", () => {
+  it("sends a signed-in user without an organization to onboarding", async () => {
+    getContext.mockResolvedValueOnce({ organization: null });
+    const assign = vi.fn();
+    const originalAssign = window.location.assign;
+    Object.defineProperty(window.location, "assign", { configurable: true, value: assign });
+
+    try {
+      await renderPage("?_ptxn=txn_0123456789abcdefghjkmnpqrs");
+
+      expect(assign).toHaveBeenCalledWith("/onboarding");
+      expect(getEntitlements).not.toHaveBeenCalled();
+    } finally {
+      Object.defineProperty(window.location, "assign", { configurable: true, value: originalAssign });
+    }
+  });
+
   it("renders Page not found without checkout config or Paddle when billing is disabled", async () => {
     getEntitlements.mockResolvedValue({
       status: "active",
@@ -464,7 +483,7 @@ describe("BillingPayPage", () => {
       limits: {},
       billing: { enabled: true },
     });
-    getPayTransaction.mockResolvedValue({ kind: "recovery" });
+    getPayTransaction.mockResolvedValue({ kind: "recovery", confirmed: false });
     getCheckoutConfig.mockResolvedValue({
       environment: "production",
       clientToken: "test_tok_123",
@@ -501,7 +520,7 @@ describe("BillingPayPage", () => {
       limits: {},
       billing: { enabled: true },
     });
-    getPayTransaction.mockResolvedValue({ kind: "purchase" });
+    getPayTransaction.mockResolvedValue({ kind: "purchase", confirmed: false });
     getCheckoutConfig.mockResolvedValue({
       environment: "production",
       clientToken: "test_tok_123",
@@ -774,9 +793,11 @@ describe("BillingPayPage", () => {
     );
     expect(buttonLabels).toContain("Reopen checkout");
 
+    expect(window.sessionStorage.getItem("factrove.checkout-return-transaction")).toBeNull();
     act(() => {
       eventCallback?.({ name: "checkout.completed" });
     });
+    expect(window.sessionStorage.getItem("factrove.checkout-return-transaction")).toBe("txn_0123456789abcdefghjkmnpqrs");
     expect(container.textContent).toContain("Payment completed");
     expect(headerLabels(container)).toEqual(["factrove", "Sign out"]);
     expectSecondaryHeader(container, null);
@@ -789,12 +810,55 @@ describe("BillingPayPage", () => {
       "text-muted-foreground",
     );
     expect(
-      container.querySelector('a[href="/billing?checkout=completed"]'),
+      container.querySelector('a[href="/billing?checkout=completed&_ptxn=txn_0123456789abcdefghjkmnpqrs"]'),
     ).not.toBeNull();
     expect(
-      container.querySelector('a[href="/billing?checkout=completed"]')
+      container.querySelector('a[href="/billing?checkout=completed&_ptxn=txn_0123456789abcdefghjkmnpqrs"]')
         ?.parentElement?.className,
     ).toContain("gap-3");
+  });
+
+  it("renders Payment completed and keeps the return URL when sessionStorage is unavailable", async () => {
+    getEntitlements.mockResolvedValue({
+      status: "active",
+      limits: {},
+      billing: { enabled: true },
+    });
+    getCheckoutConfig.mockResolvedValue({
+      environment: "production",
+      clientToken: "test_tok_123",
+    });
+    const originalStorage = window.sessionStorage;
+    Object.defineProperty(window, "sessionStorage", {
+      configurable: true,
+      get() {
+        throw new Error("sessionStorage is unavailable");
+      },
+    });
+    try {
+      const container = await renderPage(`?_ptxn=${VALID_TRANSACTION_ID}`);
+      const paddle = mockPaddle();
+      await firePaddleOnload();
+      const initializeOptions = paddle.initialize.mock.calls[0]?.[0] as {
+        eventCallback?: (event: { name?: string }) => void;
+      } | undefined;
+      act(() => {
+        initializeOptions?.eventCallback?.({ name: "checkout.completed" });
+      });
+      await flush();
+
+      expect(container.textContent).toContain("Payment completed");
+      expect(
+        container.querySelector(
+          `a[href="/billing?checkout=completed&_ptxn=${VALID_TRANSACTION_ID}"]`,
+        ),
+      ).not.toBeNull();
+    } finally {
+      Object.defineProperty(window, "sessionStorage", {
+        configurable: true,
+        value: originalStorage,
+      });
+    }
   });
 
   async function renderClosedCheckout() {

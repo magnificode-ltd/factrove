@@ -653,7 +653,7 @@ describe("Factrove API client", () => {
     });
 
     expect(calls.map((call) => `${call.init?.method} ${call.url}`)).toEqual([
-      "GET http://localhost:3001/api/v1/billing/subscription",
+      "GET http://localhost:3001/api/v1/billing/subscription?extensions=v2",
       "GET http://localhost:3001/api/v1/billing/plans?display=1"
     ]);
   });
@@ -732,18 +732,29 @@ describe("Factrove API client", () => {
     expect(captured?.init?.method).toBe("GET");
   });
 
-  it("classifies a pay transaction through its transaction route", async () => {
+  it("classifies and registers payment recovery through the pay transaction route", async () => {
     let captured: { url: string; init?: RequestInit } | undefined;
     const transactionId = "txn_0123456789abcdefghjkmnpqrs";
     const fetchStub = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       captured = { url: String(input), init };
-      return jsonResponse({ kind: "recovery" });
+      return jsonResponse({ kind: "recovery", confirmed: true });
     });
     const client = createFactroveClient({ baseUrl: "http://localhost:3001", cookie: "session=1", fetch: fetchStub as typeof fetch });
 
-    await expect(client.getPayTransaction(transactionId)).resolves.toEqual({ kind: "recovery" });
-    expect(captured?.url).toBe(`http://localhost:3001/api/v1/billing/pay-transactions/${transactionId}`);
-    expect(captured?.init?.method).toBe("GET");
+    await expect(client.getPayTransaction(transactionId)).resolves.toEqual({ kind: "recovery", confirmed: true });
+    expect(captured?.url).toBe(`http://localhost:3001/api/v1/billing/pay-transactions/${transactionId}?extensions=v2`);
+    expect(captured?.init?.method).toBe("POST");
+  });
+
+  it("checks checkout returns through the dedicated confirmation route", async () => {
+    let captured = "";
+    const fetchStub = vi.fn(async (input: RequestInfo | URL) => {
+      captured = String(input);
+      return jsonResponse({ kind: "purchase", confirmed: true, settled: true });
+    });
+    const client = createFactroveClient({ baseUrl: "http://localhost:3001", cookie: "session=1", fetch: fetchStub as typeof fetch });
+    await expect(client.getCheckoutConfirmation("txn_0123456789abcdefghjkmnpqrs")).resolves.toEqual({ kind: "purchase", confirmed: true, settled: true });
+    expect(captured).toBe("http://localhost:3001/api/v1/billing/checkout-confirmations/txn_0123456789abcdefghjkmnpqrs");
   });
 
   it("sends the plan change body for checkout, preview, and change", async () => {
@@ -751,10 +762,10 @@ describe("Factrove API client", () => {
     const fetchStub = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       calls.push({ url: String(input), init });
       const url = String(input);
-      if (url.endsWith("/billing/plan-change-previews")) {
-        return jsonResponse({ amountDueNow: 1200, currency: "USD", nextBilledAt: "2027-01-16T00:00:00.000Z" });
+      if (url.includes("/billing/plan-change-previews?extensions=v2")) {
+        return jsonResponse({ amountDueNow: 1200, creditToBalance: 0, currency: "USD", nextBilledAt: "2027-01-16T00:00:00.000Z" });
       }
-      if (url.endsWith("/billing/subscription")) {
+      if (url.includes("/billing/subscription")) {
         return jsonResponse({ status: "pending" }, 202);
       }
       return jsonResponse({ url: "https://checkout.example.com/session/1" }, 201);
@@ -765,6 +776,7 @@ describe("Factrove API client", () => {
     await expect(client.createCheckoutSession(body)).resolves.toEqual({ url: "https://checkout.example.com/session/1" });
     await expect(client.previewPlanChange(body)).resolves.toEqual({
       amountDueNow: 1200,
+      creditToBalance: 0,
       currency: "USD",
       nextBilledAt: "2027-01-16T00:00:00.000Z"
     });
@@ -772,7 +784,7 @@ describe("Factrove API client", () => {
 
     expect(calls.map((call) => `${call.init?.method} ${call.url}`)).toEqual([
       "POST http://localhost:3001/api/v1/billing/checkout-sessions",
-      "POST http://localhost:3001/api/v1/billing/plan-change-previews",
+      "POST http://localhost:3001/api/v1/billing/plan-change-previews?extensions=v2",
       "PUT http://localhost:3001/api/v1/billing/subscription"
     ]);
     for (const call of calls) {
@@ -799,7 +811,7 @@ describe("Factrove API client", () => {
   it("rejects billing responses with unknown fields or a bad shape", async () => {
     const fetchStub = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.endsWith("/billing/subscription")) {
+      if (url.includes("/billing/subscription")) {
         return jsonResponse({ subscription: null, secret: "extra" });
       }
       if (new URL(url).pathname.endsWith("/billing/plans")) {

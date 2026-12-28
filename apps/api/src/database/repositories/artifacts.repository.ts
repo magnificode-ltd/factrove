@@ -8,7 +8,11 @@ import type {
   UpdateArtifactInput,
 } from "../types/artifact-record.js";
 import { PrismaService } from "../prisma.service.js";
-import { lockActorMembership } from "./actor-membership.js";
+import {
+  actorAuthorizationSql,
+  lockActorCredential,
+  lockActorMembershipPrefix,
+} from "./actor-membership.js";
 import {
   attachArtifactDeletionAudit,
   callerMayDeleteArtifact,
@@ -111,7 +115,7 @@ export class ArtifactsRepository {
   async create(input: CreateArtifactInput): Promise<ArtifactRecord> {
     return this.prisma.$transaction(async (tx) => {
       if (input.membership) {
-        await lockActorMembership(tx, {
+        await lockActorMembershipPrefix(tx, {
           organizationId: input.organizationId,
           userId: input.creatorUserId,
           membership: input.membership,
@@ -150,6 +154,11 @@ export class ArtifactsRepository {
         }
         throw error;
       }
+      await lockActorCredential(tx, {
+        organizationId: input.organizationId,
+        userId: input.creatorUserId,
+        membership: input.membership,
+      }, ArtifactMembershipError);
       return toArtifactRecord(row);
     });
   }
@@ -373,41 +382,19 @@ export class ArtifactsRepository {
     sessionId: string | null;
     apiKeyId: string | null;
   }): Promise<ArtifactRecord | null> {
-    return this.prisma.$transaction(async (tx) => {
-      if (input.projectId !== null) {
-        const project = await tx.project.findFirst({
-          where: { id: input.projectId, organizationId: input.organizationId },
-          select: { id: true },
-        });
-        if (!project) {
-          throw new ArtifactProjectNotFoundError();
-        }
-      }
-      await tx.$queryRaw`SELECT id FROM artifact WHERE id = ${input.id}::uuid FOR UPDATE`;
-      const projectSql = input.projectId === null
-        ? Prisma.sql`project_id = NULL`
-        : Prisma.sql`project_id = ${input.projectId}::uuid`;
-      let rows: ArtifactRecord[];
-      try {
-        rows = await tx.$queryRaw<ArtifactRecord[]>`
-          UPDATE artifact
-          SET ${projectSql},
-              updated_at = CURRENT_TIMESTAMP
-          WHERE id = ${input.id}::uuid
-            AND creator_user_id = ${input.creatorUserId}
-            AND organization_id = ${input.organizationId}
-            AND deletion_claim IS NULL
-            AND ${projectUpdateAuthorizationSql(input)}
-          ${ARTIFACT_RETURNING}
-        `;
-      } catch (error) {
-        const projectError = artifactProjectConstraintError(error);
-        if (projectError) {
-          throw projectError;
-        }
-        throw error;
-      }
-      if (rows.length !== 1) {
+    const membership = input.membershipId === null
+      ? null
+      : { memberId: input.membershipId, sessionId: input.sessionId, apiKeyId: input.apiKeyId };
+    if (membership === null) {
+      return null;
+    }
+    try {
+      return await this.prisma.$transaction(async (tx) => {
+        await lockActorMembershipPrefix(tx, {
+          organizationId: input.organizationId,
+          userId: input.creatorUserId,
+          membership,
+        }, ArtifactMembershipError);
         if (input.projectId !== null) {
           const project = await tx.project.findFirst({
             where: { id: input.projectId, organizationId: input.organizationId },
@@ -417,10 +404,61 @@ export class ArtifactsRepository {
             throw new ArtifactProjectNotFoundError();
           }
         }
+        await tx.$queryRaw`SELECT id FROM artifact WHERE id = ${input.id}::uuid FOR UPDATE`;
+        const projectSql = input.projectId === null
+          ? Prisma.sql`project_id = NULL`
+          : Prisma.sql`project_id = ${input.projectId}::uuid`;
+        let rows: ArtifactRecord[];
+        try {
+          rows = await tx.$queryRaw<ArtifactRecord[]>`
+            UPDATE artifact
+            SET ${projectSql},
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = ${input.id}::uuid
+              AND creator_user_id = ${input.creatorUserId}
+              AND organization_id = ${input.organizationId}
+              AND deletion_claim IS NULL
+              AND ${actorAuthorizationSql({
+                creatorUserId: input.creatorUserId,
+                organizationId: input.organizationId,
+                membershipId: membership.memberId,
+                sessionId: membership.sessionId,
+                apiKeyId: membership.apiKeyId,
+              })}
+            ${ARTIFACT_RETURNING}
+          `;
+        } catch (error) {
+          const projectError = artifactProjectConstraintError(error);
+          if (projectError) {
+            throw projectError;
+          }
+          throw error;
+        }
+        await lockActorCredential(tx, {
+          organizationId: input.organizationId,
+          userId: input.creatorUserId,
+          membership,
+        }, ArtifactMembershipError);
+        if (rows.length !== 1) {
+          if (input.projectId !== null) {
+            const project = await tx.project.findFirst({
+              where: { id: input.projectId, organizationId: input.organizationId },
+              select: { id: true },
+            });
+            if (!project) {
+              throw new ArtifactProjectNotFoundError();
+            }
+          }
+          return null;
+        }
+        return rows[0] ?? null;
+      });
+    } catch (error) {
+      if (error instanceof ArtifactMembershipError) {
         return null;
       }
-      return rows[0] ?? null;
-    });
+      throw error;
+    }
   }
 
   async update(id: string, input: UpdateArtifactInput): Promise<ArtifactRecord> {
@@ -1046,91 +1084,6 @@ function shareAuthorizationSql(input: {
         )
     )
   `;
-}
-
-function apiKeyMetadataMemberIdSql(): Prisma.Sql {
-  return Prisma.sql`
-    CASE
-      WHEN apikey.metadata IS NULL THEN NULL
-      WHEN pg_input_is_valid(apikey.metadata, 'jsonb') THEN
-        CASE
-          WHEN jsonb_typeof(apikey.metadata::jsonb) = 'object'
-            THEN NULLIF(apikey.metadata::jsonb ->> 'createdByMemberId', '')
-          WHEN jsonb_typeof(apikey.metadata::jsonb) = 'string'
-            AND pg_input_is_valid((apikey.metadata::jsonb) #>> '{}', 'jsonb')
-            AND jsonb_typeof(((apikey.metadata::jsonb) #>> '{}')::jsonb) = 'object'
-            THEN NULLIF((((apikey.metadata::jsonb) #>> '{}')::jsonb) ->> 'createdByMemberId', '')
-          ELSE NULL
-        END
-      ELSE NULL
-    END
-  `;
-}
-
-function projectUpdateAuthorizationSql(input: {
-  creatorUserId: string;
-  organizationId: string;
-  membershipId: string | null;
-  sessionId: string | null;
-  apiKeyId: string | null;
-}): Prisma.Sql {
-  const exactMembership = Prisma.sql`
-    EXISTS (
-      SELECT 1
-      FROM member
-      WHERE id = ${input.membershipId}
-        AND "userId" = ${input.creatorUserId}
-        AND "organizationId" = ${input.organizationId}
-    )
-  `;
-  const liveSession = input.sessionId === null
-    ? Prisma.empty
-    : Prisma.sql`
-      AND EXISTS (
-        SELECT 1
-        FROM "session" AS s
-        WHERE s.id = ${input.sessionId}
-          AND s."userId" = ${input.creatorUserId}
-          AND s."expiresAt" > (clock_timestamp() AT TIME ZONE 'UTC')
-          AND (
-            s."activeOrganizationId" = ${input.organizationId}
-            OR (
-              (
-                s."activeOrganizationId" IS NULL
-                OR s."activeOrganizationId" = ''
-                OR NOT EXISTS (
-                  SELECT 1
-                  FROM member AS active_member
-                  WHERE active_member."userId" = ${input.creatorUserId}
-                    AND active_member."organizationId" = s."activeOrganizationId"
-                )
-              )
-              AND (
-                SELECT COUNT(*)::int
-                FROM member AS user_members
-                WHERE user_members."userId" = ${input.creatorUserId}
-              ) = 1
-            )
-          )
-      )
-    `;
-  const liveApiKey = input.apiKeyId === null
-    ? Prisma.empty
-    : Prisma.sql`
-      AND EXISTS (
-        SELECT 1
-        FROM apikey
-        WHERE apikey.id = ${input.apiKeyId}
-          AND apikey."referenceId" = ${input.organizationId}
-          AND apikey.enabled IS NOT FALSE
-          AND apikey."key" NOT LIKE 'invalidated:%'
-          AND ${apiKeyMetadataMemberIdSql()} = ${input.membershipId}
-      )
-    `;
-  const credential = input.sessionId === null && input.apiKeyId === null
-    ? Prisma.sql`AND FALSE`
-    : Prisma.sql`${liveSession} ${liveApiKey}`;
-  return Prisma.sql`${exactMembership} ${credential}`;
 }
 
 async function classifyShareRefusal(

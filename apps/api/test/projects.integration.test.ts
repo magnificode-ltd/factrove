@@ -19,7 +19,7 @@ import {
 } from "@factrove/contracts";
 import type { INestApplication } from "@nestjs/common";
 import { Test } from "@nestjs/testing";
-import { PrismaClient } from "@prisma/client";
+import { Prisma, PrismaClient } from "@prisma/client";
 import { Client } from "pg";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { AppModule } from "../src/app.module.js";
@@ -443,6 +443,132 @@ describe("organization projects", () => {
     const invalidId = await sendJson(owner, "GET", "/projects/not-a-uuid");
     expect(invalidId.response.status).toBe(400);
     expect(errorCode(invalidId)).toBe("INVALID_REQUEST");
+  });
+
+  it.each(["session-expired", "session-removed", "api-key-expired", "api-key-revoked"] as const)(
+    "rejects project CRUD and linked uploads when the credential becomes stale while waiting (%s)",
+    async (credential) => {
+      const baselineCreated = await sendJson(owner, "POST", "/projects", { name: "Credential baseline" });
+      expect(baselineCreated.response.status).toBe(201);
+      const baseline = projectEnvelopeSchema.parse(baselineCreated.body).project;
+      const cookie = credential.startsWith("api-key") ? undefined : owner.cookie;
+      const forbidden = {
+        code: "FORBIDDEN",
+        message: "You are no longer a member of this organization.",
+      };
+
+      const staleCreate = await withStaleCredential(credential, () =>
+        sendJson(owner, "POST", "/projects", { name: "Stale create" }, cookie),
+      );
+      expect(staleCreate.response.status).toBe(403);
+      expect(await errorMessage(staleCreate)).toEqual(forbidden);
+      expect(await prisma.project.count({
+        where: { organizationId: owner.organizationId, name: "Stale create" },
+      })).toBe(0);
+
+      const staleUpdate = await withStaleCredential(credential, () =>
+        sendJson(owner, "PATCH", `/projects/${baseline.id}`, { name: "Stale update" }, cookie),
+      );
+      expect(staleUpdate.response.status).toBe(403);
+      expect(await errorMessage(staleUpdate)).toEqual(forbidden);
+      expect((await prisma.project.findUniqueOrThrow({ where: { id: baseline.id } })).name)
+        .toBe("Credential baseline");
+
+      const staleDelete = await withStaleCredential(credential, () =>
+        sendJson(owner, "DELETE", `/projects/${baseline.id}`, undefined, cookie),
+      );
+      expect(staleDelete.response.status).toBe(403);
+      expect(await errorMessage(staleDelete)).toEqual(forbidden);
+      expect(await prisma.project.findUnique({ where: { id: baseline.id } })).not.toBeNull();
+
+      const staleUpload = await withStaleCredential(credential, () =>
+        uploadArtifact(owner, "stale.html", "<p>stale</p>", baseline.id, cookie),
+      );
+      expect(staleUpload.response.status).toBe(403);
+      expect(await errorMessage(staleUpload)).toEqual(forbidden);
+      expect(await prisma.artifact.count({ where: { organizationId: owner.organizationId } })).toBe(0);
+      expect(store.objects.size).toBe(0);
+    },
+  );
+
+  it("rejects a project write when the session's active organization changes while waiting", async () => {
+    const otherOrgId = `stale-scope-${randomUUID()}`;
+    await prisma.organization.create({
+      data: { id: otherOrgId, name: "Stale Scope Org", slug: otherOrgId, createdAt: new Date() },
+    });
+    await prisma.member.create({
+      data: { id: randomUUID(), organizationId: otherOrgId, userId: owner.userId, role: "member", createdAt: new Date() },
+    });
+    const sessions = await prisma.session.findMany({
+      where: { userId: owner.userId },
+      select: { id: true, activeOrganizationId: true },
+    });
+    try {
+      const response = await whileOrganizationRowHeld(
+        owner.organizationId,
+        () => sendJson(owner, "POST", "/projects", { name: "Changed scope" }, owner.cookie),
+        async (tx) => {
+          await tx.session.updateMany({
+            where: { userId: owner.userId },
+            data: { activeOrganizationId: otherOrgId },
+          });
+        },
+      );
+      expect(response.response.status).toBe(403);
+      expect(await errorMessage(response)).toEqual({
+        code: "FORBIDDEN",
+        message: "You are no longer a member of this organization.",
+      });
+      expect(await prisma.project.count({
+        where: { organizationId: owner.organizationId, name: "Changed scope" },
+      })).toBe(0);
+    } finally {
+      for (const session of sessions) {
+        await prisma.session.update({
+          where: { id: session.id },
+          data: { activeOrganizationId: session.activeOrganizationId },
+        });
+      }
+      await prisma.member.deleteMany({ where: { organizationId: otherOrgId } });
+      await prisma.organization.delete({ where: { id: otherOrgId } });
+    }
+  });
+
+  it("rejects a project write when the API key's organization scope changes while waiting", async () => {
+    const otherOrgId = `stale-key-scope-${randomUUID()}`;
+    await prisma.organization.create({
+      data: { id: otherOrgId, name: "Stale Key Scope Org", slug: otherOrgId, createdAt: new Date() },
+    });
+    const key = await prisma.apikey.findUniqueOrThrow({
+      where: { id: owner.keyId },
+      select: { referenceId: true },
+    });
+    try {
+      const response = await whileOrganizationRowHeld(
+        owner.organizationId,
+        () => sendJson(owner, "POST", "/projects", { name: "Changed key scope" }),
+        async (tx) => {
+          await tx.apikey.update({
+            where: { id: owner.keyId },
+            data: { referenceId: otherOrgId },
+          });
+        },
+      );
+      expect(response.response.status).toBe(403);
+      expect(await errorMessage(response)).toEqual({
+        code: "FORBIDDEN",
+        message: "You are no longer a member of this organization.",
+      });
+      expect(await prisma.project.count({
+        where: { organizationId: owner.organizationId, name: "Changed key scope" },
+      })).toBe(0);
+    } finally {
+      await prisma.apikey.update({
+        where: { id: owner.keyId },
+        data: { referenceId: key.referenceId },
+      });
+      await prisma.organization.delete({ where: { id: otherOrgId } });
+    }
   });
 
   it("links, changes, clears, and filters artifact project ids within the active organization", async () => {
@@ -1002,15 +1128,19 @@ describe("organization projects", () => {
     filename: string,
     content: string,
     projectId?: string,
+    cookie?: string,
   ): Promise<JsonResponse> {
     const form = new FormData();
     form.append("file", new Blob([content], { type: "text/html" }), filename);
     if (projectId !== undefined) {
       form.append("projectId", projectId);
     }
+    const headers: Record<string, string> = cookie
+      ? { cookie, origin: "http://localhost:3000" }
+      : { authorization: `Bearer ${user.apiKey}` };
     const response = await fetch(`${baseUrl}/api/v1/artifacts`, {
       method: "POST",
-      headers: { authorization: `Bearer ${user.apiKey}` },
+      headers,
       body: form,
     });
     const text = await response.text();
@@ -1077,6 +1207,129 @@ describe("organization projects", () => {
       structured: result.structuredContent,
       rpcError: body.error,
     };
+  }
+
+  async function whileOrganizationRowHeld<T>(
+    organizationId: string,
+    request: () => Promise<T>,
+    mutate: (tx: Prisma.TransactionClient) => Promise<void>,
+  ): Promise<T> {
+    let locked = (): void => {};
+    const isLocked = new Promise<void>((resolve) => {
+      locked = resolve;
+    });
+    let release = (): void => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const lock = prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM organization WHERE id = ${organizationId} FOR UPDATE`;
+      locked();
+      await held;
+      await mutate(tx);
+    }, { timeout: 20_000 });
+    try {
+      await isLocked;
+      const pending = request();
+      await waitForOrganizationRowLockWaiter(prisma);
+      release();
+      await lock;
+      return await pending;
+    } finally {
+      release();
+      await lock;
+    }
+  }
+
+  async function waitForOrganizationRowLockWaiter(client: PrismaClient): Promise<void> {
+    const started = Date.now();
+    while (Date.now() - started < 8_000) {
+      const rows = await client.$queryRaw<Array<{ waiting: number }>>`
+        SELECT COUNT(*)::int AS waiting
+        FROM pg_stat_activity
+        WHERE pid <> pg_backend_pid()
+          AND state = 'active'
+          AND wait_event_type = 'Lock'
+          AND query ILIKE '%FOR UPDATE%'
+          AND query ILIKE '%organization%'
+      `;
+      if (Number(rows[0]?.waiting ?? 0) > 0) {
+        return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    throw new Error("project write did not block on the organization row");
+  }
+
+  async function withStaleCredential<T>(
+    credential: "session-expired" | "session-removed" | "api-key-expired" | "api-key-revoked",
+    request: () => Promise<T>,
+  ): Promise<T> {
+    if (credential === "api-key-expired") {
+      const key = await prisma.apikey.findUniqueOrThrow({
+        where: { id: owner.keyId },
+        select: { expiresAt: true },
+      });
+      try {
+        return await whileOrganizationRowHeld(owner.organizationId, request, async (tx) => {
+          await tx.apikey.update({
+            where: { id: owner.keyId },
+            data: { expiresAt: new Date(Date.now() - 60_000) },
+          });
+        });
+      } finally {
+        await prisma.apikey.update({
+          where: { id: owner.keyId },
+          data: { expiresAt: key.expiresAt },
+        });
+      }
+    }
+    if (credential === "api-key-revoked") {
+      const key = await prisma.apikey.findUniqueOrThrow({
+        where: { id: owner.keyId },
+        select: { key: true, enabled: true, updatedAt: true },
+      });
+      try {
+        return await whileOrganizationRowHeld(owner.organizationId, request, async (tx) => {
+          await tx.apikey.update({
+            where: { id: owner.keyId },
+            data: { key: `invalidated:${owner.keyId}`, enabled: false, updatedAt: new Date() },
+          });
+        });
+      } finally {
+        await prisma.apikey.update({
+          where: { id: owner.keyId },
+          data: { key: key.key, enabled: key.enabled, updatedAt: key.updatedAt },
+        });
+      }
+    }
+    const sessions = await prisma.session.findMany({ where: { userId: owner.userId } });
+    if (credential === "session-expired") {
+      try {
+        return await whileOrganizationRowHeld(owner.organizationId, request, async (tx) => {
+          await tx.session.updateMany({
+            where: { userId: owner.userId },
+            data: { expiresAt: new Date(Date.now() - 60_000) },
+          });
+        });
+      } finally {
+        for (const session of sessions) {
+          await prisma.session.update({
+            where: { id: session.id },
+            data: { expiresAt: session.expiresAt },
+          });
+        }
+      }
+    }
+    try {
+      return await whileOrganizationRowHeld(owner.organizationId, request, async (tx) => {
+        await tx.session.deleteMany({ where: { userId: owner.userId } });
+      });
+    } finally {
+      if (sessions.length > 0) {
+        await prisma.session.createMany({ data: sessions });
+      }
+    }
   }
 
   async function errorMessage(result: JsonResponse) {

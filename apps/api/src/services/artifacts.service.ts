@@ -176,7 +176,11 @@ export class ArtifactsService {
         name,
         objectKey,
         uploadedAt: new Date(),
-        membership: { memberId: actor.membershipId, apiKeyId: actor.apiKey?.id ?? null },
+        membership: {
+          memberId: actor.membershipId,
+          sessionId: actor.sessionId,
+          apiKeyId: actor.apiKey?.id ?? null,
+        },
       });
       return this.toDto(record, null, actor.organization.id);
     } catch (error) {

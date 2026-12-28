@@ -11,6 +11,7 @@ export type ProjectRecord = {
 
 export type ProjectMembership = {
   memberId: string;
+  sessionId: string | null;
   apiKeyId: string | null;
 };
 

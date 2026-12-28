@@ -36,7 +36,10 @@ export interface SubscriptionSnapshot {
 }
 
 export interface PlanChangePreview {
-  amountDueNow: number; // minor units, tax included; map from immediate_transaction
+  amountDueNow: number; // minor units, tax included
+  creditToBalance: number; // minor units credited to the customer balance
+  creditKind?: "balance" | "proration";
+  prorationCredit?: number;
   currency: string;
   nextBilledAt: Date | null;
 }
@@ -79,7 +82,10 @@ export interface CustomerBindingResult {
   status: CustomerBindingStatus;
   providerCustomerId: string;
   taggedOrganizationId: string | null;
+  historyOrganizationId?: string | null;
 }
+
+
 
 export interface TransactionItem {
   priceId: string;
@@ -93,6 +99,7 @@ export interface TransactionDetails {
   items: TransactionItem[];
   origin?: string | null;
   collectionMode?: string | null;
+  billingPeriodEnd?: Date | null;
 }
 
 export interface CustomerTransaction {
@@ -133,7 +140,9 @@ export interface BillingProvider {
     extraSeats: number;
     attemptId: string;
     attributableCustomerIds?: readonly string[];
-    onCustomerResolved?: (providerCustomerId: string) => Promise<void>;
+    // The second argument is true only when the adapter created the customer
+    // through the server-controlled customer API for this organization.
+    onCustomerResolved?: (providerCustomerId: string, serverCreated?: boolean) => Promise<void>;
     // Must commit before POST /transactions; if it rejects, the transaction POST must not be sent.
     onBeforeTransactionCreate?: () => Promise<void>;
     // Milliseconds since epoch. The caller fills this from onBeforeTransactionCreate; the adapter
@@ -160,7 +169,7 @@ export interface BillingProvider {
     i: { providerSubscriptionId: string; plan: PlanKey; interval: Interval; extraSeats: number },
     options: ChangePlanOptions,
   ): Promise<void>;
-  createPortalSession(i: { providerCustomerId: string; providerSubscriptionId: string }): Promise<{ url: string }>;
+  createPortalSession(i: { providerCustomerId: string; providerSubscriptionIds: readonly string[] }): Promise<{ url: string }>;
   verifyWebhookEnvelope(
     rawBody: Uint8Array,
     headers: Record<string, string | string[] | undefined>,

@@ -382,21 +382,35 @@ export function BillingChangeDialog({
               <p className="font-semibold">{formatPlanName(selectedPlan.key)}</p>
               <p>
                 {formatMoney(
-                  selectedPlan.price.amount,
+                  selectedPlan.price.amount +
+                    (selectedPlan.extraSeatPrice?.amount ?? 0) * extraSeats,
                   selectedPlan.price.currency,
                 )}{" / "}
                 {selectedPlan.interval}
               </p>
-              <p>Included seats: {selectedPlan.includedSeats}</p>
-              <p>Total seats: {selectedPlan.includedSeats + extraSeats}</p>
               {selectedPlan.allowsExtraSeats && selectedPlan.extraSeatPrice && (
                 <p>
-                  Extra seat price:{" "}
+                  Base{" "}
+                  {formatMoney(selectedPlan.price.amount, selectedPlan.price.currency)} +{" "}
                   {formatMoney(
                     selectedPlan.extraSeatPrice.amount,
                     selectedPlan.extraSeatPrice.currency,
-                  )}
+                  )}{" "}
+                  per extra seat
                 </p>
+              )}
+              <p>Included seats: {selectedPlan.includedSeats}</p>
+              <p>Total seats: {selectedPlan.includedSeats + extraSeats}</p>
+              {selectedPlan.allowsExtraSeats && (
+                <span className="sr-only" aria-live="polite" aria-atomic="true">
+                  {formatMoney(
+                    selectedPlan.price.amount +
+                      (selectedPlan.extraSeatPrice?.amount ?? 0) * extraSeats,
+                    selectedPlan.price.currency,
+                  )}{" / "}
+                  {selectedPlan.interval}. Total seats:{" "}
+                  {selectedPlan.includedSeats + extraSeats}.
+                </span>
               )}
             </section>
           )}
@@ -416,14 +430,26 @@ export function BillingChangeDialog({
           {preview && (
             <section className="mt-4 rounded-xl border border-border bg-muted/40 p-4">
               <p>
-                Amount due now:{" "}
-                {preview.amountDueNow < 0
-                  ? `Credit of ${formatMoney(
-                      Math.abs(preview.amountDueNow),
-                      preview.currency,
-                    )}`
-                  : formatMoney(preview.amountDueNow, preview.currency)}
+                Amount due now: {formatMoney(preview.amountDueNow, preview.currency)}
               </p>
+              {((preview.prorationCredit ?? 0) > 0 ||
+                ((preview.creditToBalance ?? 0) > 0 &&
+                  preview.creditKind === "proration")) && (
+                <p>
+                  Proration credit:{" "}
+                  {formatMoney(
+                    preview.prorationCredit ?? preview.creditToBalance ?? 0,
+                    preview.currency,
+                  )}
+                </p>
+              )}
+              {(preview.creditToBalance ?? 0) > 0 &&
+                preview.creditKind !== "proration" && (
+                  <p>
+                    Credit to balance:{" "}
+                    {formatMoney(preview.creditToBalance ?? 0, preview.currency)}
+                  </p>
+                )}
               {preview.nextBilledAt != null && (
                 <p>
                   Next billing date: {formatDateUtc(preview.nextBilledAt)}

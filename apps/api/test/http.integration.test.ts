@@ -4052,6 +4052,113 @@ describe("HTTP API", () => {
     }
   });
 
+  it("does not change the project link when the session expires while the update waits", async () => {
+    const projectId = randomUUID();
+    const artifactId = randomUUID();
+    await prisma.project.create({
+      data: { id: projectId, organizationId: localOrganizationFixture.id, createdByUserId: owner.userId, name: "Session expiry responsibility" },
+    });
+    await prisma.artifact.create({
+      data: {
+        id: artifactId,
+        creatorUserId: owner.userId,
+        organizationId: localOrganizationFixture.id,
+        projectId,
+        accessType: "private",
+        type: "general",
+        name: "Session expiry test artifact",
+        mimeType: "text/html",
+        sizeBytes: 5,
+        objectKey: `${artifactId}.html`,
+        uploadedAt: new Date(),
+      },
+    });
+    const sessions = await prisma.session.findMany({ where: { userId: owner.userId } });
+    try {
+      const response = await whileArtifactRowHeld(
+        artifactId,
+        () => patchProjectLink(
+          baseUrl,
+          artifactId,
+          { projectId: null },
+          { cookie: owner.cookie, headers: { origin: "http://localhost:3000" } },
+        ),
+        async (tx) => {
+          await tx.session.updateMany({
+            where: { userId: owner.userId },
+            data: { expiresAt: new Date(Date.now() - 60_000) },
+          });
+        },
+      );
+      expect(response.status).not.toBe(500);
+      expect(response.status).toBe(404);
+      expect(await errorOf(response)).toEqual({
+        code: "ARTIFACT_NOT_FOUND",
+        message: "Artifact was not found.",
+      });
+      expect((await prisma.artifact.findUniqueOrThrow({ where: { id: artifactId } })).projectId).toBe(projectId);
+    } finally {
+      for (const session of sessions) {
+        await prisma.session.update({
+          where: { id: session.id },
+          data: { expiresAt: session.expiresAt },
+        });
+      }
+      await prisma.artifact.delete({ where: { id: artifactId } });
+      await prisma.project.delete({ where: { id: projectId } });
+    }
+  });
+
+  it("does not change the project link when the API key expires while the update waits", async () => {
+    const projectId = randomUUID();
+    const artifactId = randomUUID();
+    await prisma.project.create({
+      data: { id: projectId, organizationId: localOrganizationFixture.id, createdByUserId: owner.userId, name: "API key expiry responsibility" },
+    });
+    await prisma.artifact.create({
+      data: {
+        id: artifactId,
+        creatorUserId: owner.userId,
+        organizationId: localOrganizationFixture.id,
+        projectId,
+        accessType: "private",
+        type: "general",
+        name: "API key expiry test artifact",
+        mimeType: "text/html",
+        sizeBytes: 5,
+        objectKey: `${artifactId}.html`,
+        uploadedAt: new Date(),
+      },
+    });
+    const key = await prisma.apikey.findUniqueOrThrow({ where: { id: owner.keyId } });
+    try {
+      const response = await whileArtifactRowHeld(
+        artifactId,
+        () => patchProjectLink(baseUrl, artifactId, { projectId: null }, { apiKey: owner.apiKey }),
+        async (tx) => {
+          await tx.apikey.update({
+            where: { id: owner.keyId },
+            data: { expiresAt: new Date(Date.now() - 60_000) },
+          });
+        },
+      );
+      expect(response.status).not.toBe(500);
+      expect(response.status).toBe(404);
+      expect(await errorOf(response)).toEqual({
+        code: "ARTIFACT_NOT_FOUND",
+        message: "Artifact was not found.",
+      });
+      expect((await prisma.artifact.findUniqueOrThrow({ where: { id: artifactId } })).projectId).toBe(projectId);
+    } finally {
+      await prisma.apikey.update({
+        where: { id: owner.keyId },
+        data: { expiresAt: key.expiresAt },
+      });
+      await prisma.artifact.delete({ where: { id: artifactId } });
+      await prisma.project.delete({ where: { id: projectId } });
+    }
+  });
+
   it("returns 409 when the confirmed organization disappears before the foreign-key check", async () => {
     const { orgB, artifactId } = await prepareLockedShare("lock-org-fk");
     await installArtifactUpdateAudit(prisma);

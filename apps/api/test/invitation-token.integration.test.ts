@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { PrismaClient } from "@prisma/client";
@@ -691,6 +691,79 @@ describe("invitation tokens and API key creator migration", () => {
     }
     expect(await prisma.member.count({ where: { id: "key-member-new" } })).toBe(1);
     expect(await functionExists(prisma)).toBe(false);
+  });
+});
+
+describe("invitation UTC cutover", () => {
+  const projectMigrationName = "20261227000000_add_projects";
+  let isolated: IsolatedDatabase | undefined;
+  let client: Client | undefined;
+  let projectMigrationSql = "";
+
+  beforeAll(async () => {
+    isolated = await createIsolatedDatabase();
+    const migrationsRoot = fileURLToPath(new URL("../prisma/migrations", import.meta.url));
+    const names = readdirSync(migrationsRoot, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name)
+      .sort();
+    const projectIndex = names.indexOf(projectMigrationName);
+    expect(projectIndex).toBeGreaterThanOrEqual(0);
+    client = new Client({ connectionString: isolated.databaseUrl });
+    await client.connect();
+    for (const name of names.slice(0, projectIndex)) {
+      await client.query(readFileSync(`${migrationsRoot}/${name}/migration.sql`, "utf8"));
+    }
+    projectMigrationSql = readFileSync(`${migrationsRoot}/${projectMigrationName}/migration.sql`, "utf8");
+  });
+
+  afterAll(async () => {
+    await client?.end();
+    if (isolated) {
+      await dropIsolatedDatabase(isolated);
+    }
+  });
+
+  it("expires pending invitations and clears legacy cooldown timestamps at the cutover", async () => {
+    if (!client) {
+      throw new Error("Cutover database client was not initialized.");
+    }
+    await client.query("BEGIN");
+    await client.query("SET LOCAL timezone = 'Asia/Jerusalem'");
+    await client.query(`
+      INSERT INTO "user" ("id", "name", "email", "emailVerified", "createdAt", "updatedAt")
+      VALUES ('cutover-user', 'Cutover User', 'cutover@example.com', true, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+    `);
+    await client.query(`
+      INSERT INTO organization ("id", "name", "slug", "createdAt")
+      VALUES ('cutover-org', 'Cutover Org', 'cutover-org', CURRENT_TIMESTAMP)
+    `);
+    await client.query(`
+      INSERT INTO invitation (
+        id, "organizationId", email, role, status, "expiresAt", "createdAt", "inviterId", "tokenHash", "lastSentAt"
+      ) VALUES
+        ('cutover-pending', 'cutover-org', 'pending@example.com', 'member', 'pending',
+         CURRENT_TIMESTAMP + interval '7 days', CURRENT_TIMESTAMP, 'cutover-user', '${"a".repeat(64)}', CURRENT_TIMESTAMP),
+        ('cutover-accepted', 'cutover-org', 'accepted@example.com', 'member', 'accepted',
+         CURRENT_TIMESTAMP + interval '7 days', CURRENT_TIMESTAMP, 'cutover-user', NULL, CURRENT_TIMESTAMP),
+        ('cutover-expired', 'cutover-org', 'expired@example.com', 'member', 'expired',
+         CURRENT_TIMESTAMP - interval '7 days', CURRENT_TIMESTAMP, 'cutover-user', NULL, CURRENT_TIMESTAMP)
+    `);
+    await client.query("COMMIT");
+
+    await client.query("BEGIN");
+    await client.query(projectMigrationSql);
+    await client.query("COMMIT");
+
+    const rows = await client.query<{ id: string; status: string; tokenHash: string | null; lastSentAt: Date | null }>(
+      `SELECT id, status, "tokenHash", "lastSentAt" FROM invitation ORDER BY id`,
+    );
+    expect(rows.rows).toEqual([
+      { id: "cutover-accepted", status: "accepted", tokenHash: null, lastSentAt: null },
+      { id: "cutover-expired", status: "expired", tokenHash: null, lastSentAt: null },
+      { id: "cutover-pending", status: "expired", tokenHash: null, lastSentAt: null },
+    ]);
+    expect(projectMigrationSql).not.toContain("ALTER DATABASE");
   });
 });
 

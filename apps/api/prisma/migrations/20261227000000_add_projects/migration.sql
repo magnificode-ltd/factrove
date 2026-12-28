@@ -40,7 +40,25 @@ ALTER TABLE "project" ADD CONSTRAINT "project_organization_id_fkey" FOREIGN KEY 
 ALTER TABLE "project" ADD CONSTRAINT "project_created_by_user_id_fkey" FOREIGN KEY ("created_by_user_id") REFERENCES "user"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
 
 -- AddForeignKey
-ALTER TABLE "artifact" ADD CONSTRAINT "artifact_organization_id_project_id_fkey" FOREIGN KEY ("organization_id", "project_id") REFERENCES "project"("organization_id", "id") ON DELETE SET NULL ("project_id") ON UPDATE RESTRICT;
+ALTER TABLE "artifact" ADD CONSTRAINT "artifact_organization_id_project_id_fkey" FOREIGN KEY ("organization_id", "project_id") REFERENCES "project"("organization_id", "id") ON DELETE RESTRICT ON UPDATE RESTRICT;
+
+-- Deleting a project clears only the artifact's project link before the composite
+-- foreign key is checked. Prisma cannot express a column-specific referential action,
+-- so the schema uses ON DELETE RESTRICT and this trigger preserves organization_id.
+CREATE OR REPLACE FUNCTION factrove_clear_project_links() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+  UPDATE artifact
+  SET project_id = NULL
+  WHERE organization_id = OLD.organization_id
+    AND project_id = OLD.id;
+  RETURN OLD;
+END;
+$$;
+
+CREATE TRIGGER factrove_clear_project_links
+BEFORE DELETE ON project
+FOR EACH ROW EXECUTE FUNCTION factrove_clear_project_links();
 
 -- An artifact and its linked project must belong to the same organization. Moving an
 -- artifact between organizations clears the project link atomically; linking a project
@@ -93,3 +111,20 @@ $$;
 CREATE TRIGGER factrove_project_organization_guard
 BEFORE UPDATE OF organization_id ON project
 FOR EACH ROW EXECUTE FUNCTION factrove_project_organization_guard();
+
+-- Invitation timestamps are timezone-less TIMESTAMP values written by the old
+-- application with the database session's local CURRENT_TIMESTAMP. This release
+-- interprets them as UTC, and the historical zone is not recorded per row. Expire
+-- pending invitations that existed before this cutover so their lifetime cannot be
+-- extended by an unknown offset, and clear legacy cooldown timestamps so resends
+-- start from UTC immediately.
+UPDATE invitation
+SET status = 'expired',
+    "tokenHash" = NULL,
+    "lastSentAt" = NULL
+WHERE status = 'pending';
+
+UPDATE invitation
+SET "lastSentAt" = NULL
+WHERE status <> 'pending'
+  AND "lastSentAt" IS NOT NULL;

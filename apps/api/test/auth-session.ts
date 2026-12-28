@@ -3,6 +3,17 @@ import type { PrismaClient } from "@prisma/client";
 
 export const TEST_AUTH_SECRET = "factrove-test-auth-secret-32chars-min";
 
+let testClientAddress = 0;
+
+function nextTestClientAddress(): string {
+  // Keep setup traffic from unrelated tests in separate per-client rate-limit buckets.
+  // 198.19.0.0/16 is reserved for benchmarking and is only used by local test requests.
+  testClientAddress += 1;
+  const thirdOctet = Math.floor((testClientAddress - 1) / 254);
+  const fourthOctet = ((testClientAddress - 1) % 254) + 1;
+  return `198.19.${thirdOctet}.${fourthOctet}`;
+}
+
 export type SignedUpUser = {
   userId: string;
   email: string;
@@ -29,6 +40,7 @@ export async function signUp(
     headers: {
       "content-type": "application/json",
       origin: "http://localhost:3000",
+      "x-forwarded-for": nextTestClientAddress(),
     },
     body: JSON.stringify({
       email: input.email,
@@ -64,6 +76,7 @@ export async function createSessionApiKey(
       "content-type": "application/json",
       cookie,
       origin: "http://localhost:3000",
+      "x-forwarded-for": nextTestClientAddress(),
     },
     body: JSON.stringify({ name: keyName }),
   });
@@ -93,6 +106,7 @@ export async function createFirstOrganization(
       "content-type": "application/json",
       cookie,
       origin: "http://localhost:3000",
+      "x-forwarded-for": nextTestClientAddress(),
     },
     body: JSON.stringify({ name }),
   });

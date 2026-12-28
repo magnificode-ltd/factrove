@@ -101,6 +101,20 @@ function markRequestNotSent<T>(error: T): T {
   return error;
 }
 
+function markCustomerProvisioningUnresolved<T>(error: T): T {
+  if (typeof error === "object" && error !== null) {
+    (error as { customerProvisioningUnresolved?: boolean }).customerProvisioningUnresolved = true;
+  }
+  return error;
+}
+
+function isDefinitiveCustomerCreationFailure(error: unknown): boolean {
+  return error instanceof PaddleApiError &&
+    error.status >= 400 &&
+    error.status < 500 &&
+    error.status !== 408;
+}
+
 function deadlineExceededError(): Error {
   return markRequestNotSent(new Error("Paddle request deadline exceeded"));
 }
@@ -206,17 +220,6 @@ function isRetryableScanError(error: unknown): boolean {
   ) || !(error instanceof PaddleApiError);
 }
 
-function subscriptionPortalUrl(url: string | null, subscriptionId: string): string | null {
-  if (url === null) {
-    return null;
-  }
-  try {
-    return new URL(url).searchParams.get("subscription_id") === subscriptionId ? url : null;
-  } catch {
-    return null;
-  }
-}
-
 const PORTAL_HOSTNAMES = [
   "customer-portal.paddle.com",
   "sandbox-customer-portal.paddle.com",
@@ -232,10 +235,6 @@ function portalSessionUrl(url: string): string {
   if (parsed.protocol !== "https:" || !PORTAL_HOSTNAMES.includes(parsed.hostname)) {
     throw new PaddleApiError(200, "missing_portal_url");
   }
-  if (!parsed.searchParams.has("token")) {
-    return url;
-  }
-  parsed.searchParams.delete("token");
   return parsed.toString();
 }
 
@@ -454,19 +453,20 @@ export class PaddleProvider implements BillingProvider {
     extraSeats: number;
     attemptId: string;
     attributableCustomerIds?: readonly string[];
-    onCustomerResolved?: (providerCustomerId: string) => Promise<void>;
+    onCustomerResolved?: (providerCustomerId: string, serverCreated?: boolean) => Promise<void>;
     onBeforeTransactionCreate?: () => Promise<void>;
     deadline?: number;
   }): Promise<CheckoutSessionResult> {
     const items = await this.buildItems(i.plan, i.interval, i.extraSeats);
-    const customerId = await this.findOrCreateCustomer(
+    const customer = await this.findOrCreateCustomer(
       i.email,
       i.organizationId,
       i.attributableCustomerIds ?? [],
     );
+    const customerId = customer.providerCustomerId;
     // Persisting the customer before creating the transaction lets a lost transaction response be reconciled.
     if (typeof i.onCustomerResolved === "function") {
-      await i.onCustomerResolved(customerId);
+      await i.onCustomerResolved(customerId, customer.serverCreated);
     }
     // Committing the dispatch mark before the POST distinguishes attempts that may have reached
     // Paddle from attempts that can be retired safely. A failed mark prevents sending the POST.
@@ -509,23 +509,28 @@ export class PaddleProvider implements BillingProvider {
     email: string,
     organizationId: string,
     attributableCustomerIds: readonly string[],
-  ): Promise<string> {
+  ): Promise<{ providerCustomerId: string; serverCreated: boolean }> {
     const attributable = new Set(attributableCustomerIds);
     const existing = await this.customersByEmail(email);
     const resolved = await this.resolveEmailCustomer(existing, organizationId, attributable);
     if (resolved !== null) {
-      return resolved;
+      return { providerCustomerId: resolved, serverCreated: false };
     }
     try {
       const created = await this.request("POST", this.baseUrl + "/customers", {
         email,
-        custom_data: { organization_id: organizationId },
+        // New customer IDs begin with an empty provider history. This durable
+        // marker lets the overview portal distinguish them from legacy IDs.
+        custom_data: {
+          organization_id: organizationId,
+          billing_history_organization_id: organizationId,
+        },
       });
       const id = stringField(asRecord(created.data), "id");
       if (id === null) {
         throw new PaddleApiError(200, "missing_customer_id");
       }
-      return id;
+      return { providerCustomerId: id, serverCreated: true };
     } catch (error) {
       if (
         error instanceof PaddleApiError &&
@@ -535,11 +540,20 @@ export class PaddleProvider implements BillingProvider {
         const raced = await this.customersByEmail(email);
         const resolvedRace = await this.resolveEmailCustomer(raced, organizationId, attributable);
         if (resolvedRace !== null) {
-          return resolvedRace;
+          return { providerCustomerId: resolvedRace, serverCreated: false };
         }
         throw this.customerConflict();
       }
-      throw error;
+      if (
+        typeof error === "object" &&
+        error !== null &&
+        (error as { requestNotSent?: unknown }).requestNotSent === true
+      ) {
+        throw error;
+      }
+      throw isDefinitiveCustomerCreationFailure(error)
+        ? error
+        : markCustomerProvisioningUnresolved(error);
     }
   }
 
@@ -677,6 +691,8 @@ export class PaddleProvider implements BillingProvider {
     };
   }
 
+  // Known server-owned IDs are accepted as before. Older records can also be
+  // recovered when Paddle itself carries an exact organization marker.
   async checkCustomerBound(i: {
     organizationId: string;
     providerCustomerId: string;
@@ -720,16 +736,46 @@ export class PaddleProvider implements BillingProvider {
     const next = asRecord(data.next_transaction);
     const immediateTotals = asRecord(asRecord(immediate?.details)?.totals);
     const grandTotal = stringField(immediateTotals, "grand_total");
+    const updateSummary = asRecord(data.update_summary);
+    const summaryResult = asRecord(updateSummary?.result);
+    const summaryCredit = asRecord(updateSummary?.credit);
+    const summaryAction = stringField(summaryResult, "action");
+    const summaryAmount = stringField(summaryResult, "amount");
+    const summaryCreditAmount = stringField(summaryCredit, "amount");
+    const creditToBalance = stringField(immediateTotals, "credit_to_balance") ??
+      stringField(asRecord(asRecord(data.update_summary)?.result), "credit_to_balance");
     if (data.immediate_transaction === undefined) {
       throw new PaddleApiError(200, "invalid_preview_total");
     }
     let amountDueNow = 0;
     if (data.immediate_transaction !== null) {
-      if (immediate === null || grandTotal === null || !/^\d+$/.test(grandTotal)) {
+      if (immediate === null || grandTotal === null || !/^-?\d+$/.test(grandTotal)) {
         throw new PaddleApiError(200, "invalid_preview_total");
       }
       amountDueNow = Number.parseInt(grandTotal, 10);
     }
+    let prorationCredit = 0;
+    if (summaryAction !== null) {
+      if (
+        (summaryAction !== "credit" && summaryAction !== "charge") ||
+        summaryAmount === null ||
+        !/^-?\d+$/.test(summaryAmount)
+      ) {
+        throw new PaddleApiError(200, "invalid_preview_total");
+      }
+      if (summaryAction === "credit") prorationCredit = Math.abs(Number.parseInt(summaryAmount, 10));
+    }
+    if (summaryCreditAmount !== null) {
+      if (!/^-?\d+$/.test(summaryCreditAmount)) {
+        throw new PaddleApiError(200, "invalid_preview_total");
+      }
+      prorationCredit = Math.abs(Number.parseInt(summaryCreditAmount, 10));
+    }
+    const parsedBalanceCredit = creditToBalance !== null && /^\d+$/.test(creditToBalance)
+      ? Number.parseInt(creditToBalance, 10)
+      : 0;
+    const hasBalanceCredit = parsedBalanceCredit > 0;
+    const creditAmount = hasBalanceCredit ? parsedBalanceCredit : prorationCredit;
     const currency =
       stringField(immediateTotals, "currency_code") ??
       stringField(asRecord(asRecord(next?.details)?.totals), "currency_code") ??
@@ -742,6 +788,9 @@ export class PaddleProvider implements BillingProvider {
       stringField(data, "next_billed_at");
     return {
       amountDueNow,
+      creditToBalance: creditAmount,
+      creditKind: hasBalanceCredit ? "balance" : "proration",
+      ...(prorationCredit > 0 ? { prorationCredit } : {}),
       currency,
       nextBilledAt: startsAt === null ? null : new Date(startsAt),
     };
@@ -782,33 +831,19 @@ export class PaddleProvider implements BillingProvider {
 
   async createPortalSession(i: {
     providerCustomerId: string;
-    providerSubscriptionId: string;
+    providerSubscriptionIds: readonly string[];
   }): Promise<{ url: string }> {
     const raw = await this.request(
       "POST",
       `${this.baseUrl}/customers/${encodeURIComponent(i.providerCustomerId)}/portal-sessions`,
-      { subscription_ids: [i.providerSubscriptionId] },
+      { subscription_ids: [...new Set(i.providerSubscriptionIds)].slice(0, 25) },
     );
+    // Paddle uses the same session credential for subscription deep links and
+    // the general overview. The overview is the authenticated portal required
+    // by FCT-92, so the controller must prove exclusive customer ownership.
     const urls = asRecord(unwrapData(raw).urls);
-    const subscriptions = Array.isArray(urls?.subscriptions) ? urls.subscriptions : [];
-    const hasSubscriptionIds = subscriptions.some(
-      (entry) => stringField(asRecord(entry), "id") !== null,
-    );
-    let subscription: Record<string, unknown> | null = null;
-    if (hasSubscriptionIds) {
-      subscription =
-        subscriptions
-          .map((entry) => asRecord(entry))
-          .find((entry) => stringField(entry, "id") === i.providerSubscriptionId) ?? null;
-    } else if (subscriptions.length === 1) {
-      subscription = asRecord(subscriptions[0]);
-    }
-    const paymentMethodUrl = stringField(subscription, "update_subscription_payment_method");
-    const cancelUrl = stringField(subscription, "cancel_subscription");
-    const url = hasSubscriptionIds
-      ? paymentMethodUrl ?? cancelUrl
-      : subscriptionPortalUrl(paymentMethodUrl, i.providerSubscriptionId) ??
-        subscriptionPortalUrl(cancelUrl, i.providerSubscriptionId);
+    const general = asRecord(urls?.general);
+    const url = stringField(general, "overview");
     if (url === null) {
       throw new PaddleApiError(200, "missing_portal_url");
     }
@@ -945,6 +980,8 @@ export class PaddleProvider implements BillingProvider {
     const items = transactionItems(transaction.items);
     const origin = stringField(transaction, "origin");
     const collectionMode = stringField(transaction, "collection_mode");
+    const periodEndValue = stringField(asRecord(transaction.billing_period), "ends_at");
+    const periodEnd = periodEndValue === null ? null : new Date(periodEndValue);
     return {
       status,
       providerCustomerId: stringField(transaction, "customer_id"),
@@ -952,6 +989,7 @@ export class PaddleProvider implements BillingProvider {
       items,
       ...(origin === null ? {} : { origin }),
       ...(collectionMode === null ? {} : { collectionMode }),
+      ...(periodEnd !== null && Number.isFinite(periodEnd.getTime()) ? { billingPeriodEnd: periodEnd } : {}),
     };
   }
 

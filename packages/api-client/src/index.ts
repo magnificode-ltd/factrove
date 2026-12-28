@@ -116,8 +116,9 @@ export interface FactroveClient {
   listOfferedPlans(): Promise<OfferedPlansResponse>;
   /** Client-side checkout configuration. Session only. */
   getCheckoutConfig(): Promise<CheckoutConfigResponse>;
-  /** Classifies a pay-page transaction for the caller's current organization. Session owner only. */
+  /** Classifies a pay-page transaction and records payment recovery for the caller's current organization. Session owner only. */
   getPayTransaction(transactionId: string): Promise<BillingPayTransactionResponse>;
+  getCheckoutConfirmation(transactionId: string): Promise<BillingPayTransactionResponse>;
   /** Creates a checkout session for the caller's current organization. Session owner only. */
   createCheckoutSession(body: BillingChangeRequest): Promise<BillingRedirectResponse>;
   /** Cancels the organization's open checkout, optionally only the given transaction. Session owner only. */
@@ -343,12 +344,22 @@ export function createFactroveClient(options: FactroveClientOptions): FactrovePr
   return {
     getContext: () => request("/context", { method: "GET" }, contextEnvelopeSchema),
     getEntitlements: () => request("/entitlements", { method: "GET" }, entitlementsSchema),
-    getBillingSubscription: () => request("/billing/subscription", { method: "GET" }, billingSubscriptionResponseSchema),
+    getBillingSubscription: () => request(
+      "/billing/subscription?extensions=v2",
+      { method: "GET" },
+      billingSubscriptionResponseSchema,
+    ),
     listOfferedPlans: () => request("/billing/plans?display=1", { method: "GET" }, offeredPlansResponseSchema),
     getCheckoutConfig: () => request("/billing/checkout-config", { method: "GET" }, checkoutConfigResponseSchema),
     getPayTransaction: (transactionId: string) =>
       request(
-        `/billing/pay-transactions/${encodeURIComponent(transactionId)}`,
+        `/billing/pay-transactions/${encodeURIComponent(transactionId)}?extensions=v2`,
+        { method: "POST" },
+        billingPayTransactionResponseSchema
+      ),
+    getCheckoutConfirmation: (transactionId: string) =>
+      request(
+        `/billing/checkout-confirmations/${encodeURIComponent(transactionId)}`,
         { method: "GET" },
         billingPayTransactionResponseSchema
       ),
@@ -372,7 +383,7 @@ export function createFactroveClient(options: FactroveClientOptions): FactrovePr
       request("/billing/portal-sessions", { method: "POST" }, billingRedirectResponseSchema),
     previewPlanChange: (body) =>
       request(
-        "/billing/plan-change-previews",
+        "/billing/plan-change-previews?extensions=v2",
         {
           method: "POST",
           headers: { "content-type": "application/json" },

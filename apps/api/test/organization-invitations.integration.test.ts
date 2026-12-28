@@ -88,9 +88,10 @@ describe("organization invitations", () => {
   it("lists members for any member and pending invitations for an owner", async () => {
     const ada = await owner("roster");
     const bea = await register({ email: nextEmail("roster-member"), password: "password-123", name: "Bea Member" });
+    const beaMemberId = randomUUID();
     await prisma.member.create({
       data: {
-        id: randomUUID(),
+        id: beaMemberId,
         organizationId: ada.organizationId,
         userId: bea.userId,
         role: "member",
@@ -144,6 +145,42 @@ describe("organization invitations", () => {
     const badCursor = await getJson("/organization/members?cursor=missing-member", ada.cookie);
     expect(badCursor.response.status).toBe(400);
     expect(badCursor.body.error?.code).toBe("INVALID_REQUEST");
+
+    await prisma.member.delete({ where: { id: beaMemberId } });
+    const removedCursor = await getJson(`/organization/members?limit=1&cursor=${beaMemberId}`, ada.cookie);
+    expect(removedCursor.response.status).toBe(400);
+    expect(removedCursor.body.error?.code).toBe("INVALID_REQUEST");
+  });
+
+  it("paginates invitations atomically and rejects a cursor invitation that was removed", async () => {
+    const ada = await owner("invitation-pages");
+    const firstInvitation = await postJson("/organization/invitations", ada.cookie, {
+      email: nextEmail("invitation-page-a"),
+    });
+    const secondInvitation = await postJson("/organization/invitations", ada.cookie, {
+      email: nextEmail("invitation-page-b"),
+    });
+    expect(firstInvitation.response.status).toBe(201);
+    expect(secondInvitation.response.status).toBe(201);
+
+    const first = await getJson("/organization/invitations?limit=1", ada.cookie);
+    expect(first.response.status).toBe(200);
+    expect(first.body.invitations).toHaveLength(1);
+    expect(first.body.nextCursor).toBe(first.body.invitations?.[0]?.id);
+    const second = await getJson(`/organization/invitations?limit=1&cursor=${first.body.nextCursor}`, ada.cookie);
+    expect(second.response.status).toBe(200);
+    expect(second.body.invitations).toHaveLength(1);
+    expect(second.body.invitations?.[0]?.id).not.toBe(first.body.invitations?.[0]?.id);
+    expect(second.body.nextCursor).toBeNull();
+
+    const badCursor = await getJson("/organization/invitations?cursor=missing-invitation", ada.cookie);
+    expect(badCursor.response.status).toBe(400);
+    expect(badCursor.body.error?.code).toBe("INVALID_REQUEST");
+
+    await prisma.invitation.delete({ where: { id: first.body.nextCursor ?? "" } });
+    const removedCursor = await getJson(`/organization/invitations?limit=1&cursor=${first.body.nextCursor}`, ada.cookie);
+    expect(removedCursor.response.status).toBe(400);
+    expect(removedCursor.body.error?.code).toBe("INVALID_REQUEST");
   });
 
   it("creates, lists, resends, and revokes without returning a secret", async () => {

@@ -834,6 +834,63 @@ describe("lifecycle job", () => {
     });
   });
 
+  it("rolls back project deletion and claims when eligibility is lost while the delete waits", async () => {
+    const port = app.get(CoreOrgPurge);
+    const org = await seedOrganization("real-recheck-delete-wait", CREATED, 1, 0);
+    const projectId = await addProject(org.organizationId, org.ownerUserId);
+    const artifactId = await addArtifact(org.organizationId, org.ownerUserId);
+    await prisma.artifact.update({ where: { id: artifactId }, data: { projectId } });
+
+    let locked = (): void => {};
+    const isLocked = new Promise<void>((resolve) => {
+      locked = resolve;
+    });
+    let release = (): void => {};
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const lock = prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM project WHERE id = ${projectId}::uuid FOR UPDATE`;
+      locked();
+      await held;
+    }, { timeout: 20_000 });
+    await isLocked;
+
+    let eligible = true;
+    const purge = port.purge(org.organizationId, async () => eligible, () => false);
+    const started = Date.now();
+    let waiting = false;
+    while (Date.now() - started < 3_000) {
+      const rows = await prisma.$queryRaw<Array<{ waiting: number }>>`
+        SELECT COUNT(*)::int AS waiting
+        FROM pg_stat_activity
+        WHERE datname = current_database()
+          AND pid <> pg_backend_pid()
+          AND state = 'active'
+          AND wait_event_type = 'Lock'
+          AND query ILIKE '%DELETE%'
+          AND query ILIKE '%project%'
+      `;
+      if (Number(rows[0]?.waiting ?? 0) > 0) {
+        waiting = true;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    expect(waiting).toBe(true);
+
+    eligible = false;
+    release();
+    await lock;
+
+    expect(await purge).toBeNull();
+    expect((await prisma.project.findUnique({ where: { id: projectId } }))?.organizationId).toBe(org.organizationId);
+    expect(await prisma.artifact.findUnique({ where: { id: artifactId }, select: { projectId: true, deletionClaim: true } })).toEqual({
+      projectId,
+      deletionClaim: null,
+    });
+  });
+
   it("does not announce deletion in a notice when the subscription row is inconsistent", async () => {
     await addMarker();
     const org = await seedOrganization("notice-inconsistent", CREATED, 1, 0);

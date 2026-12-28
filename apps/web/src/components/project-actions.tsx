@@ -235,7 +235,7 @@ export function ProjectActions({
         aria-labelledby={titleId}
         aria-describedby={descriptionId}
         data-testid={mode === "edit" ? "project-edit-dialog" : "project-delete-dialog"}
-        className="w-full max-w-md overflow-hidden rounded-[14px] border border-border bg-white p-5 shadow-[0_24px_48px_-24px_color-mix(in_srgb,var(--peri-d)_60%,transparent)]"
+        className="max-h-[min(40rem,calc(100dvh-2rem))] w-full max-w-md overflow-y-auto rounded-[14px] border border-border bg-white p-5 shadow-[0_24px_48px_-24px_color-mix(in_srgb,var(--peri-d)_60%,transparent)]"
         onKeyDown={trapTab}
       >
         {mode === "edit" ? (

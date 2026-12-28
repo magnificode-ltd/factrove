@@ -8,7 +8,7 @@ import type {
   UpdateProjectInput,
 } from "../types/project-record.js";
 import { PrismaService } from "../prisma.service.js";
-import { lockActorMembership } from "./actor-membership.js";
+import { lockActorCredential, lockActorMembershipPrefix } from "./actor-membership.js";
 
 export class ProjectMembershipError extends Error {
   override readonly name = "ProjectMembershipError";
@@ -52,7 +52,7 @@ export class ProjectsRepository {
     }
     try {
       return await this.prisma.$transaction(async (tx) => {
-        await lockActorMembership(tx, {
+        await lockActorMembershipPrefix(tx, {
           organizationId: input.organizationId,
           userId: input.createdByUserId,
           membership: input.membership,
@@ -67,6 +67,11 @@ export class ProjectsRepository {
             repositoryId: input.repositoryId,
           },
         });
+        await lockActorCredential(tx, {
+          organizationId: input.organizationId,
+          userId: input.createdByUserId,
+          membership: input.membership,
+        }, ProjectMembershipError);
         return toProjectRecord(row);
       });
     } catch (error) {
@@ -96,7 +101,7 @@ export class ProjectsRepository {
   async update(input: UpdateProjectInput): Promise<ProjectRecord | null> {
     try {
       return await this.prisma.$transaction(async (tx) => {
-        await lockActorMembership(tx, {
+        await lockActorMembershipPrefix(tx, {
           organizationId: input.organizationId,
           userId: input.createdByUserId,
           membership: input.membership,
@@ -132,6 +137,11 @@ export class ProjectsRepository {
             updatedAt: new Date(),
           },
         });
+        await lockActorCredential(tx, {
+          organizationId: input.organizationId,
+          userId: input.createdByUserId,
+          membership: input.membership,
+        }, ProjectMembershipError);
         const updated = rows[0];
         return updated ? toProjectRecord(updated) : null;
       });
@@ -151,7 +161,7 @@ export class ProjectsRepository {
     membership?: ProjectMembership;
   }): Promise<boolean> {
     return this.prisma.$transaction(async (tx) => {
-      await lockActorMembership(tx, {
+      await lockActorMembershipPrefix(tx, {
         organizationId: input.organizationId,
         userId: input.createdByUserId,
         membership: input.membership,
@@ -163,6 +173,11 @@ export class ProjectsRepository {
           createdByUserId: input.createdByUserId,
         },
       });
+      await lockActorCredential(tx, {
+        organizationId: input.organizationId,
+        userId: input.createdByUserId,
+        membership: input.membership,
+      }, ProjectMembershipError);
       return deleted.count === 1;
     });
   }

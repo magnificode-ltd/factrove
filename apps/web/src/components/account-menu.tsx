@@ -24,11 +24,18 @@ function initials(name: string): string {
 export function AccountMenu({ name, organization }: { name: string; organization: string | null }) {
   const [showBilling, setShowBilling] = useState(false);
   useEffect(() => {
+    if (organization === null) {
+      setShowBilling(false);
+      return;
+    }
     let cancelled = false;
     const client = createWebClient();
     void (async () => {
       const entitlements = await client.getEntitlements();
-      if (entitlements.billing?.enabled !== true) return;
+      if (entitlements.billing?.enabled !== true) {
+        if (!cancelled) setShowBilling(false);
+        return;
+      }
       const { caller } = await client.listOrganizationMembers({ limit: 1 });
       if (!cancelled) {
         setShowBilling(caller.role === "owner");
@@ -39,7 +46,7 @@ export function AccountMenu({ name, organization }: { name: string; organization
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [organization]);
 
   return (
     <DropdownMenu.Root>

@@ -244,6 +244,8 @@ describe("Projects page", () => {
     await click(container.querySelector('[data-testid="edit-project"]'));
     const dialog = document.querySelector('[data-testid="project-edit-dialog"]');
     expect(dialog).toBeTruthy();
+    expect(dialog?.getAttribute("class")).toContain("max-h-[min(40rem,calc(100dvh-2rem))]");
+    expect(dialog?.getAttribute("class")).toContain("overflow-y-auto");
     expect(dialog?.textContent).toContain("Edit project");
     setInput(
       dialog?.querySelector<HTMLInputElement>('[data-testid="project-edit-name"]') ?? null,

@@ -385,6 +385,10 @@ Applied migrations remain immutable; subsequent changes receive new migrations. 
 
 Stop writers before applying `20261021170000_add_artifact_object_key`. The migration locks `artifact`, and an API process from before this change cannot insert or replace content once `object_key` is required. There is no down migration. Rolling back after the cutover means stopping the old app processes, restoring the schema, and copying each current object back to `{artifactId}.html` so the row points at that key. New objects live at `{artifactId}/{contentId}.html`.
 
+### Upgrade cutover for billing customer ownership
+
+Before opening billing portals for existing paid customers, operators must audit each affected customer's full Paddle history and backfill an approved `billing_customer_ownership` row with `source = 'operator_review'` for the owning organization. The ownership migration creates no rows, and the portal's full-history gate does not infer ownership from provider tags or create one on demand. Without this rollout backfill, an existing paid owner receives `409 BILLING_CUSTOMER_HISTORY_UNVERIFIED` after deploy and Manage Subscription cannot open. Verify that each approved customer's authenticated portal overview includes all verified subscriptions before cutover.
+
 ## Documentation
 
 User guides and the generated CLI and API references live in [docs/](docs/introduction.mdx).
