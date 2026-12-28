@@ -157,6 +157,7 @@ describe("PostgreSQL artifact persistence", () => {
       "20261222190000_billing_notice_delivered_at",
       "20261223120000_subscription_pending_operation",
       "20261223130000_checkout_transaction_dispatch",
+      "20261223130001_checkout_transaction_dispatch_backfill",
       "20261223140000_subscription_pending_dispatch_deadline",
       "20261223150000_checkout_intent_send_deadline",
       "20261223160000_subscription_pending_dispatch_may_have_sent",
@@ -928,10 +929,13 @@ describe("billing tables on an existing database", () => {
             '[{"priceId":"pri_01hvstandard_month_base","quantity":1}]'::jsonb, 'completed', NOW(), NOW()),
            ('genuine-recovered-purchase', 'billing-existing-org', 'paddle', 'txn_recovered_purchase',
             'ctm_existing', NULL, 'standard', 'month', 0,
-            '[{"priceId":"pri_01hvstandard_month_base","quantity":1}]'::jsonb, 'completed', NOW(), NOW())`,
+            '[{"priceId":"pri_01hvstandard_month_base","quantity":1}]'::jsonb, 'completed', NOW(), NOW()),
+           ('genuine-detached-purchase', 'billing-existing-org', 'paddle', 'txn_genuine_detached_purchase',
+            'ctm_existing', NULL, 'standard', 'month', 0, NULL, 'completed', NOW(), NOW())`,
       );
+      // Simulate an existing database that has already applied the shipped dispatch migration.
       await applyMigration(dispatchMigration);
-      const dispatched = await client.query<{
+      const shippedDispatchRows = await client.query<{
         provider_transaction_id: string;
         transaction_dispatched: boolean;
       }>(
@@ -939,9 +943,10 @@ describe("billing tables on an existing database", () => {
          FROM "billing_checkout_intent"
          ORDER BY "id"`,
       );
-      expect(dispatched.rows).toEqual([
-        { provider_transaction_id: "txn_genuine_purchase", transaction_dispatched: true },
-        { provider_transaction_id: "txn_recovered_purchase", transaction_dispatched: true },
+      expect(shippedDispatchRows.rows).toEqual([
+        { provider_transaction_id: "txn_genuine_purchase", transaction_dispatched: false },
+        { provider_transaction_id: "txn_genuine_detached_purchase", transaction_dispatched: false },
+        { provider_transaction_id: "txn_recovered_purchase", transaction_dispatched: false },
         { provider_transaction_id: "txn_legacy_invoice", transaction_dispatched: false },
       ]);
       await client.query(
@@ -954,6 +959,20 @@ describe("billing tables on an existing database", () => {
       for (const name of names.slice(dispatchIndex + 1, customerOwnershipIndex)) {
         await applyMigration(name);
       }
+      const backfilledDispatchRows = await client.query<{
+        provider_transaction_id: string;
+        transaction_dispatched: boolean;
+      }>(
+        `SELECT "provider_transaction_id", "transaction_dispatched"
+         FROM "billing_checkout_intent"
+         ORDER BY "id"`,
+      );
+      expect(backfilledDispatchRows.rows).toEqual([
+        { provider_transaction_id: "txn_genuine_purchase", transaction_dispatched: true },
+        { provider_transaction_id: "txn_genuine_detached_purchase", transaction_dispatched: false },
+        { provider_transaction_id: "txn_recovered_purchase", transaction_dispatched: true },
+        { provider_transaction_id: "txn_legacy_invoice", transaction_dispatched: false },
+      ]);
       const pendingColumns = await client.query<{ column_name: string; data_type: string }>(
         `SELECT column_name, data_type FROM information_schema.columns
          WHERE table_schema = 'public' AND table_name = 'subscription'
@@ -1003,6 +1022,11 @@ describe("billing tables on an existing database", () => {
           provider_transaction_id: "txn_genuine_purchase",
           provider_subscription_id: null,
           transaction_dispatched: true,
+        },
+        {
+          provider_transaction_id: "txn_genuine_detached_purchase",
+          provider_subscription_id: null,
+          transaction_dispatched: false,
         },
         {
           provider_transaction_id: "txn_recovered_purchase",

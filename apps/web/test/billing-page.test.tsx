@@ -715,7 +715,8 @@ it("confirms an active subscription on the real checkout return URL without _ptx
   expect(window.sessionStorage.getItem("factrove.checkout-return-transaction")).toBeNull();
 });
 
-it("confirms an ID-less return when the server records the completed checkout transaction", async () => {
+it("keeps an ID-less return dismissible when the server only records an older completed purchase", async () => {
+  const olderCompletedTransactionId = "txn_0123456789abcdefghjkmnpqrz";
   window.location.search = "?checkout=completed";
   window.location.href = `${window.location.origin}${window.location.pathname}?checkout=completed`;
   const replaceState = vi.spyOn(window.history, "replaceState");
@@ -723,16 +724,19 @@ it("confirms an ID-less return when the server records the completed checkout tr
   vi.mocked(getBillingSubscription).mockResolvedValue({
     subscription: activeProviderSubscription,
     canManage: true,
-    completedCheckoutTransactionId: openCheckoutTransactionId,
+    completedCheckoutTransactionId: olderCompletedTransactionId,
   });
   getCheckoutConfirmation.mockResolvedValue({ kind: "purchase", confirmed: true, settled: true });
 
   await renderBillingPage(billingProps("owner"));
 
-  expect(getCheckoutConfirmation).toHaveBeenCalledWith(openCheckoutTransactionId);
+  expect(getCheckoutConfirmation).not.toHaveBeenCalled();
+  expect(container.textContent).toContain("Checkout completed");
+  await act(async () => {
+    document.querySelector<HTMLButtonElement>('[aria-label="Dismiss checkout notice"]')?.click();
+  });
   expect(container.textContent).not.toContain("Checkout completed");
   expect(replaceState).toHaveBeenCalledWith(window.history.state, "", window.location.pathname);
-  expect(window.sessionStorage.getItem("factrove.checkout-return-transaction")).toBeNull();
 });
 
 it("carries a pending renewal return identifier instead of confirming an older completed purchase", async () => {
@@ -1207,7 +1211,8 @@ it("confirms a checkout return when sessionStorage is unavailable", async () => 
   }
 });
 
-it("confirms an ID-less server-recorded checkout return when sessionStorage is unavailable", async () => {
+it("keeps an ID-less server-recorded checkout return dismissible when sessionStorage is unavailable", async () => {
+  const olderCompletedTransactionId = "txn_0123456789abcdefghjkmnpqrz";
   window.location.search = "?checkout=completed";
   window.location.href = `${window.location.origin}${window.location.pathname}?checkout=completed`;
   const replaceState = vi.spyOn(window.history, "replaceState");
@@ -1215,13 +1220,17 @@ it("confirms an ID-less server-recorded checkout return when sessionStorage is u
   vi.mocked(getBillingSubscription).mockResolvedValue({
     subscription: activeProviderSubscription,
     canManage: true,
-    completedCheckoutTransactionId: openCheckoutTransactionId,
+    completedCheckoutTransactionId: olderCompletedTransactionId,
   });
   getCheckoutConfirmation.mockResolvedValue({ kind: "purchase", confirmed: true, settled: true });
   const restoreStorage = blockSessionStorage();
   try {
     await renderBillingPage(billingProps("owner"));
-    expect(getCheckoutConfirmation).toHaveBeenCalledWith(openCheckoutTransactionId);
+    expect(getCheckoutConfirmation).not.toHaveBeenCalled();
+    expect(container.textContent).toContain("Checkout completed");
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[aria-label="Dismiss checkout notice"]')?.click();
+    });
     expect(container.textContent).not.toContain("Checkout completed");
     expect(replaceState).toHaveBeenCalledWith(window.history.state, "", window.location.pathname);
   } finally {
@@ -1264,7 +1273,7 @@ it("does not carry a rejected checkout transaction over to a later ID-less retur
     .mockResolvedValueOnce({
       subscription: activeProviderSubscription,
       canManage: true,
-      completedCheckoutTransactionId: laterTransactionId,
+      pendingRecoveryTransactionId: laterTransactionId,
     })
     .mockResolvedValueOnce({
       subscription: activeProviderSubscription,
@@ -1432,6 +1441,27 @@ it("shows a Paddle proration credit in the change dialog", async () => {
   const dialog = document.querySelector('[role="dialog"]');
   expect(dialog?.textContent).toContain("Amount due now: $0.00");
   expect(dialog?.textContent).toContain("Credit to balance: $225.37");
+});
+
+it("shows applied proration credit separately from balance credit in the change dialog", async () => {
+  mockEnabledBilling({ subscription: activeProviderSubscription });
+  vi.mocked(previewPlanChange).mockResolvedValueOnce({
+    amountDueNow: 0,
+    creditToBalance: 202,
+    creditKind: "balance",
+    prorationCredit: 9798,
+    currency: "USD",
+    nextBilledAt: null,
+  });
+
+  await renderBillingPage(billingProps("owner"));
+  planButtonByText("Change to this plan", "Amber Guild")?.click();
+  await flush();
+
+  const dialog = document.querySelector('[role="dialog"]');
+  expect(dialog?.textContent).toContain("Amount due now: $0.00");
+  expect(dialog?.textContent).toContain("Proration credit: $97.98");
+  expect(dialog?.textContent).toContain("Credit to balance: $2.02");
 });
 
 it("renders complimentary grant billing with a Subscribe button", async () => {

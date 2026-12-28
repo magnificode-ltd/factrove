@@ -285,11 +285,15 @@ describe("verified billing history backfill ownership", () => {
     expect(migration).toContain("WITH copied_subscription_witnesses AS (");
     expect(migration).toContain("LIKE 'legacy-subscription:%'");
     expect(migration).toContain("FROM copied_subscription_witnesses AS copied");
-    expect(migration).toContain("WITH copied_legacy_invoice_mappings AS (");
+    expect(migration).toContain('WITH audited_legacy_invoice_transactions ("provider_transaction_id") AS (');
+    expect(migration).toContain("VALUES ('txn_legacy_invoice')");
+    expect(migration).toContain("copied_legacy_invoice_mappings AS (");
     expect(migration).toContain('intent."provider_subscription_id" IS NULL');
     expect(migration).toContain('intent."transaction_dispatched" = false');
     expect(migration).toContain('intent."expected_items" IS NULL');
     expect(migration).toContain("FROM copied_legacy_invoice_mappings AS copied");
+    expect(migration).toContain("audited_legacy_invoice_transactions");
+    expect(migration).toContain("JOIN audited_legacy_invoice_transactions AS audited");
 
     const dispatchMigration = readFileSync(
       new URL(
@@ -298,9 +302,20 @@ describe("verified billing history backfill ownership", () => {
       ),
       "utf8",
     );
-    expect(dispatchMigration).toContain('"status" = \'completed\'');
-    expect(dispatchMigration).toContain('"provider_subscription_id" IS NOT NULL');
-    expect(dispatchMigration).toContain('"expected_items" IS NOT NULL');
+    expect(dispatchMigration.trimEnd()).toBe(
+      '-- AlterTable\nALTER TABLE "billing_checkout_intent" ADD COLUMN "transaction_dispatched" BOOLEAN NOT NULL DEFAULT false;',
+    );
+    const dispatchBackfillMigration = readFileSync(
+      new URL(
+        "../../../apps/api/prisma/migrations/20261223130001_checkout_transaction_dispatch_backfill/migration.sql",
+        import.meta.url,
+      ),
+      "utf8",
+    );
+    expect(dispatchBackfillMigration).toContain('UPDATE "billing_checkout_intent"');
+    expect(dispatchBackfillMigration).toContain('"status" = \'completed\'');
+    expect(dispatchBackfillMigration).toContain('"provider_subscription_id" IS NOT NULL');
+    expect(dispatchBackfillMigration).toContain('"expected_items" IS NOT NULL');
   });
 
   it("rejects an exact customer, subscription, or transaction already assigned to another organization", async () => {

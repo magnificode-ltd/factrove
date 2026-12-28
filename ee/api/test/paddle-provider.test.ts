@@ -1143,6 +1143,50 @@ describe("previewPlanChange", () => {
     })).resolves.toMatchObject({ amountDueNow: 0, creditToBalance: 9798, currency: "USD" });
   });
 
+  it("reports applied proration credit separately from balance credit for a downgrade with an interval change", async () => {
+    const { fetchImpl } = makeFetch([
+      pricesRoute(),
+      (call) =>
+        call.method === "PATCH" && call.url.endsWith("/preview")
+          ? {
+              status: 200,
+              body: {
+                data: {
+                  immediate_transaction: {
+                    details: { totals: {
+                      grand_total: "0",
+                      credit_to_balance: "202",
+                      currency_code: "USD",
+                    } },
+                  },
+                  next_transaction: null,
+                  update_summary: {
+                    credit: { amount: "9798", currency_code: "USD" },
+                    charge: { amount: "10000", currency_code: "USD" },
+                    result: { action: "charge", amount: "202", currency_code: "USD" },
+                  },
+                },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(provider.previewPlanChange({
+      providerSubscriptionId: "sub_1",
+      plan: "team",
+      interval: "month",
+      extraSeats: 0,
+    })).resolves.toEqual({
+      amountDueNow: 0,
+      creditToBalance: 202,
+      creditKind: "balance",
+      prorationCredit: 9798,
+      currency: "USD",
+      nextBilledAt: null,
+    });
+  });
+
   it("reports a 4 to 1 extra seat reduction credit from update_summary", async () => {
     const { fetchImpl } = makeFetch([
       pricesRoute(),

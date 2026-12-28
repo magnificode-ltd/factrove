@@ -8,6 +8,9 @@ import {
 const originMainSubscriptionResponseSchema = billingSubscriptionResponseSchema
   .omit({ completedCheckoutTransactionId: true, pendingRecoveryTransactionId: true })
   .strict();
+const originMainPreviewResponseSchema = planChangePreviewResponseSchema
+  .omit({ prorationCredit: true })
+  .strict();
 
 describe("billing response rollout compatibility", () => {
   it("lets this web parse responses from the origin/main API", () => {
@@ -30,6 +33,7 @@ describe("billing response rollout compatibility", () => {
     expect(Object.keys(defaultPreviewResponse).sort()).toEqual(["amountDueNow", "currency", "nextBilledAt"]);
     expect(Object.keys(defaultPayResponse)).toEqual(["kind"]);
     expect(originMainSubscriptionResponseSchema.parse(defaultSubscriptionResponse)).toEqual(defaultSubscriptionResponse);
+    expect(originMainPreviewResponseSchema.parse(defaultPreviewResponse)).toEqual(defaultPreviewResponse);
     expect(() => originMainSubscriptionResponseSchema.parse({
       ...defaultSubscriptionResponse,
       completedCheckoutTransactionId: "txn_0123456789abcdefghijklmnop",
@@ -45,6 +49,13 @@ describe("billing response rollout compatibility", () => {
       amountDueNow: 1200, creditToBalance: 0, creditKind: "proration", currency: "USD",
       nextBilledAt: null,
     })).toMatchObject({ creditKind: "proration" });
+    expect(planChangePreviewResponseSchema.parse({
+      amountDueNow: 0, creditToBalance: 202, creditKind: "balance", prorationCredit: 9798,
+      currency: "USD", nextBilledAt: null,
+    })).toMatchObject({ prorationCredit: 9798 });
+    expect(() => originMainPreviewResponseSchema.parse({
+      amountDueNow: 1200, currency: "USD", nextBilledAt: null, prorationCredit: 9798,
+    })).toThrow();
     expect(billingPayTransactionResponseSchema.parse({
       kind: "recovery", confirmed: true, settled: true,
     })).toMatchObject({ settled: true });

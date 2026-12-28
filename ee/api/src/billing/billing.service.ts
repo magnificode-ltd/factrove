@@ -1800,6 +1800,9 @@ export class BillingService {
             pendingExtraSeats: row.pendingExtraSeats,
           }
         : NO_PENDING_CHANGE;
+    const recoveryMarkerRetired =
+      row !== null &&
+      (row.providerSubscriptionId !== s.providerSubscriptionId || ACTIVE_STATUSES.includes(s.status));
     const data = {
       plan: s.plan,
       interval: s.interval,
@@ -1814,6 +1817,7 @@ export class BillingService {
       providerUpdatedAt: s.occurredAt,
       pausedAt,
       deletesAt,
+      ...(recoveryMarkerRetired ? { pendingRecoveryTransactionId: null } : {}),
       ...pending,
     };
     if (row === null) {

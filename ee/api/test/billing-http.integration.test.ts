@@ -1492,6 +1492,47 @@ describe("billing HTTP", () => {
     }
   });
 
+  it("upgrades an existing paid owner with operator ownership backfill before opening the authenticated overview", async () => {
+    const owner = await createOwnerOrganization(baseUrl, "portal-upgrade-ownership");
+    provider.customerHistoryBound = false;
+    const customerId = `ctm_upgrade_ownership_${randomUUID()}`;
+    const subscriptionId = `sub_upgrade_ownership_${randomUUID()}`;
+    await seedSubscription(owner.organizationId, {
+      plan: "team", interval: "month", status: "active",
+      provider: "paddle", providerSubscriptionId: subscriptionId,
+      providerCustomerId: customerId,
+    });
+    const ownershipBeforeApproval = await prisma.billingCustomerOwnership.count({
+      where: { organizationId: owner.organizationId, provider: "paddle", providerCustomerId: customerId },
+    });
+    expect(ownershipBeforeApproval).toBe(0);
+
+    try {
+      const refused = await request(baseUrl, PORTAL_ROUTE, owner.cookie);
+      await expectApiError(
+        refused,
+        409,
+        "BILLING_CUSTOMER_HISTORY_UNVERIFIED",
+        "Billing history could not be verified. Contact support to restore subscription management.",
+      );
+      expect(provider.portalRequests).toEqual([]);
+
+      await seedCustomerOwnership(owner.organizationId, {
+        providerCustomerId: customerId,
+        source: "operator_review",
+      });
+      const verified = await request(baseUrl, PORTAL_ROUTE, owner.cookie);
+      expect(verified.status).toBe(201);
+      await expect(verified.json()).resolves.toEqual({ url: "https://example.com/portal" });
+      expect(provider.portalRequests.at(-1)).toEqual({
+        providerCustomerId: customerId,
+        providerSubscriptionIds: [subscriptionId],
+      });
+    } finally {
+      provider.customerHistoryBound = true;
+    }
+  });
+
   it("shows a suspended organization's subscription to owners only", async () => {
     const owner = await createOwnerOrganization(baseUrl, "can-manage");
     await suspendOrganization(owner.organizationId);
@@ -2527,7 +2568,10 @@ describe("billing HTTP", () => {
     const paidPeriodEnd = new Date(Date.now() + 86_400_000);
     provider.paidPeriodEnd = paidPeriodEnd;
     await seedSubscription(owner.organizationId, { plan: "team", interval: "month", status: "active", provider: "paddle", providerSubscriptionId, providerCustomerId });
-    await prisma.subscription.update({ where: { organizationId: owner.organizationId }, data: { currentPeriodEnd: new Date(Date.now() - 86_400_000) } });
+    await prisma.subscription.update({
+      where: { organizationId: owner.organizationId },
+      data: { currentPeriodEnd: new Date(Date.now() - 86_400_000), pendingRecoveryTransactionId: recurringId },
+    });
     await seedIntent({ organizationId: other.organizationId, providerTransactionId: foreignId, providerCustomerId: null, providerSubscriptionId: null, status: "completed", plan: "team", interval: "month" });
     await seedIntent({ organizationId: other.organizationId, providerTransactionId: transactionId(), providerCustomerId: null, providerSubscriptionId: claimedProviderSubscriptionId, status: "completed", plan: "team", interval: "month" });
     const original = provider.getTransactionDetails;
@@ -2535,6 +2579,17 @@ describe("billing HTTP", () => {
       status: "paid", providerCustomerId, providerSubscriptionId: id === claimedSubscriptionId ? claimedProviderSubscriptionId : providerSubscriptionId, items: [], origin: "subscription_recurring", collectionMode: "automatic", billingPeriodEnd: paidPeriodEnd,
     } : null;
     try {
+      await expectApiError(
+        await request(baseUrl, `POST /api/v1/billing/pay-transactions/${foreignId}`, owner.cookie),
+        404,
+        "CHECKOUT_NOT_FOUND",
+        "No open checkout was found for that transaction.",
+      );
+      const marker = await prisma.subscription.findUnique({
+        where: { organizationId: owner.organizationId },
+        select: { pendingRecoveryTransactionId: true },
+      });
+      expect(marker?.pendingRecoveryTransactionId).toBe(recurringId);
       await expectApiError(await request(baseUrl, `GET /api/v1/billing/checkout-confirmations/${foreignId}`, owner.cookie), 404, "CHECKOUT_NOT_FOUND", "No open checkout was found for that transaction.");
       await expectApiError(await request(baseUrl, `GET /api/v1/billing/checkout-confirmations/${missingId}`, owner.cookie), 404, "CHECKOUT_NOT_FOUND", "No open checkout was found for that transaction.");
       await expectApiError(await request(baseUrl, `GET /api/v1/billing/checkout-confirmations/${claimedSubscriptionId}`, owner.cookie), 404, "CHECKOUT_NOT_FOUND", "No open checkout was found for that transaction.");

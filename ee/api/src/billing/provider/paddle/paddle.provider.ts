@@ -736,9 +736,12 @@ export class PaddleProvider implements BillingProvider {
     const next = asRecord(data.next_transaction);
     const immediateTotals = asRecord(asRecord(immediate?.details)?.totals);
     const grandTotal = stringField(immediateTotals, "grand_total");
-    const summaryResult = asRecord(asRecord(data.update_summary)?.result);
+    const updateSummary = asRecord(data.update_summary);
+    const summaryResult = asRecord(updateSummary?.result);
+    const summaryCredit = asRecord(updateSummary?.credit);
     const summaryAction = stringField(summaryResult, "action");
     const summaryAmount = stringField(summaryResult, "amount");
+    const summaryCreditAmount = stringField(summaryCredit, "amount");
     const creditToBalance = stringField(immediateTotals, "credit_to_balance") ??
       stringField(asRecord(asRecord(data.update_summary)?.result), "credit_to_balance");
     if (data.immediate_transaction === undefined) {
@@ -762,6 +765,12 @@ export class PaddleProvider implements BillingProvider {
       }
       if (summaryAction === "credit") prorationCredit = Math.abs(Number.parseInt(summaryAmount, 10));
     }
+    if (summaryCreditAmount !== null) {
+      if (!/^-?\d+$/.test(summaryCreditAmount)) {
+        throw new PaddleApiError(200, "invalid_preview_total");
+      }
+      prorationCredit = Math.abs(Number.parseInt(summaryCreditAmount, 10));
+    }
     const parsedBalanceCredit = creditToBalance !== null && /^\d+$/.test(creditToBalance)
       ? Number.parseInt(creditToBalance, 10)
       : 0;
@@ -781,6 +790,7 @@ export class PaddleProvider implements BillingProvider {
       amountDueNow,
       creditToBalance: creditAmount,
       creditKind: hasBalanceCredit ? "balance" : "proration",
+      ...(prorationCredit > 0 ? { prorationCredit } : {}),
       currency,
       nextBilledAt: startsAt === null ? null : new Date(startsAt),
     };

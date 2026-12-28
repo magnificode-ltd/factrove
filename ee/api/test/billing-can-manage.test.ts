@@ -1664,6 +1664,7 @@ describe("BillingController.getPayTransaction", () => {
         organizationId: "org_active",
         provider: "paddle",
         providerSubscriptionId: "sub_stored",
+        providerCustomerId: "ctm_stored",
       },
       data: { pendingRecoveryTransactionId: renewalTransactionId },
     });

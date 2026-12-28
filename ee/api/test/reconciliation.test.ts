@@ -918,7 +918,35 @@ describe("BillingReconciliation.reconcileAll", () => {
     expect(prisma.subscriptions.get("org_1")).toMatchObject({
       status: "active",
       pendingOperationId: null,
+      pendingRecoveryTransactionId: null,
+    });
+  });
+
+  it("clears an abandoned recovery marker when a canceled subscription is replaced", async () => {
+    const provider = new FakeProvider();
+    const { prisma, reconciliation } = makeReconciliationWithService(provider);
+    prisma.organizations.add("org_1");
+    prisma.subscriptions.set("org_1", {
+      ...subscriptionRow("org_1", null),
+      status: "canceled",
       pendingRecoveryTransactionId: "txn_0123456789abcdefghjkmnpqrw",
+    });
+    seedIntent(prisma, { organizationId: "org_1", providerSubscriptionId: "sub_new" });
+    provider.replies.set(
+      "sub_new",
+      snapshot({ providerSubscriptionId: "sub_new", status: "active" }),
+    );
+    provider.listReplies.push(
+      snapshot({ providerSubscriptionId: "sub_new", status: "active" }),
+    );
+
+    const result = await reconciliation.reconcileAll();
+
+    expect(result).toEqual({ checked: 0, repaired: 1, failed: 0, truncated: false });
+    expect(prisma.subscriptions.get("org_1")).toMatchObject({
+      providerSubscriptionId: "sub_new",
+      status: "active",
+      pendingRecoveryTransactionId: null,
     });
   });
 

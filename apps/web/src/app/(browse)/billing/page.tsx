@@ -230,7 +230,6 @@ export default function BillingPage() {
           canManage: canManageResponse,
           openCheckout: openCheckoutResponse,
           openCheckoutTransactionId: openCheckoutTransactionIdResponse,
-          completedCheckoutTransactionId: completedCheckoutTransactionIdResponse,
           pendingRecoveryTransactionId: pendingRecoveryTransactionIdResponse,
         },
         { plans: offeredPlansResponse },
@@ -262,7 +261,7 @@ export default function BillingPage() {
         : null;
       const pendingRecoveryTransactionId = pendingRecoveryTransactionIdResponse ?? null;
       const returnedTransactionId = checkoutReturned
-        ? urlTransactionId ?? pendingRecoveryTransactionId ?? checkoutTransactionRef.current ?? storedTransactionId ?? completedCheckoutTransactionIdResponse ?? null
+        ? urlTransactionId ?? checkoutTransactionRef.current ?? storedTransactionId ?? pendingRecoveryTransactionId ?? null
         : null;
       const organizationId = organizationIdRef.current;
       const rejectedCurrentReturn = checkoutTransactionRef.current !== null &&

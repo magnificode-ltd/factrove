@@ -1,5 +1,9 @@
 -- Customer-level billing ownership and operator-verified legacy history live
 -- outside checkout purchase intents, so provider snapshots cannot claim them.
+-- Rollout prerequisite: operators must audit existing paid customers' full Paddle
+-- history and backfill billing_customer_ownership for affected owners before portal
+-- sessions are enabled. This migration creates no ownership rows automatically,
+-- and the portal keeps its full-history gate instead of inferring ownership.
 
 -- CreateTable
 CREATE TABLE "billing_customer_ownership" (
@@ -100,29 +104,27 @@ WHERE intent."status" = 'completed'
 
 -- Operator-audited migration for legacy invoice mappings written by the previous
 -- operator tool as completed purchase intents with no subscription ID or checkout items.
--- Only rows without checkout dispatch evidence are moved; genuine recovered purchases from
--- a dispatched checkout attempt remain purchases.
-WITH copied_legacy_invoice_mappings AS (
+-- Ambiguous rows are moved only when their transaction ID is explicitly audited; genuine
+-- detached purchases remain checkout intents and keep their dispatch guard.
+WITH audited_legacy_invoice_transactions ("provider_transaction_id") AS (
+    VALUES ('txn_legacy_invoice')
+),
+copied_legacy_invoice_mappings AS (
     INSERT INTO "billing_verified_history" ("id", "organization_id", "provider", "provider_transaction_id", "provider_customer_id", "provider_subscription_id", "created_at")
-    SELECT md5("organization_id" || "provider" || "provider_transaction_id"), "organization_id", "provider", "provider_transaction_id", "provider_customer_id", "provider_subscription_id", CURRENT_TIMESTAMP
-    FROM "billing_checkout_intent"
-    WHERE "status" = 'completed'
-      AND "provider_subscription_id" IS NULL
-      AND "provider_customer_id" IS NOT NULL
-      AND "provider_transaction_id" LIKE 'txn_%'
-      AND "transaction_dispatched" = false
-      AND "expected_items" IS NULL
+    SELECT md5(intent."organization_id" || intent."provider" || intent."provider_transaction_id"), intent."organization_id", intent."provider", intent."provider_transaction_id", intent."provider_customer_id", intent."provider_subscription_id", CURRENT_TIMESTAMP
+    FROM "billing_checkout_intent" AS intent
+    JOIN audited_legacy_invoice_transactions AS audited
+      ON audited."provider_transaction_id" = intent."provider_transaction_id"
+    WHERE intent."status" = 'completed'
+      AND intent."provider_subscription_id" IS NULL
+      AND intent."provider_customer_id" IS NOT NULL
+      AND intent."transaction_dispatched" = false
+      AND intent."expected_items" IS NULL
     ON CONFLICT DO NOTHING
     RETURNING "organization_id", "provider", "provider_transaction_id", "provider_customer_id", "provider_subscription_id"
 )
 DELETE FROM "billing_checkout_intent" AS intent
-WHERE intent."status" = 'completed'
-  AND intent."provider_subscription_id" IS NULL
-  AND intent."provider_customer_id" IS NOT NULL
-  AND intent."provider_transaction_id" LIKE 'txn_%'
-  AND intent."transaction_dispatched" = false
-  AND intent."expected_items" IS NULL
-  AND EXISTS (
+WHERE EXISTS (
     SELECT 1
     FROM copied_legacy_invoice_mappings AS copied
     WHERE copied."organization_id" = intent."organization_id"
