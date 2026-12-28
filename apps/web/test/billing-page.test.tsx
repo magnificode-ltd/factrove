@@ -735,6 +735,68 @@ it("confirms an ID-less return when the server records the completed checkout tr
   expect(window.sessionStorage.getItem("factrove.checkout-return-transaction")).toBeNull();
 });
 
+it("carries a pending renewal return identifier instead of confirming an older completed purchase", async () => {
+  const olderCompletedTransactionId = "txn_0123456789abcdefghjkmnpqrz";
+  const pendingRecoveryTransactionId = "txn_0123456789abcdefghjkmnpqrw";
+  window.location.search = "?checkout=completed";
+  window.location.href = `${window.location.origin}${window.location.pathname}?checkout=completed`;
+  mockEnabledBilling({ subscription: activeProviderSubscription });
+  vi.mocked(getBillingSubscription).mockResolvedValue({
+    subscription: activeProviderSubscription,
+    canManage: true,
+    completedCheckoutTransactionId: olderCompletedTransactionId,
+    pendingRecoveryTransactionId,
+  });
+  getCheckoutConfirmation.mockResolvedValue({ kind: "recovery", confirmed: false });
+
+  await renderBillingPage(billingProps("owner"));
+
+  expect(getCheckoutConfirmation).toHaveBeenCalledWith(pendingRecoveryTransactionId);
+  expect(getCheckoutConfirmation).not.toHaveBeenCalledWith(olderCompletedTransactionId);
+  expect(container.textContent).toContain("Checkout completed");
+});
+
+it("preserves a definitive rejection for the pending recovery return identifier", async () => {
+  const olderCompletedTransactionId = "txn_0123456789abcdefghjkmnpqrz";
+  const pendingRecoveryTransactionId = "txn_0123456789abcdefghjkmnpqrw";
+  window.location.search = `?checkout=completed&_ptxn=${pendingRecoveryTransactionId}`;
+  window.location.href = `${window.location.origin}${window.location.pathname}?checkout=completed&_ptxn=${pendingRecoveryTransactionId}`;
+  mockEnabledBilling({ subscription: activeProviderSubscription });
+  vi.mocked(getBillingSubscription).mockResolvedValue({
+    subscription: activeProviderSubscription,
+    canManage: true,
+    completedCheckoutTransactionId: olderCompletedTransactionId,
+    pendingRecoveryTransactionId,
+  });
+  getCheckoutConfirmation.mockRejectedValue(new FactroveApiError("missing", { status: 404, code: "CHECKOUT_NOT_FOUND" }));
+
+  await renderBillingPage(billingProps("owner"));
+
+  const rejectedKey = `factrove.checkout-return-rejected:${encodeURIComponent("org-1")}:${encodeURIComponent(pendingRecoveryTransactionId)}`;
+  expect(window.sessionStorage.getItem(rejectedKey)).toBe("1");
+  expect(container.textContent).toContain("Checkout completed");
+  const confirmationCalls = getCheckoutConfirmation.mock.calls.length;
+
+  window.location.search = "?checkout=completed";
+  window.location.href = `${window.location.origin}${window.location.pathname}?checkout=completed`;
+  act(() => {
+    root.unmount();
+  });
+  root = createRoot(container);
+  mockEnabledBilling({ subscription: activeProviderSubscription });
+  vi.mocked(getBillingSubscription).mockResolvedValue({
+    subscription: activeProviderSubscription,
+    canManage: true,
+    completedCheckoutTransactionId: olderCompletedTransactionId,
+    pendingRecoveryTransactionId,
+  });
+  await renderBillingPage(billingProps("owner"));
+
+  expect(getCheckoutConfirmation.mock.calls.length).toBe(confirmationCalls);
+  expect(window.sessionStorage.getItem(rejectedKey)).toBe("1");
+  expect(container.textContent).toContain("Checkout completed");
+});
+
 it("keeps the checkout notice for an ID-less return through unrelated subscription changes", async () => {
   window.location.search = "?checkout=completed";
   window.location.href = `${window.location.origin}${window.location.pathname}?checkout=completed`;

@@ -32,22 +32,37 @@ function recoveryTx(
   attempt: Record<string, unknown>,
   ownership: Record<string, unknown> | null = null,
   updateCount = 1,
+  foreignClaims: { intent?: number; subscription?: number; history?: number } = {},
 ) {
   const ownershipUpsert = vi.fn(async () => undefined);
   const ownershipUpdate = vi.fn(async () => undefined);
   const intentUpdateMany = vi.fn(async () => ({ count: updateCount }));
+  const intentCount = vi.fn(async () => foreignClaims.intent ?? 0);
+  const subscriptionCount = vi.fn(async () => foreignClaims.subscription ?? 0);
+  const historyCount = vi.fn(async () => foreignClaims.history ?? 0);
   const transaction = {
     billingCheckoutIntent: {
       findFirst: vi.fn(async () => attempt),
+      count: intentCount,
       updateMany: intentUpdateMany,
     },
+    subscription: { count: subscriptionCount },
     billingCustomerOwnership: {
       findUnique: vi.fn(async () => ownership),
       upsert: ownershipUpsert,
       update: ownershipUpdate,
     },
+    billingVerifiedHistory: { count: historyCount },
   } as unknown as Prisma.TransactionClient;
-  return { transaction, ownershipUpsert, ownershipUpdate, intentUpdateMany };
+  return {
+    transaction,
+    ownershipUpsert,
+    ownershipUpdate,
+    intentUpdateMany,
+    intentCount,
+    subscriptionCount,
+    historyCount,
+  };
 }
 
 describe("verified billing history backfill ownership", () => {
@@ -59,8 +74,15 @@ describe("verified billing history backfill ownership", () => {
     transactionSendRefused: true,
   };
 
-  it("attaches verified customer evidence to a null-customer attempt without a subscription row", async () => {
-    const { transaction, ownershipUpsert, intentUpdateMany } = recoveryTx(unresolvedAttempt);
+  it("records checkout recovery evidence separately from portal approval", async () => {
+    const {
+      transaction,
+      ownershipUpsert,
+      intentUpdateMany,
+      intentCount,
+      subscriptionCount,
+      historyCount,
+    } = recoveryTx(unresolvedAttempt);
 
     await expect(recoverCheckoutAttempt(transaction, {
       organizationId: "org_target",
@@ -79,10 +101,19 @@ describe("verified billing history backfill ownership", () => {
         organizationId: "org_target",
         provider: "paddle",
         providerCustomerId: "ctm_target",
-        source: "operator_review",
+        source: "checkout_recovery",
       },
       update: {},
     });
+    for (const count of [intentCount, subscriptionCount, historyCount]) {
+      expect(count).toHaveBeenCalledWith({
+        where: {
+          provider: "paddle",
+          providerCustomerId: "ctm_target",
+          organizationId: { not: "org_target" },
+        },
+      });
+    }
     expect(intentUpdateMany).toHaveBeenCalledWith({
       where: {
         id: unresolvedAttempt.id,
@@ -180,6 +211,39 @@ describe("verified billing history backfill ownership", () => {
     expect(intentUpdateMany).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["subscription", { subscription: 1 }],
+    ["checkout intent", { intent: 1 }],
+    ["verified history", { history: 1 }],
+  ])("refuses checkout recovery when another organization claims the customer through a %s", async (_label, foreignClaims) => {
+    const {
+      transaction,
+      ownershipUpsert,
+      intentUpdateMany,
+      intentCount,
+      subscriptionCount,
+      historyCount,
+    } = recoveryTx(unresolvedAttempt, null, 1, foreignClaims);
+
+    await expect(recoverCheckoutAttempt(transaction, {
+      organizationId: "org_target",
+      attemptId: unresolvedAttempt.id,
+      providerCustomerId: "ctm_target",
+      attachVerifiedCustomer: true,
+    })).rejects.toThrow(/another organization/);
+    expect(ownershipUpsert).not.toHaveBeenCalled();
+    expect(intentUpdateMany).not.toHaveBeenCalled();
+    for (const count of [intentCount, subscriptionCount, historyCount]) {
+      expect(count).toHaveBeenCalledWith({
+        where: {
+          provider: "paddle",
+          providerCustomerId: "ctm_target",
+          organizationId: { not: "org_target" },
+        },
+      });
+    }
+  });
+
   it("rejects legacy adoption when the draft is no longer open and rolls back failed atomic updates", async () => {
     const closedAttempt = { ...unresolvedAttempt, status: "closed" };
     await expect(recoverCheckoutAttempt(recoveryTx(closedAttempt).transaction, {
@@ -223,6 +287,7 @@ describe("verified billing history backfill ownership", () => {
     expect(migration).toContain("FROM copied_subscription_witnesses AS copied");
     expect(migration).toContain("WITH copied_legacy_invoice_mappings AS (");
     expect(migration).toContain('intent."provider_subscription_id" IS NULL');
+    expect(migration).toContain('intent."transaction_dispatched" = false');
     expect(migration).toContain("FROM copied_legacy_invoice_mappings AS copied");
   });
 

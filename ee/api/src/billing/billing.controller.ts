@@ -403,6 +403,7 @@ export class BillingController {
         cancelAtPeriodEnd: true,
         provider: true,
         providerSubscriptionId: true,
+        pendingOperationId: true,
       },
     });
     const liveSubscription = hasLiveSubscription(row);
@@ -418,8 +419,17 @@ export class BillingController {
       orderBy: { createdAt: "desc" },
       select: { status: true, providerSubscriptionId: true, providerTransactionId: true },
     });
+    const pendingRecoveryTransactionId =
+      liveSubscription &&
+      row?.provider === provider.name &&
+      row.providerSubscriptionId !== null &&
+      row.pendingOperationId !== null &&
+      CHECKOUT_TRANSACTION_ID_PATTERN.test(row.pendingOperationId)
+        ? row.pendingOperationId
+        : null;
     const completedIntent =
       liveSubscription &&
+      pendingRecoveryTransactionId === null &&
       row?.provider === provider.name &&
       row.providerSubscriptionId !== null &&
       latestIntent?.status === "completed" &&
@@ -456,6 +466,9 @@ export class BillingController {
       ...(extensions !== "v2" || completedCheckoutTransactionId === null
         ? {}
         : { completedCheckoutTransactionId }),
+      ...(extensions !== "v2" || pendingRecoveryTransactionId === null
+        ? {}
+        : { pendingRecoveryTransactionId }),
     });
   }
 
@@ -482,6 +495,8 @@ export class BillingController {
           status: true,
           providerSubscriptionId: true,
           providerCustomerId: true,
+          pendingOperationId: true,
+          pendingSeatLimit: true,
         },
       });
       const completedPurchase = await this.prisma.billingCheckoutIntent.findFirst({
@@ -533,6 +548,17 @@ export class BillingController {
         !originAccepted
       ) {
         throw billingError(404, "CHECKOUT_NOT_FOUND", CHECKOUT_NOT_FOUND_MESSAGE);
+      }
+      if (extensions === "v2") {
+        await this.prisma.subscription.updateMany({
+          where: {
+            organizationId,
+            provider: provider.name,
+            providerSubscriptionId: row.providerSubscriptionId,
+            pendingSeatLimit: null,
+          },
+          data: { pendingOperationId: transactionId },
+        });
       }
       return billingPayTransactionResponseSchema.parse(extensions === "v2" ? {
         kind: "recovery",

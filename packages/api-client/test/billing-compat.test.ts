@@ -6,7 +6,7 @@ import {
 } from "@factrove/contracts";
 
 const originMainSubscriptionResponseSchema = billingSubscriptionResponseSchema
-  .omit({ completedCheckoutTransactionId: true })
+  .omit({ completedCheckoutTransactionId: true, pendingRecoveryTransactionId: true })
   .strict();
 
 describe("billing response rollout compatibility", () => {
@@ -33,6 +33,7 @@ describe("billing response rollout compatibility", () => {
     expect(() => originMainSubscriptionResponseSchema.parse({
       ...defaultSubscriptionResponse,
       completedCheckoutTransactionId: "txn_0123456789abcdefghijklmnop",
+      pendingRecoveryTransactionId: "txn_0123456789abcdefghijklmnop",
     })).toThrow();
     expect(defaultPreviewResponse).toMatchObject({ amountDueNow: 1200, currency: "USD", nextBilledAt: null });
     expect(defaultPayResponse).toMatchObject({ kind: "purchase" });
@@ -50,6 +51,7 @@ describe("billing response rollout compatibility", () => {
     expect(billingSubscriptionResponseSchema.parse({
       subscription: null, canManage: true,
       completedCheckoutTransactionId: "txn_0123456789abcdefghijklmnop",
+      pendingRecoveryTransactionId: "txn_0123456789abcdefghijklmnop",
     })).toMatchObject({ completedCheckoutTransactionId: "txn_0123456789abcdefghijklmnop" });
   });
 });

@@ -5,6 +5,7 @@ import type { Prisma } from "@prisma/client";
 // operator against Paddle's full legacy history can establish ownership.
 export const SERVER_CUSTOMER_OWNERSHIP_SOURCE = "server_checkout";
 export const OPERATOR_CUSTOMER_OWNERSHIP_SOURCE = "operator_review";
+export const CHECKOUT_RECOVERY_CUSTOMER_OWNERSHIP_SOURCE = "checkout_recovery";
 
 type OwnershipDb = Pick<Prisma.TransactionClient, "billingCustomerOwnership">;
 

@@ -1,5 +1,6 @@
 import type { Prisma } from "@prisma/client";
 import {
+  CHECKOUT_RECOVERY_CUSTOMER_OWNERSHIP_SOURCE,
   OPERATOR_CUSTOMER_OWNERSHIP_SOURCE,
   SERVER_CUSTOMER_OWNERSHIP_SOURCE,
   recordOperatorCustomerOwnership,
@@ -48,6 +49,32 @@ export async function recoverCheckoutAttempt(
   }
 
   if (verifiedCustomerRecovery) {
+    const foreignClaims = await Promise.all([
+      tx.billingCheckoutIntent.count({
+        where: {
+          provider: "paddle",
+          providerCustomerId: input.providerCustomerId!,
+          organizationId: { not: input.organizationId },
+        },
+      }),
+      tx.subscription.count({
+        where: {
+          provider: "paddle",
+          providerCustomerId: input.providerCustomerId!,
+          organizationId: { not: input.organizationId },
+        },
+      }),
+      tx.billingVerifiedHistory.count({
+        where: {
+          provider: "paddle",
+          providerCustomerId: input.providerCustomerId!,
+          organizationId: { not: input.organizationId },
+        },
+      }),
+    ]);
+    if (foreignClaims.some((count) => count > 0)) {
+      throw new Error("Verified Paddle customer belongs to another organization.");
+    }
     const ownership = await tx.billingCustomerOwnership.findUnique({
       where: {
         provider_providerCustomerId: {
@@ -61,10 +88,25 @@ export async function recoverCheckoutAttempt(
       throw new Error("Verified Paddle customer belongs to another organization.");
     }
     if (!ownership) {
-      await recordOperatorCustomerOwnership(tx, input.organizationId, "paddle", input.providerCustomerId!);
+      await tx.billingCustomerOwnership.upsert({
+        where: {
+          provider_providerCustomerId: {
+            provider: "paddle",
+            providerCustomerId: input.providerCustomerId!,
+          },
+        },
+        create: {
+          organizationId: input.organizationId,
+          provider: "paddle",
+          providerCustomerId: input.providerCustomerId!,
+          source: CHECKOUT_RECOVERY_CUSTOMER_OWNERSHIP_SOURCE,
+        },
+        update: {},
+      });
     } else if (
       ownership.source !== OPERATOR_CUSTOMER_OWNERSHIP_SOURCE &&
-      ownership.source !== SERVER_CUSTOMER_OWNERSHIP_SOURCE
+      ownership.source !== SERVER_CUSTOMER_OWNERSHIP_SOURCE &&
+      ownership.source !== CHECKOUT_RECOVERY_CUSTOMER_OWNERSHIP_SOURCE
     ) {
       await tx.billingCustomerOwnership.update({
         where: {
@@ -73,7 +115,7 @@ export async function recoverCheckoutAttempt(
             providerCustomerId: input.providerCustomerId!,
           },
         },
-        data: { source: OPERATOR_CUSTOMER_OWNERSHIP_SOURCE },
+        data: { source: CHECKOUT_RECOVERY_CUSTOMER_OWNERSHIP_SOURCE },
       });
     }
   }

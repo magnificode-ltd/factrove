@@ -943,12 +943,14 @@ describe("billing tables on an existing database", () => {
         `INSERT INTO "billing_checkout_intent" (
            "id", "organization_id", "provider", "provider_transaction_id",
            "provider_customer_id", "provider_subscription_id", "plan", "interval",
-           "extra_seats", "status", "created_at", "updated_at"
+           "extra_seats", "status", "transaction_dispatched", "created_at", "updated_at"
          ) VALUES
            ('legacy-invoice-mapping', 'billing-existing-org', 'paddle', 'txn_legacy_invoice',
-            'ctm_existing', NULL, 'standard', 'month', 0, 'completed', NOW(), NOW()),
+            'ctm_existing', NULL, 'standard', 'month', 0, 'completed', false, NOW(), NOW()),
            ('genuine-completed-purchase', 'billing-existing-org', 'paddle', 'txn_genuine_purchase',
-            'ctm_existing', 'sub_genuine', 'standard', 'month', 0, 'completed', NOW(), NOW())`,
+            'ctm_existing', 'sub_genuine', 'standard', 'month', 0, 'completed', false, NOW(), NOW()),
+           ('genuine-recovered-purchase', 'billing-existing-org', 'paddle', 'txn_recovered_purchase',
+            'ctm_existing', NULL, 'standard', 'month', 0, 'completed', true, NOW(), NOW())`,
       );
       for (const name of names.slice(customerOwnershipIndex)) {
         await applyMigration(name);
@@ -969,6 +971,10 @@ describe("billing tables on an existing database", () => {
         {
           provider_transaction_id: "txn_genuine_purchase",
           provider_subscription_id: "sub_genuine",
+        },
+        {
+          provider_transaction_id: "txn_recovered_purchase",
+          provider_subscription_id: null,
         },
       ]);
       const verifiedHistory = await client.query<{

@@ -81,7 +81,9 @@ export const billingSubscriptionResponseSchema = z
     openCheckout: z.boolean().optional(),
     openCheckoutTransactionId: z.string().optional(),
     // Present when this subscription has a server-recorded completed checkout.
-    completedCheckoutTransactionId: z.string().optional()
+    completedCheckoutTransactionId: z.string().optional(),
+    // Present when a payment recovery return is pending for this subscription.
+    pendingRecoveryTransactionId: z.string().optional()
   })
   .strict();
 

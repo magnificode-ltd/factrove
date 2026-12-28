@@ -214,6 +214,7 @@ export default function BillingPage() {
           openCheckout: openCheckoutResponse,
           openCheckoutTransactionId: openCheckoutTransactionIdResponse,
           completedCheckoutTransactionId: completedCheckoutTransactionIdResponse,
+          pendingRecoveryTransactionId: pendingRecoveryTransactionIdResponse,
         },
         { plans: offeredPlansResponse },
       ] = await Promise.all([
@@ -242,8 +243,9 @@ export default function BillingPage() {
       const storedTransactionId = checkoutReturned && urlTransactionId === null
         ? readSessionStorage(checkoutTransactionStorageKey)
         : null;
+      const pendingRecoveryTransactionId = pendingRecoveryTransactionIdResponse ?? null;
       const returnedTransactionId = checkoutReturned
-        ? checkoutTransactionRef.current ?? urlTransactionId ?? storedTransactionId ?? completedCheckoutTransactionIdResponse ?? null
+        ? urlTransactionId ?? pendingRecoveryTransactionId ?? checkoutTransactionRef.current ?? storedTransactionId ?? completedCheckoutTransactionIdResponse ?? null
         : null;
       const organizationId = organizationIdRef.current;
       rejectedCheckoutTransactionRef.current = checkoutReturned && organizationId !== null &&
@@ -251,7 +253,8 @@ export default function BillingPage() {
         (
           (returnedTransactionId !== null &&
             readSessionStorage(checkoutRejectedStorageKey(organizationId, returnedTransactionId)) === "1") ||
-          readSessionStorage(checkoutRejectedStorageKey(organizationId, "pending-return")) === "1"
+          (pendingRecoveryTransactionId === null &&
+            readSessionStorage(checkoutRejectedStorageKey(organizationId, "pending-return")) === "1")
         );
       let transactionConfirmed = true;
       let transactionSettled = false;

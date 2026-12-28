@@ -20,7 +20,7 @@ import type {
 
 const request = { headers: {} };
 const originMainSubscriptionResponseSchema = billingSubscriptionResponseSchema
-  .omit({ completedCheckoutTransactionId: true })
+  .omit({ completedCheckoutTransactionId: true, pendingRecoveryTransactionId: true })
   .strict();
 
 type SubscriptionRecord = {
@@ -33,6 +33,8 @@ type SubscriptionRecord = {
   extraSeats?: number;
   currentPeriodEnd?: Date | null;
   cancelAtPeriodEnd?: boolean;
+  pendingOperationId?: string | null;
+  pendingSeatLimit?: number | null;
 };
 
 type ControllerOptions = {
@@ -84,8 +86,22 @@ function createController(
           user: { email: "owner@example.com", emailVerified },
         },
   );
-  const subscriptionFindUnique = vi.fn(async () => subscription);
+  const subscriptionRow = subscription === null ? null : { ...subscription, organizationId: actor.organization.id };
+  const subscriptionFindUnique = vi.fn(async () => subscriptionRow);
   const subscriptionCount = vi.fn(async () => 0);
+  const subscriptionUpdateMany = vi.fn(async ({ where, data }: {
+    where: { organizationId?: string; pendingSeatLimit?: null | number };
+    data: { pendingOperationId?: string | null };
+  }) => {
+    if (subscriptionRow === null || (where.organizationId !== undefined && subscriptionRow.organizationId !== where.organizationId)) {
+      return { count: 0 };
+    }
+    if (where.pendingSeatLimit === null && (subscriptionRow.pendingSeatLimit ?? null) !== null) {
+      return { count: 0 };
+    }
+    Object.assign(subscriptionRow, data);
+    return { count: 1 };
+  });
   const billingCheckoutIntentFindFirst = vi.fn(async ({ where }: {
     where: {
       organizationId: string;
@@ -131,9 +147,7 @@ function createController(
         status: "open",
       }];
   const subscriptionRows = [
-    ...(subscription === null
-      ? []
-      : [{ ...subscription, organizationId: actor.organization.id }]),
+    ...(subscriptionRow === null ? [] : [subscriptionRow]),
     ...(options.otherSubscriptions ?? []),
   ];
   type Filter = {
@@ -277,6 +291,7 @@ function createController(
       findUnique: subscriptionFindUnique,
       findMany: subscriptionFindMany,
       count: subscriptionCount,
+      updateMany: subscriptionUpdateMany,
     },
     member: { findUnique: memberFindUnique },
     billingCheckoutIntent: {
@@ -312,6 +327,7 @@ function createController(
     subscriptionFindUnique,
     subscriptionFindMany,
     subscriptionCount,
+    subscriptionUpdateMany,
     billingCheckoutIntentFindFirst,
     billingCheckoutIntentFindMany,
     billingCheckoutIntentCount,
@@ -870,6 +886,35 @@ describe("BillingController.createPortalSession", () => {
       providerTransactionId: "legacy-subscription:sub_old",
       organizationId: { not: "org_active" },
     });
+  });
+
+  it("rejects checkout recovery ownership until full Paddle history has been reviewed", async () => {
+    const base = providerWithPurchase();
+    const createPortalSession = vi.fn(async () => ({ url: "https://example.com/portal" }));
+    const provider = {
+      ...base.provider,
+      createPortalSession,
+    } as unknown as BillingProvider;
+    const { controller } = createController(
+      sessionActor("org_active", "membership_owner"),
+      "owner",
+      provider,
+      null,
+      storedSubscription,
+      {
+        ownershipRows: [{
+          organizationId: "org_active",
+          providerCustomerId: "ctm_stored",
+          source: "checkout_recovery",
+        }],
+      },
+    );
+
+    await expect(controller.createPortalSession(request)).rejects.toMatchObject({
+      status: 409,
+      code: "BILLING_CUSTOMER_HISTORY_UNVERIFIED",
+    });
+    expect(createPortalSession).not.toHaveBeenCalled();
   });
 });
 
@@ -1507,9 +1552,80 @@ describe("BillingController.getPayTransaction", () => {
         status: true,
         providerSubscriptionId: true,
         providerCustomerId: true,
+        pendingOperationId: true,
+        pendingSeatLimit: true,
       },
     });
     expect(getTransactionDetails).toHaveBeenCalledWith(transactionId);
+  });
+
+  it("carries a pending renewal return identifier instead of an older completed purchase", async () => {
+    const olderTransactionId = "txn_0123456789abcdefghjkmnpqrz";
+    const renewalTransactionId = "txn_0123456789abcdefghjkmnpqrw";
+    const subscription = {
+      provider: "paddle",
+      status: "active",
+      providerSubscriptionId: "sub_stored",
+      providerCustomerId: "ctm_stored",
+      plan: "team",
+      interval: "month",
+      extraSeats: 0,
+      currentPeriodEnd: new Date("2026-01-01T00:00:00.000Z"),
+      cancelAtPeriodEnd: false,
+    };
+    const renewal = transactionDetails({
+      status: "past_due",
+      origin: "subscription_recurring",
+      collectionMode: "automatic",
+      billingPeriodEnd: new Date("2030-01-01T00:00:00.000Z"),
+    });
+    const { provider } = providerWithTransaction(renewal);
+    const {
+      controller,
+      billingCheckoutIntentFindFirst,
+      subscriptionUpdateMany,
+    } = createController(
+      sessionActor("org_active", "membership_owner"),
+      "owner",
+      provider,
+      null,
+      subscription,
+    );
+    billingCheckoutIntentFindFirst.mockImplementation(async ({ where }) => {
+      if (where.providerTransactionId === renewalTransactionId) return null;
+      return {
+        status: "completed",
+        providerSubscriptionId: "sub_stored",
+        providerTransactionId: olderTransactionId,
+        providerCustomerId: "ctm_stored",
+      };
+    });
+
+    await expect(controller.getPayTransaction(request, renewalTransactionId, "v2"))
+      .resolves.toEqual({ kind: "recovery", confirmed: false });
+    expect(subscriptionUpdateMany).toHaveBeenCalledWith({
+      where: {
+        organizationId: "org_active",
+        provider: "paddle",
+        providerSubscriptionId: "sub_stored",
+        pendingSeatLimit: null,
+      },
+      data: { pendingOperationId: renewalTransactionId },
+    });
+
+    await expect(controller.getSubscription(request, "v2")).resolves.toEqual({
+      subscription: {
+        plan: "team",
+        interval: "month",
+        status: "active",
+        extraSeats: 0,
+        currentPeriodEnd: "2026-01-01T00:00:00.000Z",
+        cancelAtPeriodEnd: false,
+        source: "provider",
+      },
+      canManage: true,
+      pendingRecoveryTransactionId: renewalTransactionId,
+    });
   });
 
   it("returns 404 for a transaction attached to another organization's subscription", async () => {
