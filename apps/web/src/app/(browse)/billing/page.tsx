@@ -622,7 +622,11 @@ export default function BillingPage() {
                 aria-label="Dismiss checkout notice"
                 onClick={() => {
                   setCheckoutNoticeDismissed(true);
-                  if (checkoutTransactionRef.current === null) {
+                  const returnTracksOpenCheckout =
+                    openCheckout &&
+                    checkoutTransactionRef.current !== null &&
+                    checkoutTransactionRef.current === openCheckoutTransactionId;
+                  if (!returnTracksOpenCheckout) {
                     setCheckoutCompleted(false);
                   }
                   focusAfterCheckoutNoticeDismissal(plansHeadingRef.current);

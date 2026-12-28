@@ -1186,6 +1186,35 @@ it("keeps an uncorrelated ID-less checkout return dismissible and cancellable", 
   }
 });
 
+it("shows Cancel checkout after dismissing a rejected return for a different open checkout when storage is unavailable", async () => {
+  const rejectedTransactionId = "txn_0123456789abcdefghjkmnpqrz";
+  window.location.search = `?checkout=completed&_ptxn=${rejectedTransactionId}`;
+  window.location.href = `${window.location.origin}${window.location.pathname}?checkout=completed&_ptxn=${rejectedTransactionId}`;
+  mockEnabledBilling({ subscription: null });
+  vi.mocked(getBillingSubscription).mockResolvedValue({
+    subscription: null,
+    canManage: true,
+    openCheckout: true,
+    openCheckoutTransactionId,
+  });
+  getCheckoutConfirmation.mockRejectedValue(new FactroveApiError("missing", { status: 404, code: "CHECKOUT_NOT_FOUND" }));
+  const restoreStorage = blockSessionStorage();
+  try {
+    await renderBillingPage(billingProps("owner"));
+    expect(getCheckoutConfirmation).toHaveBeenCalledWith(rejectedTransactionId);
+    expect(container.textContent).toContain("Checkout completed");
+    expect(hasButton("Cancel checkout")).toBe(false);
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>('[aria-label="Dismiss checkout notice"]')?.click();
+    });
+    await flush();
+    expect(container.textContent).not.toContain("Checkout completed");
+    expect(hasButton("Cancel checkout")).toBe(true);
+  } finally {
+    restoreStorage();
+  }
+});
+
 it("renders billing on an ordinary visit when sessionStorage is unavailable", async () => {
   mockEnabledBilling({ subscription: activeProviderSubscription });
   const restoreStorage = blockSessionStorage();

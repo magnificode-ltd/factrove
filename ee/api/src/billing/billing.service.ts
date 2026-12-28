@@ -1843,7 +1843,6 @@ export class BillingService {
       providerUpdatedAt: s.occurredAt,
       pausedAt,
       deletesAt,
-      ...(recoveryMarkerRetired ? { pendingRecoveryTransactionId: null } : {}),
       ...pending,
     };
     if (row === null) {
@@ -1896,6 +1895,19 @@ export class BillingService {
       });
       if (updated.count !== 1) {
         return { outcome: "stale" };
+      }
+      if (recoveryMarkerRetired && row.pendingRecoveryTransactionId !== null) {
+        await tx.subscription.updateMany({
+          where: {
+            organizationId,
+            provider,
+            providerSubscriptionId: s.providerSubscriptionId,
+            status: s.status,
+            providerUpdatedAt: s.occurredAt,
+            pendingRecoveryTransactionId: row.pendingRecoveryTransactionId,
+          },
+          data: { pendingRecoveryTransactionId: null },
+        });
       }
     }
     await completeSnapshotIntent(tx, provider, organizationId, s.providerSubscriptionId);

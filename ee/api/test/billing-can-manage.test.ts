@@ -1722,6 +1722,90 @@ describe("BillingController.getPayTransaction", () => {
     });
   });
 
+  it("retries recovery registration after the subscription revision changes", async () => {
+    const renewalTransactionId = "txn_0123456789abcdefghjkmnpqrw";
+    const initialRevision = new Date("2026-01-01T00:00:00.000Z");
+    const changedRevision = new Date("2026-01-01T00:00:01.000Z");
+    const renewal = transactionDetails({
+      status: "past_due",
+      origin: "subscription_recurring",
+      collectionMode: "automatic",
+    });
+    const { provider, getTransactionDetails } = providerWithTransaction(renewal);
+    let subscriptionRow = {
+      ...storedSubscription,
+      organizationId: "org_active",
+      status: "active",
+      providerUpdatedAt: initialRevision,
+      pendingRecoveryTransactionId: null,
+    };
+    const {
+      controller,
+      subscriptionFindUnique,
+      subscriptionUpdateMany,
+    } = createController(
+      sessionActor("org_active", "membership_owner"),
+      "owner",
+      provider,
+      null,
+      subscriptionRow,
+    );
+    subscriptionFindUnique.mockImplementation(async () => subscriptionRow);
+    subscriptionUpdateMany.mockImplementation(async ({ where, data }) => {
+      if (
+        subscriptionRow.organizationId !== where.organizationId ||
+        subscriptionRow.provider !== where.provider ||
+        subscriptionRow.providerSubscriptionId !== where.providerSubscriptionId ||
+        subscriptionRow.providerCustomerId !== where.providerCustomerId ||
+        subscriptionRow.status !== where.status ||
+        subscriptionRow.providerUpdatedAt?.getTime() !== where.providerUpdatedAt?.getTime() ||
+        subscriptionRow.pendingRecoveryTransactionId !== where.pendingRecoveryTransactionId
+      ) {
+        return { count: 0 };
+      }
+      Object.assign(subscriptionRow, data);
+      return { count: 1 };
+    });
+    getTransactionDetails.mockImplementation(async () => {
+      subscriptionRow = {
+        ...subscriptionRow,
+        status: "past_due",
+        providerUpdatedAt: changedRevision,
+      };
+      return renewal;
+    });
+
+    await expect(controller.registerPayTransactionRecovery(request, renewalTransactionId, "v2"))
+      .resolves.toEqual({ kind: "recovery", confirmed: false });
+    expect(subscriptionFindUnique).toHaveBeenCalledTimes(2);
+    expect(subscriptionUpdateMany).toHaveBeenCalledTimes(2);
+    expect(subscriptionUpdateMany).toHaveBeenNthCalledWith(1, {
+      where: {
+        organizationId: "org_active",
+        provider: "paddle",
+        providerSubscriptionId: "sub_stored",
+        providerCustomerId: "ctm_stored",
+        status: "active",
+        providerUpdatedAt: initialRevision,
+        pendingRecoveryTransactionId: null,
+      },
+      data: { pendingRecoveryTransactionId: renewalTransactionId },
+    });
+    expect(subscriptionUpdateMany).toHaveBeenNthCalledWith(2, {
+      where: {
+        organizationId: "org_active",
+        provider: "paddle",
+        providerSubscriptionId: "sub_stored",
+        providerCustomerId: "ctm_stored",
+        status: "past_due",
+        providerUpdatedAt: changedRevision,
+        pendingRecoveryTransactionId: null,
+      },
+      data: { pendingRecoveryTransactionId: renewalTransactionId },
+    });
+    expect(subscriptionRow.pendingRecoveryTransactionId).toBe(renewalTransactionId);
+  });
+
   it("returns 404 for a transaction attached to another organization's subscription", async () => {
     const { provider } = providerWithTransaction(
       transactionDetails({ providerSubscriptionId: "sub_other" }),
