@@ -1824,15 +1824,15 @@ export class BillingService {
       });
     } else {
       // Keep a local ownership witness for the previous subscription before the
-      // organization-scoped row is replaced by a resubscription. This synthetic
-      // transaction key is never sent to Paddle; the provider audit verifies the
-      // subscription and its customer-wide transactions independently.
+      // organization-scoped row is replaced by a resubscription. Verified history
+      // is separate from purchase intents, so the witness cannot bind or settle a
+      // webhook as a paid checkout. This synthetic key is never sent to Paddle.
       if (
         row.providerSubscriptionId !== null &&
         row.providerSubscriptionId !== s.providerSubscriptionId &&
         row.providerCustomerId !== null
       ) {
-        const historicalIntent = await tx.billingCheckoutIntent.findUnique({
+        const historicalHistory = await tx.billingVerifiedHistory.findUnique({
           where: {
             provider_providerSubscriptionId: {
               provider,
@@ -1840,19 +1840,17 @@ export class BillingService {
             },
           },
         });
-        if (historicalIntent === null) await tx.billingCheckoutIntent.create({
-          data: {
-            organizationId,
-            provider,
-            providerTransactionId: `legacy-subscription:${row.providerSubscriptionId}`,
-            providerCustomerId: row.providerCustomerId,
-            providerSubscriptionId: row.providerSubscriptionId,
-            plan: row.plan,
-            interval: row.interval,
-            extraSeats: row.extraSeats,
-            status: "completed",
-          },
-        });
+        if (historicalHistory === null) {
+          await tx.billingVerifiedHistory.create({
+            data: {
+              organizationId,
+              provider,
+              providerTransactionId: `legacy-subscription:${row.providerSubscriptionId}`,
+              providerCustomerId: row.providerCustomerId,
+              providerSubscriptionId: row.providerSubscriptionId,
+            },
+          });
+        }
       }
       const updated = await tx.subscription.updateMany({
         where: {

@@ -2281,6 +2281,9 @@ describe("billing HTTP", () => {
         providerCustomerId: customerId,
         providerSubscriptionId: subscriptionId,
         transactionIds: [transactionId],
+      }, {
+        approveCustomerPortal: true,
+        reviewedFullCustomerHistory: true,
       });
     });
     expect(await prisma.billingCustomerOwnership.findUnique({
@@ -2326,9 +2329,10 @@ describe("billing HTTP", () => {
       status: "paid", providerCustomerId: customerId, providerSubscriptionId: subscriptionId, items: [], origin: "api",
     } : null;
     try {
+      const purchase = await request(baseUrl, `GET /api/v1/billing/pay-transactions/${transactionId}?extensions=v2`, owner.cookie);
+      await expectApiError(purchase, 404, "CHECKOUT_NOT_FOUND", "No open checkout was found for that transaction.");
       const confirmation = await request(baseUrl, `GET /api/v1/billing/checkout-confirmations/${transactionId}`, owner.cookie);
-      expect(confirmation.status).toBe(200);
-      await expect(confirmation.json()).resolves.toEqual({ kind: "recovery", confirmed: true, settled: true });
+      await expectApiError(confirmation, 404, "CHECKOUT_NOT_FOUND", "No open checkout was found for that transaction.");
     } finally {
       provider.getTransactionDetails = original;
     }

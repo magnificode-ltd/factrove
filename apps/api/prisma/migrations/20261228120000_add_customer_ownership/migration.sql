@@ -48,15 +48,52 @@ ALTER TABLE "billing_customer_ownership" ADD CONSTRAINT "billing_customer_owners
 -- AddForeignKey
 ALTER TABLE "billing_verified_history" ADD CONSTRAINT "billing_verified_history_organization_id_fkey" FOREIGN KEY ("organization_id") REFERENCES "organization"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 
--- Move operator-verified rows out of purchase intents into the durable ownership and history tables.
-INSERT INTO "billing_customer_ownership" ("id", "organization_id", "provider", "provider_customer_id", "source", "created_at", "updated_at")
-SELECT DISTINCT md5("organization_id" || "provider" || "provider_customer_id"), "organization_id", "provider", "provider_customer_id", 'operator_review', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
-FROM "billing_checkout_intent"
-WHERE "status" = 'ownership_verified' AND "provider_customer_id" IS NOT NULL;
+-- Move legacy operator-verified mappings into durable per-transaction history without
+-- granting customer-level portal access. The data-modifying CTE is atomic and deletes
+-- only purchase intents whose history row was actually copied.
+WITH copied_history AS (
+    INSERT INTO "billing_verified_history" ("id", "organization_id", "provider", "provider_transaction_id", "provider_customer_id", "provider_subscription_id", "created_at")
+    SELECT md5("organization_id" || "provider" || "provider_transaction_id"), "organization_id", "provider", "provider_transaction_id", "provider_customer_id", "provider_subscription_id", CURRENT_TIMESTAMP
+    FROM "billing_checkout_intent"
+    WHERE "status" = 'ownership_verified' AND "provider_customer_id" IS NOT NULL
+    ON CONFLICT DO NOTHING
+    RETURNING "organization_id", "provider", "provider_transaction_id", "provider_customer_id", "provider_subscription_id"
+)
+DELETE FROM "billing_checkout_intent" AS intent
+WHERE intent."status" = 'ownership_verified'
+  AND intent."provider_customer_id" IS NOT NULL
+  AND EXISTS (
+    SELECT 1
+    FROM copied_history AS copied
+    WHERE copied."organization_id" = intent."organization_id"
+      AND copied."provider" = intent."provider"
+      AND copied."provider_transaction_id" = intent."provider_transaction_id"
+      AND copied."provider_customer_id" = intent."provider_customer_id"
+      AND copied."provider_subscription_id" IS NOT DISTINCT FROM intent."provider_subscription_id"
+  );
 
-INSERT INTO "billing_verified_history" ("id", "organization_id", "provider", "provider_transaction_id", "provider_customer_id", "provider_subscription_id", "created_at")
-SELECT md5("organization_id" || "provider" || "provider_transaction_id"), "organization_id", "provider", "provider_transaction_id", "provider_customer_id", "provider_subscription_id", CURRENT_TIMESTAMP
-FROM "billing_checkout_intent"
-WHERE "status" = 'ownership_verified' AND "provider_customer_id" IS NOT NULL;
-
-DELETE FROM "billing_checkout_intent" WHERE "status" = 'ownership_verified';
+-- Move synthetic subscription witnesses out of purchase intents into durable verified history.
+-- The data-modifying CTE is atomic and deletes only intents whose witness row was copied.
+WITH copied_subscription_witnesses AS (
+    INSERT INTO "billing_verified_history" ("id", "organization_id", "provider", "provider_transaction_id", "provider_customer_id", "provider_subscription_id", "created_at")
+    SELECT md5("organization_id" || "provider" || "provider_transaction_id"), "organization_id", "provider", "provider_transaction_id", "provider_customer_id", "provider_subscription_id", CURRENT_TIMESTAMP
+    FROM "billing_checkout_intent"
+    WHERE "status" = 'completed'
+      AND "provider_transaction_id" LIKE 'legacy-subscription:%'
+      AND "provider_customer_id" IS NOT NULL
+    ON CONFLICT DO NOTHING
+    RETURNING "organization_id", "provider", "provider_transaction_id", "provider_customer_id", "provider_subscription_id"
+)
+DELETE FROM "billing_checkout_intent" AS intent
+WHERE intent."status" = 'completed'
+  AND intent."provider_transaction_id" LIKE 'legacy-subscription:%'
+  AND intent."provider_customer_id" IS NOT NULL
+  AND EXISTS (
+    SELECT 1
+    FROM copied_subscription_witnesses AS copied
+    WHERE copied."organization_id" = intent."organization_id"
+      AND copied."provider" = intent."provider"
+      AND copied."provider_transaction_id" = intent."provider_transaction_id"
+      AND copied."provider_customer_id" = intent."provider_customer_id"
+      AND copied."provider_subscription_id" IS NOT DISTINCT FROM intent."provider_subscription_id"
+  );

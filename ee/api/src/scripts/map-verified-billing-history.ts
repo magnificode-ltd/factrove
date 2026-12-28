@@ -3,23 +3,27 @@
 import { PrismaClient } from "@prisma/client";
 import { assertPaddleBackfillOwnership, recordVerifiedBillingHistory } from "./backfill-ownership.js";
 
-const runtimeProcess = (globalThis as { process?: { argv?: string[] } }).process;
+const runtimeArgs = (globalThis as { process?: { argv?: string[] } }).process?.argv ?? [];
 
 function option(name: string): string | undefined {
-  const args = runtimeProcess?.argv ?? [];
-  const index = args.indexOf(name);
-  return index < 0 ? undefined : args[index + 1];
+  const index = runtimeArgs.indexOf(name);
+  return index < 0 ? undefined : runtimeArgs[index + 1];
 }
 
 const organizationId = option("--organization");
 const providerCustomerId = option("--customer");
 const providerSubscriptionId = option("--subscription");
 const transactionIds = (option("--transactions") ?? "").split(",").filter(Boolean);
+const approveCustomerPortal = runtimeArgs.includes("--approve-portal");
+const reviewedFullCustomerHistory = runtimeArgs.includes("--full-history-reviewed");
 if (!organizationId || !providerCustomerId || !providerSubscriptionId || transactionIds.length === 0) {
-  throw new Error("Usage in the API image: node /app/ee/api/dist/scripts/map-verified-billing-history.js --organization <org> --customer <ctm_...> --subscription <sub_...> --transactions <txn_...,txn_...>");
+  throw new Error("Usage in the API image: node /app/ee/api/dist/scripts/map-verified-billing-history.js --organization <org> --customer <ctm_...> --subscription <sub_...> --transactions <txn_...,txn_...> [--approve-portal --full-history-reviewed]");
 }
 if (!/^ctm_[a-zA-Z0-9]+$/.test(providerCustomerId) || !/^sub_[a-zA-Z0-9]+$/.test(providerSubscriptionId) || transactionIds.some((id) => !/^txn_[a-zA-Z0-9]+$/.test(id))) {
   throw new Error("Paddle IDs have an invalid format.");
+}
+if (approveCustomerPortal && !reviewedFullCustomerHistory) {
+  throw new Error("--approve-portal requires --full-history-reviewed after reviewing the customer's complete Paddle transaction history.");
 }
 
 const prisma = new PrismaClient();
@@ -33,6 +37,9 @@ try {
       providerCustomerId,
       providerSubscriptionId,
       transactionIds,
+    }, {
+      approveCustomerPortal,
+      reviewedFullCustomerHistory,
     });
   }, { isolationLevel: "Serializable" });
   console.log(`Recorded ${count} verified Paddle history mappings for organization ${organizationId}.`);

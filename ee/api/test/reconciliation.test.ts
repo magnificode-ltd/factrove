@@ -2070,6 +2070,26 @@ describe("BillingReconciliation.confirmForPurge", () => {
     expect(provider.checkoutTransactionReads).toEqual([]);
   });
 
+  it("ignores a legacy subscription witness intent when confirming purge", async () => {
+    const provider = new FakeProvider();
+    const { prisma, billing, reconciliation } = makeReconciliation(provider);
+    seedIntent(prisma, {
+      organizationId: "org_missing",
+      providerTransactionId: "legacy-subscription:sub_history",
+      providerSubscriptionId: "sub_history",
+      providerCustomerId: "ct_1",
+      status: "completed",
+    });
+    provider.replies.set("sub_history", snapshot({
+      providerSubscriptionId: "sub_history",
+      status: "active",
+    }));
+
+    expect(await reconciliation.confirmForPurge("org_missing")).toBe(true);
+    expect(provider.checkoutTransactionReads).toEqual([]);
+    expect(billing.calls).toEqual([]);
+  });
+
   it("allows purge for a closed intent whose transaction is not found", async () => {
     const provider = new FakeProvider();
     const { prisma, reconciliation } = makeReconciliation(provider);
@@ -2314,6 +2334,22 @@ describe("BillingReconciliation.confirmForPurge", () => {
     seedIntent(prisma, { organizationId: "org_missing" });
 
     expect(await reconciliation.confirmForPurge("org_missing")).toBe(false);
+    expect(billing.calls).toEqual([]);
+  });
+
+  it("ignores a legacy subscription witness intent when no provider is configured", async () => {
+    const { prisma, billing, reconciliation } = makeReconciliation(null);
+    const baseline = await purgeStateFingerprint(prisma.asService(), "org_missing");
+    seedIntent(prisma, {
+      organizationId: "org_missing",
+      providerTransactionId: "legacy-subscription:sub_history",
+      providerSubscriptionId: "sub_history",
+      providerCustomerId: "ct_1",
+      status: "completed",
+    });
+
+    expect(await reconciliation.confirmForPurgeWithFingerprint("org_missing"))
+      .toEqual({ ok: true, fingerprint: baseline });
     expect(billing.calls).toEqual([]);
   });
 

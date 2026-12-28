@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { Prisma } from "@prisma/client";
+import { readFileSync } from "node:fs";
 import { assertPaddleBackfillOwnership, recordVerifiedBillingHistory } from "../src/scripts/backfill-ownership.js";
 
 const input = {
@@ -24,6 +25,24 @@ function tx(
 }
 
 describe("verified billing history backfill ownership", () => {
+  it("migrates legacy mappings atomically without granting customer portal access", () => {
+    const migration = readFileSync(
+      new URL(
+        "../../../apps/api/prisma/migrations/20261228120000_add_customer_ownership/migration.sql",
+        import.meta.url,
+      ),
+      "utf8",
+    );
+    expect(migration).not.toContain('INSERT INTO "billing_customer_ownership"');
+    expect(migration).toContain("WITH copied_history AS (");
+    expect(migration).toContain("ON CONFLICT DO NOTHING");
+    expect(migration).toContain('FROM copied_history AS copied');
+    expect(migration).toContain('intent."provider_customer_id" IS NOT NULL');
+    expect(migration).toContain("WITH copied_subscription_witnesses AS (");
+    expect(migration).toContain("LIKE 'legacy-subscription:%'");
+    expect(migration).toContain("FROM copied_subscription_witnesses AS copied");
+  });
+
   it("rejects an exact customer, subscription, or transaction already assigned to another organization", async () => {
     const foreignRows = [
       [{ organizationId: "org_other", providerCustomerId: "ctm_target", providerSubscriptionId: null, providerTransactionId: "txn_other" }],
@@ -74,7 +93,7 @@ describe("verified billing history backfill ownership", () => {
     ]), input)).resolves.toBeUndefined();
   });
 
-  it("records durable ownership and verified history without touching purchase intents", async () => {
+  it("records verified history without granting portal access by default", async () => {
     const ownershipUpsert = vi.fn(async ({ create }: { create: Record<string, unknown> }) => create);
     const historyUpsert = vi.fn(async ({ create }: { create: Record<string, unknown> }) => create);
     const db = {
@@ -83,21 +102,7 @@ describe("verified billing history backfill ownership", () => {
     } as unknown as Prisma.TransactionClient;
 
     await expect(recordVerifiedBillingHistory(db, input)).resolves.toBe(2);
-    expect(ownershipUpsert).toHaveBeenCalledWith({
-      where: {
-        provider_providerCustomerId: {
-          provider: "paddle",
-          providerCustomerId: "ctm_target",
-        },
-      },
-      create: {
-        organizationId: "org_target",
-        provider: "paddle",
-        providerCustomerId: "ctm_target",
-        source: "operator_review",
-      },
-      update: {},
-    });
+    expect(ownershipUpsert).not.toHaveBeenCalled();
     expect(historyUpsert).toHaveBeenCalledTimes(2);
     expect(historyUpsert.mock.calls[0]?.[0]).toMatchObject({
       create: {
@@ -116,6 +121,40 @@ describe("verified billing history backfill ownership", () => {
         providerCustomerId: "ctm_target",
         providerSubscriptionId: null,
       },
+    });
+  });
+
+  it("requires an explicit full-history review before granting portal access", async () => {
+    const ownershipUpsert = vi.fn(async ({ create }: { create: Record<string, unknown> }) => create);
+    const historyUpsert = vi.fn(async ({ create }: { create: Record<string, unknown> }) => create);
+    const db = {
+      billingCustomerOwnership: { upsert: ownershipUpsert },
+      billingVerifiedHistory: { upsert: historyUpsert },
+    } as unknown as Prisma.TransactionClient;
+
+    await expect(recordVerifiedBillingHistory(db, input, { approveCustomerPortal: true }))
+      .rejects.toThrow(/full Paddle history/);
+    expect(ownershipUpsert).not.toHaveBeenCalled();
+    expect(historyUpsert).not.toHaveBeenCalled();
+
+    await expect(recordVerifiedBillingHistory(db, input, {
+      approveCustomerPortal: true,
+      reviewedFullCustomerHistory: true,
+    })).resolves.toBe(2);
+    expect(ownershipUpsert).toHaveBeenCalledWith({
+      where: {
+        provider_providerCustomerId: {
+          provider: "paddle",
+          providerCustomerId: "ctm_target",
+        },
+      },
+      create: {
+        organizationId: "org_target",
+        provider: "paddle",
+        providerCustomerId: "ctm_target",
+        source: "operator_review",
+      },
+      update: {},
     });
   });
 });

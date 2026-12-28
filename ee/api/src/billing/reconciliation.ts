@@ -14,6 +14,7 @@ import {
   checkoutSubscriptionLifecycle,
   commitCreatingAttemptResolution,
   isCheckoutAttemptTransactionId,
+  isHistoricalSubscriptionWitnessTransactionId,
   resolveCreatingAttempt,
   touchCreatingAttempt,
   type SnapshotAttribution,
@@ -187,10 +188,11 @@ export async function purgeStateFingerprint(
       verifiedPaidThrough: true,
     },
   });
-  const intents = await db.billingCheckoutIntent.findMany({
+  const intents = (await db.billingCheckoutIntent.findMany({
     where: { organizationId },
     select: {
       id: true,
+      providerTransactionId: true,
       status: true,
       providerSubscriptionId: true,
       transactionDispatched: true,
@@ -198,7 +200,9 @@ export async function purgeStateFingerprint(
       sendDeadlineAt: true,
       updatedAt: true,
     },
-  });
+  })).filter(
+    (intent) => !isHistoricalSubscriptionWitnessTransactionId(intent.providerTransactionId),
+  );
   const subscriptionState = subscription === null
     ? null
     : {
@@ -887,16 +891,18 @@ export class BillingReconciliation {
       },
     });
     if (this.provider === null) {
-      let intents: Array<{ id: string }>;
+      let intents: Array<{ id: string; providerTransactionId: string }>;
       try {
         intents = await this.prisma.billingCheckoutIntent.findMany({
           where: { organizationId },
-          select: { id: true },
+          select: { id: true, providerTransactionId: true },
         });
       } catch {
         return { ok: false };
       }
-      if (intents.length > 0) {
+      if (intents.some(
+        (intent) => !isHistoricalSubscriptionWitnessTransactionId(intent.providerTransactionId),
+      )) {
         return { ok: false };
       }
       if (!(row === null || row.provider === "grant" || row.providerSubscriptionId === null)) {
@@ -1090,6 +1096,9 @@ export class BillingReconciliation {
       customerIds.add(storedCustomerId);
     }
     for (const intent of intents) {
+      if (isHistoricalSubscriptionWitnessTransactionId(intent.providerTransactionId)) {
+        continue;
+      }
       if (intent.status === "creating") {
         return false;
       }

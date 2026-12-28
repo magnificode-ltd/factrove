@@ -41,5 +41,9 @@ describe("billing response rollout compatibility", () => {
     expect(billingPayTransactionResponseSchema.parse({
       kind: "recovery", confirmed: true, settled: true,
     })).toMatchObject({ settled: true });
+    expect(billingSubscriptionResponseSchema.parse({
+      subscription: null, canManage: true,
+      completedCheckoutTransactionId: "txn_0123456789abcdefghijklmnop",
+    })).toMatchObject({ completedCheckoutTransactionId: "txn_0123456789abcdefghijklmnop" });
   });
 });

@@ -101,6 +101,20 @@ function markRequestNotSent<T>(error: T): T {
   return error;
 }
 
+function markCustomerProvisioningUnresolved<T>(error: T): T {
+  if (typeof error === "object" && error !== null) {
+    (error as { customerProvisioningUnresolved?: boolean }).customerProvisioningUnresolved = true;
+  }
+  return error;
+}
+
+function isDefinitiveCustomerCreationFailure(error: unknown): boolean {
+  return error instanceof PaddleApiError &&
+    error.status >= 400 &&
+    error.status < 500 &&
+    error.status !== 408;
+}
+
 function deadlineExceededError(): Error {
   return markRequestNotSent(new Error("Paddle request deadline exceeded"));
 }
@@ -530,7 +544,16 @@ export class PaddleProvider implements BillingProvider {
         }
         throw this.customerConflict();
       }
-      throw error;
+      if (
+        typeof error === "object" &&
+        error !== null &&
+        (error as { requestNotSent?: unknown }).requestNotSent === true
+      ) {
+        throw error;
+      }
+      throw isDefinitiveCustomerCreationFailure(error)
+        ? error
+        : markCustomerProvisioningUnresolved(error);
     }
   }
 

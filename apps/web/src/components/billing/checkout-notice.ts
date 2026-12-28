@@ -3,16 +3,13 @@ export function focusAfterCheckoutNoticeDismissal(target: HTMLElement | null): v
 }
 
 export function checkoutReturnConfirmed(input: {
-  baseline: string | null | undefined;
-  current: string | null;
-  isActiveProviderSubscription: boolean;
+  hasConfirmedReturnTransaction: boolean;
   hasOpenCheckout: boolean;
-  hasConfirmedReturnTransaction?: boolean;
+  isActiveProviderSubscription: boolean;
 }): boolean {
-  return input.isActiveProviderSubscription && !input.hasOpenCheckout && (
-    input.hasConfirmedReturnTransaction === true ||
-    (input.baseline !== undefined && input.baseline !== input.current)
-  );
+  return input.isActiveProviderSubscription &&
+    !input.hasOpenCheckout &&
+    input.hasConfirmedReturnTransaction;
 }
 
 export function checkoutPollDue(input: {

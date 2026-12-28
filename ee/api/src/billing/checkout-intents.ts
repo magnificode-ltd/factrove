@@ -24,7 +24,9 @@ export const CHECKOUT_INTENT_MISMATCH_CONDITION = "subscription.checkout_intent_
 export const CHECKOUT_INTENT_OPERATOR_STATE = "needs_operator";
 // Set by an operator who rejects a quarantined payment; see ee/README.md.
 export const CHECKOUT_INTENT_REFUSED_STATE = "refused";
+export const CHECKOUT_INTENT_PROVISIONING_UNRESOLVED_STATE = "customer_provisioning_unresolved";
 export const CHECKOUT_ATTEMPT_PREFIX = "creating_";
+export const LEGACY_SUBSCRIPTION_WITNESS_PREFIX = "legacy-subscription:";
 export const CHECKOUT_SEND_DEADLINE_MS = 15 * 60 * 1000;
 
 // Quarantined and refused payments grant nothing, and hold checkout and purge until their
@@ -100,6 +102,10 @@ export function checkoutAttemptTransactionId(): string {
 
 export function isCheckoutAttemptTransactionId(providerTransactionId: string): boolean {
   return providerTransactionId.startsWith(CHECKOUT_ATTEMPT_PREFIX);
+}
+
+export function isHistoricalSubscriptionWitnessTransactionId(providerTransactionId: string): boolean {
+  return providerTransactionId.startsWith(LEGACY_SUBSCRIPTION_WITNESS_PREFIX);
 }
 
 export type AttributionAlert = { condition: string; subjectId: string; details: AlertDetails };
@@ -257,7 +263,11 @@ export async function attributeSnapshot(
   });
   // Legacy ownership records live outside purchase intents. Ignore any stray
   // ownership_verified row during attribution, binding, and completion.
-  const bound = storedBound !== null && storedBound.status !== "ownership_verified" ? storedBound : null;
+  const bound = storedBound !== null &&
+    storedBound.status !== "ownership_verified" &&
+    !isHistoricalSubscriptionWitnessTransactionId(storedBound.providerTransactionId)
+    ? storedBound
+    : null;
   const storedSubscriptionMapping = () =>
     db.subscription.findUnique({
       where: {
@@ -312,7 +322,11 @@ export async function attributeSnapshot(
           },
         },
       });
-      if (match !== null && match.status !== "ownership_verified") {
+      if (
+        match !== null &&
+        match.status !== "ownership_verified" &&
+        !isHistoricalSubscriptionWitnessTransactionId(match.providerTransactionId)
+      ) {
         found.push(match);
       }
     }
@@ -463,9 +477,15 @@ export async function bindSnapshotIntent(
 ): Promise<boolean> {
   const intent = await db.billingCheckoutIntent.findUnique({
     where: { id: binding.intentId },
-    select: { providerSubscriptionId: true, status: true },
+    select: { providerTransactionId: true, providerSubscriptionId: true, status: true },
   });
-  if (intent === null || intent.status === "creating" || intent.status === "ownership_verified" || isHeldCheckoutIntent(intent.status)) {
+  if (
+    intent === null ||
+    intent.status === "creating" ||
+    intent.status === "ownership_verified" ||
+    isHistoricalSubscriptionWitnessTransactionId(intent.providerTransactionId) ||
+    isHeldCheckoutIntent(intent.status)
+  ) {
     return false;
   }
   if (
@@ -501,6 +521,7 @@ export async function completeSnapshotIntent(
     select: {
       id: true,
       organizationId: true,
+      providerTransactionId: true,
       providerSubscriptionId: true,
       status: true,
     },
@@ -511,6 +532,7 @@ export async function completeSnapshotIntent(
     intent.providerSubscriptionId !== providerSubscriptionId ||
     intent.status === "creating" ||
     intent.status === "ownership_verified" ||
+    isHistoricalSubscriptionWitnessTransactionId(intent.providerTransactionId) ||
     isHeldCheckoutIntent(intent.status)
   ) {
     return false;

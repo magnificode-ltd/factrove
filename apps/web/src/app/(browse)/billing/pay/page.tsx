@@ -6,6 +6,7 @@ import { createWebClient } from "@/api/client";
 import { authPageHref } from "@/auth/return-path";
 import { SecondaryPageShell, secondaryPageMainClassNoPadding } from "@/components/chrome";
 import { billingEnabledForInstance } from "@/components/billing/availability";
+import { writeSessionStorage } from "@/components/billing/browser-storage";
 import { getEntitlementsForOrganization } from "@/components/billing/organization-entitlements";
 import { NotFoundNotice } from "@/components/not-found-notice";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -262,7 +263,7 @@ export default function BillingPayPage() {
           const handleEvent = (event: PaddleEvent) => {
             switch (event.name) {
               case "checkout.completed":
-                window.sessionStorage.setItem("factrove.checkout-return-transaction", transactionId);
+                writeSessionStorage("factrove.checkout-return-transaction", transactionId);
                 setState({ status: "completed", transactionId });
                 break;
               case "checkout.closed":

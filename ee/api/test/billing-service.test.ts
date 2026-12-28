@@ -11,6 +11,7 @@ import { BillingController } from "../src/billing/billing.controller.js";
 import {
   CHECKOUT_INTENT_MISMATCH_CONDITION,
   CHECKOUT_INTENT_OPERATOR_STATE,
+  CHECKOUT_INTENT_PROVISIONING_UNRESOLVED_STATE,
   CHECKOUT_INTENT_REFUSED_STATE,
   CHECKOUT_SEND_DEADLINE_MS,
   bindSnapshotIntent,
@@ -57,6 +58,16 @@ type SubscriptionRow = {
   providerUpdatedAt: Date;
   pausedAt: Date | null;
   deletesAt: Date | null;
+};
+
+type VerifiedHistoryRow = {
+  id: string;
+  organizationId: string;
+  provider: string;
+  providerTransactionId: string;
+  providerCustomerId: string;
+  providerSubscriptionId: string | null;
+  createdAt: Date;
 };
 
 type EventRow = {
@@ -216,6 +227,7 @@ class FakePrisma {
   readonly subscriptions = new Map<string, SubscriptionRow>();
   readonly events = new Map<string, EventRow>();
   readonly intents = new Map<string, IntentRow>();
+  readonly verifiedHistory = new Map<string, VerifiedHistoryRow>();
   readonly organizations = new Set<string>();
   readonly rawSql: string[] = [];
   findManyCalls = 0;
@@ -344,9 +356,94 @@ class FakePrisma {
   };
 
   readonly billingVerifiedHistory = {
-    findMany: async () => [],
-    findUnique: async () => null,
+    findMany: async ({
+      where,
+    }: {
+      where?: {
+        organizationId?: string | { not: string };
+        provider?: string;
+        providerCustomerId?: { in: string[] } | string;
+        providerSubscriptionId?: string;
+      };
+    } = {}) =>
+      [...this.verifiedHistory.values()].filter((history) => {
+        if (where === undefined) return true;
+        if (typeof where.organizationId === "string" && history.organizationId !== where.organizationId) {
+          return false;
+        }
+        if (
+          typeof where.organizationId === "object" &&
+          history.organizationId === where.organizationId.not
+        ) {
+          return false;
+        }
+        if (where.provider !== undefined && history.provider !== where.provider) {
+          return false;
+        }
+        if (
+          typeof where.providerCustomerId === "string" &&
+          history.providerCustomerId !== where.providerCustomerId
+        ) {
+          return false;
+        }
+        if (
+          typeof where.providerCustomerId === "object" &&
+          !where.providerCustomerId.in.includes(history.providerCustomerId)
+        ) {
+          return false;
+        }
+        if (
+          where.providerSubscriptionId !== undefined &&
+          history.providerSubscriptionId !== where.providerSubscriptionId
+        ) {
+          return false;
+        }
+        return true;
+      }),
+    findUnique: async ({
+      where,
+    }: {
+      where: {
+        id?: string;
+        provider_providerTransactionId?: { provider: string; providerTransactionId: string };
+        provider_providerSubscriptionId?: { provider: string; providerSubscriptionId: string };
+      };
+    }) => {
+      if (where.id !== undefined) {
+        return this.verifiedHistory.get(where.id) ?? null;
+      }
+      for (const history of this.verifiedHistory.values()) {
+        if (
+          where.provider_providerTransactionId !== undefined &&
+          history.provider === where.provider_providerTransactionId.provider &&
+          history.providerTransactionId === where.provider_providerTransactionId.providerTransactionId
+        ) {
+          return history;
+        }
+        if (
+          where.provider_providerSubscriptionId !== undefined &&
+          history.provider === where.provider_providerSubscriptionId.provider &&
+          history.providerSubscriptionId === where.provider_providerSubscriptionId.providerSubscriptionId
+        ) {
+          return history;
+        }
+      }
+      return null;
+    },
     count: async () => 0,
+    create: async ({
+      data,
+    }: {
+      data: Omit<VerifiedHistoryRow, "id" | "createdAt"> & { id?: string; createdAt?: Date };
+    }) => {
+      const history: VerifiedHistoryRow = {
+        id: data.id ?? `history_${this.verifiedHistory.size + 1}`,
+        createdAt: data.createdAt ?? this.now,
+        ...data,
+      };
+      this.verifiedHistory.set(history.id, history);
+      return history;
+    },
   };
 
   readonly billingCheckoutIntent = {
@@ -2017,14 +2114,48 @@ describe("BillingService.recordAndApply", () => {
       providerSubscriptionId: "sub_new",
       status: "active",
     });
-    expect([...prisma.intents.values()]).toContainEqual(expect.objectContaining({
+    expect([...prisma.intents.values()]).toEqual([]);
+    expect([...prisma.verifiedHistory.values()]).toContainEqual(expect.objectContaining({
       organizationId: "org_1",
       providerTransactionId: "legacy-subscription:sub_old",
       providerSubscriptionId: "sub_old",
       providerCustomerId: "ct_1",
-      status: "completed",
     }));
     expect(sent).toHaveLength(0);
+  });
+
+  it("records verified history for a replacement even when a legacy witness intent remains", async () => {
+    const { prisma, service, provider } = makeService();
+    prisma.organizations.add("org_1");
+    seedIntent(prisma, {
+      providerTransactionId: "legacy-subscription:sub_old",
+      providerSubscriptionId: "sub_old",
+      status: "completed",
+    });
+    prisma.subscriptions.set("org_1", {
+      ...snapshot({ providerSubscriptionId: "sub_old", status: "canceled" }),
+      provider: "paddle",
+      providerUpdatedAt: new Date("2026-01-01T00:00:00Z"),
+    });
+    provider.subscriptionSnapshots.set(
+      "sub_new",
+      snapshot({ providerSubscriptionId: "sub_new", status: "active" }),
+    );
+    const outcome = await service.recordAndApply(
+      "paddle",
+      { eventId: "evt_1", type: "subscription.created", payload: {} },
+      subscriptionResult(snapshot({ providerSubscriptionId: "sub_new", status: "active" }), "subscription.created"),
+    );
+    expect(outcome).toBe("applied");
+    expect([...prisma.verifiedHistory.values()]).toContainEqual(expect.objectContaining({
+      organizationId: "org_1",
+      providerTransactionId: "legacy-subscription:sub_old",
+      providerSubscriptionId: "sub_old",
+      providerCustomerId: "ct_1",
+    }));
+    expect([...prisma.intents.values()]).toContainEqual(expect.objectContaining({
+      providerTransactionId: "legacy-subscription:sub_old",
+    }));
   });
 
   it("replaces a canceled row with a live subscription whose timestamp is older", async () => {
@@ -2084,7 +2215,11 @@ describe("BillingService.recordAndApply", () => {
     const { prisma, sent, service, provider } = makeService();
     prisma.organizations.add("org_1");
     provider.transactionIdsBySubscription.set("sub_old", []);
-    seedIntent(prisma, { providerSubscriptionId: "sub_old", status: "completed" });
+    seedIntent(prisma, {
+      providerTransactionId: "legacy-subscription:sub_old",
+      providerSubscriptionId: "sub_old",
+      status: "completed",
+    });
     prisma.subscriptions.set("org_1", {
       ...snapshot({ providerSubscriptionId: "sub_new", status: "canceled" }),
       provider: "paddle",
@@ -2110,13 +2245,19 @@ describe("BillingService.recordAndApply", () => {
         }),
       ),
     );
-    expect(outcome).toBe("ignored_other_subscription");
+    expect(outcome).toBe("ignored_no_organization");
     expect(prisma.subscriptions.get("org_1")).toMatchObject({
       providerSubscriptionId: "sub_new",
       status: "canceled",
     });
-    expect(prisma.events.get("paddle|evt_1")?.processedAt).toBeNull();
-    expect(sent).toHaveLength(0);
+    expect(prisma.events.get("paddle|evt_1")?.processedAt).toEqual(new Date("2026-01-16T00:00:00Z"));
+    expect(sent).toEqual([
+      {
+        condition: "webhook.unmapped",
+        subjectId: "evt_1",
+        details: {},
+      },
+    ]);
   });
 
   it("accepts a replacement when the provider reports the new subscription live", async () => {
@@ -2165,6 +2306,24 @@ describe("BillingService.recordAndApply", () => {
     });
     expect(prisma.events.get("paddle|evt_1")?.processedAt).toEqual(new Date("2026-01-16T00:00:00Z"));
     expect(sent).toHaveLength(0);
+
+    provider.transactionIdsBySubscription.set("sub_old", []);
+    const late = await service.recordAndApply(
+      "paddle",
+      { eventId: "evt_late", type: "subscription.updated", payload: {} },
+      subscriptionResult(snapshot({
+        providerSubscriptionId: "sub_old",
+        organizationId: null,
+        status: "active",
+        occurredAt: new Date("2026-01-15T00:00:00Z"),
+      })),
+    );
+    expect(late).toBe("ignored_no_organization");
+    expect(prisma.subscriptions.get("org_1")).toMatchObject({
+      providerSubscriptionId: "sub_new",
+      status: "trialing",
+    });
+    expect(prisma.events.get("paddle|evt_late")?.processedAt).toEqual(new Date("2026-01-16T00:00:00Z"));
   });
 
   it("keeps the stored period end when canceling the same subscription with a null period", async () => {
@@ -2722,6 +2881,15 @@ describe("BillingController.createCheckoutSession", () => {
     duringCancel?: (setRow: (next: { provider: string; status: string }) => void) => void;
     failCheckout?: boolean;
     checkoutError?: unknown;
+    lostCustomerCreationResponse?: boolean;
+    customerServerCreated?: boolean;
+    failOwnershipRecord?: boolean;
+    ownerships?: Array<{
+      organizationId: string;
+      provider: string;
+      providerCustomerId: string;
+      source?: string;
+    }>;
     failTransactionLookup?: boolean;
     failSubscriptionLookup?: boolean;
     failAttemptLookup?: boolean;
@@ -2794,6 +2962,18 @@ describe("BillingController.createCheckoutSession", () => {
       const seeded = { ...intent, createdAt: intent.createdAt ?? clock.now() };
       intents.set(seeded.id, seeded);
     }
+    const ownerships = new Map<string, {
+      organizationId: string;
+      provider: string;
+      providerCustomerId: string;
+      source: string;
+    }>();
+    for (const ownership of options.ownerships ?? []) {
+      ownerships.set(`${ownership.provider}|${ownership.providerCustomerId}`, {
+        source: "server_checkout",
+        ...ownership,
+      });
+    }
     const actor = {
       via: "session",
       sessionId: "session_1",
@@ -2852,9 +3032,80 @@ describe("BillingController.createCheckoutSession", () => {
         },
       },
       billingCustomerOwnership: {
-        findMany: async () => [],
-        findUnique: async () => null,
-        count: async () => 0,
+        findMany: async ({
+          where = {},
+        }: {
+          where?: {
+            organizationId?: string | { not: string };
+            provider?: string;
+            providerCustomerId?: string | { in: string[] };
+          };
+        } = {}) =>
+          [...ownerships.values()].filter((ownership) => {
+            if (typeof where.organizationId === "string" && ownership.organizationId !== where.organizationId) return false;
+            if (typeof where.organizationId === "object" && ownership.organizationId === where.organizationId.not) return false;
+            if (where.provider !== undefined && ownership.provider !== where.provider) return false;
+            if (typeof where.providerCustomerId === "string" && ownership.providerCustomerId !== where.providerCustomerId) return false;
+            if (typeof where.providerCustomerId === "object" && !where.providerCustomerId.in.includes(ownership.providerCustomerId)) return false;
+            return true;
+          }),
+        findUnique: async ({
+          where,
+        }: {
+          where: {
+            provider_providerCustomerId?: { provider: string; providerCustomerId: string };
+            provider?: string;
+            providerCustomerId?: string;
+          };
+        }) => {
+          if (where.provider_providerCustomerId !== undefined) {
+            return ownerships.get(
+              `${where.provider_providerCustomerId.provider}|${where.provider_providerCustomerId.providerCustomerId}`,
+            ) ?? null;
+          }
+          if (where.provider !== undefined && where.providerCustomerId !== undefined) {
+            return ownerships.get(`${where.provider}|${where.providerCustomerId}`) ?? null;
+          }
+          return null;
+        },
+        count: async ({
+          where = {},
+        }: {
+          where?: {
+            organizationId?: string | { not: string };
+            provider?: string;
+            providerCustomerId?: string | { in: string[] };
+          };
+        } = {}) =>
+          [...ownerships.values()].filter((ownership) => {
+            if (typeof where.organizationId === "string" && ownership.organizationId !== where.organizationId) return false;
+            if (typeof where.organizationId === "object" && ownership.organizationId === where.organizationId.not) return false;
+            if (where.provider !== undefined && ownership.provider !== where.provider) return false;
+            if (typeof where.providerCustomerId === "string" && ownership.providerCustomerId !== where.providerCustomerId) return false;
+            if (typeof where.providerCustomerId === "object" && !where.providerCustomerId.in.includes(ownership.providerCustomerId)) return false;
+            return true;
+          }).length,
+        create: async ({
+          data,
+        }: {
+          data: { organizationId: string; provider: string; providerCustomerId: string; source: string };
+        }) => {
+          if (options.failOwnershipRecord === true) {
+            throw new Error("ownership store failed");
+          }
+          const key = `${data.provider}|${data.providerCustomerId}`;
+          if (ownerships.has(key)) {
+            throw Object.assign(new Error("ownership duplicate"), { code: "P2002" });
+          }
+          const row = {
+            organizationId: data.organizationId,
+            provider: data.provider,
+            providerCustomerId: data.providerCustomerId,
+            source: data.source,
+          };
+          ownerships.set(key, row);
+          return row;
+        },
       },
       billingVerifiedHistory: {
         findMany: async () => [],
@@ -3214,7 +3465,7 @@ describe("BillingController.createCheckoutSession", () => {
         extraSeats: number;
         attemptId: string;
         attributableCustomerIds?: readonly string[];
-        onCustomerResolved?: (providerCustomerId: string) => Promise<void>;
+        onCustomerResolved?: (providerCustomerId: string, serverCreated?: boolean) => Promise<void>;
         onBeforeTransactionCreate?: () => Promise<void>;
       }) {
         note("create");
@@ -3227,7 +3478,12 @@ describe("BillingController.createCheckoutSession", () => {
           preCustomerErrorUsed = true;
           throw options.preCustomerErrorOnce;
         }
-        await input.onCustomerResolved?.("ctm_checkout");
+        if (options.lostCustomerCreationResponse === true) {
+          throw Object.assign(new Error("customer creation response lost"), {
+            customerProvisioningUnresolved: true,
+          });
+        }
+        await input.onCustomerResolved?.("ctm_checkout", options.customerServerCreated ?? true);
         if (options.closeBeforeDispatch === true) {
           for (const intent of intents.values()) {
             if (intent.status === "creating") {
@@ -3296,6 +3552,7 @@ describe("BillingController.createCheckoutSession", () => {
       providerCalls,
       intentQueries,
       intents,
+      ownerships,
       callsInsideTransaction,
       sent,
       transactionPostState,
@@ -3572,6 +3829,156 @@ describe("BillingController.createCheckoutSession", () => {
     expect(callsInsideTransaction).toEqual([]);
   });
 
+  it("persists unresolved customer provisioning after a lost response and blocks retry before payment", async () => {
+    const {
+      controller,
+      checkoutRequests,
+      attemptRequests,
+      intents,
+      transactionPostState,
+      sent,
+    } = setup(null, { lostCustomerCreationResponse: true });
+
+    await expect(controller.createCheckoutSession(request)).rejects.toMatchObject({
+      status: 502,
+      code: "PROVIDER_ERROR",
+    });
+    const unresolved = [...intents.values()].find(
+      (intent) => intent.status === CHECKOUT_INTENT_PROVISIONING_UNRESOLVED_STATE,
+    );
+    expect(unresolved?.providerTransactionId).toMatch(/^creating_/);
+    expect(unresolved?.providerCustomerId ?? null).toBeNull();
+    expect(unresolved?.transactionDispatched).toBe(false);
+    expect(unresolved?.transactionSendRefused).toBe(true);
+    expect(transactionPostState.count).toBe(0);
+    expect(checkoutRequests).toHaveLength(1);
+    expect(attemptRequests).toHaveLength(1);
+    expect(sent).toEqual([
+      {
+        condition: "checkout.customer_provisioning_unresolved",
+        subjectId: unresolved!.id,
+        details: { organizationId: "org_1" },
+      },
+    ]);
+
+    unresolved!.createdAt = new Date(clockNow().getTime() - 25 * 60 * 60 * 1000);
+    await expect(controller.createCheckoutSession(request)).rejects.toMatchObject({
+      status: 502,
+      code: "PROVIDER_ERROR",
+    });
+    expect(intents.get(unresolved!.id)?.status).toBe(CHECKOUT_INTENT_PROVISIONING_UNRESOLVED_STATE);
+    expect(checkoutRequests).toHaveLength(1);
+    expect(transactionPostState.count).toBe(0);
+  });
+
+  it("records server customer ownership before charging a newly created customer", async () => {
+    const { controller, ownerships, transactionPostState } = setup(null);
+
+    await expect(controller.createCheckoutSession(request)).resolves.toEqual({
+      url: "https://example.com/checkout",
+    });
+    expect(ownerships.get("paddle|ctm_checkout")).toEqual({
+      organizationId: "org_1",
+      provider: "paddle",
+      providerCustomerId: "ctm_checkout",
+      source: "server_checkout",
+    });
+    expect(transactionPostState.count).toBe(1);
+  });
+
+  it("blocks payment before sending the transaction when reused customer ownership is not verified", async () => {
+    const {
+      controller,
+      checkoutRequests,
+      intents,
+      transactionPostState,
+      sent,
+    } = setup(null, { customerServerCreated: false });
+
+    await expect(controller.createCheckoutSession(request)).rejects.toMatchObject({
+      status: 502,
+      code: "PROVIDER_ERROR",
+    });
+    const unresolved = [...intents.values()].find(
+      (intent) => intent.status === CHECKOUT_INTENT_PROVISIONING_UNRESOLVED_STATE,
+    );
+    expect(unresolved?.providerCustomerId).toBe("ctm_checkout");
+    expect(unresolved?.transactionDispatched).toBe(false);
+    expect(unresolved?.transactionSendRefused).toBe(true);
+    expect(checkoutRequests).toHaveLength(1);
+    expect(transactionPostState.count).toBe(0);
+    expect(sent).toEqual([
+      {
+        condition: "checkout.customer_provisioning_unresolved",
+        subjectId: unresolved!.id,
+        details: { organizationId: "org_1" },
+      },
+    ]);
+  });
+
+  it("surfaces unresolved provisioning when recording ownership fails", async () => {
+    const {
+      controller,
+      ownerships,
+      intents,
+      transactionPostState,
+      sent,
+    } = setup(null, { failOwnershipRecord: true });
+
+    await expect(controller.createCheckoutSession(request)).rejects.toMatchObject({
+      status: 502,
+      code: "PROVIDER_ERROR",
+    });
+    const unresolved = [...intents.values()].find(
+      (intent) => intent.status === CHECKOUT_INTENT_PROVISIONING_UNRESOLVED_STATE,
+    );
+    expect(unresolved?.providerCustomerId).toBe("ctm_checkout");
+    expect(unresolved?.transactionDispatched).toBe(false);
+    expect(unresolved?.transactionSendRefused).toBe(true);
+    expect(ownerships.size).toBe(0);
+    expect(transactionPostState.count).toBe(0);
+    expect(sent).toEqual([
+      {
+        condition: "checkout.customer_provisioning_unresolved",
+        subjectId: unresolved!.id,
+        details: { organizationId: "org_1" },
+      },
+    ]);
+  });
+
+  it("closes an unresolved provisioning attempt once durable ownership is verified", async () => {
+    const unresolvedAttempt = openIntent({
+      id: "intent_unresolved",
+      providerTransactionId: "creating_lost",
+      providerCustomerId: "ctm_checkout",
+      status: CHECKOUT_INTENT_PROVISIONING_UNRESOLVED_STATE,
+      transactionDispatched: false,
+      transactionSendRefused: true,
+      createdAt: new Date(clockNow().getTime() - 25 * 60 * 60 * 1000),
+    });
+    const {
+      controller,
+      checkoutRequests,
+      intents,
+      transactionPostState,
+    } = setup(null, {
+      intents: [unresolvedAttempt],
+      ownerships: [{
+        organizationId: "org_1",
+        provider: "paddle",
+        providerCustomerId: "ctm_checkout",
+        source: "server_checkout",
+      }],
+    });
+
+    await expect(controller.createCheckoutSession(request)).resolves.toEqual({
+      url: "https://example.com/checkout",
+    });
+    expect(intents.get(unresolvedAttempt.id)?.status).toBe("closed");
+    expect(checkoutRequests).toHaveLength(1);
+    expect(transactionPostState.count).toBe(1);
+  });
+
   it("closes an undispatched attempt after a customer lookup failure, then retries checkout", async () => {
     const timeout = Object.assign(new Error("customer lookup timed out"), { name: "AbortError" });
     const { controller, attemptRequests, checkoutRequests, intents, transactionPostState } = setup(null, {
@@ -3838,6 +4245,29 @@ describe("BillingController.createCheckoutSession", () => {
 
     await expect(controller.createCheckoutSession(request)).rejects.toMatchObject({ status: 502 });
     expect(checkoutRequests).toEqual([]);
+  });
+
+  it("ignores a historical subscription witness intent after the replacement is canceled", async () => {
+    const { controller, checkoutRequests } = setup(
+      {
+        provider: "paddle",
+        status: "canceled",
+        providerSubscriptionId: "sub_new",
+        providerCustomerId: "ctm_checkout",
+      },
+      {
+        intents: [completedIntent({
+          providerTransactionId: "legacy-subscription:sub_old",
+          providerSubscriptionId: "sub_old",
+          providerCustomerId: "ctm_checkout",
+        })],
+      },
+    );
+
+    await expect(controller.createCheckoutSession(request)).resolves.toEqual({
+      url: "https://example.com/checkout",
+    });
+    expect(checkoutRequests).toHaveLength(1);
   });
 
   it("uses the raw subscription lifecycle for an unmappable parked mismatch and allows replacement once canceled", async () => {

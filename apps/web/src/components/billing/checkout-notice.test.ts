@@ -1,6 +1,10 @@
 /** @vitest-environment happy-dom */
 import { describe, expect, it } from "vitest";
-import { checkoutPollDue, checkoutReturnConfirmed, focusAfterCheckoutNoticeDismissal } from "./checkout-notice";
+import {
+  checkoutPollDue,
+  checkoutReturnConfirmed,
+  focusAfterCheckoutNoticeDismissal,
+} from "./checkout-notice";
 
 describe("checkout notice dismissal", () => {
   it("keeps polling slowly after three minutes and polls immediately on focus", () => {
@@ -25,40 +29,43 @@ describe("checkout notice dismissal", () => {
     heading.remove();
   });
 
-  it("confirms a delayed first purchase after the subscription appears", () => {
+  it("requires a confirmed return transaction before clearing the notice", () => {
     expect(checkoutReturnConfirmed({
-      baseline: null,
-      current: '{"status":"active"}',
-      isActiveProviderSubscription: true,
+      hasConfirmedReturnTransaction: false,
       hasOpenCheckout: false,
-    })).toBe(true);
+      isActiveProviderSubscription: true,
+    })).toBe(false);
+  });
+
+  it("does not treat unrelated subscription activity as confirmation", () => {
+    expect(checkoutReturnConfirmed({
+      hasConfirmedReturnTransaction: false,
+      hasOpenCheckout: false,
+      isActiveProviderSubscription: true,
+    })).toBe(false);
   });
 
   it("does not treat a stale already-active recovery row as checkout confirmation", () => {
     expect(checkoutReturnConfirmed({
-      baseline: '{"status":"active","extraSeats":1}',
-      current: '{"status":"active","extraSeats":1}',
-      isActiveProviderSubscription: true,
+      hasConfirmedReturnTransaction: false,
       hasOpenCheckout: true,
-    })).toBe(false);
-  });
-
-  it("does not clear a stale active row before a returning transaction is confirmed", () => {
-    expect(checkoutReturnConfirmed({
-      baseline: undefined,
-      current: '{"status":"active"}',
       isActiveProviderSubscription: true,
-      hasOpenCheckout: false,
     })).toBe(false);
   });
 
   it("confirms an active recovery subscription after its transaction is confirmed", () => {
     expect(checkoutReturnConfirmed({
-      baseline: '{"status":"active"}',
-      current: '{"status":"active"}',
-      isActiveProviderSubscription: true,
-      hasOpenCheckout: false,
       hasConfirmedReturnTransaction: true,
+      hasOpenCheckout: false,
+      isActiveProviderSubscription: true,
     })).toBe(true);
+  });
+
+  it("does not confirm a transaction for an inactive provider subscription", () => {
+    expect(checkoutReturnConfirmed({
+      hasConfirmedReturnTransaction: true,
+      hasOpenCheckout: false,
+      isActiveProviderSubscription: false,
+    })).toBe(false);
   });
 });

@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
-import { getEntitlementsForOrganization } from "./organization-entitlements";
+import {
+  getEntitlementsForOrganization,
+  getEntitlementsWithOrganization,
+} from "./organization-entitlements";
 
 describe("getEntitlementsForOrganization", () => {
   it("does not fetch entitlements when billing has no organization context", async () => {
@@ -20,6 +23,16 @@ describe("getEntitlementsForOrganization", () => {
       getContext: vi.fn().mockResolvedValue({ organization: { id: "org-1" } }),
       getEntitlements,
     })).resolves.toBe(entitlements);
+    expect(getEntitlements).toHaveBeenCalledOnce();
+  });
+
+  it("returns the organization id with entitlements for scoped browser state", async () => {
+    const entitlements = { billing: { enabled: true } };
+    const getEntitlements = vi.fn().mockResolvedValue(entitlements);
+    await expect(getEntitlementsWithOrganization({
+      getContext: vi.fn().mockResolvedValue({ organization: { id: "org-1" } }),
+      getEntitlements,
+    })).resolves.toEqual({ organizationId: "org-1", entitlements });
     expect(getEntitlements).toHaveBeenCalledOnce();
   });
 });

@@ -12,10 +12,19 @@ import type {
 import { createWebClient } from "@/api/client";
 import { authPageHref } from "@/auth/return-path";
 import { billingEnabledForInstance } from "@/components/billing/availability";
+import {
+  readSessionStorage,
+  removeSessionStorage,
+  writeSessionStorage,
+} from "@/components/billing/browser-storage";
 import { BillingChangeDialog } from "@/components/billing/billing-change-dialog";
-import { checkoutPollDue, checkoutReturnConfirmed, focusAfterCheckoutNoticeDismissal } from "@/components/billing/checkout-notice";
+import {
+  checkoutPollDue,
+  checkoutReturnConfirmed,
+  focusAfterCheckoutNoticeDismissal,
+} from "@/components/billing/checkout-notice";
 import { displayedExtraSeats } from "@/components/billing/plan-card";
-import { getEntitlementsForOrganization } from "@/components/billing/organization-entitlements";
+import { getEntitlementsWithOrganization } from "@/components/billing/organization-entitlements";
 import {
   formatDateUtc,
   formatIntervalAdjective,
@@ -41,7 +50,9 @@ type ChangeDialogTarget = {
 };
 
 const checkoutTransactionStorageKey = "factrove.checkout-return-transaction";
-const checkoutRejectedStorageKey = "factrove.checkout-return-rejected";
+const checkoutRejectedStoragePrefix = "factrove.checkout-return-rejected";
+const checkoutRejectedStorageKey = (organizationId: string, transactionId: string) =>
+  `${checkoutRejectedStoragePrefix}:${encodeURIComponent(organizationId)}:${encodeURIComponent(transactionId)}`;
 const checkoutTrackingTimeoutMs = 3 * 60 * 1000;
 
 export default function BillingPage() {
@@ -77,6 +88,7 @@ export default function BillingPage() {
   const mountedRef = useRef(true);
   const userSelectedIntervalRef = useRef(false);
   const initialLoadRef = useRef(true);
+  const organizationIdRef = useRef<string | null>(null);
   const checkoutTrackingRef = useRef(false);
   const checkoutTransactionRef = useRef<string | null>(null);
   const rejectedCheckoutTransactionRef = useRef(false);
@@ -84,7 +96,6 @@ export default function BillingPage() {
   const lastSlowCheckoutPollAtRef = useRef<number | null>(null);
   const paidBannerRefreshRef = useRef(false);
   const pollInFlightRef = useRef(false);
-  const checkoutBaselineRef = useRef<string | null | undefined>(undefined);
   const plansHeadingRef = useRef<HTMLHeadingElement>(null);
   const checkoutNoticeRef = useRef<HTMLDivElement>(null);
 
@@ -150,14 +161,17 @@ export default function BillingPage() {
 
     let entitlementsResponse: EntitlementsResponse;
     try {
-      const entitlements = await getEntitlementsForOrganization(client);
+      const organization = await getEntitlementsWithOrganization(client);
       if (!mountedRef.current || seq !== loadSeqRef.current) return;
-      if (entitlements === null) {
+      if (organization === null) {
+        organizationIdRef.current = null;
         window.location.assign("/onboarding");
         return;
       }
-      entitlementsResponse = entitlements;
+      organizationIdRef.current = organization.organizationId;
+      entitlementsResponse = organization.entitlements;
     } catch (caught) {
+      organizationIdRef.current = null;
       if (!mountedRef.current || seq !== loadSeqRef.current) return;
       if (options.background && !(caught instanceof FactroveApiError && caught.status === 401)) return;
       if (caught instanceof FactroveApiError && caught.status === 401) {
@@ -199,6 +213,7 @@ export default function BillingPage() {
           canManage: canManageResponse,
           openCheckout: openCheckoutResponse,
           openCheckoutTransactionId: openCheckoutTransactionIdResponse,
+          completedCheckoutTransactionId: completedCheckoutTransactionIdResponse,
         },
         { plans: offeredPlansResponse },
       ] = await Promise.all([
@@ -223,18 +238,30 @@ export default function BillingPage() {
       setIsLoading(false);
       initialLoadRef.current = false;
       const checkoutReturned = checkoutTrackingRef.current || new URL(window.location.href).searchParams.get("checkout") === "completed";
-      const returnedTransactionId = checkoutTransactionRef.current ?? new URL(window.location.href).searchParams.get("_ptxn") ?? window.sessionStorage.getItem(checkoutTransactionStorageKey);
+      const urlTransactionId = checkoutReturned ? new URL(window.location.href).searchParams.get("_ptxn") : null;
+      const storedTransactionId = checkoutReturned && urlTransactionId === null
+        ? readSessionStorage(checkoutTransactionStorageKey)
+        : null;
+      const returnedTransactionId = checkoutReturned
+        ? checkoutTransactionRef.current ?? urlTransactionId ?? storedTransactionId ?? completedCheckoutTransactionIdResponse ?? null
+        : null;
+      const organizationId = organizationIdRef.current;
+      rejectedCheckoutTransactionRef.current = checkoutReturned && organizationId !== null &&
+        returnedTransactionId !== null && urlTransactionId === null &&
+        readSessionStorage(checkoutRejectedStorageKey(organizationId, returnedTransactionId)) === "1";
       let transactionConfirmed = true;
       let transactionSettled = false;
       let confirmedSubscriptionResponse = subscriptionResponse;
-      if (checkoutReturned && returnedTransactionId !== null) {
+      if (checkoutReturned && returnedTransactionId !== null && !rejectedCheckoutTransactionRef.current) {
         try {
           const result = await client.getCheckoutConfirmation(returnedTransactionId);
           transactionConfirmed = result.confirmed === true;
           transactionSettled = result.settled === true || (result.confirmed === true && result.settled === undefined && subscriptionResponse?.source === "provider");
           rejectedCheckoutTransactionRef.current = false;
-          window.sessionStorage.removeItem(checkoutRejectedStorageKey);
-          window.sessionStorage.setItem(checkoutTransactionStorageKey, returnedTransactionId);
+          if (organizationId !== null) {
+            removeSessionStorage(checkoutRejectedStorageKey(organizationId, returnedTransactionId));
+          }
+          writeSessionStorage(checkoutTransactionStorageKey, returnedTransactionId);
           if (result.confirmed === undefined || result.settled === true || (result.confirmed === true && subscriptionResponse?.source === "provider")) {
             confirmedSubscriptionResponse = (await client.getBillingSubscription()).subscription;
             if (mountedRef.current && seq === loadSeqRef.current) {
@@ -249,8 +276,10 @@ export default function BillingPage() {
           if (error instanceof FactroveApiError && (error.status === 400 || error.status === 404)) {
             rejectedCheckoutTransactionRef.current = true;
             checkoutTransactionRef.current = null;
-            window.sessionStorage.setItem(checkoutRejectedStorageKey, "1");
-            window.sessionStorage.removeItem(checkoutTransactionStorageKey);
+            if (organizationId !== null) {
+              writeSessionStorage(checkoutRejectedStorageKey(organizationId, returnedTransactionId), "1");
+            }
+            removeSessionStorage(checkoutTransactionStorageKey);
             const url = new URL(window.location.href);
             url.searchParams.delete("_ptxn");
             window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);
@@ -265,23 +294,13 @@ export default function BillingPage() {
         }
       }
       if (!mountedRef.current || seq !== loadSeqRef.current) return;
-      const subscriptionSignature = confirmedSubscriptionResponse === null
-        ? null
-        : JSON.stringify(confirmedSubscriptionResponse);
-      const confirmedCheckout = checkoutReturned && transactionConfirmed && !rejectedCheckoutTransactionRef.current && (
-        (returnedTransactionId !== null && transactionConfirmed && transactionSettled && confirmedSubscriptionResponse?.status === "active") || (returnedTransactionId === null && checkoutReturnConfirmed({
-          baseline: checkoutBaselineRef.current,
-          current: subscriptionSignature,
-          isActiveProviderSubscription:
-            subscriptionResponse?.source === "provider" &&
-            subscriptionResponse.status === "active",
-          hasOpenCheckout: openCheckoutResponse === true,
-          hasConfirmedReturnTransaction: false,
-        }))
-      );
-      if (checkoutReturned && checkoutBaselineRef.current === undefined && !confirmedCheckout) {
-        checkoutBaselineRef.current = subscriptionSignature;
-      }
+      const confirmedCheckout = checkoutReturned && transactionConfirmed && !rejectedCheckoutTransactionRef.current && checkoutReturnConfirmed({
+        hasConfirmedReturnTransaction: returnedTransactionId !== null && transactionSettled,
+        hasOpenCheckout: openCheckoutResponse === true,
+        isActiveProviderSubscription:
+          confirmedSubscriptionResponse?.source === "provider" &&
+          confirmedSubscriptionResponse.status === "active",
+      });
       if (confirmedCheckout) {
         if (checkoutNoticeRef.current?.contains(document.activeElement)) {
           plansHeadingRef.current?.focus();
@@ -291,10 +310,11 @@ export default function BillingPage() {
         checkoutTrackingRef.current = false;
         checkoutTransactionRef.current = null;
         rejectedCheckoutTransactionRef.current = false;
-        window.sessionStorage.removeItem(checkoutTransactionStorageKey);
-        window.sessionStorage.removeItem(checkoutRejectedStorageKey);
+        if (organizationId !== null && returnedTransactionId !== null) {
+          removeSessionStorage(checkoutRejectedStorageKey(organizationId, returnedTransactionId));
+        }
+        removeSessionStorage(checkoutTransactionStorageKey);
         checkoutTrackingStartedAtRef.current = null;
-        checkoutBaselineRef.current = undefined;
         const url = new URL(window.location.href);
         if (url.searchParams.has("checkout") || url.searchParams.has("_ptxn")) {
           url.searchParams.delete("checkout");
@@ -415,22 +435,20 @@ export default function BillingPage() {
 
   useEffect(() => {
     const query = new URLSearchParams(window.location.search);
-    setCheckoutCompleted(query.get("checkout") === "completed");
-    checkoutTrackingRef.current = query.get("checkout") === "completed";
-    checkoutTransactionRef.current = query.get("_ptxn");
-    rejectedCheckoutTransactionRef.current =
-      window.sessionStorage.getItem(checkoutRejectedStorageKey) === "1";
-    if (checkoutTransactionRef.current === null && query.get("checkout") === "completed") {
-      checkoutTransactionRef.current = window.sessionStorage.getItem(checkoutTransactionStorageKey);
+    const checkoutReturned = query.get("checkout") === "completed";
+    setCheckoutCompleted(checkoutReturned);
+    checkoutTrackingRef.current = checkoutReturned;
+    checkoutTransactionRef.current = checkoutReturned ? query.get("_ptxn") : null;
+    rejectedCheckoutTransactionRef.current = false;
+    if (checkoutReturned && checkoutTransactionRef.current === null) {
+      checkoutTransactionRef.current = readSessionStorage(checkoutTransactionStorageKey);
     }
     if (checkoutTransactionRef.current !== null) {
-      rejectedCheckoutTransactionRef.current = false;
-      window.sessionStorage.removeItem(checkoutRejectedStorageKey);
-      window.sessionStorage.setItem(checkoutTransactionStorageKey, checkoutTransactionRef.current);
+      writeSessionStorage(checkoutTransactionStorageKey, checkoutTransactionRef.current);
     }
-    checkoutTrackingStartedAtRef.current = query.get("checkout") === "completed" ? Date.now() : null;
+    checkoutTrackingStartedAtRef.current = checkoutReturned ? Date.now() : null;
     lastSlowCheckoutPollAtRef.current = null;
-    setTrackingCheckout(query.get("checkout") === "completed");
+    setTrackingCheckout(checkoutReturned);
   }, []);
 
   useEffect(() => {
@@ -451,7 +469,7 @@ export default function BillingPage() {
       })) return;
       if (startedAt !== null && now - startedAt >= checkoutTrackingTimeoutMs) lastSlowCheckoutPollAtRef.current = now;
       if (pollInFlightRef.current) return;
-      const id = checkoutTransactionRef.current ?? new URL(window.location.href).searchParams.get("_ptxn") ?? window.sessionStorage.getItem(checkoutTransactionStorageKey);
+      const id = checkoutTransactionRef.current ?? new URL(window.location.href).searchParams.get("_ptxn") ?? readSessionStorage(checkoutTransactionStorageKey);
       if (!id) {
         pollInFlightRef.current = true;
         try {
@@ -473,8 +491,10 @@ export default function BillingPage() {
         if (error instanceof FactroveApiError && (error.status === 400 || error.status === 404) && mountedRef.current) {
           rejectedCheckoutTransactionRef.current = true;
           checkoutTransactionRef.current = null;
-          window.sessionStorage.setItem(checkoutRejectedStorageKey, "1");
-          window.sessionStorage.removeItem(checkoutTransactionStorageKey);
+          if (organizationIdRef.current !== null && id !== null) {
+            writeSessionStorage(checkoutRejectedStorageKey(organizationIdRef.current, id), "1");
+          }
+          removeSessionStorage(checkoutTransactionStorageKey);
           const url = new URL(window.location.href);
           url.searchParams.delete("_ptxn");
           window.history.replaceState(window.history.state, "", `${url.pathname}${url.search}${url.hash}`);

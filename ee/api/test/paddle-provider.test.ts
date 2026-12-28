@@ -707,6 +707,66 @@ describe("createCheckoutSession", () => {
     },
   );
 
+  it("marks customer provisioning unresolved when a successful creation response is lost", async () => {
+    let customerCreations = 0;
+    const createdCustomers: Array<{ id: string; custom_data: { organization_id: string } }> = [];
+    const { fetchImpl, calls } = makeFetch([
+      pricesRoute(),
+      (call) =>
+        call.method === "GET" && call.url.includes("/customers?email=")
+          ? { status: 200, body: { data: createdCustomers } }
+          : undefined,
+      (call) => {
+        if (call.method === "POST" && call.url.endsWith("/customers")) {
+          customerCreations += 1;
+          createdCustomers.push({
+            id: "ctm_lost",
+            custom_data: { organization_id: "org_123", billing_history_organization_id: "org_123" },
+          });
+          throw Object.assign(new Error("customer creation response lost"), { name: "AbortError" });
+        }
+        return undefined;
+      },
+      (call) =>
+        call.method === "POST" && call.url.endsWith("/transactions")
+          ? { status: 201, body: { data: { id: "txn_after_lost", checkout: { url: "https://pay.example.com/c" } } } }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(
+      provider.createCheckoutSession({
+        organizationId: "org_123",
+        email: "user@example.com",
+        plan: "team",
+        interval: "month",
+        extraSeats: 0,
+        attemptId: "creating_test",
+      }),
+    ).rejects.toMatchObject({ customerProvisioningUnresolved: true });
+
+    expect(customerCreations).toBe(1);
+    expect(findCall(calls, "POST", "/customers")).toBeDefined();
+    expect(findCall(calls, "POST", "/transactions")).toBeUndefined();
+
+    let retryServerCreated: boolean | undefined;
+    const retry = await provider.createCheckoutSession({
+      organizationId: "org_123",
+      email: "user@example.com",
+      plan: "team",
+      interval: "month",
+      extraSeats: 0,
+      attemptId: "creating_retry",
+      onCustomerResolved: async (_providerCustomerId, serverCreated) => {
+        retryServerCreated = serverCreated;
+      },
+    });
+    expect(retry.providerCustomerId).toBe("ctm_lost");
+    expect(retryServerCreated).toBe(false);
+    expect(customerCreations).toBe(1);
+    expect(findCall(calls, "POST", "/transactions")?.body).toMatchObject({ customer_id: "ctm_lost" });
+  });
+
   it("throws PaddleApiError when the transaction has no id", async () => {
     const { fetchImpl } = makeFetch([
       pricesRoute(),

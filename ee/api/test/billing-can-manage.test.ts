@@ -38,6 +38,10 @@ type ControllerOptions = {
     providerTransactionId: string;
     providerSubscriptionId?: string | null;
   }>;
+  transaction?: (
+    callback: (tx: unknown) => Promise<unknown>,
+    options?: { isolationLevel?: string },
+  ) => Promise<unknown>;
 };
 
 function sessionActor(organizationId: string, membershipId: string | null): ActorWithOrganization {
@@ -126,7 +130,7 @@ function createController(
   type Filter = {
     organizationId?: string | { not: string };
     provider?: string;
-    providerCustomerId?: { in: string[] };
+    providerCustomerId?: string | { in: string[] };
     status?: string | string[] | { in: string[] };
   };
   const matchesOrganizationAndProvider = (
@@ -148,7 +152,9 @@ function createController(
     customerId: string | null,
     where: Filter,
   ) => where.providerCustomerId === undefined ||
-    where.providerCustomerId.in.includes(customerId ?? "");
+    (typeof where.providerCustomerId === "string"
+      ? where.providerCustomerId === customerId
+      : where.providerCustomerId.in.includes(customerId ?? ""));
   const subscriptionFindMany = vi.fn(async ({ where }: { where: Filter }) =>
     subscriptionRows.filter((subscriptionRow) =>
       matchesOrganizationAndProvider(subscriptionRow, where) &&
@@ -252,11 +258,12 @@ function createController(
       return matchesCustomerIds(intent.providerCustomerId, where);
     }),
   );
+  const billingCheckoutIntentCount = vi.fn(async () => 0);
   const actors = {
     hasCredentialHeader: () => false,
     requireOrganizationActor: async () => actor,
   } as unknown as ActorService;
-  const prisma = {
+  const prismaTables = {
     subscription: {
       findUnique: subscriptionFindUnique,
       findMany: subscriptionFindMany,
@@ -266,7 +273,7 @@ function createController(
     billingCheckoutIntent: {
       findFirst: billingCheckoutIntentFindFirst,
       findMany: billingCheckoutIntentFindMany,
-      count: vi.fn(async () => 0),
+      count: billingCheckoutIntentCount,
     },
     billingCustomerOwnership: {
       findUnique: billingCustomerOwnershipFindUnique,
@@ -277,6 +284,11 @@ function createController(
       findMany: billingVerifiedHistoryFindMany,
       count: billingVerifiedHistoryCount,
     },
+  };
+  const transaction = options.transaction ?? ((callback: (tx: unknown) => Promise<unknown>) => callback(prismaTables));
+  const prisma = {
+    ...prismaTables,
+    $transaction: transaction,
   } as unknown as PrismaService;
   const controller = new BillingController(
     actors,
@@ -293,6 +305,7 @@ function createController(
     subscriptionCount,
     billingCheckoutIntentFindFirst,
     billingCheckoutIntentFindMany,
+    billingCheckoutIntentCount,
     billingCustomerOwnershipCount,
     billingVerifiedHistoryCount,
   };
@@ -581,6 +594,170 @@ describe("BillingController.getSubscription canManage", () => {
     expect(checkCustomerBound).not.toHaveBeenCalled();
     expect(ensureCustomerBound).not.toHaveBeenCalled();
   });
+
+  it("returns a server-recorded completed checkout for its live subscription", async () => {
+    const transactionId = "txn_0123456789abcdefghjkmnpqrs";
+    const subscription = {
+      provider: "paddle",
+      status: "active",
+      providerSubscriptionId: "sub_stored",
+      providerCustomerId: "ctm_stored",
+      plan: "team",
+      interval: "month",
+      extraSeats: 1,
+      currentPeriodEnd: new Date("2030-01-01T00:00:00.000Z"),
+      cancelAtPeriodEnd: false,
+    };
+    const { provider } = providerWithPurchase();
+    const { controller, billingCheckoutIntentFindFirst } = createController(
+      sessionActor("org_active", "membership_owner"),
+      "owner",
+      provider,
+      null,
+      subscription,
+    );
+    billingCheckoutIntentFindFirst.mockImplementation(async ({ where }) =>
+      where.status === "completed"
+        ? { providerTransactionId: transactionId, providerCustomerId: "ctm_stored" }
+        : null,
+    );
+
+    const result = await controller.getSubscription(request);
+
+    expect(result).toEqual({
+      subscription: {
+        plan: "team",
+        interval: "month",
+        status: "active",
+        extraSeats: 1,
+        currentPeriodEnd: "2030-01-01T00:00:00.000Z",
+        cancelAtPeriodEnd: false,
+        source: "provider",
+      },
+      canManage: true,
+      completedCheckoutTransactionId: transactionId,
+    });
+    expect(billingCheckoutIntentFindFirst).toHaveBeenCalledWith({
+      where: {
+        organizationId: "org_active",
+        provider: "paddle",
+        providerSubscriptionId: "sub_stored",
+        status: "completed",
+      },
+      select: { providerTransactionId: true },
+    });
+  });
+
+  it("does not expose a historical subscription witness as completed checkout", async () => {
+    const subscription = {
+      provider: "paddle",
+      status: "active",
+      providerSubscriptionId: "sub_stored",
+      providerCustomerId: "ctm_stored",
+      plan: "team",
+      interval: "month",
+      extraSeats: 0,
+      currentPeriodEnd: null,
+      cancelAtPeriodEnd: false,
+    };
+    const { provider } = providerWithPurchase();
+    const { controller, billingCheckoutIntentFindFirst } = createController(
+      sessionActor("org_active", "membership_owner"),
+      "owner",
+      provider,
+      null,
+      subscription,
+    );
+    billingCheckoutIntentFindFirst.mockImplementation(async ({ where }) =>
+      where.status === "completed"
+        ? { providerTransactionId: "legacy-subscription:sub_stored", providerCustomerId: "ctm_stored" }
+        : null,
+    );
+
+    const result = await controller.getSubscription(request);
+
+    expect(result).toEqual({
+      subscription: {
+        plan: "team",
+        interval: "month",
+        status: "active",
+        extraSeats: 0,
+        currentPeriodEnd: null,
+        cancelAtPeriodEnd: false,
+        source: "provider",
+      },
+      canManage: true,
+    });
+  });
+});
+
+describe("BillingController.createPortalSession", () => {
+  const storedSubscription: SubscriptionRecord = {
+    provider: "paddle",
+    status: "active",
+    providerSubscriptionId: "sub_stored",
+    providerCustomerId: "ctm_stored",
+  };
+
+  it("keeps a witness subscription in portal scope without treating its synthetic transaction id as a purchase transaction", async () => {
+    const base = providerWithPurchase();
+    const createPortalSession = vi.fn(async () => ({ url: "https://example.com/portal" }));
+    const provider = {
+      ...base.provider,
+      createPortalSession,
+    } as unknown as BillingProvider;
+    const {
+      controller,
+      billingCheckoutIntentFindMany,
+      billingCheckoutIntentCount,
+    } = createController(
+      sessionActor("org_active", "membership_owner"),
+      "owner",
+      provider,
+      null,
+      storedSubscription,
+      {
+        ownershipRows: [{
+          organizationId: "org_active",
+          providerCustomerId: "ctm_stored",
+          source: "server_checkout",
+        }],
+      },
+    );
+    billingCheckoutIntentFindMany.mockImplementation(async ({ where }) =>
+      where.status === "completed"
+        ? [{
+            organizationId: "org_active",
+            provider: "paddle",
+            providerTransactionId: "legacy-subscription:sub_old",
+            providerCustomerId: "ctm_stored",
+            providerSubscriptionId: "sub_old",
+            status: "completed",
+          }]
+        : [],
+    );
+
+    await expect(controller.createPortalSession(request)).resolves.toEqual({
+      url: "https://example.com/portal",
+    });
+    expect(createPortalSession).toHaveBeenCalledWith({
+      providerCustomerId: "ctm_stored",
+      providerSubscriptionIds: ["sub_stored", "sub_old"],
+    });
+
+    const foreignIntentCountCall = billingCheckoutIntentCount.mock.calls.find(
+      ([input]) => input?.where?.OR !== undefined,
+    );
+    const conflictClauses = foreignIntentCountCall?.[0]?.where?.OR ?? [];
+    expect(conflictClauses).toContainEqual({
+      providerSubscriptionId: "sub_old",
+      organizationId: { not: "org_active" },
+    });
+    expect(conflictClauses).not.toContainEqual({
+      providerTransactionId: "legacy-subscription:sub_old",
+      organizationId: { not: "org_active" },
+    });
+  });
 });
 
 describe("BillingController.getPayTransaction", () => {
@@ -616,6 +793,26 @@ describe("BillingController.getPayTransaction", () => {
     await expect(controller.getCheckoutConfirmation(request, "txn_0123456789abcdefghjkmnpqrs"))
       .resolves.toEqual({ kind: "recovery", confirmed: true, settled: true });
     expect(getTransactionDetails).toHaveBeenCalledWith("txn_0123456789abcdefghjkmnpqrs");
+  });
+
+  it("rejects a historical API-origin transaction as recovery confirmation", async () => {
+    const { provider } = providerWithTransaction(transactionDetails({ status: "paid", origin: "api" }));
+    const { controller } = createController(
+      sessionActor("org_active", "membership_owner"), "owner", provider, null, storedSubscription,
+    );
+
+    await expect(controller.getCheckoutConfirmation(request, transactionId))
+      .rejects.toMatchObject({ status: 404, code: "CHECKOUT_NOT_FOUND" });
+  });
+
+  it("rejects a historical API-origin transaction as recovery lookup", async () => {
+    const { provider } = providerWithTransaction(transactionDetails({ status: "paid", origin: "api" }));
+    const { controller } = createController(
+      sessionActor("org_active", "membership_owner"), "owner", provider, null, storedSubscription,
+    );
+
+    await expect(controller.getPayTransaction(request, transactionId, "v2"))
+      .rejects.toMatchObject({ status: 404, code: "CHECKOUT_NOT_FOUND" });
   });
 
   it("rejects confirmation when another organization's subscription claims the transaction customer", async () => {
@@ -691,6 +888,79 @@ describe("BillingController.getPayTransaction", () => {
         status: true,
       },
     });
+  });
+
+  it("reads subscription and intent from one snapshot when a webhook commits between them", async () => {
+    const subscriptionSnapshot = {
+      provider: "paddle",
+      status: "canceled",
+      providerSubscriptionId: "sub_stored",
+      providerCustomerId: "ctm_stored",
+    };
+    const intentSnapshot = {
+      providerTransactionId: transactionId,
+      providerCustomerId: "ctm_stored",
+      providerSubscriptionId: "sub_stored",
+    };
+    const { provider } = providerWithTransaction(transactionDetails({
+      status: "paid",
+      providerCustomerId: "ctm_stored",
+      providerSubscriptionId: "sub_stored",
+    }));
+    let intentReadObservedCommit = false;
+    const { controller, subscriptionFindUnique, billingCheckoutIntentFindFirst } = createController(
+      sessionActor("org_active", "membership_owner"),
+      "owner",
+      provider,
+      intentSnapshot,
+      subscriptionSnapshot,
+      {
+        transaction: async (callback, options) => {
+          expect(options).toEqual({ isolationLevel: "RepeatableRead" });
+          const snapshotIntent = await billingCheckoutIntentFindFirst({
+            where: {
+              organizationId: "org_active",
+              provider: "paddle",
+              providerTransactionId: transactionId,
+              status: { in: ["open", "completed"] },
+            },
+          });
+          let webhookCommitted = false;
+          subscriptionFindUnique.mockImplementation(async () => {
+            // The webhook commits after the subscription read in the confirmation snapshot.
+            webhookCommitted = true;
+            billingCheckoutIntentFindFirst.mockImplementation(async () => ({
+              providerTransactionId: transactionId,
+              providerCustomerId: "ctm_stored",
+              providerSubscriptionId: "sub_stored",
+              status: "completed",
+            }));
+            return subscriptionSnapshot;
+          });
+          const tx = {
+            subscription: {
+              findUnique: async () => {
+                await subscriptionFindUnique();
+                return subscriptionSnapshot;
+              },
+            },
+            billingCheckoutIntent: {
+              findFirst: async (args: unknown) => {
+                expect(webhookCommitted).toBe(true);
+                intentReadObservedCommit = true;
+                await billingCheckoutIntentFindFirst(args as never);
+                return snapshotIntent;
+              },
+            },
+          };
+          return callback(tx);
+        },
+      },
+    );
+
+    await expect(controller.getCheckoutConfirmation(request, transactionId))
+      .resolves.toEqual({ kind: "purchase", confirmed: false });
+    expect(intentReadObservedCommit).toBe(true);
   });
 
   it("rejects a completed intent whose transaction targets a subscription other than the live one", async () => {

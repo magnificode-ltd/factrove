@@ -818,6 +818,49 @@ describe("BillingPayPage", () => {
     ).toContain("gap-3");
   });
 
+  it("renders Payment completed and keeps the return URL when sessionStorage is unavailable", async () => {
+    getEntitlements.mockResolvedValue({
+      status: "active",
+      limits: {},
+      billing: { enabled: true },
+    });
+    getCheckoutConfig.mockResolvedValue({
+      environment: "production",
+      clientToken: "test_tok_123",
+    });
+    const originalStorage = window.sessionStorage;
+    Object.defineProperty(window, "sessionStorage", {
+      configurable: true,
+      get() {
+        throw new Error("sessionStorage is unavailable");
+      },
+    });
+    try {
+      const container = await renderPage(`?_ptxn=${VALID_TRANSACTION_ID}`);
+      const paddle = mockPaddle();
+      await firePaddleOnload();
+      const initializeOptions = paddle.initialize.mock.calls[0]?.[0] as {
+        eventCallback?: (event: { name?: string }) => void;
+      } | undefined;
+      act(() => {
+        initializeOptions?.eventCallback?.({ name: "checkout.completed" });
+      });
+      await flush();
+
+      expect(container.textContent).toContain("Payment completed");
+      expect(
+        container.querySelector(
+          `a[href="/billing?checkout=completed&_ptxn=${VALID_TRANSACTION_ID}"]`,
+        ),
+      ).not.toBeNull();
+    } finally {
+      Object.defineProperty(window, "sessionStorage", {
+        configurable: true,
+        value: originalStorage,
+      });
+    }
+  });
+
   async function renderClosedCheckout() {
     getEntitlements.mockResolvedValue({
       status: "active",

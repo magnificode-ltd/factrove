@@ -1,5 +1,5 @@
 import type { Prisma } from "@prisma/client";
-import { OPERATOR_CUSTOMER_OWNERSHIP_SOURCE } from "../billing/customer-ownership.js";
+import { recordOperatorCustomerOwnership } from "../billing/customer-ownership.js";
 
 export async function assertPaddleBackfillOwnership(
   tx: Prisma.TransactionClient,
@@ -71,22 +71,14 @@ export async function recordVerifiedBillingHistory(
     providerSubscriptionId: string;
     transactionIds: string[];
   },
+  options: {
+    approveCustomerPortal?: boolean;
+    reviewedFullCustomerHistory?: boolean;
+  } = {},
 ): Promise<number> {
-  await tx.billingCustomerOwnership.upsert({
-    where: {
-      provider_providerCustomerId: {
-        provider: "paddle",
-        providerCustomerId: input.providerCustomerId,
-      },
-    },
-    create: {
-      organizationId: input.organizationId,
-      provider: "paddle",
-      providerCustomerId: input.providerCustomerId,
-      source: OPERATOR_CUSTOMER_OWNERSHIP_SOURCE,
-    },
-    update: {},
-  });
+  if (options.approveCustomerPortal && options.reviewedFullCustomerHistory !== true) {
+    throw new Error("Refusing to approve Paddle customer portal access without an explicit review of the customer's full Paddle history.");
+  }
   const rows = [
     {
       providerTransactionId: `legacy-subscription:${input.providerSubscriptionId}`,
@@ -114,6 +106,9 @@ export async function recordVerifiedBillingHistory(
       },
       update: {},
     });
+  }
+  if (options.approveCustomerPortal) {
+    await recordOperatorCustomerOwnership(tx, input.organizationId, "paddle", input.providerCustomerId);
   }
   return rows.length;
 }
