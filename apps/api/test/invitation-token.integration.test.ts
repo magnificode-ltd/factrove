@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 import { PrismaClient } from "@prisma/client";
 import { Client } from "pg";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { OrganizationsRepository } from "../src/database/repositories/organizations.repository.js";
 import {
   consumeInvitation,
   createInvitationToken,
@@ -342,12 +343,12 @@ describe("invitation tokens and API key creator migration", () => {
     });
     await prisma.$executeRaw`
       UPDATE invitation
-      SET "expiresAt" = CURRENT_TIMESTAMP - interval '1 second'
+      SET "expiresAt" = date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - interval '1 second'
       WHERE id IN ('expiry-stale', 'expiry-other', 'expiry-accepted')
     `;
     await prisma.$executeRaw`
       UPDATE invitation
-      SET "expiresAt" = CURRENT_TIMESTAMP + interval '1 day'
+      SET "expiresAt" = date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC') + interval '1 day'
       WHERE id = 'expiry-future'
     `;
 
@@ -431,6 +432,116 @@ describe("invitation tokens and API key creator migration", () => {
     });
     expect(invitationTokenMatches(acceptedToken, hashInvitationToken(acceptedToken))).toBe(true);
     expect(invitationTokenMatches(revokedToken, "")).toBe(false);
+  });
+
+  it("keeps legacy invitation and session timestamps in UTC under a non-UTC session", async () => {
+    const organizations = new OrganizationsRepository();
+    const suffix = randomUUID();
+    const userId = `utc-user-${suffix}`;
+    const organizationId = `utc-org-${suffix}`;
+    const sessionLiveId = `utc-session-live-${suffix}`;
+    const sessionExpiredId = `utc-session-expired-${suffix}`;
+    const staleInvitationId = `utc-invitation-${suffix}`;
+    const staleHash = hashInvitationToken(createInvitationToken());
+    await insertUser(prisma, userId, `${userId}@example.com`);
+    await insertOrganization(prisma, organizationId, "UTC Org", new Date("2026-11-23T00:00:00.000Z"));
+
+    await prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SET LOCAL timezone = 'America/Los_Angeles'`;
+      await tx.$executeRaw`
+        INSERT INTO session (id, "expiresAt", token, "createdAt", "updatedAt", "userId")
+        VALUES (
+          ${sessionLiveId},
+          date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC') + interval '1 hour',
+          ${sessionLiveId + "-token"},
+          date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC'),
+          date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC'),
+          ${userId}
+        )
+      `;
+      await tx.$executeRaw`
+        INSERT INTO session (id, "expiresAt", token, "createdAt", "updatedAt", "userId")
+        VALUES (
+          ${sessionExpiredId},
+          date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - interval '1 hour',
+          ${sessionExpiredId + "-token"},
+          date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC'),
+          date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC'),
+          ${userId}
+        )
+      `;
+      await tx.$executeRaw`
+        INSERT INTO invitation (
+          id, "organizationId", email, role, status, "expiresAt", "createdAt", "inviterId", "tokenHash", "lastSentAt"
+        ) VALUES (
+          ${staleInvitationId},
+          ${organizationId},
+          ${`stale-${suffix}@example.com`},
+          'member',
+          'pending',
+          date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - interval '1 second',
+          date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC'),
+          ${userId},
+          ${staleHash},
+          date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - interval '2 minutes'
+        )
+      `;
+
+      const inserted = await organizations.insertInvitation(tx, {
+        id: `utc-invitation-fresh-${suffix}`,
+        organizationId,
+        email: `fresh-${suffix}@example.com`,
+        inviterId: userId,
+        tokenHash: hashInvitationToken(createInvitationToken()),
+      });
+      const insertedTimestamps = await tx.$queryRaw<Array<{ expiresOk: boolean; createdOk: boolean; sentOk: boolean }>>`
+        SELECT
+          ("expiresAt" = (date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC') + interval '7 days')) AS "expiresOk",
+          ("createdAt" = date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC')) AS "createdOk",
+          ("lastSentAt" = date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC')) AS "sentOk"
+        FROM invitation
+        WHERE id = ${inserted.id}
+      `;
+      expect(insertedTimestamps).toEqual([{ expiresOk: true, createdOk: true, sentOk: true }]);
+      expect(await organizations.cooldownSeconds(tx, organizationId, inserted.email)).toBe(60);
+      expect(await organizations.sessionIsCurrent(tx, sessionLiveId, userId)).toBe(true);
+      expect(await organizations.sessionIsCurrent(tx, sessionExpiredId, userId)).toBe(false);
+      expect(await organizations.activateSession(tx, sessionLiveId, userId, organizationId)).toBe(1);
+      expect(await organizations.activateSession(tx, sessionExpiredId, userId, organizationId)).toBe(0);
+      const activated = await tx.$queryRaw<Array<{ activeOrganizationId: string; updatedOk: boolean }>>`
+        SELECT "activeOrganizationId",
+               ("updatedAt" = date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC')) AS "updatedOk"
+        FROM session
+        WHERE id = ${sessionLiveId}
+      `;
+      expect(activated).toEqual([{ activeOrganizationId: organizationId, updatedOk: true }]);
+
+      expect((await organizations.findInvitation(tx, staleInvitationId, organizationId))?.isExpired).toBe(true);
+      expect((await organizations.lockInvitationById(tx, staleInvitationId))?.isExpired).toBe(true);
+      expect(await organizations.previewByHash(tx, staleHash)).toBeNull();
+      expect((await organizations.listPendingInvitations(tx, organizationId, 10)).map((row) => row.id)).toEqual([inserted.id]);
+      expect(await expireStalePendingInvitations(tx, { organizationId })).toBe(1);
+      expect(await expireStalePendingInvitations(tx, { organizationId })).toBe(0);
+      expect(await tx.invitation.findUniqueOrThrow({ where: { id: staleInvitationId } })).toMatchObject({
+        status: "expired",
+        tokenHash: null,
+      });
+
+      const rotated = await organizations.rotateInvitation(tx, {
+        id: staleInvitationId,
+        organizationId,
+        tokenHash: hashInvitationToken(createInvitationToken()),
+      });
+      expect(rotated).toMatchObject({ id: staleInvitationId, status: "pending" });
+      const rotatedTimestamps = await tx.$queryRaw<Array<{ expiresOk: boolean; sentOk: boolean }>>`
+        SELECT
+          ("expiresAt" = (date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC') + interval '7 days')) AS "expiresOk",
+          ("lastSentAt" = date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC')) AS "sentOk"
+        FROM invitation
+        WHERE id = ${staleInvitationId}
+      `;
+      expect(rotatedTimestamps).toEqual([{ expiresOk: true, sentOk: true }]);
+    });
   });
 
   it("backfills createdByMemberId and invalidates keys that cannot be matched", async () => {

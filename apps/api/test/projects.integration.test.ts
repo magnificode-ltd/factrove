@@ -20,12 +20,13 @@ import {
 import type { INestApplication } from "@nestjs/common";
 import { Test } from "@nestjs/testing";
 import { PrismaClient } from "@prisma/client";
+import { Client } from "pg";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { AppModule } from "../src/app.module.js";
 import { configureHttpApp } from "../src/configure-http-app.js";
 import { PrismaService } from "../src/database/prisma.service.js";
 import { ArtifactsRepository } from "../src/database/repositories/artifacts.repository.js";
-import { ProjectsRepository } from "../src/database/repositories/projects.repository.js";
+import { claimOrganizationArtifactsForPurge } from "../src/database/repositories/deletion-claim.js";
 import { seedLocalIdentities } from "../src/database/seed/seed-local-identities.js";
 import { purgeOrganizationContent } from "../src/organizations/purge.js";
 import { API_CONFIG, type ApiConfig } from "../src/services/api-config.js";
@@ -504,6 +505,52 @@ describe("organization projects", () => {
     expect((await prisma.artifact.findUniqueOrThrow({ where: { id: uploaded.id } })).projectId).toBeNull();
   });
 
+  it("serializes a project id only for artifacts in the caller's active organization", async () => {
+    const project = await createProject(owner, { name: "Scoped project" });
+    const uploaded = await uploadArtifact(owner, "scoped.html", "<p>scoped</p>", project.id);
+    const artifact = artifactEnvelopeSchema.parse(uploaded.body).artifact;
+
+    const sameList = await sendJson(owner, "GET", "/artifacts?view=mine", undefined, owner.cookie);
+    expect(sameList.response.status).toBe(200);
+    expect(artifactListEnvelopeSchema.parse(sameList.body).items.find((item) => item.id === artifact.id)?.projectId).toBe(project.id);
+    const sameDetail = await sendJson(owner, "GET", `/artifacts/${artifact.id}`, undefined, owner.cookie);
+    expect(sameDetail.response.status).toBe(200);
+    expect(artifactEnvelopeSchema.parse(sameDetail.body).artifact.projectId).toBe(project.id);
+
+    const otherOrgId = `scope-${randomUUID()}`;
+    await prisma.organization.create({
+      data: { id: otherOrgId, name: "Other Scope Org", slug: otherOrgId, createdAt: new Date() },
+    });
+    await prisma.member.create({
+      data: { id: randomUUID(), organizationId: otherOrgId, userId: owner.userId, role: "member", createdAt: new Date() },
+    });
+    const sessions = await prisma.session.findMany({
+      where: { userId: owner.userId },
+      select: { id: true, activeOrganizationId: true },
+    });
+    await prisma.session.updateMany({ where: { userId: owner.userId }, data: { activeOrganizationId: otherOrgId } });
+    try {
+      const crossList = await sendJson(owner, "GET", "/artifacts?view=mine", undefined, owner.cookie);
+      expect(crossList.response.status).toBe(200);
+      const crossItem = artifactListEnvelopeSchema.parse(crossList.body).items.find((item) => item.id === artifact.id);
+      expect(crossItem).toBeDefined();
+      expect(crossItem?.projectId).toBeNull();
+
+      const crossDetail = await sendJson(owner, "GET", `/artifacts/${artifact.id}`, undefined, owner.cookie);
+      expect(crossDetail.response.status).toBe(200);
+      expect(artifactEnvelopeSchema.parse(crossDetail.body).artifact.projectId).toBeNull();
+    } finally {
+      for (const session of sessions) {
+        await prisma.session.update({
+          where: { id: session.id },
+          data: { activeOrganizationId: session.activeOrganizationId },
+        });
+      }
+      await prisma.member.deleteMany({ where: { organizationId: otherOrgId } });
+      await prisma.organization.delete({ where: { id: otherOrgId } });
+    }
+  });
+
   it("deletes a project while keeping its artifacts and clearing their project id", async () => {
     const project = await createProject(owner, { name: "Disposable project" });
     const uploaded = await uploadArtifact(owner, "kept.html", "<p>kept</p>", project.id);
@@ -600,10 +647,13 @@ describe("organization projects", () => {
     const artifact = artifactEnvelopeSchema.parse(uploaded.body).artifact;
 
     const artifactsRepository = app.get(ArtifactsRepository);
-    const projectsRepository = app.get(ProjectsRepository);
     const purged = await purgeOrganizationContent({
       claimOrganizationArtifacts: (organizationId) =>
-        artifactsRepository.claimOrganizationForPurge(organizationId, randomUUID()),
+        prisma.$transaction(async (tx) => {
+          const ids = await claimOrganizationArtifactsForPurge(tx, { organizationId, token: randomUUID() });
+          await tx.project.deleteMany({ where: { organizationId } });
+          return ids;
+        }),
       completeDeletion: async (id) => {
         const claim = await artifactsRepository.readDeletionClaim(id);
         if (!claim) {
@@ -617,7 +667,6 @@ describe("organization projects", () => {
           caller: null,
         }) ? "deleted" : "conflict";
       },
-      deleteOrganizationProjects: (organizationId) => projectsRepository.deleteByOrganization(organizationId),
     }, purgeOrgId);
 
     expect(purged.deletedArtifactIds).toEqual([artifact.id]);
@@ -759,7 +808,9 @@ describe("organization projects", () => {
       where: { id: movedArtifactId },
       data: { organizationId: owner.organizationId },
     });
-    expect((await prisma.artifact.findUniqueOrThrow({ where: { id: movedArtifactId } })).projectId).toBeNull();
+    const movedArtifact = await prisma.artifact.findUniqueOrThrow({ where: { id: movedArtifactId } });
+    expect(movedArtifact.organizationId).toBe(owner.organizationId);
+    expect(movedArtifact.projectId).toBeNull();
 
     const shared = await sendJson(owner, "PATCH", `/artifacts/${artifactId}`, {
       accessType: "org_shared",
@@ -781,6 +832,132 @@ describe("organization projects", () => {
 
     await prisma.artifact.delete({ where: { id: artifactId } });
     await prisma.artifact.delete({ where: { id: movedArtifactId } });
+    await prisma.project.delete({ where: { id: projectId } });
+    await prisma.organization.delete({ where: { id: sourceOrgId } });
+  });
+
+  it("clears only project_id when a linked project is deleted", async () => {
+    const sourceOrgId = `delete-project-${randomUUID()}`;
+    await prisma.organization.create({
+      data: { id: sourceOrgId, name: "Delete Project Org", slug: sourceOrgId, createdAt: new Date() },
+    });
+    const projectId = randomUUID();
+    await prisma.project.create({
+      data: { id: projectId, organizationId: sourceOrgId, createdByUserId: owner.userId, name: "Deleted project" },
+    });
+    const artifactId = randomUUID();
+    await prisma.artifact.create({
+      data: {
+        id: artifactId,
+        creatorUserId: owner.userId,
+        organizationId: sourceOrgId,
+        projectId,
+        accessType: "private",
+        type: "general",
+        name: "Unlinked by project deletion",
+        mimeType: "text/html",
+        sizeBytes: 5,
+        objectKey: `${artifactId}/${randomUUID()}.html`,
+        uploadedAt: new Date(),
+      },
+    });
+
+    await prisma.project.delete({ where: { id: projectId } });
+    const artifact = await prisma.artifact.findUniqueOrThrow({ where: { id: artifactId } });
+    expect(artifact.projectId).toBeNull();
+    expect(artifact.organizationId).toBe(sourceOrgId);
+
+    await prisma.artifact.delete({ where: { id: artifactId } });
+    await prisma.organization.delete({ where: { id: sourceOrgId } });
+  });
+
+  it.each([
+    ["artifact link", "project move"],
+    ["project move", "artifact link"],
+  ])("does not commit an out-of-order %s before %s across separate connections", async (firstWrite) => {
+    const databaseUrl = process.env.DATABASE_URL;
+    if (!databaseUrl) {
+      throw new Error("DATABASE_URL is not set.");
+    }
+    const sourceOrgId = `race-source-${randomUUID()}`;
+    await prisma.organization.create({
+      data: { id: sourceOrgId, name: "Race Source Org", slug: sourceOrgId, createdAt: new Date() },
+    });
+    const projectId = randomUUID();
+    await prisma.project.create({
+      data: { id: projectId, organizationId: sourceOrgId, createdByUserId: owner.userId, name: "Race project" },
+    });
+    const artifactId = randomUUID();
+    await prisma.artifact.create({
+      data: {
+        id: artifactId,
+        creatorUserId: owner.userId,
+        organizationId: sourceOrgId,
+        accessType: "private",
+        type: "general",
+        name: "Race artifact",
+        mimeType: "text/html",
+        sizeBytes: 5,
+        objectKey: `${artifactId}/${randomUUID()}.html`,
+        uploadedAt: new Date(),
+      },
+    });
+
+    const linkClient = new Client({ connectionString: databaseUrl });
+    const moveClient = new Client({ connectionString: databaseUrl });
+    let linkOpen = false;
+    let moveOpen = false;
+    try {
+      await Promise.all([linkClient.connect(), moveClient.connect()]);
+      if (firstWrite === "artifact link") {
+        await linkClient.query("BEGIN");
+        linkOpen = true;
+        await linkClient.query("UPDATE artifact SET project_id = $1 WHERE id = $2::uuid", [projectId, artifactId]);
+        await moveClient.query("BEGIN");
+        moveOpen = true;
+        const moved = moveClient.query("UPDATE project SET organization_id = $1 WHERE id = $2::uuid", [owner.organizationId, projectId]);
+        const rejected = expect(moved).rejects.toThrow();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        await linkClient.query("COMMIT");
+        linkOpen = false;
+        await rejected;
+        await moveClient.query("ROLLBACK").catch(() => undefined);
+        moveOpen = false;
+      } else {
+        await moveClient.query("BEGIN");
+        moveOpen = true;
+        await moveClient.query("UPDATE project SET organization_id = $1 WHERE id = $2::uuid", [owner.organizationId, projectId]);
+        await linkClient.query("BEGIN");
+        linkOpen = true;
+        const linked = linkClient.query("UPDATE artifact SET project_id = $1 WHERE id = $2::uuid", [projectId, artifactId]);
+        const rejected = expect(linked).rejects.toThrow();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        await moveClient.query("COMMIT");
+        moveOpen = false;
+        await rejected;
+        await linkClient.query("ROLLBACK").catch(() => undefined);
+        linkOpen = false;
+      }
+    } finally {
+      if (linkOpen) await linkClient.query("ROLLBACK").catch(() => undefined);
+      if (moveOpen) await moveClient.query("ROLLBACK").catch(() => undefined);
+      await linkClient.end().catch(() => undefined);
+      await moveClient.end().catch(() => undefined);
+    }
+
+    const artifact = await prisma.artifact.findUniqueOrThrow({ where: { id: artifactId } });
+    const project = await prisma.project.findUniqueOrThrow({ where: { id: projectId } });
+    if (firstWrite === "artifact link") {
+      expect(project.organizationId).toBe(sourceOrgId);
+      expect(artifact.organizationId).toBe(sourceOrgId);
+      expect(artifact.projectId).toBe(projectId);
+    } else {
+      expect(project.organizationId).toBe(owner.organizationId);
+      expect(artifact.organizationId).toBe(sourceOrgId);
+      expect(artifact.projectId).toBeNull();
+    }
+
+    await prisma.artifact.delete({ where: { id: artifactId } });
     await prisma.project.delete({ where: { id: projectId } });
     await prisma.organization.delete({ where: { id: sourceOrgId } });
   });

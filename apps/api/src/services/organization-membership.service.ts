@@ -86,7 +86,7 @@ export class OrganizationMembershipService {
         tx,
         actor.organization.id,
         limit + 1,
-        point === null || cursor === null ? null : { createdAt: asDate(point), id: cursor },
+        cursor === null ? null : cursor,
       );
       return rows;
     });
@@ -121,7 +121,7 @@ export class OrganizationMembershipService {
         tx,
         actor.organization.id,
         limit + 1,
-        point === null || cursor === null ? null : { createdAt: asDate(point), id: cursor },
+        cursor === null ? null : cursor,
       );
       const visible = rows.slice(0, limit);
       const last = visible[visible.length - 1];

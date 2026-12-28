@@ -1,7 +1,6 @@
 import { Inject, Injectable } from "@nestjs/common";
 import type { ArtifactType } from "@factrove/contracts";
 import { Prisma, type Artifact } from "@prisma/client";
-import { createdByMemberIdFrom } from "../../auth/api-key-scope.js";
 import type {
   ArtifactRecord,
   CreateArtifactInput,
@@ -9,6 +8,7 @@ import type {
   UpdateArtifactInput,
 } from "../types/artifact-record.js";
 import { PrismaService } from "../prisma.service.js";
+import { lockActorMembership } from "./actor-membership.js";
 import {
   attachArtifactDeletionAudit,
   callerMayDeleteArtifact,
@@ -35,8 +35,9 @@ function artifactProjectConstraintError(error: unknown): ArtifactProjectNotFound
   if (!(error instanceof Prisma.PrismaClientKnownRequestError)) {
     return undefined;
   }
+  const metaCode = typeof error.meta?.code === "string" ? error.meta.code : "";
   if (error.message.includes("cannot link project")
-    || (error.code === "P2003" && error.message.includes("project"))) {
+    || ((error.code === "P2003" || error.code === "P2010" || metaCode === "23503") && error.message.includes("project"))) {
     return new ArtifactProjectNotFoundError();
   }
   return undefined;
@@ -110,45 +111,11 @@ export class ArtifactsRepository {
   async create(input: CreateArtifactInput): Promise<ArtifactRecord> {
     return this.prisma.$transaction(async (tx) => {
       if (input.membership) {
-        // Lock order: the user, then the organization, then that membership,
-        // then the API key. A removal locks the same prefix before it
-        // invalidates keys. A new membership for the same user does not match
-        // the id that authenticated this request.
-        await tx.$queryRaw`SELECT id FROM "user" WHERE id = ${input.creatorUserId} FOR UPDATE`;
-        const organization = await tx.$queryRaw<Array<{ id: string }>>`
-          SELECT id FROM organization WHERE id = ${input.organizationId} FOR UPDATE
-        `;
-        if (organization.length !== 1) {
-          throw new ArtifactMembershipError();
-        }
-        const membership = await tx.$queryRaw<Array<{ id: string }>>`
-          SELECT id
-          FROM member
-          WHERE id = ${input.membership.memberId}
-            AND "userId" = ${input.creatorUserId}
-            AND "organizationId" = ${input.organizationId}
-          FOR SHARE
-        `;
-        if (membership.length !== 1) {
-          throw new ArtifactMembershipError();
-        }
-        if (input.membership.apiKeyId) {
-          const keys = await tx.$queryRaw<Array<{ key_digest: string; enabled: boolean | null; metadata: string | null }>>`
-            SELECT "key" AS key_digest, enabled, metadata
-            FROM apikey
-            WHERE id = ${input.membership.apiKeyId}
-            FOR UPDATE
-          `;
-          const key = keys[0];
-          if (
-            !key
-            || key.enabled === false
-            || key.key_digest.startsWith("invalidated:")
-            || createdByMemberIdFrom(key.metadata) !== input.membership.memberId
-          ) {
-            throw new ArtifactMembershipError();
-          }
-        }
+        await lockActorMembership(tx, {
+          organizationId: input.organizationId,
+          userId: input.creatorUserId,
+          membership: input.membership,
+        }, ArtifactMembershipError);
       }
       if (input.projectId !== undefined && input.projectId !== null) {
         const project = await tx.project.findFirst({
@@ -402,6 +369,9 @@ export class ArtifactsRepository {
     creatorUserId: string;
     organizationId: string;
     projectId: string | null;
+    membershipId: string | null;
+    sessionId: string | null;
+    apiKeyId: string | null;
   }): Promise<ArtifactRecord | null> {
     return this.prisma.$transaction(async (tx) => {
       if (input.projectId !== null) {
@@ -413,21 +383,23 @@ export class ArtifactsRepository {
           throw new ArtifactProjectNotFoundError();
         }
       }
-      let rows: Artifact[];
+      await tx.$queryRaw`SELECT id FROM artifact WHERE id = ${input.id}::uuid FOR UPDATE`;
+      const projectSql = input.projectId === null
+        ? Prisma.sql`project_id = NULL`
+        : Prisma.sql`project_id = ${input.projectId}::uuid`;
+      let rows: ArtifactRecord[];
       try {
-        rows = await tx.artifact.updateManyAndReturn({
-          where: {
-            id: input.id,
-            creatorUserId: input.creatorUserId,
-            organizationId: input.organizationId,
-            deletionClaim: null,
-            creator: { members: { some: { organizationId: input.organizationId } } },
-          },
-          data: {
-            projectId: input.projectId,
-            updatedAt: new Date(),
-          },
-        });
+        rows = await tx.$queryRaw<ArtifactRecord[]>`
+          UPDATE artifact
+          SET ${projectSql},
+              updated_at = CURRENT_TIMESTAMP
+          WHERE id = ${input.id}::uuid
+            AND creator_user_id = ${input.creatorUserId}
+            AND organization_id = ${input.organizationId}
+            AND deletion_claim IS NULL
+            AND ${projectUpdateAuthorizationSql(input)}
+          ${ARTIFACT_RETURNING}
+        `;
       } catch (error) {
         const projectError = artifactProjectConstraintError(error);
         if (projectError) {
@@ -447,8 +419,7 @@ export class ArtifactsRepository {
         }
         return null;
       }
-      const updated = rows[0];
-      return updated ? toArtifactRecord(updated) : null;
+      return rows[0] ?? null;
     });
   }
 
@@ -969,7 +940,7 @@ async function makePrivateInTransaction(
         FROM "session"
         WHERE "session".id = ${input.sessionId}
           AND "session"."userId" = artifact.creator_user_id
-          AND "session"."expiresAt" > clock_timestamp()
+          AND "session"."expiresAt" > (clock_timestamp() AT TIME ZONE 'UTC')
       )
     `;
   const rows = await tx.$queryRaw<ArtifactRecord[]>`
@@ -994,7 +965,7 @@ async function makePrivateInTransaction(
       FROM "session"
       WHERE id = ${input.sessionId}
         AND "userId" = ${input.creatorUserId}
-        AND "expiresAt" > clock_timestamp()
+        AND "expiresAt" > (clock_timestamp() AT TIME ZONE 'UTC')
     `;
     if (sessions.length === 0) {
       return { outcome: "unauthenticated" };
@@ -1048,7 +1019,7 @@ function shareAuthorizationSql(input: {
       FROM "session"
       WHERE "session".id = ${input.sessionId}
         AND "session"."userId" = artifact.creator_user_id
-        AND "session"."expiresAt" > clock_timestamp()
+        AND "session"."expiresAt" > (clock_timestamp() AT TIME ZONE 'UTC')
         AND (
           (
             "session"."activeOrganizationId" = ${input.organizationId}
@@ -1075,6 +1046,91 @@ function shareAuthorizationSql(input: {
         )
     )
   `;
+}
+
+function apiKeyMetadataMemberIdSql(): Prisma.Sql {
+  return Prisma.sql`
+    CASE
+      WHEN apikey.metadata IS NULL THEN NULL
+      WHEN pg_input_is_valid(apikey.metadata, 'jsonb') THEN
+        CASE
+          WHEN jsonb_typeof(apikey.metadata::jsonb) = 'object'
+            THEN NULLIF(apikey.metadata::jsonb ->> 'createdByMemberId', '')
+          WHEN jsonb_typeof(apikey.metadata::jsonb) = 'string'
+            AND pg_input_is_valid((apikey.metadata::jsonb) #>> '{}', 'jsonb')
+            AND jsonb_typeof(((apikey.metadata::jsonb) #>> '{}')::jsonb) = 'object'
+            THEN NULLIF((((apikey.metadata::jsonb) #>> '{}')::jsonb) ->> 'createdByMemberId', '')
+          ELSE NULL
+        END
+      ELSE NULL
+    END
+  `;
+}
+
+function projectUpdateAuthorizationSql(input: {
+  creatorUserId: string;
+  organizationId: string;
+  membershipId: string | null;
+  sessionId: string | null;
+  apiKeyId: string | null;
+}): Prisma.Sql {
+  const exactMembership = Prisma.sql`
+    EXISTS (
+      SELECT 1
+      FROM member
+      WHERE id = ${input.membershipId}
+        AND "userId" = ${input.creatorUserId}
+        AND "organizationId" = ${input.organizationId}
+    )
+  `;
+  const liveSession = input.sessionId === null
+    ? Prisma.empty
+    : Prisma.sql`
+      AND EXISTS (
+        SELECT 1
+        FROM "session" AS s
+        WHERE s.id = ${input.sessionId}
+          AND s."userId" = ${input.creatorUserId}
+          AND s."expiresAt" > (clock_timestamp() AT TIME ZONE 'UTC')
+          AND (
+            s."activeOrganizationId" = ${input.organizationId}
+            OR (
+              (
+                s."activeOrganizationId" IS NULL
+                OR s."activeOrganizationId" = ''
+                OR NOT EXISTS (
+                  SELECT 1
+                  FROM member AS active_member
+                  WHERE active_member."userId" = ${input.creatorUserId}
+                    AND active_member."organizationId" = s."activeOrganizationId"
+                )
+              )
+              AND (
+                SELECT COUNT(*)::int
+                FROM member AS user_members
+                WHERE user_members."userId" = ${input.creatorUserId}
+              ) = 1
+            )
+          )
+      )
+    `;
+  const liveApiKey = input.apiKeyId === null
+    ? Prisma.empty
+    : Prisma.sql`
+      AND EXISTS (
+        SELECT 1
+        FROM apikey
+        WHERE apikey.id = ${input.apiKeyId}
+          AND apikey."referenceId" = ${input.organizationId}
+          AND apikey.enabled IS NOT FALSE
+          AND apikey."key" NOT LIKE 'invalidated:%'
+          AND ${apiKeyMetadataMemberIdSql()} = ${input.membershipId}
+      )
+    `;
+  const credential = input.sessionId === null && input.apiKeyId === null
+    ? Prisma.sql`AND FALSE`
+    : Prisma.sql`${liveSession} ${liveApiKey}`;
+  return Prisma.sql`${exactMembership} ${credential}`;
 }
 
 async function classifyShareRefusal(
@@ -1110,7 +1166,7 @@ async function classifyShareRefusal(
       FROM "session"
       WHERE id = ${input.sessionId}
         AND "userId" = ${input.creatorUserId}
-        AND "expiresAt" > clock_timestamp()
+        AND "expiresAt" > (clock_timestamp() AT TIME ZONE 'UTC')
     `;
     if (sessions.length === 0) {
       return { outcome: "unauthenticated" };
@@ -1141,7 +1197,7 @@ async function readCurrentOrganizationId(
       FROM "session"
       WHERE id = ${sessionId}
         AND "userId" = ${userId}
-        AND "expiresAt" > clock_timestamp()
+        AND "expiresAt" > (clock_timestamp() AT TIME ZONE 'UTC')
     `;
     const active = sessions[0]?.activeOrganizationId;
     activeOrganizationId = typeof active === "string" && active.length > 0 ? active : null;

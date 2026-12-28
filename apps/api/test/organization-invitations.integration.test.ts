@@ -104,7 +104,7 @@ describe("organization invitations", () => {
     expect(stale.response.status).toBe(201);
     await prisma.$executeRaw`
       UPDATE invitation
-      SET "expiresAt" = CURRENT_TIMESTAMP - interval '1 minute'
+      SET "expiresAt" = date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - interval '1 minute'
       WHERE id = ${stale.body.invitation.id}
     `;
 
@@ -182,7 +182,7 @@ describe("organization invitations", () => {
       expect(page.body.invitations.map((item: { id: string }) => item.id)).toContain(created.body.invitation.id);
       expect(JSON.stringify(page.body)).not.toContain(row.tokenHash);
 
-      await prisma.$executeRaw`UPDATE invitation SET "lastSentAt" = CURRENT_TIMESTAMP - interval '2 minutes' WHERE id = ${row.id}`;
+      await prisma.$executeRaw`UPDATE invitation SET "lastSentAt" = date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - interval '2 minutes' WHERE id = ${row.id}`;
       const resent = await postJson(`/organization/invitations/${row.id}/resend`, ada.cookie, undefined);
       expect(resent.response.status).toBe(200);
       expect(resent.body.delivery).toBe("queued");
@@ -334,7 +334,7 @@ describe("organization invitations", () => {
     });
     expect(live.body).not.toHaveProperty("userId");
     const before = await prisma.invitation.findUniqueOrThrow({ where: { id: created.body.invitation.id } });
-    await prisma.$executeRaw`UPDATE invitation SET "expiresAt" = CURRENT_TIMESTAMP - interval '1 minute' WHERE id = ${before.id}`;
+    await prisma.$executeRaw`UPDATE invitation SET "expiresAt" = date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - interval '1 minute' WHERE id = ${before.id}`;
     const expired = await postJson("/invitations/preview", undefined, { token }, { forwardedFor: "198.51.100.21" });
     const unknown = await postJson("/invitations/preview", undefined, { token: createInvitationToken() }, { forwardedFor: "198.51.100.22" });
     expect(expired.response.status).toBe(404);
@@ -417,7 +417,7 @@ describe("organization invitations", () => {
     const ada = await owner("race");
     const resendAddress = nextEmail("resend-race");
     const resendInvite = await postJson("/organization/invitations", ada.cookie, { email: resendAddress });
-    await prisma.$executeRaw`UPDATE invitation SET "lastSentAt" = CURRENT_TIMESTAMP - interval '2 minutes' WHERE id = ${resendInvite.body.invitation.id}`;
+    await prisma.$executeRaw`UPDATE invitation SET "lastSentAt" = date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - interval '2 minutes' WHERE id = ${resendInvite.body.invitation.id}`;
     const resendToken = await replaceToken(resendInvite.body.invitation.id);
     const previousHash = (await prisma.invitation.findUniqueOrThrow({ where: { id: resendInvite.body.invitation.id } })).tokenHash;
     const resendUser = await register( { email: resendAddress, password: "password-123", name: "Resend Race" });
@@ -519,11 +519,11 @@ describe("organization invitations", () => {
     const hourInvite = await postJson("/organization/invitations", hourly.cookie, { email: nextEmail("hour") });
     expect(hourInvite.response.status).toBe(201);
     for (let index = 0; index < 2; index += 1) {
-      await prisma.$executeRaw`UPDATE invitation SET "lastSentAt" = CURRENT_TIMESTAMP - interval '2 minutes' WHERE id = ${hourInvite.body.invitation.id}`;
+      await prisma.$executeRaw`UPDATE invitation SET "lastSentAt" = date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - interval '2 minutes' WHERE id = ${hourInvite.body.invitation.id}`;
       const resent = await postJson(`/organization/invitations/${hourInvite.body.invitation.id}/resend`, hourly.cookie, undefined);
       expect(resent.response.status).toBe(200);
     }
-    await prisma.$executeRaw`UPDATE invitation SET "lastSentAt" = CURRENT_TIMESTAMP - interval '2 minutes' WHERE id = ${hourInvite.body.invitation.id}`;
+    await prisma.$executeRaw`UPDATE invitation SET "lastSentAt" = date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - interval '2 minutes' WHERE id = ${hourInvite.body.invitation.id}`;
     const fourth = await postJson(`/organization/invitations/${hourInvite.body.invitation.id}/resend`, hourly.cookie, undefined);
     expect(fourth.response.status).toBe(429);
     expect(fourth.response.headers.get("retry-after")).toBeTruthy();
@@ -588,7 +588,10 @@ describe("organization invitations", () => {
           id, "organizationId", email, role, status, "expiresAt", "createdAt", "inviterId", "tokenHash", "lastSentAt"
         ) VALUES (
           $1, $2, $3, 'member', 'canceled',
-          CURRENT_TIMESTAMP + interval '7 days', CURRENT_TIMESTAMP, $4, NULL, CURRENT_TIMESTAMP
+          date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC') + interval '7 days',
+          date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC'),
+          $4, NULL,
+          date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
         )`,
         [randomUUID(), ada.organizationId, address, clerk.userId],
       );
@@ -624,8 +627,8 @@ describe("organization invitations", () => {
       UPDATE invitation
       SET status = 'expired',
           "tokenHash" = NULL,
-          "expiresAt" = CURRENT_TIMESTAMP - interval '2 days',
-          "lastSentAt" = CURRENT_TIMESTAMP - interval '2 minutes'
+          "expiresAt" = date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - interval '2 days',
+          "lastSentAt" = date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - interval '2 minutes'
       WHERE id = ${olderId}
     `;
     const newer = await postJson("/organization/invitations", ada.cookie, { email: address });
@@ -633,8 +636,8 @@ describe("organization invitations", () => {
     const newerId = newer.body.invitation.id;
     await prisma.$executeRaw`
       UPDATE invitation
-      SET "expiresAt" = CURRENT_TIMESTAMP - interval '1 minute',
-          "lastSentAt" = CURRENT_TIMESTAMP - interval '2 minutes'
+      SET "expiresAt" = date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - interval '1 minute',
+          "lastSentAt" = date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - interval '2 minutes'
       WHERE id = ${newerId}
     `;
     const resent = await postJson(`/organization/invitations/${olderId}/resend`, ada.cookie, undefined);

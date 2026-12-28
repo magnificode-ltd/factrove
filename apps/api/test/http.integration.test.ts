@@ -3924,7 +3924,7 @@ describe("HTTP API", () => {
         // before the UPDATE, which is the window CURRENT_TIMESTAMP would still treat as valid.
         await prisma.$executeRaw`
           UPDATE "session"
-          SET "expiresAt" = clock_timestamp() + interval '250 milliseconds'
+          SET "expiresAt" = date_trunc('milliseconds', clock_timestamp() AT TIME ZONE 'UTC') + interval '250 milliseconds'
           WHERE "userId" = ${owner.userId}
         `;
         await new Promise((resolve) => setTimeout(resolve, 800));
@@ -3948,6 +3948,107 @@ describe("HTTP API", () => {
       }
       await removeArtifactUpdateAudit(prisma);
       await restoreLockedShare();
+    }
+  });
+
+  it("does not change the project link when the session is revoked while the update waits", async () => {
+    const projectId = randomUUID();
+    const artifactId = randomUUID();
+    await prisma.project.create({
+      data: { id: projectId, organizationId: localOrganizationFixture.id, createdByUserId: owner.userId, name: "Session responsibility" },
+    });
+    await prisma.artifact.create({
+      data: {
+        id: artifactId,
+        creatorUserId: owner.userId,
+        organizationId: localOrganizationFixture.id,
+        projectId,
+        accessType: "private",
+        type: "general",
+        name: "Session test artifact",
+        mimeType: "text/html",
+        sizeBytes: 5,
+        objectKey: `${artifactId}.html`,
+        uploadedAt: new Date(),
+      },
+    });
+    const sessions = await prisma.session.findMany({ where: { userId: owner.userId } });
+    try {
+      const response = await whileArtifactRowHeld(
+        artifactId,
+        () => patchProjectLink(
+          baseUrl,
+          artifactId,
+          { projectId: null },
+          { cookie: owner.cookie, headers: { origin: "http://localhost:3000" } },
+        ),
+        async (tx) => {
+          await tx.session.deleteMany({ where: { userId: owner.userId } });
+        },
+      );
+      expect(response.status).not.toBe(500);
+      expect(response.status).toBe(404);
+      expect(await errorOf(response)).toEqual({
+        code: "ARTIFACT_NOT_FOUND",
+        message: "Artifact was not found.",
+      });
+      expect((await prisma.artifact.findUniqueOrThrow({ where: { id: artifactId } })).projectId).toBe(projectId);
+    } finally {
+      if ((await prisma.session.count({ where: { userId: owner.userId } })) === 0 && sessions.length > 0) {
+        await prisma.session.createMany({ data: sessions });
+      }
+      await prisma.artifact.delete({ where: { id: artifactId } });
+      await prisma.project.delete({ where: { id: projectId } });
+    }
+  });
+
+  it("does not change the project link when the API key is revoked while the update waits", async () => {
+    const projectId = randomUUID();
+    const artifactId = randomUUID();
+    await prisma.project.create({
+      data: { id: projectId, organizationId: localOrganizationFixture.id, createdByUserId: owner.userId, name: "API key responsibility" },
+    });
+    await prisma.artifact.create({
+      data: {
+        id: artifactId,
+        creatorUserId: owner.userId,
+        organizationId: localOrganizationFixture.id,
+        projectId,
+        accessType: "private",
+        type: "general",
+        name: "API key test artifact",
+        mimeType: "text/html",
+        sizeBytes: 5,
+        objectKey: `${artifactId}.html`,
+        uploadedAt: new Date(),
+      },
+    });
+    const key = await prisma.apikey.findUniqueOrThrow({ where: { id: owner.keyId } });
+    try {
+      const response = await whileArtifactRowHeld(
+        artifactId,
+        () => patchProjectLink(baseUrl, artifactId, { projectId: null }, { apiKey: owner.apiKey }),
+        async (tx) => {
+          await tx.apikey.update({
+            where: { id: owner.keyId },
+            data: { key: `invalidated:${owner.keyId}`, enabled: false, updatedAt: new Date() },
+          });
+        },
+      );
+      expect(response.status).not.toBe(500);
+      expect(response.status).toBe(404);
+      expect(await errorOf(response)).toEqual({
+        code: "ARTIFACT_NOT_FOUND",
+        message: "Artifact was not found.",
+      });
+      expect((await prisma.artifact.findUniqueOrThrow({ where: { id: artifactId } })).projectId).toBe(projectId);
+    } finally {
+      await prisma.apikey.update({
+        where: { id: owner.keyId },
+        data: { key: key.key, enabled: key.enabled, updatedAt: key.updatedAt },
+      });
+      await prisma.artifact.delete({ where: { id: artifactId } });
+      await prisma.project.delete({ where: { id: projectId } });
     }
   });
 
@@ -6395,6 +6496,29 @@ function patchAccess(
     method: "PATCH",
     headers,
     body: JSON.stringify(payload),
+  });
+}
+
+function patchProjectLink(
+  url: string,
+  id: string,
+  body: unknown,
+  init: { apiKey?: string | null; cookie?: string; headers?: Record<string, string> } = {},
+): Promise<Response> {
+  const headers = new Headers(init.headers);
+  if (init.apiKey) {
+    headers.set("authorization", `Bearer ${init.apiKey}`);
+  }
+  if (init.cookie) {
+    headers.set("cookie", init.cookie);
+  }
+  if (!headers.has("content-type")) {
+    headers.set("content-type", "application/json");
+  }
+  return globalThis.fetch(`${url}/api/v1/artifacts/${id}/project`, {
+    method: "PATCH",
+    headers,
+    body: JSON.stringify(body),
   });
 }
 

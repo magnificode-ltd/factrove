@@ -1,7 +1,6 @@
 import { Inject, Injectable } from "@nestjs/common";
 import { projectRepositoryPairIsValid } from "@factrove/contracts";
 import { Prisma, type Project } from "@prisma/client";
-import { createdByMemberIdFrom } from "../../auth/api-key-scope.js";
 import type {
   CreateProjectInput,
   ProjectMembership,
@@ -9,6 +8,7 @@ import type {
   UpdateProjectInput,
 } from "../types/project-record.js";
 import { PrismaService } from "../prisma.service.js";
+import { lockActorMembership } from "./actor-membership.js";
 
 export class ProjectMembershipError extends Error {
   override readonly name = "ProjectMembershipError";
@@ -35,52 +35,6 @@ function toProjectRecord(row: Project): ProjectRecord {
   };
 }
 
-async function lockActorMembership(
-  tx: Prisma.TransactionClient,
-  organizationId: string,
-  userId: string,
-  membership: ProjectMembership | undefined,
-): Promise<void> {
-  if (!membership) {
-    return;
-  }
-  await tx.$queryRaw`SELECT id FROM "user" WHERE id = ${userId} FOR UPDATE`;
-  const organization = await tx.$queryRaw<Array<{ id: string }>>`
-    SELECT id FROM organization WHERE id = ${organizationId} FOR UPDATE
-  `;
-  if (organization.length !== 1) {
-    throw new ProjectMembershipError();
-  }
-  const matched = await tx.$queryRaw<Array<{ id: string }>>`
-    SELECT id
-    FROM member
-    WHERE id = ${membership.memberId}
-      AND "userId" = ${userId}
-      AND "organizationId" = ${organizationId}
-    FOR SHARE
-  `;
-  if (matched.length !== 1) {
-    throw new ProjectMembershipError();
-  }
-  if (membership.apiKeyId) {
-    const keys = await tx.$queryRaw<Array<{ key_digest: string; enabled: boolean | null; metadata: string | null }>>`
-      SELECT "key" AS key_digest, enabled, metadata
-      FROM apikey
-      WHERE id = ${membership.apiKeyId}
-      FOR UPDATE
-    `;
-    const key = keys[0];
-    if (
-      !key
-      || key.enabled === false
-      || key.key_digest.startsWith("invalidated:")
-      || createdByMemberIdFrom(key.metadata) !== membership.memberId
-    ) {
-      throw new ProjectMembershipError();
-    }
-  }
-}
-
 function projectConflict(error: unknown): ProjectConflictError | undefined {
   if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
     return new ProjectConflictError();
@@ -98,7 +52,11 @@ export class ProjectsRepository {
     }
     try {
       return await this.prisma.$transaction(async (tx) => {
-        await lockActorMembership(tx, input.organizationId, input.createdByUserId, input.membership);
+        await lockActorMembership(tx, {
+          organizationId: input.organizationId,
+          userId: input.createdByUserId,
+          membership: input.membership,
+        }, ProjectMembershipError);
         const row = await tx.project.create({
           data: {
             id: input.id,
@@ -138,7 +96,11 @@ export class ProjectsRepository {
   async update(input: UpdateProjectInput): Promise<ProjectRecord | null> {
     try {
       return await this.prisma.$transaction(async (tx) => {
-        await lockActorMembership(tx, input.organizationId, input.createdByUserId, input.membership);
+        await lockActorMembership(tx, {
+          organizationId: input.organizationId,
+          userId: input.createdByUserId,
+          membership: input.membership,
+        }, ProjectMembershipError);
         const row = await tx.project.findFirst({
           where: {
             id: input.id,
@@ -189,7 +151,11 @@ export class ProjectsRepository {
     membership?: ProjectMembership;
   }): Promise<boolean> {
     return this.prisma.$transaction(async (tx) => {
-      await lockActorMembership(tx, input.organizationId, input.createdByUserId, input.membership);
+      await lockActorMembership(tx, {
+        organizationId: input.organizationId,
+        userId: input.createdByUserId,
+        membership: input.membership,
+      }, ProjectMembershipError);
       const deleted = await tx.project.deleteMany({
         where: {
           id: input.id,

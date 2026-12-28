@@ -1,7 +1,6 @@
 export type PurgeOrganizationContentDeps = {
   claimOrganizationArtifacts(organizationId: string): Promise<string[]>;
   completeDeletion(id: string): Promise<"deleted" | "failed" | "missing" | "conflict">;
-  deleteOrganizationProjects: (organizationId: string) => Promise<number | void>;
 };
 
 export type PurgeOrganizationContentResult = {
@@ -17,9 +16,6 @@ export type PurgeOrganizationContentResult = {
 // claimed rows. Artifacts that already left the organization are untouched. The
 // artifact row stores only the current object key, so an earlier object left
 // behind by a failed replace is not removed here.
-// Projects in the organization are deleted after the artifact pass so their
-// organization foreign key does not keep a later organization deletion. Deleting
-// a project clears the project id on artifacts rather than deleting them.
 export async function purgeOrganizationContent(
   deps: PurgeOrganizationContentDeps,
   organizationId: string,
@@ -40,6 +36,5 @@ export async function purgeOrganizationContent(
       keptArtifactIds.push(id);
     }
   }
-  await deps.deleteOrganizationProjects(organizationId);
   return { deletedArtifactIds, keptArtifactIds };
 }

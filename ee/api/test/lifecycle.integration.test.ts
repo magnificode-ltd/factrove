@@ -151,17 +151,20 @@ async function seedOrganization(label: string, createdAt: Date, owners: number, 
   return { organizationId, ownerEmails, memberEmails, ownerUserId };
 }
 
-async function addArtifact(organizationId: string, userId: string): Promise<void> {
+async function addArtifact(organizationId: string, userId: string): Promise<string> {
   const id = randomUUID();
   await prisma.artifact.create({
     data: { id, creatorUserId: userId, organizationId, mimeType: "text/markdown", sizeBytes: 1, objectKey: id + ".md", uploadedAt: new Date() },
   });
+  return id;
 }
 
-async function addProject(organizationId: string, userId: string): Promise<void> {
+async function addProject(organizationId: string, userId: string): Promise<string> {
+  const id = randomUUID();
   await prisma.project.create({
-    data: { id: randomUUID(), organizationId, createdByUserId: userId, name: "Project" },
+    data: { id, organizationId, createdByUserId: userId, name: "Project" },
   });
+  return id;
 }
 
 async function addSubscription(organizationId: string, provider: string, currentPeriodEnd: Date): Promise<void> {
@@ -205,6 +208,7 @@ async function runDays(org: { organizationId: string; ownerEmails: string[] }, f
       events.push([day, "purged"]);
       // The real purge removes the content, so the organization stops being a candidate.
       await prisma.artifact.deleteMany({ where: { organizationId: org.organizationId } });
+      await prisma.project.deleteMany({ where: { organizationId: org.organizationId } });
     }
   }
   return events;
@@ -425,15 +429,15 @@ describe("lifecycle job", () => {
     expect(live.purged).toBeGreaterThanOrEqual(1);
   });
 
-  it("includes organizations that contain only projects in purge eligibility", async () => {
+  it("warns and purges organizations that contain only projects", async () => {
     await addMarker();
     lifecycleConfig.purgeLive = true;
     const org = await seedOrganization("project-only-purge", CREATED, 1, 0);
     await addProject(org.organizationId, org.ownerUserId);
-    await addWarning(org.organizationId, at(14));
-    clock.current = at(45);
-    await job.run();
-    expect(purgeFake.purged).toContain(org.organizationId);
+    const events = await runDays(org, 10, 46);
+    expect(events.map(([d]) => d)).toEqual([11, 14, 37, 43, 44]);
+    expect(events[4][1]).toBe("purged");
+    expect(await prisma.project.count({ where: { organizationId: org.organizationId } })).toBe(0);
   });
 
   it("never purges a paying, in-trial or pre-marker organization, and purges an expired grant", async () => {
@@ -802,6 +806,32 @@ describe("lifecycle job", () => {
     await addProject(projectOnly.organizationId, projectOnly.ownerUserId);
     expect(await port.purge(projectOnly.organizationId, async () => true, () => false)).toEqual({ deleted: 0, kept: 0 });
     expect(await prisma.project.count({ where: { organizationId: projectOnly.organizationId } })).toBe(0);
+  });
+
+  it("keeps projects and artifact links when the purge recheck rejects", async () => {
+    const port = app.get(CoreOrgPurge);
+    const rejected = await seedOrganization("real-recheck-rejected", CREATED, 1, 0);
+    const rejectedProjectId = await addProject(rejected.organizationId, rejected.ownerUserId);
+    const rejectedArtifactId = await addArtifact(rejected.organizationId, rejected.ownerUserId);
+    await prisma.artifact.update({ where: { id: rejectedArtifactId }, data: { projectId: rejectedProjectId } });
+    expect(await port.purge(rejected.organizationId, async () => false, () => false)).toBeNull();
+    expect((await prisma.project.findUnique({ where: { id: rejectedProjectId } }))?.organizationId).toBe(rejected.organizationId);
+    expect(await prisma.artifact.findUnique({ where: { id: rejectedArtifactId }, select: { projectId: true, deletionClaim: true } })).toEqual({
+      projectId: rejectedProjectId,
+      deletionClaim: null,
+    });
+
+    const rolled = await seedOrganization("real-recheck-rolled", CREATED, 1, 0);
+    const rolledProjectId = await addProject(rolled.organizationId, rolled.ownerUserId);
+    const rolledArtifactId = await addArtifact(rolled.organizationId, rolled.ownerUserId);
+    await prisma.artifact.update({ where: { id: rolledArtifactId }, data: { projectId: rolledProjectId } });
+    let checks = 0;
+    expect(await port.purge(rolled.organizationId, async () => checks++ === 0, () => false)).toBeNull();
+    expect((await prisma.project.findUnique({ where: { id: rolledProjectId } }))?.organizationId).toBe(rolled.organizationId);
+    expect(await prisma.artifact.findUnique({ where: { id: rolledArtifactId }, select: { projectId: true, deletionClaim: true } })).toEqual({
+      projectId: rolledProjectId,
+      deletionClaim: null,
+    });
   });
 
   it("does not announce deletion in a notice when the subscription row is inconsistent", async () => {

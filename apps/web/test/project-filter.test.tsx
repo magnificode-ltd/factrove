@@ -294,6 +294,26 @@ describe("library project filtering", () => {
     expect(filterArtifactsByProject(items, alphaProjectId).map((item) => item.id)).toEqual([alphaArtifactId]);
   });
 
+  it("canonicalizes an uppercase bookmarked project UUID before querying and filtering", async () => {
+    const filter = libraryProjectFilterFromParam(alphaProjectId.toUpperCase());
+    expect(filter).toBe(alphaProjectId);
+    expect(filterArtifactsByProject(items, filter).map((item) => item.id)).toEqual([alphaArtifactId]);
+
+    const { state, urls } = await loadFiltered(filter);
+    expect(urls).toContain(
+      `http://localhost:3001/api/v1/artifacts?view=mine&projectId=${alphaProjectId}`
+    );
+    expect(state.status).toBe("ready");
+    if (state.status !== "ready") return;
+    expect(state.filter).toBe(alphaProjectId);
+    expect(state.items.map((item) => item.id)).toEqual([alphaArtifactId]);
+
+    const html = renderToStaticMarkup(<LibraryScreen state={state} />);
+    expect(filterTabHtml(html, alphaProjectId)).toContain('aria-current="page"');
+    expect(html).toContain(">Alpha notes</a>");
+    expect(html).not.toContain(">Beta notes</a>");
+  });
+
   it("positions the selected filter label above its pill in both views", () => {
     for (const view of ["mine", "org"] as const) {
       for (const filter of ["all", "unlinked", alphaProjectId, unknownProjectId] as const) {

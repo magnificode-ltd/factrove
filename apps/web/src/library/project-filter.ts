@@ -9,7 +9,7 @@ export function libraryProjectFilterFromParam(value: string | string[] | undefin
     return "unlinked";
   }
   if (raw !== undefined && raw !== "" && raw !== "all" && projectDtoSchema.shape.id.safeParse(raw).success) {
-    return raw;
+    return raw.toLowerCase();
   }
   return "all";
 }

@@ -22,6 +22,9 @@ ALTER TABLE "artifact" ADD COLUMN "project_id" UUID;
 -- CreateIndex
 CREATE INDEX "project_organization_id_idx" ON "project"("organization_id");
 
+-- Referenced by the composite artifact-project foreign key.
+CREATE UNIQUE INDEX "project_organization_id_id_key" ON "project"("organization_id", "id");
+
 -- Multiple projects without a repository are allowed. Linked repositories are unique per organization.
 CREATE UNIQUE INDEX "project_organization_repository_pair_idx" ON "project"
     ("organization_id", "repository_provider_domain", "repository_id")
@@ -37,7 +40,7 @@ ALTER TABLE "project" ADD CONSTRAINT "project_organization_id_fkey" FOREIGN KEY 
 ALTER TABLE "project" ADD CONSTRAINT "project_created_by_user_id_fkey" FOREIGN KEY ("created_by_user_id") REFERENCES "user"("id") ON DELETE RESTRICT ON UPDATE CASCADE;
 
 -- AddForeignKey
-ALTER TABLE "artifact" ADD CONSTRAINT "artifact_project_id_fkey" FOREIGN KEY ("project_id") REFERENCES "project"("id") ON DELETE SET NULL ON UPDATE CASCADE;
+ALTER TABLE "artifact" ADD CONSTRAINT "artifact_organization_id_project_id_fkey" FOREIGN KEY ("organization_id", "project_id") REFERENCES "project"("organization_id", "id") ON DELETE SET NULL ("project_id") ON UPDATE RESTRICT;
 
 -- An artifact and its linked project must belong to the same organization. Moving an
 -- artifact between organizations clears the project link atomically; linking a project
@@ -90,13 +93,3 @@ $$;
 CREATE TRIGGER factrove_project_organization_guard
 BEFORE UPDATE OF organization_id ON project
 FOR EACH ROW EXECUTE FUNCTION factrove_project_organization_guard();
-
--- Prisma stores TIMESTAMP columns as UTC wall-clock values, while PostgreSQL
--- evaluates CURRENT_TIMESTAMP and clock_timestamp() in the database session
--- time zone. Pin the database default to UTC so raw comparisons of those
--- columns use the same time zone as Prisma writes.
-DO $$
-BEGIN
-  EXECUTE format('ALTER DATABASE %I SET timezone = %L', current_database(), 'UTC');
-END
-$$;

@@ -86,10 +86,12 @@ export function ViewerScreen({ state }: { state: ViewerModel }) {
               onShared={(next) => {
                 setAccessType(next.accessType);
                 setOrganizationId(next.organizationId);
+                setProjectId(next.projectId ?? null);
               }}
               onAccessChange={(next) => {
                 setAccessType(next.accessType);
                 setOrganizationId(next.organizationId);
+                setProjectId(next.projectId ?? null);
                 setShare((current) => (current ? keepLink(current, next) : current));
                 setChanged(next);
               }}
@@ -206,7 +208,7 @@ function ViewerTools({
   projects: readonly ProjectDto[];
   onShareChange: (share: ShareState) => void;
   organizationName: string | null;
-  onShared: (artifact: { accessType: AccessType; organizationId: string | null }) => void;
+  onShared: (artifact: ArtifactDto) => void;
   onAccessChange: (artifact: ArtifactDto) => void;
   shared: boolean;
   passwordProtected: boolean;

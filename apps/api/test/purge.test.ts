@@ -39,10 +39,6 @@ function memory(rows: Array<{ id: string; organizationId: string }>) {
       }
       return outcome;
     },
-    async deleteOrganizationProjects(): Promise<number> {
-      calls.push("projects");
-      return 0;
-    },
   };
 
   return { deps, byId, calls, outcomeBy, throwIds };
@@ -113,9 +109,4 @@ describe("purgeOrganizationContent", () => {
     expect(store.byId.has(markdownId)).toBe(true);
   });
 
-  it("deletes organization projects after the artifact pass", async () => {
-    const store = memory([]);
-    await purgeOrganizationContent(store.deps, "org-1");
-    expect(store.calls).toEqual(["projects"]);
-  });
 });

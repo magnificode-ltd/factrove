@@ -178,7 +178,7 @@ export class ArtifactsService {
         uploadedAt: new Date(),
         membership: { memberId: actor.membershipId, apiKeyId: actor.apiKey?.id ?? null },
       });
-      return this.toDto(record, null);
+      return this.toDto(record, null, actor.organization.id);
     } catch (error) {
       await this.deleteOrphan(id, objectKey);
       if (error instanceof ArtifactProjectNotFoundError) {
@@ -192,6 +192,7 @@ export class ArtifactsService {
   }
 
   async replaceContent(request: HeaderSource, id: string, file: unknown, body: unknown): Promise<ArtifactDto> {
+    const actor = await this.actors.requireCurrentOrganization(request);
     const record = await this.requireOwner(request, id);
     const fields = formFields(body);
     assertNoIdentityFields(fields);
@@ -211,7 +212,7 @@ export class ArtifactsService {
     const artifactType = readSubmittedType(fields);
 
     const replaced = await this.publishReplacement(record, upload.bytes, mimeType, name, artifactType);
-    return this.toDto(replaced, null);
+    return this.toDto(replaced, null, actor.organization.id);
   }
 
   // Owner only. private -> org_shared in the organization the caller confirmed, or org_shared -> private.
@@ -231,7 +232,7 @@ export class ArtifactsService {
       return this.makePrivate(actor, record.id, issuer);
     }
     if (record.accessType === "org_shared") {
-      return this.toDto(record, issuer);
+      return this.toDto(record, issuer, actor.organization.id);
     }
     if (confirmed.organizationId !== actor.organization.id) {
       throw new ApiErrorException(409, "ORGANIZATION_CHANGED", ORGANIZATION_CHANGED_MESSAGE);
@@ -263,9 +264,9 @@ export class ArtifactsService {
       if (outcome.record.organizationId !== record.organizationId) {
         throw new ApiErrorException(409, "ORGANIZATION_CHANGED", ORGANIZATION_CHANGED_MESSAGE);
       }
-      return this.toDto(outcome.record, issuer);
+      return this.toDto(outcome.record, issuer, actor.organization.id);
     }
-    return this.toDto(outcome.record, issuer);
+    return this.toDto(outcome.record, issuer, actor.organization.id);
   }
 
   // The repository reads the row again under lock, so nothing read above decides the write.
@@ -285,7 +286,7 @@ export class ArtifactsService {
     if (outcome.outcome === "conflict") {
       throw new ApiErrorException(409, "ORGANIZATION_CHANGED", ORGANIZATION_CHANGED_MESSAGE);
     }
-    return this.toDto(outcome.record, issuer);
+    return this.toDto(outcome.record, issuer, actor.organization.id);
   }
 
   // Owner only. The name changes. Content, access, organization, and share columns do not.
@@ -297,7 +298,7 @@ export class ArtifactsService {
       throw artifactNotFound();
     }
     const actor = await this.actors.resolve(request);
-    return this.toDto(updated, this.grantIssuer(request, actor));
+    return this.toDto(updated, this.grantIssuer(request, actor), actor?.organization?.id ?? null);
   }
 
   // Owner only. The type changes. Content, name, access, organization, and share columns do not.
@@ -316,7 +317,7 @@ export class ArtifactsService {
     if (!updated) {
       throw artifactNotFound();
     }
-    return this.toDto(updated, this.grantIssuer(request, actor));
+    return this.toDto(updated, this.grantIssuer(request, actor), actor.organization.id);
   }
 
   // Owner only. Links, changes, or clears the project in the caller's active
@@ -336,6 +337,9 @@ export class ArtifactsService {
         creatorUserId: record.creatorUserId,
         organizationId: record.organizationId,
         projectId,
+        membershipId: actor.membershipId,
+        sessionId: actor.sessionId,
+        apiKeyId: actor.apiKey?.id ?? null,
       });
     } catch (error) {
       if (error instanceof ArtifactProjectNotFoundError) {
@@ -346,7 +350,7 @@ export class ArtifactsService {
     if (!updated) {
       throw artifactNotFound();
     }
-    return this.toDto(updated, this.grantIssuer(request, actor));
+    return this.toDto(updated, this.grantIssuer(request, actor), actor.organization.id);
   }
 
   // Claims the row, or resumes a claim that is already there, then deletes
@@ -560,7 +564,7 @@ export class ArtifactsService {
         }
         throw error;
       }
-      return records.map((record) => this.toDto(record, null));
+      return records.map((record) => this.toDto(record, null, actor.organization.id));
     }
     let records: ArtifactRecord[];
     try {
@@ -594,7 +598,7 @@ export class ArtifactsService {
     }
     return records
       .filter((record) => !suspendedOrganizations.has(record.organizationId))
-      .map((record) => this.toDto(record, null));
+      .map((record) => this.toDto(record, null, actor.organization.id));
   }
 
   async shareState(request: HeaderSource, id: string): Promise<ShareState> {
@@ -857,7 +861,7 @@ export class ArtifactsService {
   async getById(request: HeaderSource, id: string): Promise<ArtifactDto> {
     const actor = await this.actors.resolve(request);
     const record = await this.requireReadable(request, id, undefined, undefined);
-    return this.toDto(record, this.grantIssuer(request, actor));
+    return this.toDto(record, this.grantIssuer(request, actor), actor?.organization?.id ?? null);
   }
 
   async openContent(
@@ -1138,7 +1142,7 @@ export class ArtifactsService {
       FROM "session"
       WHERE id = ${sessionId}
         AND "userId" = ${userId}
-        AND "expiresAt" > clock_timestamp()
+        AND "expiresAt" > (clock_timestamp() AT TIME ZONE 'UTC')
       LIMIT 1
     `);
     return rows.length === 1;
@@ -1161,7 +1165,7 @@ export class ArtifactsService {
     return membership !== null;
   }
 
-  private toDto(record: ArtifactRecord, issuer: ContentGrantIssuer | null): ArtifactDto {
+  private toDto(record: ArtifactRecord, issuer: ContentGrantIssuer | null, activeOrganizationId: string | null): ArtifactDto {
     if (record.uploadedAt === null || !isStoredMimeType(record.mimeType)) {
       throw new ApiErrorException(500, "INTERNAL_ERROR", "An unexpected error occurred.");
     }
@@ -1186,7 +1190,7 @@ export class ArtifactsService {
       id: record.id,
       creatorUserId: record.creatorUserId,
       organizationId: record.organizationId,
-      projectId: record.projectId,
+      projectId: activeOrganizationId !== null && record.organizationId === activeOrganizationId ? record.projectId : null,
       accessType: record.accessType,
       type: artifactType.data,
       filename: publicFilename(record.id, mimeType),

@@ -33,11 +33,6 @@ export type InvitationPreviewRecord = {
   expiresAt: Date;
 };
 
-export type InvitationCursor = {
-  createdAt: Date;
-  id: string;
-};
-
 export type MemberRecord = {
   id: string;
   name: string;
@@ -101,7 +96,7 @@ export class OrganizationsRepository {
       FROM session
       WHERE id = ${sessionId}
         AND "userId" = ${userId}
-        AND "expiresAt" > CURRENT_TIMESTAMP
+        AND "expiresAt" > (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
     `;
     return rows.length === 1;
   }
@@ -183,13 +178,13 @@ export class OrganizationsRepository {
   async cooldownSeconds(db: InvitationDb, organizationId: string, email: string): Promise<number> {
     const rows = await db.$queryRaw<Array<{ seconds: number | null }>>`
       SELECT CEIL(
-        EXTRACT(EPOCH FROM (MAX("lastSentAt") + interval '60 seconds' - CURRENT_TIMESTAMP))
+        EXTRACT(EPOCH FROM (MAX("lastSentAt") + interval '60 seconds' - (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')))
       )::int AS seconds
       FROM invitation
       WHERE "organizationId" = ${organizationId}
         AND lower(email) = ${email}
         AND "lastSentAt" IS NOT NULL
-        AND "lastSentAt" > CURRENT_TIMESTAMP - interval '60 seconds'
+        AND "lastSentAt" > (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - interval '60 seconds'
     `;
     const seconds = Number(rows[0]?.seconds ?? 0);
     return Number.isFinite(seconds) && seconds > 0 ? seconds : 0;
@@ -217,11 +212,11 @@ export class OrganizationsRepository {
         ${input.email},
         'member',
         'pending',
-        CURRENT_TIMESTAMP + interval '7 days',
-        CURRENT_TIMESTAMP,
+        date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC') + interval '7 days',
+        date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC'),
         ${input.inviterId},
         ${input.tokenHash},
-        CURRENT_TIMESTAMP
+        date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
       )
       RETURNING id, email, role, status, "expiresAt", "lastSentAt", "createdAt"
     `;
@@ -236,8 +231,8 @@ export class OrganizationsRepository {
       UPDATE invitation
       SET "tokenHash" = ${input.tokenHash},
           status = 'pending',
-          "expiresAt" = CURRENT_TIMESTAMP + interval '7 days',
-          "lastSentAt" = CURRENT_TIMESTAMP
+          "expiresAt" = date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC') + interval '7 days',
+          "lastSentAt" = date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
       WHERE id = ${input.id}
         AND "organizationId" = ${input.organizationId}
         AND status IN ('pending', 'expired')
@@ -294,10 +289,10 @@ export class OrganizationsRepository {
     return db.$executeRaw`
       UPDATE session
       SET "activeOrganizationId" = ${organizationId},
-          "updatedAt" = CURRENT_TIMESTAMP
+          "updatedAt" = date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
       WHERE id = ${sessionId}
         AND "userId" = ${userId}
-        AND "expiresAt" > CURRENT_TIMESTAMP
+        AND "expiresAt" > (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
     `;
   }
 
@@ -320,7 +315,7 @@ export class OrganizationsRepository {
           "expiresAt",
           "lastSentAt",
           "createdAt",
-          ("expiresAt" <= CURRENT_TIMESTAMP) AS "isExpired"
+          ("expiresAt" <= (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')) AS "isExpired"
         FROM invitation
         WHERE id = ${id}
           AND "organizationId" = ${organizationId}
@@ -339,7 +334,7 @@ export class OrganizationsRepository {
         "expiresAt",
         "lastSentAt",
         "createdAt",
-        ("expiresAt" <= CURRENT_TIMESTAMP) AS "isExpired"
+        ("expiresAt" <= (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')) AS "isExpired"
       FROM invitation
       WHERE id = ${id}
         AND "organizationId" = ${organizationId}
@@ -359,7 +354,7 @@ export class OrganizationsRepository {
         "expiresAt",
         "lastSentAt",
         "createdAt",
-        ("expiresAt" <= CURRENT_TIMESTAMP) AS "isExpired"
+        ("expiresAt" <= (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')) AS "isExpired"
       FROM invitation
       WHERE id = ${id}
       FOR UPDATE
@@ -388,7 +383,7 @@ export class OrganizationsRepository {
       JOIN "user" AS u ON u.id = i."inviterId"
       WHERE i."tokenHash" = ${tokenHash}
         AND i.status = 'pending'
-        AND i."expiresAt" > CURRENT_TIMESTAMP
+        AND i."expiresAt" > (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
     `;
     return rows[0] ?? null;
   }
@@ -407,15 +402,18 @@ export class OrganizationsRepository {
     db: InvitationDb,
     organizationId: string,
     limit: number,
-    cursor: InvitationCursor | null,
+    cursor: string | null,
   ): Promise<InvitationRecord[]> {
-    if (cursor) {
+    if (cursor !== null) {
       return db.$queryRaw<InvitationRecord[]>`
-        SELECT id, email, role, status, "expiresAt", "lastSentAt", "createdAt"
-        FROM invitation
-        WHERE "organizationId" = ${organizationId}
-          AND ("createdAt", id) < (${cursor.createdAt}, ${cursor.id})
-        ORDER BY "createdAt" DESC, id DESC
+        SELECT i.id, i.email, i.role, i.status, i."expiresAt", i."lastSentAt", i."createdAt"
+        FROM invitation AS i
+        JOIN invitation AS cursor_invitation
+          ON cursor_invitation.id = ${cursor}
+          AND cursor_invitation."organizationId" = ${organizationId}
+        WHERE i."organizationId" = ${organizationId}
+          AND (i."createdAt", i.id) < (cursor_invitation."createdAt", cursor_invitation.id)
+        ORDER BY i."createdAt" DESC, i.id DESC
         LIMIT ${limit}
       `;
     }
@@ -443,15 +441,18 @@ export class OrganizationsRepository {
     db: InvitationDb,
     organizationId: string,
     limit: number,
-    cursor: InvitationCursor | null,
+    cursor: string | null,
   ): Promise<MemberRecord[]> {
-    if (cursor) {
+    if (cursor !== null) {
       return db.$queryRaw<MemberRecord[]>`
         SELECT m.id, u.name, u.email, m.role, m."createdAt"
         FROM member AS m
         JOIN "user" AS u ON u.id = m."userId"
+        JOIN member AS cursor_member
+          ON cursor_member.id = ${cursor}
+          AND cursor_member."organizationId" = ${organizationId}
         WHERE m."organizationId" = ${organizationId}
-          AND (m."createdAt", m.id) > (${cursor.createdAt}, ${cursor.id})
+          AND (m."createdAt", m.id) > (cursor_member."createdAt", cursor_member.id)
         ORDER BY m."createdAt" ASC, m.id ASC
         LIMIT ${limit}
       `;
@@ -472,7 +473,7 @@ export class OrganizationsRepository {
       FROM invitation
       WHERE "organizationId" = ${organizationId}
         AND status = 'pending'
-        AND "expiresAt" > CURRENT_TIMESTAMP
+        AND "expiresAt" > (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
       ORDER BY "createdAt" DESC, id DESC
       LIMIT ${limit}
     `;
@@ -572,7 +573,7 @@ export class OrganizationsRepository {
         UPDATE apikey
         SET "key" = ${invalidated},
             enabled = false,
-            "updatedAt" = CURRENT_TIMESTAMP
+            "updatedAt" = date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
         WHERE id = ${row.id}
           AND "key" NOT LIKE 'invalidated:%'
       `;

@@ -186,7 +186,12 @@ function stubProjectFetch(fail?: { message: string; status?: number; code?: stri
 
 function renderRow(
   item: ArtifactDto,
-  options: { canShare?: boolean; projects?: readonly ProjectDto[] } = {}
+  options: {
+    canShare?: boolean;
+    projects?: readonly ProjectDto[];
+    organization?: ContextEnvelope["organization"];
+    onMove?: (artifact: ArtifactDto) => void;
+  } = {}
 ): { container: HTMLElement; trigger: HTMLButtonElement; onProjectChanged: ReturnType<typeof vi.fn> } {
   const onProjectChanged = vi.fn();
   const container = render(
@@ -194,8 +199,9 @@ function renderRow(
       artifact={item}
       now={now}
       canShare={options.canShare ?? true}
-      organization={organization}
+      organization={options.organization ?? organization}
       projects={options.projects ?? projects}
+      onMove={options.onMove}
       onProjectChanged={onProjectChanged}
     />
   );
@@ -335,6 +341,60 @@ describe("artifact project linking", () => {
     expect(toast.success).toHaveBeenCalledWith("Unlinked from Beta");
     expect(projectBadgeLabel()).toBeUndefined();
     expect(document.activeElement).toBe(trigger);
+  });
+
+  it("clears a library row's project when organization sharing moves it into the active organization", async () => {
+    const calls: Array<{ method: string; organizationId: string }> = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/context")) {
+        return new Response(
+          JSON.stringify({
+            user: { id: "local-user", name: "Local User" },
+            organization
+          }),
+          { status: 200, headers: { "content-type": "application/json" } }
+        );
+      }
+      if (init?.method !== "PATCH" || !url.includes(`/api/v1/artifacts/${artifactId}`)) {
+        throw new Error(`unexpected ${init?.method ?? "GET"} ${url}`);
+      }
+      const body = JSON.parse(String(init.body)) as { accessType: string; organizationId: string };
+      calls.push({ method: init.method, organizationId: body.organizationId });
+      return new Response(
+        JSON.stringify({
+          artifact: {
+            ...artifact(null),
+            accessType: body.accessType,
+            organizationId: body.organizationId,
+            projectId: null
+          }
+        }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    });
+
+    const onMove = vi.fn();
+    const moved = { ...artifact(alphaId), organizationId: "source-org" };
+    const { container, trigger } = renderRow(moved, { projects: projects, onMove });
+    expect(projectBadgeLabel()).toBe("Alpha");
+
+    await openMenu(trigger);
+    await chooseMenuItem("Share with Local Organization");
+    const dialog = document.querySelector('[data-testid="org-share-dialog"]');
+    await click(buttonNamed(dialog ?? document, "Share with Local Organization"));
+
+    expect(calls).toEqual([{ method: "PATCH", organizationId: organization.id }]);
+    expect(toast.success).toHaveBeenCalledWith("Shared with ⁨Local Organization⁩");
+    expect(container.querySelector('[data-testid="artifact-project"]')).toBeNull();
+    expect(onMove).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: artifactId,
+        accessType: "org_shared",
+        organizationId: organization.id,
+        projectId: null
+      })
+    );
   });
 
   it("keeps project actions away from readers and shows API errors inside the dialog", async () => {

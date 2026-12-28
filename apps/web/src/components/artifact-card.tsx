@@ -251,6 +251,7 @@ export function ArtifactCard({
             onShared={(next) => {
               setAccessType(next.accessType);
               setOrganizationId(next.organizationId);
+              setProjectId(next.projectId ?? null);
             }}
             onAudienceChange={setAudience}
             onProjectChanged={(next) => {

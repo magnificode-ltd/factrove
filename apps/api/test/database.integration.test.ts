@@ -193,12 +193,22 @@ describe("PostgreSQL artifact persistence", () => {
       },
     });
     try {
+      const memberId = randomUUID();
+      const sessionId = randomUUID();
       await prisma.member.create({
         data: {
-          id: randomUUID(),
+          id: memberId,
           organizationId: localOrganizationFixture.id,
           userId: localUserFixture.id,
           createdAt: new Date(),
+        },
+      });
+      await prisma.session.create({
+        data: {
+          id: sessionId,
+          expiresAt: new Date(Date.now() + 60_000),
+          token: `${sessionId}-token`,
+          userId: localUserFixture.id,
         },
       });
       const artifact = await repository.create(artifactInput({ projectId }));
@@ -209,6 +219,9 @@ describe("PostgreSQL artifact persistence", () => {
         creatorUserId: localUserFixture.id,
         organizationId: localOrganizationFixture.id,
         projectId: null,
+        membershipId: memberId,
+        sessionId,
+        apiKeyId: null,
       });
       expect(cleared?.projectId).toBeNull();
       const relinked = await repository.updateProject({
@@ -216,17 +229,31 @@ describe("PostgreSQL artifact persistence", () => {
         creatorUserId: localUserFixture.id,
         organizationId: localOrganizationFixture.id,
         projectId,
+        membershipId: memberId,
+        sessionId,
+        apiKeyId: null,
       });
       expect(relinked?.projectId).toBe(projectId);
 
       await prisma.member.deleteMany({
         where: { userId: localUserFixture.id, organizationId: localOrganizationFixture.id },
       });
+      await prisma.member.create({
+        data: {
+          id: randomUUID(),
+          organizationId: localOrganizationFixture.id,
+          userId: localUserFixture.id,
+          createdAt: new Date(),
+        },
+      });
       const denied = await repository.updateProject({
         id: artifact.id,
         creatorUserId: localUserFixture.id,
         organizationId: localOrganizationFixture.id,
         projectId: null,
+        membershipId: memberId,
+        sessionId,
+        apiKeyId: null,
       });
       expect(denied).toBeNull();
       expect((await prisma.artifact.findUniqueOrThrow({ where: { id: artifact.id } })).projectId).toBe(projectId);
@@ -278,23 +305,79 @@ describe("PostgreSQL artifact persistence", () => {
     ]);
 
     const foreignKeys = await prisma.$queryRaw<
-      { column_name: string; foreign_table: string; delete_rule: string }[]
+      {
+        constraint_name: string;
+        column_name: string;
+        foreign_column_name: string;
+        foreign_table: string;
+        delete_rule: string;
+        update_rule: string;
+      }[]
     >`
-      SELECT kcu.column_name, ccu.table_name AS foreign_table, rc.delete_rule
-      FROM information_schema.table_constraints tc
-      JOIN information_schema.key_column_usage kcu
-        ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
-      JOIN information_schema.constraint_column_usage ccu
-        ON ccu.constraint_name = tc.constraint_name AND ccu.table_schema = tc.table_schema
-      JOIN information_schema.referential_constraints rc
-        ON rc.constraint_name = tc.constraint_name AND rc.constraint_schema = tc.table_schema
-      WHERE tc.table_schema = 'public' AND tc.table_name = 'artifact' AND tc.constraint_type = 'FOREIGN KEY'
-      ORDER BY kcu.column_name
+      SELECT
+        c.conname AS constraint_name,
+        source.attname AS column_name,
+        destination.attname AS foreign_column_name,
+        foreign_table.relname AS foreign_table,
+        CASE c.confdeltype
+          WHEN 'r' THEN 'RESTRICT'
+          WHEN 'n' THEN 'SET NULL'
+          WHEN 'c' THEN 'CASCADE'
+          WHEN 'a' THEN 'NO ACTION'
+          ELSE c.confdeltype::text
+        END AS delete_rule,
+        CASE c.confupdtype
+          WHEN 'r' THEN 'RESTRICT'
+          WHEN 'n' THEN 'SET NULL'
+          WHEN 'c' THEN 'CASCADE'
+          WHEN 'a' THEN 'NO ACTION'
+          ELSE c.confupdtype::text
+        END AS update_rule
+      FROM pg_constraint c
+      JOIN pg_class foreign_table ON foreign_table.oid = c.confrelid
+      JOIN LATERAL unnest(c.conkey) WITH ORDINALITY AS source_ref(attnum, ordinality) ON true
+      JOIN pg_attribute source
+        ON source.attrelid = c.conrelid AND source.attnum = source_ref.attnum
+      JOIN LATERAL unnest(c.confkey) WITH ORDINALITY AS destination_ref(attnum, ordinality) ON true
+        AND destination_ref.ordinality = source_ref.ordinality
+      JOIN pg_attribute destination
+        ON destination.attrelid = c.confrelid AND destination.attnum = destination_ref.attnum
+      WHERE c.conrelid = 'artifact'::regclass AND c.contype = 'f'
+      ORDER BY c.conname, source_ref.ordinality
     `;
     expect(foreignKeys).toEqual([
-      { column_name: "creator_user_id", foreign_table: "user", delete_rule: "RESTRICT" },
-      { column_name: "organization_id", foreign_table: "organization", delete_rule: "RESTRICT" },
-      { column_name: "project_id", foreign_table: "project", delete_rule: "SET NULL" },
+      {
+        constraint_name: "artifact_creator_user_id_fkey",
+        column_name: "creator_user_id",
+        foreign_column_name: "id",
+        foreign_table: "user",
+        delete_rule: "RESTRICT",
+        update_rule: "CASCADE",
+      },
+      {
+        constraint_name: "artifact_organization_id_fkey",
+        column_name: "organization_id",
+        foreign_column_name: "id",
+        foreign_table: "organization",
+        delete_rule: "RESTRICT",
+        update_rule: "CASCADE",
+      },
+      {
+        constraint_name: "artifact_organization_id_project_id_fkey",
+        column_name: "organization_id",
+        foreign_column_name: "organization_id",
+        foreign_table: "project",
+        delete_rule: "SET NULL",
+        update_rule: "RESTRICT",
+      },
+      {
+        constraint_name: "artifact_organization_id_project_id_fkey",
+        column_name: "project_id",
+        foreign_column_name: "id",
+        foreign_table: "project",
+        delete_rule: "SET NULL",
+        update_rule: "RESTRICT",
+      },
     ]);
 
     const memberIndexes = await prisma.$queryRaw<{ indexdef: string }[]>`
@@ -318,6 +401,16 @@ describe("PostgreSQL artifact persistence", () => {
       "artifact_pkey",
       "artifact_project_id_idx",
       "artifact_share_token_hash_key",
+    ]);
+
+    const projectIndexes = await prisma.$queryRaw<{ indexname: string }[]>`
+      SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND tablename = 'project' ORDER BY indexname
+    `;
+    expect(projectIndexes.map((row) => row.indexname)).toEqual([
+      "project_organization_id_id_key",
+      "project_organization_id_idx",
+      "project_organization_repository_pair_idx",
+      "project_pkey",
     ]);
 
     const createdAtType = await prisma.$queryRaw<{ data_type: string }[]>`
@@ -804,7 +897,6 @@ describe("PostgreSQL artifact persistence", () => {
         order.push("row:" + id);
         return removed ? "deleted" : "conflict";
       },
-      deleteOrganizationProjects: async () => 0,
     };
 
     const result = await purgeOrganizationContent(deps, first.organizationId);
@@ -836,7 +928,6 @@ describe("PostgreSQL artifact persistence", () => {
         calls.push(id);
         return "missing";
       },
-      deleteOrganizationProjects: async () => 0,
     }, created.organizationId);
 
     expect(result).toEqual({ deletedArtifactIds: [], keptArtifactIds: [] });
@@ -853,7 +944,6 @@ describe("PostgreSQL artifact persistence", () => {
       claimOrganizationArtifacts: (organizationId: string) =>
         repository.claimOrganizationForPurge(organizationId, randomUUID()),
       completeDeletion: async () => "failed",
-      deleteOrganizationProjects: async () => 0,
     }, created.organizationId);
 
     expect(first.keptArtifactIds).toEqual([created.id]);
@@ -879,7 +969,6 @@ describe("PostgreSQL artifact persistence", () => {
         });
         return removed ? "deleted" : "conflict";
       },
-      deleteOrganizationProjects: async () => 0,
     };
     const second = await purgeOrganizationContent(deps, created.organizationId);
 
