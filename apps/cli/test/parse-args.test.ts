@@ -11,6 +11,7 @@ import { apiKeyForInvocation, cliWantsJson, DEFAULT_API_URL, helpText, parseCliA
 
 const file = "./report.html";
 const artifactId = "123e4567-e89b-42d3-a456-426614174000";
+const projectId = "22222222-2222-4222-8222-222222222222";
 const isolated = { FACTROVE_CONFIG_DIR: "/tmp/factrove-parse-missing-7044" };
 
 describe("CLI argument parsing", () => {
@@ -28,6 +29,8 @@ describe("CLI argument parsing", () => {
       artifactId: null,
       name: null,
       type: null,
+      project: null,
+      noProject: false,
       force: false,
       json: false,
       ...plainCommand(),
@@ -92,7 +95,7 @@ describe("CLI argument parsing", () => {
     expect(failure(["upload", file, "--name"], {}).message).toBe("Missing value for --name.");
     expect(failure(["upload", file, "--name", "One", "--name", "Two"], {}).message).toMatch(/more than once/);
     expect(failure(["get", artifactId, "--name", "Nope"], {}).message).toBe(
-      "--name is only valid for the upload and rename commands.",
+      "--name is only valid for the upload, rename, project rename, and project init commands.",
     );
   });
 
@@ -453,13 +456,232 @@ describe("endpoint and output flags", () => {
     expect(failure(["rename", "not-a-uuid", "--name", "Notes"], {}).message).toBe("Artifact id must be a UUID.");
     expect(failure(["delete"], {}).message).toMatch(/Missing artifact id/);
     expect(failure(["get", artifactId, "--yes"], {}).message).toBe(
-      "--yes is only valid for the delete command.",
+      "--yes is only valid for the delete and project init commands.",
     );
     expect(failure(["get", artifactId, "--force"], {}).message).toBe(
-      "--force is only valid for the delete and upload commands.",
+      "--force is only valid for the delete, upload, and project init commands.",
     );
     expect(parseCliArgs(["upload", file, "--force"], isolated)).toMatchObject({ kind: "upload", force: true });
     expect(failure(["delete", artifactId, "--yes", "--yes"], {}).message).toMatch(/more than once/);
+  });
+
+  it("accepts project flags on upload and list", () => {
+    expect(parseCliArgs(["upload", file, "--project", "Acme backend"], isolated)).toMatchObject({
+      kind: "upload",
+      project: "Acme backend",
+      noProject: false,
+    });
+    expect(parseCliArgs(["upload", file, "--project", projectId], isolated)).toMatchObject({
+      kind: "upload",
+      project: projectId,
+    });
+    expect(parseCliArgs(["upload", file, "--no-project"], isolated)).toMatchObject({
+      kind: "upload",
+      project: null,
+      noProject: true,
+    });
+    expect(parseCliArgs(["list", "--project", "Acme backend", "--view", "org", "--type", "tech_spec"], isolated)).toMatchObject({
+      kind: "list",
+      view: "org",
+      type: "tech_spec",
+      project: "Acme backend",
+      all: false,
+    });
+    expect(parseCliArgs(["list", "--all"], isolated)).toMatchObject({ kind: "list", project: null, all: true });
+    expect(parseCliArgs(["list"], isolated)).toMatchObject({ kind: "list", project: null, all: false });
+    expect(failure(["upload", file, "--project", "Acme", "--artifactId", artifactId], {}).message).toMatch(
+      /cannot be used with --artifactId/,
+    );
+    expect(failure(["upload", file, "--project", "Acme", "--no-project"], {}).message).toBe(
+      "--no-project cannot be used with --project.",
+    );
+    expect(failure(["list", "--project", "Acme", "--all"], {}).message).toBe(
+      "--all cannot be used with --project.",
+    );
+    expect(failure(["upload", file, "--no-project", "--no-project"], {}).message).toMatch(/more than once/);
+    expect(failure(["list", "--all", "--all"], {}).message).toMatch(/more than once/);
+    expect(failure(["list", "--no-project"], {}).message).toBe("--no-project is only valid for the upload command.");
+    expect(failure(["upload", file, "--all"], {}).message).toBe("--all is only valid for the list command.");
+    expect(failure(["get", artifactId, "--project", "Acme"], {}).message).toMatch(
+      /only valid for the upload, list, and project link/,
+    );
+    expect(failure(["upload", file, "--repo-domain", "github.com"], {}).message).toMatch(
+      /project create and set-repo/,
+    );
+    expect(failure(["project", "list", "--clear-repo"], {}).message).toMatch(/project set-repo/);
+  });
+});
+
+describe("factrove project arguments", () => {
+  it("parses every project subcommand and its flags", () => {
+    expect(parseCliArgs(["project", "list"], isolated)).toEqual({
+      kind: "project",
+      subcommand: "list",
+      json: false,
+      ...plainCommand(),
+    });
+    expect(parseCliArgs(["project", "list", "--json"], isolated)).toMatchObject({
+      kind: "project",
+      subcommand: "list",
+      json: true,
+    });
+    expect(parseCliArgs([
+      "project",
+      "init",
+      "--force",
+      "--yes",
+      "--name",
+      "  Acme backend  ",
+      "--json",
+    ], isolated)).toMatchObject({
+      kind: "project",
+      subcommand: "init",
+      force: true,
+      yes: true,
+      name: "Acme backend",
+      json: true,
+    });
+    expect(parseCliArgs(["project", "init"], isolated)).toMatchObject({
+      kind: "project",
+      subcommand: "init",
+      force: false,
+      yes: false,
+      name: null,
+    });
+    expect(parseCliArgs(["project", "create", "  Acme backend  "], isolated)).toMatchObject({
+      kind: "project",
+      subcommand: "create",
+      name: "Acme backend",
+      repositoryProviderDomain: null,
+      repositoryId: null,
+    });
+    expect(parseCliArgs([
+      "project",
+      "create",
+      "Acme backend",
+      "--repo-domain",
+      "GitHub.com",
+      "--repo-id",
+      "Acme/Acme-Backend",
+      "--json",
+    ], isolated)).toMatchObject({
+      kind: "project",
+      subcommand: "create",
+      name: "Acme backend",
+      repositoryProviderDomain: "github.com",
+      repositoryId: "acme/acme-backend",
+      json: true,
+    });
+    expect(parseCliArgs(["project", "rename", "Acme backend", "--name", "  Acme platform  "], isolated)).toMatchObject({
+      kind: "project",
+      subcommand: "rename",
+      reference: "Acme backend",
+      name: "Acme platform",
+    });
+    expect(parseCliArgs(["project", "rename", projectId, "--name=Acme platform"], isolated)).toMatchObject({
+      kind: "project",
+      subcommand: "rename",
+      reference: projectId,
+      name: "Acme platform",
+    });
+    expect(parseCliArgs([
+      "project",
+      "set-repo",
+      "Acme backend",
+      "--repo-domain",
+      "gitlab.com",
+      "--repo-id",
+      "acme/backend",
+    ], isolated)).toMatchObject({
+      kind: "project",
+      subcommand: "set-repo",
+      reference: "Acme backend",
+      repositoryProviderDomain: "gitlab.com",
+      repositoryId: "acme/backend",
+      clearRepository: false,
+    });
+    expect(parseCliArgs(["project", "set-repo", "Acme backend", "--clear-repo", "--json"], isolated)).toMatchObject({
+      kind: "project",
+      subcommand: "set-repo",
+      reference: "Acme backend",
+      repositoryProviderDomain: null,
+      repositoryId: null,
+      clearRepository: true,
+      json: true,
+    });
+    expect(parseCliArgs(["project", "delete", projectId], isolated)).toMatchObject({
+      kind: "project",
+      subcommand: "delete",
+      reference: projectId,
+    });
+    expect(parseCliArgs(["project", "link", artifactId, "--project", "Acme backend"], isolated)).toMatchObject({
+      kind: "project",
+      subcommand: "link",
+      artifactId,
+      project: "Acme backend",
+    });
+    expect(parseCliArgs(["project", "unlink", artifactId], isolated)).toMatchObject({
+      kind: "project",
+      subcommand: "unlink",
+      artifactId,
+    });
+  });
+
+  it("prints project help for project and its subcommands", () => {
+    expect(parseCliArgs(["project", "--help"], isolated)).toEqual({ kind: "help", command: "project" });
+    expect(parseCliArgs(["project", "list", "--help"], isolated)).toEqual({ kind: "help", command: "project" });
+    expect(parseCliArgs(["help", "project"], isolated)).toEqual({ kind: "help", command: "project" });
+  });
+
+  it("rejects incomplete, conflicting, and invalid project invocations", () => {
+    expect(failure(["project"], {}).message).toBe("Missing project subcommand. Run: factrove project --help");
+    expect(failure(["project", "widgets"], {}).message).toMatch(/Unknown project subcommand/);
+    expect(failure(["project", "list", "extra"], {}).message).toMatch(/extra arguments/);
+    expect(failure(["project", "init", "extra"], {}).message).toMatch(/extra arguments/);
+    expect(failure(["project", "init", "--repo-domain", "github.com"], {}).message).toMatch(
+      /project create and set-repo/,
+    );
+    expect(failure(["project", "init", "--clear-repo"], {}).message).toMatch(/project set-repo/);
+    expect(failure(["project", "create"], {}).message).toMatch(/Missing project name/);
+    expect(failure(["project", "create", "   "], {}).message).toBe("name must be one line of 1 to 120 characters.");
+    expect(failure(["project", "create", "Acme", "extra"], {}).message).toMatch(/extra arguments/);
+    expect(failure(["project", "create", "Acme", "--repo-domain", "github.com"], {}).message).toBe(
+      "repositoryProviderDomain and repositoryId must both be set or both be empty.",
+    );
+    expect(failure(["project", "create", "Acme", "--repo-id", "acme/backend"], {}).message).toBe(
+      "repositoryProviderDomain and repositoryId must both be set or both be empty.",
+    );
+    expect(failure(["project", "create", "Acme", "--repo-domain", "https://github.com", "--repo-id", "acme/backend"], {}).message).toMatch(
+      /hostname/,
+    );
+    expect(failure(["project", "create", "Acme", "--repo-domain", "github.com", "--repo-id", "backend"], {}).message).toMatch(
+      /slash-separated/,
+    );
+    expect(failure(["project", "rename"], {}).message).toMatch(/Missing project name or id/);
+    expect(failure(["project", "rename", "Acme"], {}).message).toMatch(/Missing --name/);
+    expect(failure(["project", "rename", "Acme", "--name", "New", "extra"], {}).message).toMatch(/extra arguments/);
+    expect(failure(["project", "set-repo"], {}).message).toMatch(/Missing project name or id/);
+    expect(failure(["project", "set-repo", "Acme"], {}).message).toMatch(/Missing --repo-domain and --repo-id/);
+    expect(failure(["project", "set-repo", "Acme", "--repo-domain", "github.com"], {}).message).toMatch(/Missing --repo-id/);
+    expect(failure(["project", "set-repo", "Acme", "--repo-id", "acme/backend"], {}).message).toMatch(/Missing --repo-domain/);
+    expect(failure(["project", "set-repo", "Acme", "--clear-repo", "--repo-domain", "github.com", "--repo-id", "acme/backend"], {}).message).toBe(
+      "--clear-repo cannot be used with --repo-domain or --repo-id.",
+    );
+    expect(failure(["project", "delete"], {}).message).toMatch(/Missing project name or id/);
+    expect(failure(["project", "link", "bad", "--project", "Acme"], {}).message).toBe("Artifact id must be a UUID.");
+    expect(failure(["project", "link", artifactId], {}).message).toMatch(/Missing --project/);
+    expect(failure(["project", "unlink"], {}).message).toMatch(/Missing artifact id/);
+    expect(failure(["project", "unlink", "bad"], {}).message).toBe("Artifact id must be a UUID.");
+    expect(failure(["project", "delete", projectId, "--project", "Acme"], {}).message).toMatch(
+      /only valid for the upload, list, and project link/,
+    );
+    expect(failure(["project", "list", "--name", "Acme"], {}).message).toMatch(
+      /only valid for the upload, rename, project rename, and project init commands/,
+    );
+    expect(failure(["project", "create", "Acme", "--clear-repo"], {}).message).toMatch(/only valid for project set-repo/);
+    expect(failure(["project", "rename", "Acme", "--name", "One", "--name", "Two"], {}).message).toMatch(/more than once/);
+    expect(failure(["project", "list", "--project", "One", "--project", "Two"], {}).message).toMatch(/more than once/);
+    expect(failure(["project", "create", "Acme", "--repo-domain", "a.com", "--repo-domain", "b.com"], {}).message).toMatch(/more than once/);
   });
 });
 
@@ -483,6 +705,7 @@ describe("approved help text", () => {
     expect(helpText("rename")).toBe(TOM_APPROVED_HELP.rename);
     expect(helpText("update")).toBe(TOM_APPROVED_HELP.update);
     expect(helpText("delete")).toBe(TOM_APPROVED_HELP.delete);
+    expect(helpText("project")).toBe(TOM_APPROVED_HELP.project);
     expect(helpText("configure")).toBe(TOM_APPROVED_HELP.configure);
     expect(APPROVED_HELP).toEqual(TOM_APPROVED_HELP);
   });
@@ -497,6 +720,7 @@ describe("approved help text", () => {
     expect(helpFence(pages.rename)).toBe(TOM_APPROVED_HELP.rename);
     expect(helpFence(pages.update)).toBe(TOM_APPROVED_HELP.update);
     expect(helpFence(pages.delete)).toBe(TOM_APPROVED_HELP.delete);
+    expect(helpFence(pages.project)).toBe(TOM_APPROVED_HELP.project);
     expect(helpFence(pages.configure)).toBe(TOM_APPROVED_HELP.configure);
     expect(pages.upload).toContain("--api-url");
     expect(pages.upload).toContain("CONTENT_CONFLICT");
@@ -516,6 +740,7 @@ Commands:
   rename <id> --name <name>        Change the name shown in the library.
   update <id> --type <type>        Change an artifact's type.
   delete <id>                      Delete an artifact. --yes skips the confirmation.
+  project                          Manage projects and link artifacts. Run \`factrove project --help\`.
   configure                        Save your API key and API URL.
 
 Global options:
@@ -530,16 +755,21 @@ Examples:
   factrove upload ./hey.html --name "X launch calendar"
   factrove upload ./hey.html --type tech_spec
   factrove upload ./hey.html --artifactId <artifact-id>
+  factrove upload ./hey.html --project "Acme backend"
+  factrove upload ./hey.html --no-project
   factrove list --json
   factrove list --type tech_spec
+  factrove list --project "Acme backend"
+  factrove list --all
   factrove get <artifact-id> --format markdown
   factrove share <artifact-id> --password
   factrove rename <artifact-id> --name "X launch calendar"
   factrove update <artifact-id> --type tech_spec
   factrove delete <artifact-id> --yes
+  factrove project list
   factrove configure
 `,
-  upload: `Usage: factrove upload <file> [--name <name>] [--artifactId <id>] [--access private|org_shared] [--type tech_spec|general] [--force] [--json]
+  upload: `Usage: factrove upload <file> [--name <name>] [--artifactId <id>] [--access private|org_shared] [--type tech_spec|general] [--project <name|id> | --no-project] [--force] [--json]
 
 Uploads an HTML or Markdown file. Without --artifactId it creates a new artifact
 and prints only its id. With --artifactId it replaces that artifact's content and prints the same id.
@@ -549,6 +779,17 @@ without .html, .htm, .md, or .markdown. On replace, omit --name to keep the curr
 On replace, omit --type to keep the current type.
 tech_spec is for specs, design docs, and plans a coding agent should read.
 general is the default and is usually not that context.
+--project links a new artifact to a project in your organization. A project
+reference is a UUID or an exact project name (case-insensitive). Use the project
+id when a name is ambiguous. --project cannot be used with --artifactId.
+Inside a git repository with factrove.json at the repository root, a new upload
+attaches that project automatically and defaults --type to tech_spec when --type
+is omitted. --project overrides factrove.json. --no-project ignores factrove.json
+and uploads without a project; it cannot be combined with --project. When
+factrove.json is missing, the upload has no project and prints a hint to run
+\`factrove project init\`. If factrove.json names a project you cannot access,
+upload fails for lack of permissions and asks on a terminal whether to upload
+without a project; pass --no-project in scripts or with --json.
 Before upload, a Markdown file that starts like an HTML document, or an HTML file
 with no HTML tags, stops with an error. --force skips that check.
 
@@ -556,7 +797,9 @@ Options:
   --name <name>                  Name shown in the library. One line, up to 120 characters.
   --artifactId <id>              Replace this artifact instead of creating a new one.
   --access <private|org_shared>  Who can see a new artifact (default: private).
-  --type <tech_spec|general>     Artifact type (default: general). On replace, sets the type.
+  --type <tech_spec|general>     Artifact type (default: general; tech_spec with factrove.json). On replace, sets the type.
+  --project <name|id>            Link a new artifact to this project (overrides factrove.json).
+  --no-project                   Ignore factrove.json and upload without a project.
   --force                        Upload even when the content does not match the extension.
   --json                         Print one JSON line.
 `,
@@ -582,11 +825,19 @@ Options:
   --revoke           Remove the public link and its password.
   --json             Print one JSON line.
 `,
-  list: `Usage: factrove list [--view mine|org] [--type tech_spec|general] [--json]
+  list: `Usage: factrove list [--view mine|org] [--type tech_spec|general] [--project <name|id> | --all] [--json]
 
 Lists artifacts. The default is the caller's own artifacts. --view org lists
 organization-shared artifacts in the caller's current organization.
 --type limits the list to one artifact type. Omit it to list every type.
+--project limits the list to artifacts linked to that project. A project
+reference is a UUID or an exact project name (case-insensitive). Use the project
+id when a name is ambiguous. --project works with --view and --type.
+Inside a git repository with factrove.json at the repository root, list defaults
+to that repository's project and prints the project name to stderr. Non-project
+artifacts are filtered out. --project overrides factrove.json. --all ignores
+factrove.json and lists across all projects without changing access; it cannot
+be combined with --project. Scripts should pass --project or --all explicitly.
 tech_spec is for specs, design docs, and plans a coding agent should fetch
 as context. general is for other files, such as a note for QA or marketing,
 and a coding agent should usually leave it out. Use --type tech_spec for that context.
@@ -594,6 +845,8 @@ and a coding agent should usually leave it out. Use --type tech_spec for that co
 Options:
   --view <mine|org>           Which artifacts to list (default: mine).
   --type <tech_spec|general>  Only artifacts of this type (default: every type).
+  --project <name|id>         Only artifacts linked to this project (overrides factrove.json).
+  --all                       Ignore factrove.json and list across all projects.
   --json                      Print one JSON line.
 `,
   rename: `Usage: factrove rename <id> --name <name> [--json]
@@ -625,6 +878,33 @@ Options:
   --yes    Delete without a confirmation prompt.
   --force  Same as --yes.
   --json   Print one JSON line.
+`,
+  project: `Usage: factrove project <subcommand> [options]
+
+Manage projects in your organization and link artifacts to them.
+A project reference is a UUID or an exact project name (case-insensitive).
+Use the project id when a name matches no project or more than one project.
+
+Subcommands:
+  list [--json]                                                   List projects.
+  create <name> [--repo-domain <domain> --repo-id <slug>] [--json] Create a project.
+  init [--force] [--json] [--yes] [--name <name>]                 Link this git repository to a project.
+  rename <name|id> --name <new> [--json]                         Rename a project.
+  set-repo <name|id> --repo-domain <domain> --repo-id <slug> [--json]  Set a project's repository.
+  set-repo <name|id> --clear-repo [--json]                       Clear a project's repository.
+  delete <name|id> [--json]                                      Delete a project.
+  link <artifact-id> --project <name|id> [--json]                Link an artifact to a project.
+  unlink <artifact-id> [--json]                                  Unlink an artifact from its project.
+
+Options:
+  --repo-domain <domain>  Git host domain, such as github.com.
+  --repo-id <slug>        Slash-separated repository path, such as acme/backend.
+  --clear-repo            Clear both repository fields on set-repo.
+  --project <name|id>     Project for upload, list, or project link.
+  --name <name>           Project name for rename or init.
+  --force                 On init, overwrite an existing factrove.json.
+  --yes                   On init, skip prompts and use defaults.
+  --json                  Print one JSON line.
 `,
   configure: `Usage: factrove configure [--api-key <key>] [--api-url <origin>] [--profile <name>]
 

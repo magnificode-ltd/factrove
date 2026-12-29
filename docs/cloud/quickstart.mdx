@@ -110,6 +110,18 @@ Use a named profile, and pass `--profile cloud` on every later command. Configur
   </Tab>
 </Tabs>
 
+## Link a repository
+
+Run this once inside a git repository that has an `origin` remote:
+
+```bash
+factrove project init
+```
+
+It links the repository to a project in your active organization and writes `factrove.json` at the repository root. `factrove.json` contains IDs only and has no secrets. Commit it and open a PR so teammates and agents share the project link. An agent running this setup should offer to commit `factrove.json` and open a PR instead of leaving it untracked or pushing without asking.
+
+Inside a linked repository, a new upload attaches that project automatically and defaults `--type` to `tech_spec` when `--type` is omitted. `factrove list` defaults to that repository's project and prints a notice to stderr; `--project` overrides it and `--all` lists across all projects without changing access. Scripts and agents should pass explicit `--project` or `--all` flags for stable selection (and `--project` or `--no-project` on upload). With npx, put `npx factrove` in front of each command.
+
 ## What you can upload
 
 Replace `./page.html` with one non-empty UTF-8 `.html`, `.htm`, `.md`, or `.markdown` file of at most 10,485,760 bytes. A larger file is `413 FILE_TOO_LARGE`. The viewer renders self-contained HTML: inline scripts, inline styles, and images or fonts as `data:` or `blob:` URLs. A CDN script, a linked stylesheet, a relative asset, a form, and a nested frame do not load. An `http`, `https`, or `mailto` link opens in a new tab. A `#fragment` link stays in the artifact. A Markdown file is stored as Markdown and the viewer shows server-rendered HTML without scripts, in a centered reading column. The signed-in viewer menu can open the stored source and download the file. A public share shows the HTML or Markdown badge and does not offer those actions. Details are in [Prepare an artifact](/concepts#prepare-an-artifact) and [Stored markdown](/concepts#stored-markdown).

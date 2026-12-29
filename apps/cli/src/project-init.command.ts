@@ -1,0 +1,328 @@
+import { execFile } from "node:child_process";
+import { lstat, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { createInterface } from "node:readline/promises";
+import type { FactroveProjectsClient } from "@factrove/api-client";
+import {
+  PROJECT_NAME_MESSAGE,
+  createProjectRequestSchema,
+  normalizeProjectName,
+  normalizeProjectRepositoryId,
+  normalizeProjectRepositoryProviderDomain,
+  type ProjectDto,
+} from "@factrove/contracts";
+import { callApi } from "./api-call.js";
+import { CliError } from "./cli-error.js";
+import { gitRoot } from "./repo-config.js";
+
+export const PROJECT_INIT_NEXT_STEP =
+  "Wrote factrove.json (IDs only, no secrets). Commit it and open a PR so teammates and agents share this project link.";
+
+export type ProjectInitInvocation = {
+  apiUrl: string;
+  json: boolean;
+  force: boolean;
+  yes: boolean;
+  name: string | null;
+};
+
+export type ParsedGitRemote = {
+  repositoryProviderDomain: string;
+  repositoryId: string;
+};
+
+export async function runProjectInit(
+  invocation: ProjectInitInvocation,
+  client: FactroveProjectsClient,
+): Promise<void> {
+  const root = await gitRoot();
+  if (root === undefined) {
+    throw new CliError("INVALID_INPUT", "factrove project init must run inside a git repository.");
+  }
+  const configPath = join(root, "factrove.json");
+  if (await configExists(configPath) && !invocation.force) {
+    throw new CliError(
+      "INVALID_INPUT",
+      `factrove.json already exists at ${configPath}. Pass --force to overwrite it.`,
+    );
+  }
+
+  const remoteUrl = await resolveRemoteUrl(root);
+  const { repositoryProviderDomain, repositoryId } = parseGitRemoteUrl(remoteUrl);
+  const defaultName = invocation.name ?? repoPartName(repositoryId);
+
+  const envelope = await callApi(invocation.apiUrl, () => client.listProjects());
+  const match = envelope.items.find((project) =>
+    normalizeProjectRepositoryProviderDomain(project.repositoryProviderDomain ?? "") === repositoryProviderDomain
+    && normalizeProjectRepositoryId(project.repositoryId ?? "") === repositoryId,
+  );
+
+  let projectId: string;
+  if (match !== undefined) {
+    projectId = match.id;
+  } else {
+    const interactive = process.stdin.isTTY === true && !invocation.json && !invocation.yes;
+    if (interactive) {
+      const unlinked = envelope.items.filter((project) => !hasRepository(project));
+      const selected = unlinked.length === 0
+        ? undefined
+        : await promptUnlinkedProject(unlinked, defaultName);
+      if (selected !== undefined) {
+        await callApi(invocation.apiUrl, () => client.updateProject(selected.id, {
+          repositoryProviderDomain,
+          repositoryId,
+        }));
+        projectId = selected.id;
+      } else {
+        const name = await promptNewProjectName(defaultName);
+        const created = await callApi(invocation.apiUrl, () => client.createProject({
+          name,
+          repositoryProviderDomain,
+          repositoryId,
+        }));
+        projectId = created.project.id;
+      }
+    } else {
+      const name = validateProjectName(defaultName);
+      const created = await callApi(invocation.apiUrl, () => client.createProject({
+        name,
+        repositoryProviderDomain,
+        repositoryId,
+      }));
+      projectId = created.project.id;
+    }
+  }
+
+  await writeRepoConfigFile(configPath, {
+    projectId,
+    repositoryProviderDomain,
+    repositoryId,
+  });
+  if (await isGitIgnored(root)) {
+    process.stderr.write(
+      "Warning: factrove.json is ignored by git. Update .gitignore so teammates and agents can share the project link.\n",
+    );
+  }
+  if (invocation.json) {
+    process.stdout.write(`${JSON.stringify({
+      projectId,
+      repositoryProviderDomain,
+      repositoryId,
+      nextStep: PROJECT_INIT_NEXT_STEP,
+    })}\n`);
+    return;
+  }
+  process.stdout.write(`${PROJECT_INIT_NEXT_STEP}\n`);
+}
+
+export function parseGitRemoteUrl(remoteUrl: string): ParsedGitRemote {
+  const trimmed = remoteUrl.trim();
+  if (trimmed.length === 0) {
+    throw new CliError("INVALID_INPUT", "The git remote URL is empty.");
+  }
+  let host: string;
+  let repositoryPath: string;
+  if (!trimmed.includes("://")) {
+    const scp = /^(?:[^@\s/]+@)?([^:/\s]+):(.+)$/u.exec(trimmed);
+    if (scp === null) {
+      throw invalidRemoteFormat();
+    }
+    host = scp[1] ?? "";
+    repositoryPath = scp[2] ?? "";
+  } else {
+    let url: URL;
+    try {
+      url = new URL(trimmed);
+    } catch {
+      throw invalidRemoteFormat();
+    }
+    if (url.protocol !== "https:" && url.protocol !== "ssh:" && url.protocol !== "git:") {
+      throw new CliError(
+        "INVALID_INPUT",
+        `Unsupported git remote scheme "${url.protocol}". ${REMOTE_FORMAT_GUIDANCE}`,
+      );
+    }
+    host = url.hostname;
+    repositoryPath = url.pathname;
+  }
+  const domain = normalizeProjectRepositoryProviderDomain(host);
+  const slug = repositoryPath
+    .replace(/^\/+/, "")
+    .replace(/\/+$/, "")
+    .replace(/\.git$/i, "");
+  const repositoryId = normalizeProjectRepositoryId(slug);
+  if (domain === null || repositoryId === null) {
+    throw new CliError(
+      "INVALID_INPUT",
+      "Could not infer repositoryProviderDomain and repositoryId from the git remote URL.",
+    );
+  }
+  const validated = createProjectRequestSchema.safeParse({
+    name: "repository",
+    repositoryProviderDomain: domain,
+    repositoryId,
+  });
+  if (!validated.success) {
+    throw new CliError(
+      "INVALID_INPUT",
+      `The git remote URL does not name a valid repository. ${validated.error.issues[0]?.message ?? ""}`.trim(),
+    );
+  }
+  return {
+    repositoryProviderDomain: validated.data.repositoryProviderDomain ?? domain,
+    repositoryId: validated.data.repositoryId ?? repositoryId,
+  };
+}
+
+const REMOTE_FORMAT_GUIDANCE =
+  "Use https://, ssh://, git://, or a scp-like git@host:owner/repo.git URL.";
+
+function invalidRemoteFormat(): CliError {
+  return new CliError("INVALID_INPUT", `Could not parse the git remote URL. ${REMOTE_FORMAT_GUIDANCE}`);
+}
+
+async function resolveRemoteUrl(root: string): Promise<string> {
+  const names = await gitRemoteNames(root);
+  if (names.length === 0) {
+    throw new CliError(
+      "INVALID_INPUT",
+      "No git remote found. Add a remote such as origin before running factrove project init.",
+    );
+  }
+  let name: string;
+  if (names.includes("origin")) {
+    name = "origin";
+  } else if (names.length === 1) {
+    name = names[0] ?? "";
+  } else {
+    throw new CliError(
+      "INVALID_INPUT",
+      `No "origin" remote found and multiple remotes exist (${names.join(", ")}). Add an origin remote or remove the extra remotes.`,
+    );
+  }
+  const url = await gitOutput(root, ["remote", "get-url", name]);
+  return url.trim();
+}
+
+async function gitRemoteNames(root: string): Promise<string[]> {
+  const stdout = await gitOutput(root, ["remote"]);
+  return stdout.split(/\r?\n/u).map((line) => line.trim()).filter((line) => line.length > 0);
+}
+
+function gitOutput(root: string, args: string[]): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile("git", args, { cwd: root }, (error, stdout, stderr) => {
+      if (error) {
+        const detail = stderr.trim() || error.message;
+        reject(new CliError("INVALID_INPUT", `git ${args.join(" ")} failed: ${detail}`));
+        return;
+      }
+      resolve(stdout);
+    });
+  });
+}
+
+function isGitIgnored(root: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    execFile("git", ["check-ignore", "factrove.json"], { cwd: root }, (error) => {
+      resolve(error === null);
+    });
+  });
+}
+
+function hasRepository(project: ProjectDto): boolean {
+  return normalizeProjectRepositoryProviderDomain(project.repositoryProviderDomain ?? "") !== null
+    && normalizeProjectRepositoryId(project.repositoryId ?? "") !== null;
+}
+
+function repoPartName(repositoryId: string): string {
+  const segments = repositoryId.split("/");
+  return segments[segments.length - 1] ?? repositoryId;
+}
+
+function validateProjectName(raw: string): string {
+  const normalized = normalizeProjectName(raw);
+  if (normalized === null) {
+    throw new CliError("INVALID_INPUT", PROJECT_NAME_MESSAGE);
+  }
+  return normalized;
+}
+
+async function promptUnlinkedProject(
+  unlinked: ProjectDto[],
+  defaultName: string,
+): Promise<ProjectDto | undefined> {
+  const lines = unlinked.map((project, index) => `  ${index + 1}. ${project.name} (${project.id})`);
+  process.stderr.write(`Projects without a repository:\n${lines.join("\n")}\n`);
+  const question = `Link this repository to a project by number (1-${unlinked.length}), type "create", or press Enter to create a new project "${defaultName}": `;
+  while (true) {
+    const answer = await ask(question);
+    const normalized = answer.trim().toLowerCase();
+    if (normalized === "" || normalized === "create" || normalized === "c" || normalized === "new") {
+      return undefined;
+    }
+    if (/^\d+$/u.test(normalized)) {
+      const selection = Number(normalized);
+      if (selection >= 1 && selection <= unlinked.length) {
+        return unlinked[selection - 1];
+      }
+    }
+    process.stderr.write(
+      `Invalid selection "${answer}". Enter a number from 1 to ${unlinked.length}, "create", or press Enter.\n`,
+    );
+  }
+}
+
+async function promptNewProjectName(defaultName: string): Promise<string> {
+  const answer = await ask(
+    `Create a new project named "${defaultName}". Press Enter to accept, or type a different name: `,
+  );
+  return validateProjectName(answer.trim().length === 0 ? defaultName : answer);
+}
+
+async function ask(question: string): Promise<string> {
+  const reader = createInterface({ input: process.stdin, output: process.stderr });
+  const abort = new AbortController();
+  const cancel = (): void => {
+    abort.abort();
+  };
+  reader.on("close", cancel);
+  process.on("SIGINT", cancel);
+  try {
+    return await reader.question(question, { signal: abort.signal });
+  } catch {
+    throw new CliError("INVALID_INPUT", "Project init cancelled.");
+  } finally {
+    process.off("SIGINT", cancel);
+    reader.close();
+  }
+}
+
+async function configExists(configPath: string): Promise<boolean> {
+  try {
+    await lstat(configPath);
+    return true;
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") {
+      return false;
+    }
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new CliError("INVALID_INPUT", `Could not check factrove.json at ${configPath}: ${reason}`);
+  }
+}
+
+async function writeRepoConfigFile(configPath: string, config: ParsedGitRemote & { projectId: string }): Promise<void> {
+  try {
+    await writeFile(configPath, `${JSON.stringify(config, null, 2)}\n`, "utf8");
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new CliError("INVALID_INPUT", `Could not write factrove.json at ${configPath}: ${reason}`);
+  }
+}
+
+function errorCode(error: unknown): string | undefined {
+  if (typeof error === "object" && error !== null && "code" in error) {
+    return typeof (error as { code?: unknown }).code === "string" ? (error as { code: string }).code : undefined;
+  }
+  return undefined;
+}

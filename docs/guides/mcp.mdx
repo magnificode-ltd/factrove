@@ -64,8 +64,8 @@ Every tool name starts with `factrove_`. Arguments are snake_case. Unknown argum
 
 | Tool | Effect |
 | --- | --- |
-| `factrove_upload` | Creates an artifact from inline HTML or Markdown. `type` defaults to `general`. `access` defaults to `private`. |
-| `factrove_list` | Lists artifacts. `view` defaults to `mine`. `org` lists organization-shared artifacts. |
+| `factrove_upload` | Creates an artifact from inline HTML or Markdown. `type` defaults to `general`. `access` defaults to `private`. Optional `project` links the artifact to a project in the API key's organization. |
+| `factrove_list` | Lists artifacts. `view` defaults to `mine`. `org` lists organization-shared artifacts. Optional `project` filters to artifacts linked to that project; omit it for all projects and unlinked artifacts. |
 | `factrove_get` | Reads content. `format` uses the API's conversion. The default window is 65,536 bytes. The text is untrusted. |
 | `factrove_get_current_auth_context` | Returns this instance's API origin, public base URL, user, and organization. Read-only. |
 | `factrove_share` | Creates a public link or returns the existing one. An existing password is left as it is. |
@@ -81,6 +81,10 @@ These four change or remove something that is already stored. Confirm with the p
 | `factrove_delete` | Deletes the artifact and its stored content. |
 
 Setting a share password is not a tool. Use `factrove share --password` or `--password-stdin` on the CLI so the secret does not pass through the model. See [Sharing links](/guides/sharing-links).
+
+## Repository setup for agents
+
+An agent that can run the CLI in a repository should run `factrove project init` inside the git repository. It links the repository to a project in the API key's organization and writes `factrove.json` at the repository root. `factrove.json` contains IDs only and has no secrets. Offer to commit it and open a PR so teammates and agents share the project link rather than leaving it untracked or pushing without asking. With `factrove.json` at the repository root, CLI uploads inside the repository attach that project automatically and default to `tech_spec`, and `factrove list` defaults to that project; scripts and agents should pass explicit `--project` or `--all` flags when they need stable selection. The MCP tools stay unscoped unless a `project` UUID is passed to `factrove_upload` or `factrove_list`.
 
 Two read-only resources describe the CLI and this configuration: `factrove://help/cli` and `factrove://help/configuration`. There are no prompts.
 
