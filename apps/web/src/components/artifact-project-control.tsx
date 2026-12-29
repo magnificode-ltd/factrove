@@ -54,6 +54,8 @@ export function ArtifactProjectControl({
   const cancelRef = useRef<HTMLButtonElement>(null);
   const confirmRef = useRef<HTMLButtonElement>(null);
   const pendingRef = useRef(false);
+  const typeAheadRef = useRef("");
+  const typeAheadTimerRef = useRef<number | null>(null);
   const returnFocusRef = useRef<HTMLElement | null>(null);
   const titleId = useId();
   const descriptionId = useId();
@@ -66,25 +68,27 @@ export function ArtifactProjectControl({
   const currentSelection = projectId ?? "";
   const confirmDisabled = pending || selection === currentSelection;
   const unlinkedChoice = { value: "", name: "Unlinked", repository: null, label: "Unlinked" };
-  const choices = [
-    unlinkedChoice,
-    ...projects.map((project) => ({
-      value: project.id,
-      name: project.name,
-      repository: projectRepositoryLabel(project),
-      label: projectOptionLabel(project)
-    })),
-    ...(projectId !== null && !projects.some((project) => project.id === projectId)
-      ? [
-          {
-            value: projectId,
-            name: projectName ?? "Current project",
-            repository: null,
-            label: projectName ?? "Current project"
-          }
-        ]
-      : [])
-  ];
+  const choices = open
+    ? [
+        unlinkedChoice,
+        ...projects.map((project) => ({
+          value: project.id,
+          name: project.name,
+          repository: projectRepositoryLabel(project),
+          label: projectOptionLabel(project)
+        })),
+        ...(projectId !== null && !projects.some((project) => project.id === projectId)
+          ? [
+              {
+                value: projectId,
+                name: projectName ?? "Current project",
+                repository: null,
+                label: projectName ?? "Current project"
+              }
+            ]
+          : [])
+      ]
+    : [];
   const selectedIndex = Math.max(
     choices.findIndex((choice) => choice.value === selection),
     0
@@ -97,6 +101,26 @@ export function ArtifactProjectControl({
       focusEnabled(document.querySelector<HTMLElement>('nav[aria-label="Filter artifacts by project"] [data-filter="all"]'));
     }
   }
+
+  function clearTypeAhead() {
+    typeAheadRef.current = "";
+    if (typeAheadTimerRef.current !== null) {
+      window.clearTimeout(typeAheadTimerRef.current);
+      typeAheadTimerRef.current = null;
+    }
+  }
+
+  function scheduleTypeAheadReset() {
+    if (typeAheadTimerRef.current !== null) {
+      window.clearTimeout(typeAheadTimerRef.current);
+    }
+    typeAheadTimerRef.current = window.setTimeout(() => {
+      typeAheadRef.current = "";
+      typeAheadTimerRef.current = null;
+    }, 500);
+  }
+
+  useEffect(() => () => clearTypeAhead(), []);
 
   useEffect(() => {
     if (open) {
@@ -115,6 +139,13 @@ export function ArtifactProjectControl({
   }, [artifactId, open]);
 
   useEffect(() => {
+    if (!open || !pickerOpen) {
+      return;
+    }
+    document.getElementById(`${listboxId}-option-${activeIndex}`)?.scrollIntoView({ block: "nearest" });
+  }, [activeIndex, listboxId, open, pickerOpen]);
+
+  useEffect(() => {
     if (!open) {
       return;
     }
@@ -129,21 +160,43 @@ export function ArtifactProjectControl({
       }
     }
     selectRef.current?.focus();
+    const dismissOutsidePicker = (event: Event) => {
+      const listbox = document.getElementById(listboxId);
+      if (!listbox || listbox.hidden || !(event.target instanceof Node)) {
+        return;
+      }
+      if (selectRef.current?.contains(event.target) || listbox.contains(event.target)) {
+        return;
+      }
+      setPickerOpen(false);
+      clearTypeAhead();
+    };
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
       if (event.key !== "Escape" || pendingRef.current) {
         return;
       }
       event.preventDefault();
+      if (selectRef.current?.getAttribute("aria-expanded") === "true") {
+        setPickerOpen(false);
+        clearTypeAhead();
+        selectRef.current?.focus();
+        return;
+      }
       returnFocusRef.current = triggerRef.current;
       setPickerOpen(false);
+      clearTypeAhead();
       setOpen(false);
       setError(null);
     };
+    document.addEventListener("pointerdown", dismissOutsidePicker);
+    document.addEventListener("click", dismissOutsidePicker);
     document.addEventListener("keydown", onKeyDown);
     return () => {
       for (const element of background) {
         element.inert = false;
       }
+      document.removeEventListener("pointerdown", dismissOutsidePicker);
+      document.removeEventListener("click", dismissOutsidePicker);
       document.removeEventListener("keydown", onKeyDown);
     };
   }, [open]);
@@ -152,6 +205,7 @@ export function ArtifactProjectControl({
     if (returnFocus) {
       triggerRef.current = returnFocus;
     }
+    clearTypeAhead();
     setSelection(projectId ?? "");
     setActiveOption(0);
     setPickerOpen(false);
@@ -164,6 +218,7 @@ export function ArtifactProjectControl({
       return;
     }
     returnFocusRef.current = triggerRef.current;
+    clearTypeAhead();
     setPickerOpen(false);
     setOpen(false);
     setError(null);
@@ -179,16 +234,32 @@ export function ArtifactProjectControl({
     return `${listboxId}-option-${index}`;
   }
 
+  function findChoiceByPrefix(prefix: string, startIndex = 0) {
+    const normalized = prefix.toLowerCase();
+    for (let offset = 0; offset < choices.length; offset += 1) {
+      const index = (startIndex + offset) % choices.length;
+      if (choices[index]?.name.toLowerCase().startsWith(normalized)) {
+        return index;
+      }
+    }
+    return -1;
+  }
+
   function choose(value: string) {
+    if (pendingRef.current) {
+      return;
+    }
+    clearTypeAhead();
     setSelection(value);
     setPickerOpen(false);
     selectRef.current?.focus();
   }
 
   function togglePicker() {
-    if (pending) {
+    if (pendingRef.current) {
       return;
     }
+    clearTypeAhead();
     if (pickerOpen) {
       setPickerOpen(false);
       return;
@@ -197,9 +268,20 @@ export function ArtifactProjectControl({
     setPickerOpen(true);
   }
 
+  function onSelectBlur() {
+    if (pickerOpen) {
+      setPickerOpen(false);
+      clearTypeAhead();
+    }
+  }
+
   function onSelectKeyDown(event: KeyboardEvent<HTMLButtonElement>) {
+    if (pendingRef.current) {
+      return;
+    }
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
+      clearTypeAhead();
       if (!pickerOpen) {
         setActiveOption(selectedIndex);
         setPickerOpen(true);
@@ -211,6 +293,7 @@ export function ArtifactProjectControl({
     }
     if (event.key === "Enter" || event.key === " ") {
       event.preventDefault();
+      clearTypeAhead();
       if (pickerOpen) {
         choose(choices[activeIndex]?.value ?? "");
       } else {
@@ -218,28 +301,77 @@ export function ArtifactProjectControl({
       }
       return;
     }
-    if (!pickerOpen) {
-      return;
-    }
     if (event.key === "Home") {
+      if (!pickerOpen) {
+        return;
+      }
       event.preventDefault();
+      clearTypeAhead();
       setActiveOption(0);
       return;
     }
     if (event.key === "End") {
+      if (!pickerOpen) {
+        return;
+      }
       event.preventDefault();
+      clearTypeAhead();
       setActiveOption(choices.length - 1);
       return;
     }
     if (event.key === "Escape") {
+      if (!pickerOpen) {
+        return;
+      }
       event.preventDefault();
       event.stopPropagation();
       setPickerOpen(false);
+      clearTypeAhead();
       return;
     }
     if (event.key === "Tab") {
+      if (!pickerOpen) {
+        return;
+      }
+      setSelection(choices[activeIndex]?.value ?? "");
       setPickerOpen(false);
+      clearTypeAhead();
+      return;
     }
+    if (
+      event.key.length !== 1 ||
+      event.key === " " ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.altKey
+    ) {
+      return;
+    }
+    event.preventDefault();
+    let match = -1;
+    if (
+      typeAheadRef.current.length === 1 &&
+      typeAheadRef.current.toLowerCase() === event.key.toLowerCase()
+    ) {
+      match = findChoiceByPrefix(event.key, activeIndex + 1);
+      typeAheadRef.current = event.key;
+    } else {
+      const prefix = `${typeAheadRef.current}${event.key}`;
+      match = findChoiceByPrefix(prefix);
+      if (match === -1 && prefix.length > 1) {
+        match = findChoiceByPrefix(event.key);
+        typeAheadRef.current = match === -1 ? prefix : event.key;
+      } else {
+        typeAheadRef.current = prefix;
+      }
+    }
+    if (match !== -1) {
+      setActiveOption(match);
+    } else if (!pickerOpen) {
+      setActiveOption(selectedIndex);
+    }
+    setPickerOpen(true);
+    scheduleTypeAheadReset();
   }
 
   function trapTab(event: KeyboardEvent<HTMLDivElement>) {
@@ -275,6 +407,8 @@ export function ArtifactProjectControl({
     const targetId = selection === "" ? null : selection;
     const targetProject = targetId === null ? null : projects.find((project) => project.id === targetId) ?? null;
     pendingRef.current = true;
+    setPickerOpen(false);
+    clearTypeAhead();
     setPending(true);
     setError(null);
     confirmRef.current?.focus();
@@ -346,7 +480,7 @@ export function ArtifactProjectControl({
         aria-labelledby={titleId}
         aria-describedby={descriptionId}
         data-testid="artifact-project-dialog"
-        className="w-full min-w-0 max-w-md overflow-hidden rounded-[14px] border border-border bg-white p-5 shadow-[0_24px_48px_-24px_color-mix(in_srgb,var(--peri-d)_60%,transparent)]"
+        className="w-full min-w-0 max-w-md max-h-[min(40rem,calc(100dvh-2rem))] overflow-y-auto rounded-[14px] border border-border bg-white p-5 shadow-[0_24px_48px_-24px_color-mix(in_srgb,var(--peri-d)_60%,transparent)]"
         onKeyDown={trapTab}
       >
         <h2 id={titleId} className="break-words text-lg font-extrabold tracking-tight text-ink">
@@ -368,12 +502,13 @@ export function ArtifactProjectControl({
             aria-expanded={pickerOpen}
             aria-controls={listboxId}
             aria-activedescendant={pickerOpen ? optionId(activeIndex) : undefined}
-            aria-label={`Project: ${selectedChoice.label}`}
+            aria-labelledby={labelId}
             title={selectedChoice.label}
             data-testid="artifact-project-select"
             disabled={pending}
             onClick={togglePicker}
             onKeyDown={onSelectKeyDown}
+            onBlur={onSelectBlur}
             className="flex w-full min-w-0 max-w-full min-h-11 flex-col justify-center gap-0.5 rounded-lg border border-input bg-white px-3 py-1 text-left cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-peri-d disabled:pointer-events-none disabled:cursor-not-allowed disabled:bg-input/50 disabled:opacity-50"
           >
             <span
@@ -396,7 +531,7 @@ export function ArtifactProjectControl({
             role="listbox"
             aria-labelledby={labelId}
             hidden={!pickerOpen}
-            className="flex w-full min-w-0 max-w-full flex-col gap-0.5 rounded-lg border border-border bg-white px-1 py-1 shadow-sm"
+            className="flex w-full min-w-0 max-w-full flex-col gap-0.5 overflow-y-auto rounded-lg border border-border bg-white px-1 py-1 shadow-sm max-h-[min(20rem,calc(100dvh-2rem))]"
           >
             {choices.map((choice, index) => (
               <div
@@ -410,17 +545,18 @@ export function ArtifactProjectControl({
                 data-active={pickerOpen && index === activeIndex ? "true" : undefined}
                 title={choice.label}
                 onClick={() => choose(choice.value)}
-                className="flex w-full min-w-0 max-w-full flex-col gap-0.5 rounded-md px-3 py-1.5 text-left cursor-pointer hover:bg-lilac aria-selected:bg-lilac data-[active=true]:bg-lilac"
+                onPointerDown={(event) => event.preventDefault()}
+                className="flex w-full min-w-0 max-w-full flex-col gap-0.5 rounded-md px-3 py-1.5 text-left cursor-pointer hover:bg-lilac aria-selected:bg-lilac data-[active=true]:outline-2 data-[active=true]:outline-solid data-[active=true]:outline-peri-d"
               >
                 <span
-                  className="min-w-0 max-w-full truncate text-sm font-medium text-ink"
+                  className="min-w-0 max-w-full break-words text-sm font-medium text-ink"
                   title={choice.name}
                 >
                   {choice.name}
                 </span>
                 {choice.repository ? (
                   <span
-                    className="min-w-0 max-w-full truncate text-xs text-muted-foreground"
+                    className="min-w-0 max-w-full break-words text-xs text-muted-foreground"
                     title={choice.repository}
                   >
                     {choice.repository}
