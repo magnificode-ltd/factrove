@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { constants as fsConstants, type Stats } from "node:fs";
-import { copyFile, link, lstat, rename, unlink, writeFile } from "node:fs/promises";
+import { copyFile, link, lstat, open, rename, unlink, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import type { FactroveProjectsClient } from "@factrove/api-client";
@@ -37,6 +37,11 @@ export type ParsedGitRemote = {
 
 type RepoConfigContent = ParsedGitRemote & { projectId: string };
 
+type StagedConfigFile = {
+  path: string;
+  handle: FileHandle;
+};
+
 const HARD_LINK_UNSUPPORTED_CODES = new Set([
   "EPERM",
   "ENOTSUP",
@@ -69,7 +74,7 @@ export async function runProjectInit(
   const { repositoryProviderDomain, repositoryId } = parseGitRemoteUrl(remoteUrl);
   const defaultName = invocation.name ?? repoPartName(repositoryId);
 
-  const tempPath = await createTempConfigFile(root, configPath);
+  const stagedConfig = await createTempConfigFile(root, configPath);
   try {
     const envelope = await callApi(invocation.apiUrl, () => client.listProjects());
     const match = envelope.items.find((project) =>
@@ -130,7 +135,7 @@ export async function runProjectInit(
             `Project "${selected.name}" (${selected.id}) was not created by the caller. Only the project creator can set repository fields.`,
           );
         }
-        await writeTempConfigFile(tempPath, configPath, {
+        await writeTempConfigFile(stagedConfig, configPath, {
           projectId: selected.id,
           repositoryProviderDomain,
           repositoryId,
@@ -142,7 +147,7 @@ export async function runProjectInit(
           ? undefined
           : await promptUnlinkedProject(eligible, defaultName);
         if (selected !== undefined) {
-          await writeTempConfigFile(tempPath, configPath, {
+          await writeTempConfigFile(stagedConfig, configPath, {
             projectId: selected.id,
             repositoryProviderDomain,
             repositoryId,
@@ -157,7 +162,7 @@ export async function runProjectInit(
             repositoryId,
           }));
           projectId = created.project.id;
-          await writeTempConfigFile(tempPath, configPath, {
+          await writeTempConfigFile(stagedConfig, configPath, {
             projectId,
             repositoryProviderDomain,
             repositoryId,
@@ -183,7 +188,7 @@ export async function runProjectInit(
           repositoryId,
         }));
         projectId = created.project.id;
-        await writeTempConfigFile(tempPath, configPath, {
+        await writeTempConfigFile(stagedConfig, configPath, {
           projectId,
           repositoryProviderDomain,
           repositoryId,
@@ -192,14 +197,14 @@ export async function runProjectInit(
     }
 
     if (match !== undefined) {
-      await writeTempConfigFile(tempPath, configPath, {
+      await writeTempConfigFile(stagedConfig, configPath, {
         projectId,
         repositoryProviderDomain,
         repositoryId,
       });
     }
 
-    await publishRepoConfigFile(tempPath, configPath, invocation.force);
+    await publishRepoConfigFile(stagedConfig.path, configPath, invocation.force);
     if (await isGitIgnored(root)) {
       process.stderr.write(
         "Warning: factrove.json is ignored by git. Update .gitignore so teammates and agents can share the project link.\n",
@@ -216,7 +221,8 @@ export async function runProjectInit(
     }
     process.stdout.write(`${PROJECT_INIT_NEXT_STEP}\n`);
   } finally {
-    await removeTempFile(tempPath);
+    await stagedConfig.handle.close();
+    await removeTempFile(stagedConfig.path);
   }
 }
 
@@ -477,31 +483,39 @@ async function removeTempFile(path: string): Promise<void> {
   }
 }
 
-async function createTempConfigFile(root: string, configPath: string): Promise<string> {
+async function createTempConfigFile(root: string, configPath: string): Promise<StagedConfigFile> {
   const tempPath = join(root, `.factrove.json.${randomUUID()}.tmp`);
   try {
-    await writeFile(tempPath, "", {
-      encoding: "utf8",
-      flag: "wx",
-    });
+    const handle = await open(tempPath, "wx");
+    return { path: tempPath, handle };
   } catch (error) {
     await removeTempFile(tempPath).catch(() => undefined);
     throw writeConfigError(error, configPath);
   }
-  return tempPath;
 }
 
 async function writeTempConfigFile(
-  tempPath: string,
+  stagedConfig: StagedConfigFile,
   configPath: string,
   config: RepoConfigContent,
 ): Promise<void> {
   const content = `${JSON.stringify(config, null, 2)}\n`;
   try {
-    await writeFile(tempPath, content, {
-      encoding: "utf8",
-      flag: "w",
-    });
+    await stagedConfig.handle.truncate(0);
+    const buffer = Buffer.from(content, "utf8");
+    let offset = 0;
+    while (offset < buffer.length) {
+      const { bytesWritten } = await stagedConfig.handle.write(
+        buffer,
+        offset,
+        buffer.length - offset,
+        offset,
+      );
+      if (bytesWritten === 0) {
+        throw new Error("write returned zero bytes");
+      }
+      offset += bytesWritten;
+    }
   } catch (error) {
     throw writeConfigError(error, configPath);
   }

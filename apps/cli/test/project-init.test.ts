@@ -13,7 +13,7 @@ const copyFileFailure = vi.hoisted(() => ({
   destinationContent: null as string | null,
 }));
 const linkFailure = vi.hoisted(() => ({ code: null as string | null }));
-const writeFileFailure = vi.hoisted(() => ({ code: null as string | null }));
+const stagingFailure = vi.hoisted(() => ({ code: null as string | null }));
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
@@ -36,12 +36,12 @@ vi.mock("node:fs/promises", async (importOriginal) => {
       }
       return actual.link(sourcePath, destinationPath);
     },
-    writeFile: async (...args: Parameters<typeof actual.writeFile>) => {
-      const code = writeFileFailure.code;
+    open: async (...args: Parameters<typeof actual.open>) => {
+      const code = stagingFailure.code;
       if (code !== null) {
-        throw Object.assign(new Error(`simulated ${code} write failure`), { code });
+        throw Object.assign(new Error(`simulated ${code} open failure`), { code });
       }
-      return actual.writeFile(...args);
+      return actual.open(...args);
     },
   };
 });
@@ -50,7 +50,7 @@ afterEach(async () => {
   copyFileFailure.code = null;
   copyFileFailure.destinationContent = null;
   linkFailure.code = null;
-  writeFileFailure.code = null;
+  stagingFailure.code = null;
   await Promise.all(cleanup.splice(0).map((remove) => remove()));
 });
 
@@ -393,7 +393,7 @@ describe("factrove project init config publishing", () => {
   });
 
   it("does not call the API when staging factrove.json fails before mutation", async () => {
-    writeFileFailure.code = "EACCES";
+    stagingFailure.code = "EACCES";
     const root = await makeGitRepo();
     const configPath = join(root, "factrove.json");
     let apiCalled = false;
@@ -416,7 +416,7 @@ describe("factrove project init config publishing", () => {
         yes: true,
         name: null,
       }, client)),
-      `Could not write factrove.json at ${configPath}: simulated EACCES write failure`,
+      `Could not write factrove.json at ${configPath}: simulated EACCES open failure`,
     );
     expect(apiCalled).toBe(false);
     await expect(lstat(configPath)).rejects.toThrow();
@@ -428,7 +428,7 @@ describe("factrove project init config publishing", () => {
     const configPath = join(root, "factrove.json");
     const existing = "old\n";
     await writeFile(configPath, existing);
-    writeFileFailure.code = "EACCES";
+    stagingFailure.code = "EACCES";
     let apiCalled = false;
     const client = {
       listProjects: async () => {
@@ -445,7 +445,7 @@ describe("factrove project init config publishing", () => {
         yes: true,
         name: null,
       }, client)),
-      `Could not write factrove.json at ${configPath}: simulated EACCES write failure`,
+      `Could not write factrove.json at ${configPath}: simulated EACCES open failure`,
     );
     expect(apiCalled).toBe(false);
     expect(await readFile(configPath, "utf8")).toBe(existing);
