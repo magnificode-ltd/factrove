@@ -57,6 +57,10 @@ type TrialCheckoutDialogTarget = {
   extraSeats: number;
 };
 
+type TrialCheckoutPendingAction = TrialCheckoutDialogTarget & {
+  opener: HTMLElement;
+};
+
 type BillingLoadResult = {
   entitlements: EntitlementsResponse;
   subscription: BillingSubscription | null;
@@ -116,11 +120,14 @@ export default function BillingPage() {
     useState<ChangeDialogTarget | null>(null);
   const [trialCheckoutDialog, setTrialCheckoutDialog] =
     useState<TrialCheckoutDialogTarget | null>(null);
+  const [trialCheckoutRefreshPending, setTrialCheckoutRefreshPending] =
+    useState(false);
   const [trialCheckoutPending, setTrialCheckoutPending] = useState(false);
   const [trialCheckoutError, setTrialCheckoutError] = useState<string | null>(
     null,
   );
   const loadSeqRef = useRef(0);
+  const trialCheckoutRefreshSeqRef = useRef(0);
   const mountedRef = useRef(true);
   const userSelectedIntervalRef = useRef(false);
   const initialLoadRef = useRef(true);
@@ -134,6 +141,10 @@ export default function BillingPage() {
   const pollInFlightRef = useRef(false);
   const plansHeadingRef = useRef<HTMLHeadingElement>(null);
   const checkoutNoticeRef = useRef<HTMLDivElement>(null);
+  const trialCheckoutRefreshPendingRef = useRef(false);
+  const pendingTrialCheckoutActionRef = useRef<TrialCheckoutPendingAction | null>(
+    null,
+  );
   const trialCheckoutPendingRef = useRef(false);
   const trialCheckoutReturnFocusRef = useRef<HTMLElement | null>(null);
   const trialCheckoutDialogRef = useRef<HTMLDivElement>(null);
@@ -188,8 +199,9 @@ export default function BillingPage() {
     window.location.assign(url);
   }, []);
 
-  const loadData = useCallback(async (options: { preserveDialog?: boolean; background?: boolean } = {}): Promise<BillingLoadResult | null> => {
-    const seq = ++loadSeqRef.current;
+  const loadData = useCallback(async (options: { preserveDialog?: boolean; background?: boolean; preservePageOnFailure?: boolean; sequenceRef?: { current: number } } = {}): Promise<BillingLoadResult | null> => {
+    const sequenceRef = options.sequenceRef ?? loadSeqRef;
+    const seq = ++sequenceRef.current;
     if (!options.background) setOwnerOnly(false);
     if (!options.preserveDialog) {
       setChangeDialog(null);
@@ -207,7 +219,7 @@ export default function BillingPage() {
     let entitlementsResponse: EntitlementsResponse;
     try {
       const organization = await getEntitlementsWithOrganization(client);
-      if (!mountedRef.current || seq !== loadSeqRef.current) return null;
+      if (!mountedRef.current || seq !== sequenceRef.current) return null;
       if (organization === null) {
         organizationIdRef.current = null;
         window.location.assign("/onboarding");
@@ -216,12 +228,19 @@ export default function BillingPage() {
       organizationIdRef.current = organization.organizationId;
       entitlementsResponse = organization.entitlements;
     } catch (caught) {
-      organizationIdRef.current = null;
-      if (!mountedRef.current || seq !== loadSeqRef.current) return null;
+      if (!mountedRef.current || seq !== sequenceRef.current) return null;
       if (options.background && !(caught instanceof FactroveApiError && caught.status === 401)) return null;
-      if (caught instanceof FactroveApiError && caught.status === 401) {
+      const isAuthError = caught instanceof FactroveApiError && caught.status === 401;
+      const isForbidden = caught instanceof FactroveApiError && caught.status === 403 && caught.code === "FORBIDDEN";
+      if (options.preservePageOnFailure && !isAuthError && !isForbidden) {
+        setLoadFailedAfterEnabled(true);
+        handleActionError(caught);
+        return null;
+      }
+      organizationIdRef.current = null;
+      if (isAuthError) {
         const enabled = await billingEnabledForInstance();
-        if (!mountedRef.current || seq !== loadSeqRef.current) return null;
+        if (!mountedRef.current || seq !== sequenceRef.current) return null;
         if (enabled) window.location.assign(authPageHref("login", "/billing"));
         else setDisabled(true);
       } else {
@@ -239,7 +258,7 @@ export default function BillingPage() {
       return null;
     }
 
-    if (!mountedRef.current || seq !== loadSeqRef.current) return null;
+    if (!mountedRef.current || seq !== sequenceRef.current) return null;
 
     if (entitlementsResponse.billing?.enabled !== true) {
       setDisabled(true);
@@ -269,7 +288,7 @@ export default function BillingPage() {
         client.listOfferedPlans(),
       ]);
 
-      if (!mountedRef.current || seq !== loadSeqRef.current) return null;
+      if (!mountedRef.current || seq !== sequenceRef.current) return null;
 
       setEntitlements(entitlementsResponse);
       setSubscription(subscriptionResponse);
@@ -325,7 +344,7 @@ export default function BillingPage() {
           writeSessionStorage(checkoutTransactionStorageKey, returnedTransactionId);
           if (result.confirmed === undefined || result.settled === true || (result.confirmed === true && subscriptionResponse?.source === "provider")) {
             confirmedSubscriptionResponse = (await client.getBillingSubscription()).subscription;
-            if (mountedRef.current && seq === loadSeqRef.current) {
+            if (mountedRef.current && seq === sequenceRef.current) {
               setSubscription(confirmedSubscriptionResponse);
               if (confirmedSubscriptionResponse !== null && !userSelectedIntervalRef.current) {
                 setSelectedInterval(confirmedSubscriptionResponse.interval);
@@ -351,7 +370,7 @@ export default function BillingPage() {
               checkoutTransactionRef.current = returnedTransactionId;
             }
             confirmedSubscriptionResponse = (await client.getBillingSubscription().catch(() => ({ subscription: subscriptionResponse }))).subscription;
-            if (mountedRef.current && seq === loadSeqRef.current) {
+            if (mountedRef.current && seq === sequenceRef.current) {
               setSubscription(confirmedSubscriptionResponse);
               if (confirmedSubscriptionResponse !== null && !userSelectedIntervalRef.current) {
                 setSelectedInterval(confirmedSubscriptionResponse.interval);
@@ -360,7 +379,7 @@ export default function BillingPage() {
           }
         }
       }
-      if (!mountedRef.current || seq !== loadSeqRef.current) return null;
+      if (!mountedRef.current || seq !== sequenceRef.current) return null;
       const confirmedCheckout = checkoutReturned && transactionConfirmed && !rejectedCheckoutTransactionRef.current && checkoutReturnConfirmed({
         hasConfirmedReturnTransaction: returnedTransactionId !== null && transactionSettled,
         hasOpenCheckout: openCheckoutResponse === true,
@@ -411,14 +430,19 @@ export default function BillingPage() {
         subscription: confirmedSubscriptionResponse,
       };
     } catch (caught) {
-      if (!mountedRef.current || seq !== loadSeqRef.current) return null;
+      if (!mountedRef.current || seq !== sequenceRef.current) return null;
 
-      if (caught instanceof FactroveApiError && caught.status === 403 && caught.code === "FORBIDDEN") {
+      const isAuthError = caught instanceof FactroveApiError && caught.status === 401;
+      const isForbidden = caught instanceof FactroveApiError && caught.status === 403 && caught.code === "FORBIDDEN";
+      if (isForbidden) {
         setSuspended(entitlementsResponse.status === "suspended");
         setOwnerOnly(true);
       } else if (!options.background) {
         setLoadFailedAfterEnabled(true);
         handleActionError(caught);
+      }
+      if (options.preservePageOnFailure && !isAuthError && !isForbidden) {
+        return null;
       }
       if (!options.background || (caught instanceof FactroveApiError && (caught.status === 401 || caught.status === 403))) {
         setChangeDialog(null);
@@ -479,27 +503,78 @@ export default function BillingPage() {
     [handleFailedAction, startCheckout],
   );
 
-  const openTrialCheckoutDialog = useCallback(
-    async (plan: OfferedPlan, extraSeats: number, opener: HTMLElement) => {
-      const refreshed = await loadData({ preserveDialog: true });
-      if (!mountedRef.current || refreshed === null) {
+  const completeTrialCheckoutRefresh = useCallback(
+    async (action: TrialCheckoutPendingAction) => {
+      const refreshed = await loadData({
+        preserveDialog: true,
+        preservePageOnFailure: true,
+        sequenceRef: trialCheckoutRefreshSeqRef,
+      });
+      if (!mountedRef.current) {
+        trialCheckoutRefreshPendingRef.current = false;
+        pendingTrialCheckoutActionRef.current = null;
         return;
       }
+      if (refreshed === null) {
+        return;
+      }
+
+      trialCheckoutRefreshPendingRef.current = false;
+      pendingTrialCheckoutActionRef.current = null;
+      setTrialCheckoutRefreshPending(false);
 
       if (
         refreshed.subscription === null &&
         refreshed.entitlements.status === "active"
       ) {
-        trialCheckoutReturnFocusRef.current = opener;
+        trialCheckoutReturnFocusRef.current = action.opener;
         setTrialCheckoutError(null);
-        setTrialCheckoutDialog({ plan, extraSeats });
+        setTrialCheckoutDialog({
+          plan: action.plan,
+          extraSeats: action.extraSeats,
+        });
         return;
       }
 
-      void subscribe(plan, extraSeats);
+      const canSubscribe =
+        refreshed.subscription === null ||
+        refreshed.subscription.source === "grant" ||
+        refreshed.subscription.status === "canceled";
+      if (!canSubscribe) {
+        return;
+      }
+
+      void subscribe(action.plan, action.extraSeats);
     },
     [loadData, subscribe],
   );
+
+  const openTrialCheckoutDialog = useCallback(
+    async (plan: OfferedPlan, extraSeats: number, opener: HTMLElement) => {
+      if (
+        trialCheckoutRefreshPendingRef.current ||
+        trialCheckoutPendingRef.current
+      ) {
+        return;
+      }
+
+      trialCheckoutRefreshPendingRef.current = true;
+      pendingTrialCheckoutActionRef.current = { plan, extraSeats, opener };
+      setTrialCheckoutRefreshPending(true);
+      await completeTrialCheckoutRefresh({ plan, extraSeats, opener });
+    },
+    [completeTrialCheckoutRefresh],
+  );
+
+  const retryFailedLoad = useCallback(() => {
+    const pendingAction = pendingTrialCheckoutActionRef.current;
+    if (pendingAction !== null) {
+      void completeTrialCheckoutRefresh(pendingAction);
+      return;
+    }
+
+    void loadData();
+  }, [completeTrialCheckoutRefresh, loadData]);
 
   const restoreTrialCheckoutFocus = useCallback(() => {
     const target = trialCheckoutReturnFocusRef.current;
@@ -811,9 +886,7 @@ export default function BillingPage() {
               <AlertDescription>{actionError}</AlertDescription>
               {loadFailedAfterEnabled && (
                 <Button
-                  onClick={() => {
-                    void loadData();
-                  }}
+                  onClick={() => void retryFailedLoad()}
                 >
                   Retry
                 </Button>
@@ -1048,7 +1121,9 @@ export default function BillingPage() {
                             : "outline"
                         }
                         aria-pressed={selectedInterval === interval}
+                        disabled={trialCheckoutRefreshPending}
                         onClick={() => {
+                          if (trialCheckoutRefreshPendingRef.current) return;
                           setSelectedInterval(interval);
                           userSelectedIntervalRef.current = true;
                         }}
@@ -1184,8 +1259,12 @@ export default function BillingPage() {
                                         min={0}
                                         max={1000}
                                         value={extraSeats}
+                                        disabled={trialCheckoutRefreshPending}
                                         className="w-28"
                                         onChange={(event) => {
+                                          if (trialCheckoutRefreshPendingRef.current) {
+                                            return;
+                                          }
                                           const parsed =
                                             event.target.value === ""
                                               ? 0
@@ -1212,7 +1291,11 @@ export default function BillingPage() {
                                     aria-haspopup={
                                       isTrialOrganization ? "dialog" : undefined
                                     }
+                                    disabled={trialCheckoutRefreshPending}
                                     onClick={(event) => {
+                                      if (trialCheckoutRefreshPendingRef.current) {
+                                        return;
+                                      }
                                       if (isTrialOrganization) {
                                         void openTrialCheckoutDialog(
                                           plan,
