@@ -55,10 +55,11 @@ export function trialCheckoutState(input: {
     return { expired: false, daysRemaining: null };
   }
 
-  // The loaded banner rounds the remaining trial days up, so the trial ends
-  // somewhere in ((bannerDays - 1) days, bannerDays days] after the snapshot
-  // was taken. Subtracting every started day elapsed since receipt keeps the
-  // displayed count no higher than the trial can actually have left.
+  // The banner was generated from the trial state when the entitlements
+  // request was sent and rounds the remaining trial days up, so the trial ends
+  // somewhere in ((bannerDays - 1) days, bannerDays days] after that request.
+  // Subtracting every started day elapsed since the request keeps the displayed
+  // count no higher than the trial can actually have left.
   const elapsedDays = Math.ceil(
     Math.max(0, input.now - input.loadedAt) / TRIAL_CHECKOUT_DAY_MS,
   );

@@ -203,9 +203,9 @@ export default function BillingPage() {
     }
 
     const client = createWebClient();
+    const entitlementsRequestedAt = Date.now();
 
     let entitlementsResponse: EntitlementsResponse;
-    let entitlementsReceivedAt: number;
     try {
       const organization = await getEntitlementsWithOrganization(client);
       if (!mountedRef.current || seq !== loadSeqRef.current) return;
@@ -216,7 +216,6 @@ export default function BillingPage() {
       }
       organizationIdRef.current = organization.organizationId;
       entitlementsResponse = organization.entitlements;
-      entitlementsReceivedAt = Date.now();
     } catch (caught) {
       organizationIdRef.current = null;
       if (!mountedRef.current || seq !== loadSeqRef.current) return;
@@ -280,7 +279,7 @@ export default function BillingPage() {
       setOfferedPlans(offeredPlansResponse);
       trialSnapshotRef.current = {
         entitlements: entitlementsResponse,
-        loadedAt: entitlementsReceivedAt,
+        loadedAt: entitlementsRequestedAt,
       };
       if (
         subscriptionResponse !== null ||

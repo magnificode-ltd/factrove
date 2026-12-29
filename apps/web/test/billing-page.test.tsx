@@ -884,6 +884,52 @@ it("computes trial days at click time from the loaded trial banner without refre
   expect(createCheckoutSession).not.toHaveBeenCalled();
 });
 
+it("starts checkout when a delayed trial banner expires before click time", async () => {
+  const requestedAt = Date.parse("2026-12-29T00:00:00.000Z");
+  let now = requestedAt;
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+  mockEnabledBilling({
+    banner: {
+      text: "Your free trial ends in 2 days. Choose a plan in Billing.",
+    },
+    memberLimit: 10,
+    subscription: null,
+    plans: trialOfferedPlans,
+  });
+  const delayedEntitlements = deferred<
+    ReturnType<typeof entitlementsSchema.parse>
+  >();
+  vi.mocked(getEntitlements).mockImplementationOnce(
+    () => delayedEntitlements.promise,
+  );
+  await renderBillingPage(billingProps("owner"));
+
+  now += 30_000;
+  delayedEntitlements.resolve(
+    entitlementsSchema.parse({
+      status: "active",
+      limits: { members: 10 },
+      banner: {
+        text: "Your free trial ends in 2 days. Choose a plan in Billing.",
+      },
+      billing: { enabled: true },
+    }),
+  );
+  await flush();
+
+  now = requestedAt + 24 * 60 * 60 * 1000 + 2_000 + 8_000;
+  await clickButton("Subscribe");
+
+  expect(getEntitlements).toHaveBeenCalledTimes(1);
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
+  expect(createCheckoutSession).toHaveBeenCalledWith({
+    plan: "standard",
+    interval: "month",
+    extraSeats: 0,
+  });
+  expect(assignSpy).toHaveBeenCalledWith(checkoutUrl);
+});
+
 it("keeps the loaded trial snapshot timestamp when a checkout poll refresh fails", async () => {
   let now = Date.now();
   vi.spyOn(Date, "now").mockImplementation(() => now);
