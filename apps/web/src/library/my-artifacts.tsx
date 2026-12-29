@@ -78,8 +78,7 @@ export function MyArtifacts({
       }
       const target = document.getElementById(`artifact-access-${id}`)
         ?? document.getElementById(SWITCH_ID)
-        ?? document.querySelector<HTMLElement>('nav[aria-label="Filter artifacts by project"] [aria-current="page"]')
-        ?? document.querySelector<HTMLElement>('nav[aria-label="Filter artifacts by project"] [data-filter="all"]');
+        ?? document.querySelector<HTMLElement>('[data-testid="library-project-filter"]');
       // The reader stays where they are. Without this the page jumps to the focused element.
       target?.focus({ preventScroll: true });
     }, 0);

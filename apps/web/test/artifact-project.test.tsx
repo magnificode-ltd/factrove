@@ -853,7 +853,7 @@ describe("artifact project linking", () => {
     expect(badge?.getAttribute("data-project")).toBe(missingId);
   });
 
-  it("restores focus to the current filter tab when a project edit removes the row from the filtered list", async () => {
+  it("restores focus to the current project filter when a project edit removes the row from the filtered list", async () => {
     stubProjectFetch();
     const container = render(
       <LibraryScreen
@@ -877,7 +877,7 @@ describe("artifact project linking", () => {
 
     expect(container.querySelector('[data-testid="artifact-access"]')).toBeNull();
     const currentFilter = document.querySelector<HTMLElement>(
-      'nav[aria-label="Filter artifacts by project"] [aria-current="page"]'
+      '[data-testid="library-project-filter"]'
     );
     expect(currentFilter?.textContent).toContain("Alpha");
     expect(document.activeElement).toBe(currentFilter);
@@ -909,7 +909,7 @@ describe("artifact project linking", () => {
     expect(container.querySelector("ul")).toBeNull();
     expect(container.querySelector('[role="status"]')?.textContent).toContain("No artifacts linked to Alpha.");
     const currentFilter = document.querySelector<HTMLElement>(
-      'nav[aria-label="Filter artifacts by project"] [aria-current="page"]'
+      '[data-testid="library-project-filter"]'
     );
     expect(currentFilter?.textContent).toContain("Alpha");
     expect(document.activeElement).toBe(currentFilter);

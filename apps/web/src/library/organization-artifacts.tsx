@@ -49,8 +49,7 @@ export function OrganizationArtifacts({
         return;
       }
       const target = document.getElementById(`artifact-access-${id}`)
-        ?? document.querySelector<HTMLElement>('nav[aria-label="Filter artifacts by project"] [aria-current="page"]')
-        ?? document.querySelector<HTMLElement>('nav[aria-label="Filter artifacts by project"] [data-filter="all"]');
+        ?? document.querySelector<HTMLElement>('[data-testid="library-project-filter"]');
       target?.focus({ preventScroll: true });
     }, 0);
     return () => window.clearTimeout(timer);

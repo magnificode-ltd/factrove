@@ -118,12 +118,12 @@ describe("library page", () => {
     );
     expect(api.listArtifacts).toHaveBeenCalledWith({ view: "mine", projectId: project.id });
     expect(html).toContain(">Quarterly plan</a>");
-    expect(html).toContain(">All artifacts</span>");
-    expect(html).toContain(">Unlinked artifacts</span>");
+    expect(html).toContain(">Project</label>");
+    expect(html).toContain('role="combobox"');
     expect(html).toContain(">Alpha</span>");
     expect(html).toContain('title="Project: Alpha"');
-    expect(html).toContain('aria-current="page"');
-    expect(html).toContain(`href="/?project=${project.id}"`);
+    expect(html).not.toContain(">All artifacts</span>");
+    expect(html).not.toContain(">Unlinked artifacts</span>");
   });
 
   it("filters unlinked artifacts in the app and ignores an invalid project parameter", async () => {
@@ -145,8 +145,8 @@ describe("library page", () => {
       await HomePage({ searchParams: Promise.resolve({ project: "unlinked" }) })
     );
     expect(api.listArtifacts).toHaveBeenCalledWith({ view: "mine" });
-    expect(unlinked).toContain(">Unlinked artifacts</span>");
-    expect(unlinked).toContain('aria-current="page"');
+    expect(unlinked).toContain(">Project</label>");
+    expect(unlinked).toContain(">Unlinked</span>");
     expect(unlinked).toContain("No unlinked artifacts.");
 
     api.listArtifacts.mockReset();
@@ -155,8 +155,8 @@ describe("library page", () => {
       await HomePage({ searchParams: Promise.resolve({ project: "not-a-project" }) })
     );
     expect(api.listArtifacts).toHaveBeenCalledWith({ view: "mine" });
-    expect(ignored).toContain(">All artifacts</span>");
-    expect(ignored).toContain('aria-current="page"');
+    expect(ignored).toContain(">Project</label>");
+    expect(ignored).toContain(">All projects</span>");
     expect(ignored).not.toContain(">Current project</span>");
     expect(ignored).not.toContain("not-a-project");
     expect(ignored).toContain("No artifacts yet");
