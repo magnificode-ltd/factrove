@@ -2,7 +2,7 @@ import { execFileSync, type ExecFileException } from "node:child_process";
 import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { CliError } from "../src/cli-error.js";
 import { gitFailureMessage, gitRoot, loadRepoConfig } from "../src/repo-config.js";
 
@@ -14,8 +14,33 @@ const config = {
 };
 
 const cleanup: Array<() => Promise<void>> = [];
+const fileIdentityOverride = vi.hoisted(() => ({
+  lstat: null as ((...args: unknown[]) => Promise<unknown>) | null,
+  open: null as ((...args: unknown[]) => Promise<unknown>) | null,
+}));
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  return {
+    ...actual,
+    lstat: async (...args: Parameters<typeof actual.lstat>) => {
+      if (fileIdentityOverride.lstat !== null) {
+        return fileIdentityOverride.lstat(...args) as ReturnType<typeof actual.lstat>;
+      }
+      return actual.lstat(...args);
+    },
+    open: async (...args: Parameters<typeof actual.open>) => {
+      if (fileIdentityOverride.open !== null) {
+        return fileIdentityOverride.open(...args) as ReturnType<typeof actual.open>;
+      }
+      return actual.open(...args);
+    },
+  };
+});
 
 afterEach(async () => {
+  fileIdentityOverride.lstat = null;
+  fileIdentityOverride.open = null;
   await Promise.all(cleanup.splice(0).map((remove) => remove()));
 });
 
@@ -173,6 +198,20 @@ describe("factrove.json repo lookup", () => {
     });
   });
 
+  it("treats unrelated multiline git errors as failures even when a later line reports no repository", async () => {
+    const directory = await makeTemp();
+    const bin = await fakeGit(
+      "#!/bin/sh\n"
+        + "printf '%s\\n' 'fatal: detected dubious ownership in repository at /repo' >&2\n"
+        + "printf '%s\\n' 'fatal: not a git repository (or any of the parent directories): .git' >&2\n"
+        + "exit 128\n",
+    );
+
+    await withPath(`${bin}:${process.env.PATH ?? ""}`, async () => {
+      await expectGitRootError(directory, /^git failed while inspecting this repository\.$/);
+    });
+  });
+
   it("maps git failures to fixed diagnostics without leaking git output", async () => {
     const directory = await makeTemp();
 
@@ -325,6 +364,44 @@ describe("factrove.json repo lookup", () => {
     const configPath = join(root, "factrove.json");
     await mkdir(configPath);
     await expectInvalidConfig(root, configPath, /Could not read factrove\.json/);
+  });
+
+  it("rejects the unavailable file identity sentinel on Windows", async () => {
+    const root = await makeGitRepo();
+    const configPath = join(root, "factrove.json");
+    const unavailable = 0xffffffffffffffffn;
+    const scenarios = [
+      [unavailable, unavailable],
+      [unavailable, 1n],
+      [1n, unavailable],
+    ] as const;
+
+    for (const [inspectedIno, infoIno] of scenarios) {
+      const inspected = {
+        isFile: () => true,
+        dev: 1n,
+        ino: inspectedIno,
+        size: 16n,
+      };
+      const info = {
+        isFile: () => true,
+        dev: 1n,
+        ino: infoIno,
+        size: 16n,
+      };
+      fileIdentityOverride.lstat = async () => inspected;
+      fileIdentityOverride.open = async () => ({
+        stat: async () => info,
+        close: async () => undefined,
+        read: async () => ({ bytesRead: 0 }),
+      });
+
+      await expectInvalidConfig(
+        root,
+        configPath,
+        /config must be a regular file, not a symlink or special file/,
+      );
+    }
   });
 });
 

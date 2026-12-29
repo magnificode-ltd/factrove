@@ -33,6 +33,7 @@ const MAX_CONFIG_BYTES = 16 * 1024;
 const CONFIG_OPEN_FLAGS = fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK;
 const GIT_TIMEOUT_MS = 10_000;
 const GIT_NOT_FOUND_MESSAGE = "git is not installed or not on PATH.";
+const UNAVAILABLE_FILE_ID = 0xffffffffffffffffn;
 
 export function runGit(cwd: string, args: string[]): Promise<GitResult> {
   const executable = resolveGitExecutable();
@@ -217,8 +218,8 @@ async function readRepoConfigFile(configPath: string): Promise<string> {
     const info = await handle.stat({ bigint: true });
     if (
       !info.isFile()
-      || info.ino === 0n
-      || inspected.ino === 0n
+      || isUnverifiableFileId(info.ino)
+      || isUnverifiableFileId(inspected.ino)
       || info.dev !== inspected.dev
       || info.ino !== inspected.ino
     ) {
@@ -259,12 +260,16 @@ function invalidConfigFileError(configPath: string): CliError {
   );
 }
 
+function isUnverifiableFileId(inode: bigint): boolean {
+  return inode === 0n || inode === UNAVAILABLE_FILE_ID;
+}
+
 export async function gitRoot(cwd: string = process.cwd()): Promise<string | undefined> {
   const { error, stdout, stderr } = await runGit(cwd, ["rev-parse", "--show-toplevel"]);
   if (error) {
     if (
       error.code === 128
-      && /^fatal: not a git repository \(or any (?:of the parent directories\)|parent up to mount point(?: [^)]*)?\))/m.test(stderr)
+      && /^fatal: not a git repository \(or any (?:of the parent directories\):|parent up to mount point[^)]*\))/.test(stderr)
     ) {
       return undefined;
     }

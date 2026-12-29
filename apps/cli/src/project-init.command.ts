@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { constants as fsConstants, type Stats } from "node:fs";
-import { copyFile, lstat, rename, unlink, writeFile } from "node:fs/promises";
+import { copyFile, link, lstat, rename, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import type { FactroveProjectsClient } from "@factrove/api-client";
@@ -35,6 +35,17 @@ export type ParsedGitRemote = {
   repositoryId: string;
 };
 
+type RepoConfigContent = ParsedGitRemote & { projectId: string };
+
+const HARD_LINK_UNSUPPORTED_CODES = new Set([
+  "EPERM",
+  "ENOTSUP",
+  "EOPNOTSUPP",
+  "ENOSYS",
+  "EXDEV",
+  "EISDIR",
+]);
+
 export async function runProjectInit(
   invocation: ProjectInitInvocation,
   client: FactroveProjectsClient,
@@ -58,126 +69,155 @@ export async function runProjectInit(
   const { repositoryProviderDomain, repositoryId } = parseGitRemoteUrl(remoteUrl);
   const defaultName = invocation.name ?? repoPartName(repositoryId);
 
-  const envelope = await callApi(invocation.apiUrl, () => client.listProjects());
-  const match = envelope.items.find((project) =>
-    normalizeProjectRepositoryProviderDomain(project.repositoryProviderDomain ?? "") === repositoryProviderDomain
-    && normalizeProjectRepositoryId(project.repositoryId ?? "") === repositoryId,
-  );
-  let projectId: string;
-  if (match !== undefined) {
-    projectId = match.id;
-  } else {
-    const interactive = process.stdin.isTTY === true && !invocation.json && !invocation.yes;
-    const link = invocation.link ?? null;
-    const unlinked = envelope.items.filter((project) => !hasRepository(project));
-    let callerUserId: string | undefined;
-    const needsCallerLookup = link !== null || (!invocation.yes && unlinked.length > 0);
-    if (needsCallerLookup) {
-      try {
-        callerUserId = await resolveCallerUserId(invocation.apiUrl, client);
-      } catch (error) {
-        if (link === null && interactive) {
-          callerUserId = undefined;
+  const tempPath = await createTempConfigFile(root, configPath);
+  try {
+    const envelope = await callApi(invocation.apiUrl, () => client.listProjects());
+    const match = envelope.items.find((project) =>
+      normalizeProjectRepositoryProviderDomain(project.repositoryProviderDomain ?? "") === repositoryProviderDomain
+      && normalizeProjectRepositoryId(project.repositoryId ?? "") === repositoryId,
+    );
+    let projectId: string;
+    if (match !== undefined) {
+      projectId = match.id;
+    } else {
+      const interactive = process.stdin.isTTY === true && !invocation.json && !invocation.yes;
+      const selectedLink = invocation.link ?? null;
+      const unlinked = envelope.items.filter((project) => !hasRepository(project));
+      let callerUserId: string | undefined;
+      const needsCallerLookup = selectedLink !== null || (!invocation.yes && unlinked.length > 0);
+      if (needsCallerLookup) {
+        try {
+          callerUserId = await resolveCallerUserId(invocation.apiUrl, client);
+        } catch (error) {
+          if (selectedLink === null && interactive) {
+            callerUserId = undefined;
+          } else {
+            if (invocation.json) {
+              process.stdout.write(formatFailure(error, true));
+              process.exitCode = 1;
+              return;
+            }
+            throw error;
+          }
+        }
+      }
+      const eligible = callerUserId === undefined
+        ? []
+        : unlinked.filter((project) => project.createdByUserId === callerUserId);
+
+      if (selectedLink !== null) {
+        const projectRef = ARTIFACT_ID.test(selectedLink) ? selectedLink.toLowerCase() : selectedLink;
+        const selectedId = await callApi(invocation.apiUrl, () => resolveProjectRef(client, projectRef));
+        const selected = envelope.items.find((project) => project.id === selectedId);
+        if (selected === undefined) {
+          throw new CliError("INVALID_INPUT", `No project found for --link "${selectedLink}".`);
+        }
+        if (hasRepository(selected)) {
+          throw new CliError(
+            "INVALID_INPUT",
+            `Project "${selected.name}" (${selected.id}) already has repository fields. Choose an unlinked project.`,
+          );
+        }
+        if (callerUserId === undefined) {
+          throw new CliError(
+            "INVALID_INPUT",
+            `Could not determine the caller identity to verify that you created project "${selected.name}" (${selected.id}).`,
+          );
+        }
+        if (selected.createdByUserId !== callerUserId) {
+          throw new CliError(
+            "INVALID_INPUT",
+            `Project "${selected.name}" (${selected.id}) was not created by the caller. Only the project creator can set repository fields.`,
+          );
+        }
+        await writeTempConfigFile(tempPath, configPath, {
+          projectId: selected.id,
+          repositoryProviderDomain,
+          repositoryId,
+        });
+        await linkUnlinkedProject(invocation.apiUrl, client, selected, repositoryProviderDomain, repositoryId);
+        projectId = selected.id;
+      } else if (interactive) {
+        const selected = eligible.length === 0
+          ? undefined
+          : await promptUnlinkedProject(eligible, defaultName);
+        if (selected !== undefined) {
+          await writeTempConfigFile(tempPath, configPath, {
+            projectId: selected.id,
+            repositoryProviderDomain,
+            repositoryId,
+          });
+          await linkUnlinkedProject(invocation.apiUrl, client, selected, repositoryProviderDomain, repositoryId);
+          projectId = selected.id;
         } else {
+          const name = await promptNewProjectName(defaultName);
+          const created = await callApi(invocation.apiUrl, () => client.createProject({
+            name,
+            repositoryProviderDomain,
+            repositoryId,
+          }));
+          projectId = created.project.id;
+          await writeTempConfigFile(tempPath, configPath, {
+            projectId,
+            repositoryProviderDomain,
+            repositoryId,
+          });
+        }
+      } else {
+        if (!invocation.yes && eligible.length > 0) {
+          const message = candidateProjectsMessage(eligible, repositoryProviderDomain, repositoryId);
           if (invocation.json) {
-            process.stdout.write(formatFailure(error, true));
+            process.stdout.write(`${JSON.stringify({
+              error: { code: "INVALID_INPUT", message },
+              projects: eligible.map((project) => ({ id: project.id, name: project.name })),
+            })}\n`);
             process.exitCode = 1;
             return;
           }
-          throw error;
+          throw new CliError("INVALID_INPUT", message);
         }
-      }
-    }
-    const eligible = callerUserId === undefined
-      ? []
-      : unlinked.filter((project) => project.createdByUserId === callerUserId);
-
-    if (link !== null) {
-      const projectRef = ARTIFACT_ID.test(link) ? link.toLowerCase() : link;
-      const selectedId = await callApi(invocation.apiUrl, () => resolveProjectRef(client, projectRef));
-      const selected = envelope.items.find((project) => project.id === selectedId);
-      if (selected === undefined) {
-        throw new CliError("INVALID_INPUT", `No project found for --link "${link}".`);
-      }
-      if (hasRepository(selected)) {
-        throw new CliError(
-          "INVALID_INPUT",
-          `Project "${selected.name}" (${selected.id}) already has repository fields. Choose an unlinked project.`,
-        );
-      }
-      if (callerUserId === undefined) {
-        throw new CliError(
-          "INVALID_INPUT",
-          `Could not determine the caller identity to verify that you created project "${selected.name}" (${selected.id}).`,
-        );
-      }
-      if (selected.createdByUserId !== callerUserId) {
-        throw new CliError(
-          "INVALID_INPUT",
-          `Project "${selected.name}" (${selected.id}) was not created by the caller. Only the project creator can set repository fields.`,
-        );
-      }
-      await linkUnlinkedProject(invocation.apiUrl, client, selected, repositoryProviderDomain, repositoryId);
-      projectId = selected.id;
-    } else if (interactive) {
-      const selected = eligible.length === 0
-        ? undefined
-        : await promptUnlinkedProject(eligible, defaultName);
-      if (selected !== undefined) {
-        await linkUnlinkedProject(invocation.apiUrl, client, selected, repositoryProviderDomain, repositoryId);
-        projectId = selected.id;
-      } else {
-        const name = await promptNewProjectName(defaultName);
+        const name = validateProjectName(defaultName);
         const created = await callApi(invocation.apiUrl, () => client.createProject({
           name,
           repositoryProviderDomain,
           repositoryId,
         }));
         projectId = created.project.id;
+        await writeTempConfigFile(tempPath, configPath, {
+          projectId,
+          repositoryProviderDomain,
+          repositoryId,
+        });
       }
-    } else {
-      if (!invocation.yes && eligible.length > 0) {
-        const message = candidateProjectsMessage(eligible, repositoryProviderDomain, repositoryId);
-        if (invocation.json) {
-          process.stdout.write(`${JSON.stringify({
-            error: { code: "INVALID_INPUT", message },
-            projects: eligible.map((project) => ({ id: project.id, name: project.name })),
-          })}\n`);
-          process.exitCode = 1;
-          return;
-        }
-        throw new CliError("INVALID_INPUT", message);
-      }
-      const name = validateProjectName(defaultName);
-      const created = await callApi(invocation.apiUrl, () => client.createProject({
-        name,
+    }
+
+    if (match !== undefined) {
+      await writeTempConfigFile(tempPath, configPath, {
+        projectId,
         repositoryProviderDomain,
         repositoryId,
-      }));
-      projectId = created.project.id;
+      });
     }
-  }
 
-  await writeRepoConfigFile(root, configPath, {
-    projectId,
-    repositoryProviderDomain,
-    repositoryId,
-  }, invocation.force);
-  if (await isGitIgnored(root)) {
-    process.stderr.write(
-      "Warning: factrove.json is ignored by git. Update .gitignore so teammates and agents can share the project link.\n",
-    );
+    await publishRepoConfigFile(tempPath, configPath, invocation.force);
+    if (await isGitIgnored(root)) {
+      process.stderr.write(
+        "Warning: factrove.json is ignored by git. Update .gitignore so teammates and agents can share the project link.\n",
+      );
+    }
+    if (invocation.json) {
+      process.stdout.write(`${JSON.stringify({
+        projectId,
+        repositoryProviderDomain,
+        repositoryId,
+        nextStep: PROJECT_INIT_NEXT_STEP,
+      })}\n`);
+      return;
+    }
+    process.stdout.write(`${PROJECT_INIT_NEXT_STEP}\n`);
+  } finally {
+    await removeTempFile(tempPath);
   }
-  if (invocation.json) {
-    process.stdout.write(`${JSON.stringify({
-      projectId,
-      repositoryProviderDomain,
-      repositoryId,
-      nextStep: PROJECT_INIT_NEXT_STEP,
-    })}\n`);
-    return;
-  }
-  process.stdout.write(`${PROJECT_INIT_NEXT_STEP}\n`);
 }
 
 export function parseGitRemoteUrl(remoteUrl: string): ParsedGitRemote {
@@ -322,8 +362,8 @@ async function resolveCallerUserId(
   client: FactroveProjectsClient,
 ): Promise<string> {
   const context = await callApi(apiUrl, () => client.getContext());
-  const userId = context.user.id.trim();
-  if (userId.length === 0) {
+  const userId = context.user.id;
+  if (userId.trim().length === 0) {
     throw new CliError("INVALID_INPUT", "Could not determine the caller identity.");
   }
   return userId;
@@ -437,56 +477,80 @@ async function removeTempFile(path: string): Promise<void> {
   }
 }
 
-async function writeRepoConfigFile(
-  root: string,
-  configPath: string,
-  config: ParsedGitRemote & { projectId: string },
-  force: boolean,
-): Promise<void> {
-  const content = `${JSON.stringify(config, null, 2)}\n`;
+async function createTempConfigFile(root: string, configPath: string): Promise<string> {
   const tempPath = join(root, `.factrove.json.${randomUUID()}.tmp`);
   try {
-    await writeFile(tempPath, content, {
+    await writeFile(tempPath, "", {
       encoding: "utf8",
       flag: "wx",
     });
-    if (force) {
-      const target = await inspectConfigFile(configPath);
-      if (target !== undefined && !target.isFile()) {
-        throw configNotRegularFileError(configPath);
-      }
+  } catch (error) {
+    await removeTempFile(tempPath).catch(() => undefined);
+    throw writeConfigError(error, configPath);
+  }
+  return tempPath;
+}
+
+async function writeTempConfigFile(
+  tempPath: string,
+  configPath: string,
+  config: RepoConfigContent,
+): Promise<void> {
+  const content = `${JSON.stringify(config, null, 2)}\n`;
+  try {
+    await writeFile(tempPath, content, {
+      encoding: "utf8",
+      flag: "w",
+    });
+  } catch (error) {
+    throw writeConfigError(error, configPath);
+  }
+}
+
+async function publishRepoConfigFile(
+  tempPath: string,
+  configPath: string,
+  force: boolean,
+): Promise<void> {
+  if (force) {
+    const target = await inspectConfigFile(configPath);
+    if (target !== undefined && !target.isFile()) {
+      throw configNotRegularFileError(configPath);
+    }
+    try {
       await rename(tempPath, configPath);
-      return;
+    } catch (error) {
+      throw writeConfigError(error, configPath);
+    }
+    return;
+  }
+  try {
+    await link(tempPath, configPath);
+  } catch (error) {
+    const code = errorCode(error);
+    if (code === "EEXIST") {
+      throw configAlreadyExistsError(configPath);
+    }
+    if (code === undefined || !HARD_LINK_UNSUPPORTED_CODES.has(code)) {
+      throw writeConfigError(error, configPath);
     }
     try {
       await copyFile(tempPath, configPath, fsConstants.COPYFILE_EXCL);
-    } catch (error) {
-      if (errorCode(error) === "EEXIST") {
+    } catch (copyError) {
+      if (errorCode(copyError) === "EEXIST") {
         throw configAlreadyExistsError(configPath);
       }
-      try {
-        await unlink(configPath);
-      } catch (cleanupError) {
-        if (errorCode(cleanupError) !== "ENOENT") {
-          const reason = error instanceof Error ? error.message : String(error);
-          const cleanupReason = cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
-          throw new CliError(
-            "INVALID_INPUT",
-            `Could not write factrove.json at ${configPath}: ${reason}; could not remove ${configPath}: ${cleanupReason}`,
-          );
-        }
-      }
-      throw error;
+      throw writeConfigError(copyError, configPath);
     }
-    await removeTempFile(tempPath);
-  } catch (error) {
-    await removeTempFile(tempPath);
-    if (error instanceof CliError) {
-      throw error;
-    }
-    const reason = error instanceof Error ? error.message : String(error);
-    throw new CliError("INVALID_INPUT", `Could not write factrove.json at ${configPath}: ${reason}`);
   }
+}
+
+function writeConfigError(error: unknown, configPath: string): CliError {
+  if (error instanceof CliError) {
+    return error;
+  }
+  const reason = error instanceof Error ? error.message : String(error);
+  return new CliError("INVALID_INPUT", `Could not write factrove.json at ${configPath}: ${reason}`);
 }
 
 function errorCode(error: unknown): string | undefined {

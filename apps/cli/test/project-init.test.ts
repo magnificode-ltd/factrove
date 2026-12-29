@@ -8,7 +8,12 @@ import { CliError } from "../src/cli-error.js";
 import { parseGitRemoteUrl, runProjectInit } from "../src/project-init.command.js";
 
 const cleanup: Array<() => Promise<void>> = [];
-const copyFileFailure = vi.hoisted(() => ({ code: null as string | null }));
+const copyFileFailure = vi.hoisted(() => ({
+  code: null as string | null,
+  destinationContent: null as string | null,
+}));
+const linkFailure = vi.hoisted(() => ({ code: null as string | null }));
+const writeFileFailure = vi.hoisted(() => ({ code: null as string | null }));
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
@@ -17,16 +22,35 @@ vi.mock("node:fs/promises", async (importOriginal) => {
     copyFile: async (sourcePath: string, destinationPath: string, mode?: number) => {
       const code = copyFileFailure.code;
       if (code !== null) {
-        await actual.writeFile(destinationPath, "partial", { encoding: "utf8" });
+        if (copyFileFailure.destinationContent !== null) {
+          await actual.writeFile(destinationPath, copyFileFailure.destinationContent, { encoding: "utf8" });
+        }
         throw Object.assign(new Error(`simulated ${code} copy failure`), { code });
       }
       return actual.copyFile(sourcePath, destinationPath, mode);
+    },
+    link: async (sourcePath: string, destinationPath: string) => {
+      const code = linkFailure.code;
+      if (code !== null) {
+        throw Object.assign(new Error(`simulated ${code} link failure`), { code });
+      }
+      return actual.link(sourcePath, destinationPath);
+    },
+    writeFile: async (...args: Parameters<typeof actual.writeFile>) => {
+      const code = writeFileFailure.code;
+      if (code !== null) {
+        throw Object.assign(new Error(`simulated ${code} write failure`), { code });
+      }
+      return actual.writeFile(...args);
     },
   };
 });
 
 afterEach(async () => {
   copyFileFailure.code = null;
+  copyFileFailure.destinationContent = null;
+  linkFailure.code = null;
+  writeFileFailure.code = null;
   await Promise.all(cleanup.splice(0).map((remove) => remove()));
 });
 
@@ -238,6 +262,73 @@ describe("factrove project init config publishing", () => {
     expect((await readdir(root)).filter((name) => name.includes(".tmp"))).toEqual([]);
   });
 
+  it("falls back to COPYFILE_EXCL for unsupported hard-link errors", async () => {
+    for (const code of ["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EXDEV", "EISDIR"]) {
+      linkFailure.code = code;
+      const root = await makeGitRepo();
+      const configPath = join(root, "factrove.json");
+      const projectId = "22222222-2222-4222-8222-222222222222";
+      const client = {
+        listProjects: async () => ({
+          items: [{
+            id: projectId,
+            repositoryProviderDomain: "github.com",
+            repositoryId: "acme/acme-backend",
+          }],
+        }),
+      } as unknown as FactroveProjectsClient;
+
+      await inDirectory(root, () => runProjectInit({
+        apiUrl: "http://127.0.0.1:3999",
+        json: true,
+        force: false,
+        yes: true,
+        name: null,
+      }, client));
+
+      expect(await readFile(configPath, "utf8")).toBe(`${JSON.stringify({
+        projectId,
+        repositoryProviderDomain: "github.com",
+        repositoryId: "acme/acme-backend",
+      }, null, 2)}\n`);
+      expect((await readdir(root)).filter((name) => name.includes(".tmp"))).toEqual([]);
+    }
+  });
+
+  it("reports an existing factrove.json when COPYFILE_EXCL fallback hits EEXIST", async () => {
+    linkFailure.code = "ENOTSUP";
+    const root = await makeGitRepo();
+    const configPath = join(root, "factrove.json");
+    const existing = `${JSON.stringify({
+      projectId: "33333333-3333-4333-8333-333333333333",
+      repositoryProviderDomain: "gitlab.com",
+      repositoryId: "acme/old",
+    }, null, 2)}\n`;
+    let apiMutated = false;
+    const client = {
+      listProjects: async () => ({ items: [] }),
+      createProject: async () => {
+        apiMutated = true;
+        await writeFile(configPath, existing);
+        return { project: { id: "22222222-2222-4222-8222-222222222222" } };
+      },
+    } as unknown as FactroveProjectsClient;
+
+    await expectCliError(
+      () => inDirectory(root, () => runProjectInit({
+        apiUrl: "http://127.0.0.1:3999",
+        json: true,
+        force: false,
+        yes: true,
+        name: null,
+      }, client)),
+      `factrove.json already exists at ${configPath}. Pass --force to overwrite it.`,
+    );
+    expect(apiMutated).toBe(true);
+    expect(await readFile(configPath, "utf8")).toBe(existing);
+    expect((await readdir(root)).filter((name) => name.includes(".tmp"))).toEqual([]);
+  });
+
   it("keeps temp-file replacement with --force", async () => {
     const root = await makeGitRepo();
     const configPath = join(root, "factrove.json");
@@ -269,10 +360,17 @@ describe("factrove project init config publishing", () => {
     expect((await readdir(root)).filter((name) => name.includes(".tmp"))).toEqual([]);
   });
 
-  it("removes a partially created factrove.json and its temp file when copyFile fails", async () => {
+  it("preserves a concurrently published factrove.json when copy fallback fails", async () => {
+    linkFailure.code = "ENOTSUP";
     copyFileFailure.code = "ENOSPC";
     const root = await makeGitRepo();
     const configPath = join(root, "factrove.json");
+    const concurrent = `${JSON.stringify({
+      projectId: "33333333-3333-4333-8333-333333333333",
+      repositoryProviderDomain: "gitlab.com",
+      repositoryId: "acme/old",
+    }, null, 2)}\n`;
+    copyFileFailure.destinationContent = concurrent;
     const client = {
       listProjects: async () => ({ items: [] }),
       createProject: async () => ({
@@ -290,6 +388,130 @@ describe("factrove project init config publishing", () => {
       }, client)),
       `Could not write factrove.json at ${configPath}: simulated ENOSPC copy failure`,
     );
+    expect(await readFile(configPath, "utf8")).toBe(concurrent);
+    expect((await readdir(root)).filter((name) => name.includes(".tmp"))).toEqual([]);
+  });
+
+  it("does not call the API when staging factrove.json fails before mutation", async () => {
+    writeFileFailure.code = "EACCES";
+    const root = await makeGitRepo();
+    const configPath = join(root, "factrove.json");
+    let apiCalled = false;
+    const client = {
+      listProjects: async () => {
+        apiCalled = true;
+        throw new Error("listProjects should not be called");
+      },
+      createProject: async () => {
+        apiCalled = true;
+        throw new Error("createProject should not be called");
+      },
+    } as unknown as FactroveProjectsClient;
+
+    await expectCliError(
+      () => inDirectory(root, () => runProjectInit({
+        apiUrl: "http://127.0.0.1:3999",
+        json: true,
+        force: false,
+        yes: true,
+        name: null,
+      }, client)),
+      `Could not write factrove.json at ${configPath}: simulated EACCES write failure`,
+    );
+    expect(apiCalled).toBe(false);
+    await expect(lstat(configPath)).rejects.toThrow();
+    expect((await readdir(root)).filter((name) => name.includes(".tmp"))).toEqual([]);
+  });
+
+  it("does not call the API when staging factrove.json fails before a --force mutation", async () => {
+    const root = await makeGitRepo();
+    const configPath = join(root, "factrove.json");
+    const existing = "old\n";
+    await writeFile(configPath, existing);
+    writeFileFailure.code = "EACCES";
+    let apiCalled = false;
+    const client = {
+      listProjects: async () => {
+        apiCalled = true;
+        throw new Error("listProjects should not be called");
+      },
+    } as unknown as FactroveProjectsClient;
+
+    await expectCliError(
+      () => inDirectory(root, () => runProjectInit({
+        apiUrl: "http://127.0.0.1:3999",
+        json: true,
+        force: true,
+        yes: true,
+        name: null,
+      }, client)),
+      `Could not write factrove.json at ${configPath}: simulated EACCES write failure`,
+    );
+    expect(apiCalled).toBe(false);
+    expect(await readFile(configPath, "utf8")).toBe(existing);
+    expect((await readdir(root)).filter((name) => name.includes(".tmp"))).toEqual([]);
+  });
+
+  it("removes the staging temp file when the project mutation fails", async () => {
+    const root = await makeGitRepo();
+    const configPath = join(root, "factrove.json");
+    const client = {
+      listProjects: async () => ({ items: [] }),
+      createProject: async () => {
+        throw new Error("simulated create failure");
+      },
+    } as unknown as FactroveProjectsClient;
+
+    await expect(
+      inDirectory(root, () => runProjectInit({
+        apiUrl: "http://127.0.0.1:3999",
+        json: true,
+        force: false,
+        yes: true,
+        name: null,
+      }, client)),
+    ).rejects.toThrow("simulated create failure");
+    await expect(lstat(configPath)).rejects.toThrow();
+    expect((await readdir(root)).filter((name) => name.includes(".tmp"))).toEqual([]);
+  });
+
+  it("preserves surrounding whitespace in caller ids when matching eligible projects", async () => {
+    const root = await makeGitRepo();
+    const configPath = join(root, "factrove.json");
+    const callerId = " caller-id-with-spaces ";
+    const unlinkedId = "11111111-1111-4111-8111-111111111111";
+    let created = false;
+    const client = {
+      listProjects: async () => ({
+        items: [{
+          id: unlinkedId,
+          name: "Existing notes",
+          repositoryProviderDomain: null,
+          repositoryId: null,
+          createdByUserId: callerId,
+        }],
+      }),
+      getContext: async () => ({
+        user: { id: callerId, name: "Caller" },
+        organization: null,
+      }),
+      createProject: async () => {
+        created = true;
+        return { project: { id: "22222222-2222-4222-8222-222222222222" } };
+      },
+    } as unknown as FactroveProjectsClient;
+
+    await expectCliError(
+      () => inDirectory(root, () => runProjectInit({
+        apiUrl: "http://127.0.0.1:3999",
+        json: false,
+        force: false,
+        yes: false,
+        name: null,
+      }, client)),
+      `No project matches github.com/acme/acme-backend. Unlinked projects created by you:\n  Existing notes (${unlinkedId})\nRerun with --link <name|id> to link one, or pass --yes to create a new project.`,
+    );
+    expect(created).toBe(false);
     await expect(lstat(configPath)).rejects.toThrow();
     expect((await readdir(root)).filter((name) => name.includes(".tmp"))).toEqual([]);
   });
