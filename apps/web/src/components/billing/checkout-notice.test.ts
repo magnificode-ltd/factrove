@@ -145,35 +145,46 @@ describe("trial checkout notice", () => {
     );
   });
 
-  it("skips the notice when the loaded trial end is in the past at click time", () => {
+  it("skips the notice when the rounded trial banner is past at click time", () => {
+    const loadedAt = Date.parse("2026-12-29T00:00:00.000Z");
     expect(
       trialCheckoutState({
-        trialEndsAt: "2026-12-29T00:00:00.000Z",
-        bannerText: "Your free trial ends in 14 days. Choose a plan in Billing.",
-        loadedAt: Date.parse("2026-12-28T00:00:00.000Z"),
-        now: Date.parse("2026-12-30T00:00:00.000Z"),
+        bannerText: "Your free trial ends in 1 day. Choose a plan in Billing.",
+        loadedAt,
+        now: loadedAt + 10 * 60_000,
       }),
     ).toEqual({ expired: true, daysRemaining: null });
   });
 
-  it("computes remaining trial days from the loaded trial end at click time", () => {
+  it("keeps the rounded banner day count when clicked at load time", () => {
+    const loadedAt = Date.parse("2026-12-29T00:00:00.000Z");
     expect(
       trialCheckoutState({
-        trialEndsAt: "2027-01-12T00:00:00.000Z",
-        bannerText: "Your free trial ends in 14 days. Choose a plan in Billing.",
-        loadedAt: Date.parse("2026-12-29T00:00:00.000Z"),
-        now: Date.parse("2026-12-30T00:00:00.000Z"),
+        bannerText: "Your free trial ends in 1 day. Choose a plan in Billing.",
+        loadedAt,
+        now: loadedAt,
       }),
-    ).toEqual({ expired: false, daysRemaining: 13 });
+    ).toEqual({ expired: false, daysRemaining: 1 });
+  });
+
+  it("never overstates a rounded-up banner at click time", () => {
+    const loadedAt = Date.parse("2026-12-29T00:00:00.000Z");
+    expect(
+      trialCheckoutState({
+        bannerText: "Your free trial ends in 2 days. Choose a plan in Billing.",
+        loadedAt,
+        now: loadedAt + 60 * 60_000,
+      }),
+    ).toEqual({ expired: false, daysRemaining: 1 });
   });
 
   it("uses singular day wording when an active trial has one day left at click time", () => {
     expect(
       trialCheckoutNoticeDescription({
         trialDaysRemaining: trialCheckoutState({
-          trialEndsAt: "2026-12-30T12:00:00.000Z",
+          bannerText: "Your free trial ends in 2 days. Choose a plan in Billing.",
           loadedAt: Date.parse("2026-12-29T00:00:00.000Z"),
-          now: Date.parse("2026-12-30T00:00:00.000Z"),
+          now: Date.parse("2026-12-29T01:00:00.000Z"),
         }).daysRemaining,
         trialSeats: 10,
         selectedPlanSeats: 1,

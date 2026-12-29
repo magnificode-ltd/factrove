@@ -5,7 +5,13 @@ import { StrictMode, act } from "react";
 Reflect.set(globalThis, "IS_REACT_ACT_ENVIRONMENT", true);
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { BillingSubscription, OfferedPlansResponse } from "@factrove/contracts";
+import {
+  billingSubscriptionResponseSchema,
+  entitlementsSchema,
+  offeredPlansResponseSchema,
+  type BillingSubscription,
+  type OfferedPlansResponse,
+} from "@factrove/contracts";
 import { FactroveApiError } from "@factrove/api-client";
 
 import { authPageHref } from "../src/auth/return-path";
@@ -244,7 +250,6 @@ function mockEnabledBilling({
   status = "active",
   billingEnabled = true,
   banner = null,
-  trialEndsAt,
   memberLimit = 4,
   callerRole = "owner",
   canManage = callerRole === "owner",
@@ -254,27 +259,31 @@ function mockEnabledBilling({
   status?: string;
   billingEnabled?: boolean;
   banner?: { text: string } | null;
-  trialEndsAt?: string | null;
   memberLimit?: number | null;
   callerRole?: "owner" | "member";
   canManage?: boolean;
   subscription?: BillingSubscription | null;
   plans?: OfferedPlansResponse;
 } = {}) {
-  vi.mocked(getEntitlements).mockResolvedValue({
-    status,
-    limits: { members: memberLimit },
-    banner,
-    billing: { enabled: billingEnabled },
-    ...(trialEndsAt !== undefined ? { trialEndsAt } : {}),
-  });
+  vi.mocked(getEntitlements).mockResolvedValue(
+    entitlementsSchema.parse({
+      status,
+      limits: { members: memberLimit },
+      banner,
+      billing: { enabled: billingEnabled },
+    }),
+  );
 
-  vi.mocked(getBillingSubscription).mockResolvedValue({
-    subscription,
-    canManage,
-  });
+  vi.mocked(getBillingSubscription).mockResolvedValue(
+    billingSubscriptionResponseSchema.parse({
+      subscription,
+      canManage,
+    }),
+  );
 
-  vi.mocked(listOfferedPlans).mockResolvedValue(plans);
+  vi.mocked(listOfferedPlans).mockResolvedValue(
+    offeredPlansResponseSchema.parse(plans),
+  );
 
   vi.mocked(createCheckoutSession).mockResolvedValue({
     url: checkoutUrl,
@@ -436,6 +445,8 @@ it("loads suspended billing entitlements after the context suspension response",
 });
 
 it("renders trial billing with offered plans, interval toggle, and checkout flow", async () => {
+  const now = Date.now();
+  vi.spyOn(Date, "now").mockImplementation(() => now);
   mockEnabledBilling({
     banner: {
       text: "Your free trial ends in 14 days. Choose a plan in Billing.",
@@ -668,6 +679,8 @@ it.each([
   ["1 day", "with 1 day remaining"],
   ["0 days", "with 0 days remaining"],
 ])("shows %s remaining in the trial checkout notice", async (dayText, expected) => {
+  const now = Date.now();
+  vi.spyOn(Date, "now").mockImplementation(() => now);
   mockEnabledBilling({
     banner: {
       text: `Your free trial ends in ${dayText}. Choose a plan in Billing.`,
@@ -694,6 +707,8 @@ it.each([
 });
 
 it("omits the seat drop when the selected Team plan has the trial's included seats", async () => {
+  const now = Date.now();
+  vi.spyOn(Date, "now").mockImplementation(() => now);
   mockEnabledBilling({
     banner: {
       text: "Your free trial ends in 14 days. Choose a plan in Billing.",
@@ -765,6 +780,8 @@ it("blocks cancel and Escape while trial checkout is opening, then redirects whe
 });
 
 it("uses the trial plan seats for the notice during an open Standard checkout", async () => {
+  const now = Date.now();
+  vi.spyOn(Date, "now").mockImplementation(() => now);
   mockEnabledBilling({
     banner: {
       text: "Your free trial ends in 14 days. Choose a plan in Billing.",
@@ -793,18 +810,19 @@ it("uses the trial plan seats for the notice during an open Standard checkout", 
   expect(createCheckoutSession).not.toHaveBeenCalled();
 });
 
-it("opens checkout directly when the loaded trial ends before Subscribe", async () => {
-  const now = Date.now();
+it("opens checkout directly when the loaded trial banner has expired at click time", async () => {
+  let now = Date.now();
+  vi.spyOn(Date, "now").mockImplementation(() => now);
   mockEnabledBilling({
     banner: {
-      text: "Your free trial ends in 14 days. Choose a plan in Billing.",
+      text: "Your free trial ends in 1 day. Choose a plan in Billing.",
     },
-    trialEndsAt: new Date(now - 1_000).toISOString(),
     memberLimit: 10,
     subscription: null,
     plans: trialOfferedPlans,
   });
   await renderBillingPage(billingProps("owner"));
+  now += 10 * 60_000;
 
   await clickButton("Subscribe");
 
@@ -818,28 +836,26 @@ it("opens checkout directly when the loaded trial ends before Subscribe", async 
   expect(assignSpy).toHaveBeenCalledWith(checkoutUrl);
 });
 
-it("computes remaining trial days at click time from the loaded trial end", async () => {
+it("never overstates the rounded trial banner at click time", async () => {
   let now = Date.now();
   vi.spyOn(Date, "now").mockImplementation(() => now);
-  const trialEndsAt = new Date(now + 14 * 86_400_000).toISOString();
   mockEnabledBilling({
     banner: {
-      text: "Your free trial ends in 14 days. Choose a plan in Billing.",
+      text: "Your free trial ends in 2 days. Choose a plan in Billing.",
     },
-    trialEndsAt,
     memberLimit: 10,
     subscription: null,
     plans: trialOfferedPlans,
   });
   await renderBillingPage(billingProps("owner"));
-  now += 3 * 86_400_000;
+  now += 60 * 60_000;
 
   await clickButton("Subscribe");
 
   expect(getEntitlements).toHaveBeenCalledTimes(1);
   const dialog = document.querySelector('[role="dialog"]');
   expect(dialog?.textContent).toContain(
-    "Paying now ends your free trial immediately, with 11 days remaining.",
+    "Paying now ends your free trial immediately, with 1 day remaining.",
   );
   expect(createCheckoutSession).not.toHaveBeenCalled();
 });
@@ -866,6 +882,47 @@ it("computes trial days at click time from the loaded trial banner without refre
     "Paying now ends your free trial immediately, with 11 days remaining.",
   );
   expect(createCheckoutSession).not.toHaveBeenCalled();
+});
+
+it("keeps the loaded trial snapshot timestamp when a checkout poll refresh fails", async () => {
+  let now = Date.now();
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+  let poll: (() => void) | undefined;
+  vi.spyOn(window, "setInterval").mockImplementation(((callback: TimerHandler) => {
+    poll = callback as () => void;
+    return 1;
+  }) as typeof window.setInterval);
+  setCheckoutCompleted();
+  mockEnabledBilling({
+    banner: {
+      text: "Your free trial ends in 1 day. Choose a plan in Billing.",
+    },
+    memberLimit: 10,
+    subscription: null,
+    plans: trialOfferedPlans,
+  });
+  await renderBillingPage(billingProps("owner"));
+
+  now += 25 * 60 * 60 * 1000;
+  vi.mocked(getBillingSubscription).mockRejectedValueOnce(
+    new FactroveApiError("Organization access could not be checked. Try again.", {
+      status: 503,
+      code: "ACCESS_CHECK_UNAVAILABLE",
+    }),
+  );
+  await act(async () => { poll?.(); });
+  await flush();
+
+  expect(getEntitlements).toHaveBeenCalledTimes(2);
+  await clickButton("Subscribe");
+
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
+  expect(createCheckoutSession).toHaveBeenCalledWith({
+    plan: "standard",
+    interval: "month",
+    extraSeats: 0,
+  });
+  expect(assignSpy).toHaveBeenCalledWith(checkoutUrl);
 });
 
 it("makes the trial checkout confirmation scrollable within the viewport", async () => {

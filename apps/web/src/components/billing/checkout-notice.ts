@@ -37,46 +37,16 @@ export function trialCheckoutDaysRemaining(
   return Number.isSafeInteger(days) && days >= 0 ? days : null;
 }
 
-function parseTrialEndsAt(value: unknown): number | null {
-  if (typeof value === "number" && Number.isFinite(value)) {
-    return value;
-  }
-
-  if (typeof value === "string") {
-    const parsed = Date.parse(value);
-    if (Number.isFinite(parsed)) {
-      return parsed;
-    }
-  }
-
-  return null;
-}
-
 export type TrialCheckoutState = {
   expired: boolean;
   daysRemaining: number | null;
 };
 
 export function trialCheckoutState(input: {
-  trialEndsAt?: unknown;
   bannerText?: string | null;
   loadedAt: number;
   now: number;
 }): TrialCheckoutState {
-  const endsAt = parseTrialEndsAt(input.trialEndsAt);
-  if (endsAt !== null) {
-    if (endsAt <= input.now) {
-      return { expired: true, daysRemaining: null };
-    }
-    return {
-      expired: false,
-      daysRemaining: Math.max(
-        1,
-        Math.ceil((endsAt - input.now) / TRIAL_CHECKOUT_DAY_MS),
-      ),
-    };
-  }
-
   const bannerDays = trialCheckoutDaysRemaining(input.bannerText);
   if (bannerDays === 0) {
     return { expired: false, daysRemaining: 0 };
@@ -85,17 +55,20 @@ export function trialCheckoutState(input: {
     return { expired: false, daysRemaining: null };
   }
 
-  const bannerEndsAt =
-    input.loadedAt + bannerDays * TRIAL_CHECKOUT_DAY_MS;
-  if (bannerEndsAt <= input.now) {
+  // The loaded banner rounds the remaining trial days up, so the trial ends
+  // somewhere in ((bannerDays - 1) days, bannerDays days] after the snapshot
+  // was taken. Subtracting every started day elapsed since receipt keeps the
+  // displayed count no higher than the trial can actually have left.
+  const elapsedDays = Math.ceil(
+    Math.max(0, input.now - input.loadedAt) / TRIAL_CHECKOUT_DAY_MS,
+  );
+  const daysRemaining = bannerDays - elapsedDays;
+  if (daysRemaining <= 0) {
     return { expired: true, daysRemaining: null };
   }
   return {
     expired: false,
-    daysRemaining: Math.max(
-      1,
-      Math.ceil((bannerEndsAt - input.now) / TRIAL_CHECKOUT_DAY_MS),
-    ),
+    daysRemaining,
   };
 }
 

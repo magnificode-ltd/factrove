@@ -58,10 +58,6 @@ type TrialCheckoutDialogTarget = {
   trialDaysRemaining: number | null;
 };
 
-function entitlementTrialEndsAt(entitlements: EntitlementsResponse | null): unknown {
-  return (entitlements as { trialEndsAt?: unknown } | null)?.trialEndsAt ?? null;
-}
-
 const checkoutTransactionStorageKey = "factrove.checkout-return-transaction";
 const checkoutRejectedStoragePrefix = "factrove.checkout-return-rejected";
 const checkoutRejectedStorageKey = (organizationId: string, transactionId: string) =>
@@ -134,7 +130,10 @@ export default function BillingPage() {
   const pollInFlightRef = useRef(false);
   const plansHeadingRef = useRef<HTMLHeadingElement>(null);
   const checkoutNoticeRef = useRef<HTMLDivElement>(null);
-  const trialLoadedAtRef = useRef<number | null>(null);
+  const trialSnapshotRef = useRef<{
+    entitlements: EntitlementsResponse;
+    loadedAt: number;
+  } | null>(null);
   const trialCheckoutPendingRef = useRef(false);
   const trialCheckoutReturnFocusRef = useRef<HTMLElement | null>(null);
   const trialCheckoutDialogRef = useRef<HTMLDivElement>(null);
@@ -206,6 +205,7 @@ export default function BillingPage() {
     const client = createWebClient();
 
     let entitlementsResponse: EntitlementsResponse;
+    let entitlementsReceivedAt: number;
     try {
       const organization = await getEntitlementsWithOrganization(client);
       if (!mountedRef.current || seq !== loadSeqRef.current) return;
@@ -216,7 +216,7 @@ export default function BillingPage() {
       }
       organizationIdRef.current = organization.organizationId;
       entitlementsResponse = organization.entitlements;
-      trialLoadedAtRef.current = Date.now();
+      entitlementsReceivedAt = Date.now();
     } catch (caught) {
       organizationIdRef.current = null;
       if (!mountedRef.current || seq !== loadSeqRef.current) return;
@@ -237,6 +237,7 @@ export default function BillingPage() {
       setChangeDialog(null);
       setTrialCheckoutDialog(null);
       setTrialCheckoutError(null);
+      trialSnapshotRef.current = null;
       setIsLoading(false);
       return;
     }
@@ -253,6 +254,7 @@ export default function BillingPage() {
       setActionError(null);
       setTrialCheckoutDialog(null);
       setTrialCheckoutError(null);
+      trialSnapshotRef.current = null;
       setIsLoading(false);
       return;
     }
@@ -276,6 +278,10 @@ export default function BillingPage() {
       setEntitlements(entitlementsResponse);
       setSubscription(subscriptionResponse);
       setOfferedPlans(offeredPlansResponse);
+      trialSnapshotRef.current = {
+        entitlements: entitlementsResponse,
+        loadedAt: entitlementsReceivedAt,
+      };
       if (
         subscriptionResponse !== null ||
         entitlementsResponse.status !== "active"
@@ -425,6 +431,7 @@ export default function BillingPage() {
         setSubscription(null);
         setOfferedPlans([]);
         setEntitlements(null);
+        trialSnapshotRef.current = null;
         setOpenCheckout(false);
         setOpenCheckoutTransactionId(null);
         setIsLoading(false);
@@ -1189,12 +1196,13 @@ export default function BillingPage() {
                                     onClick={(event) => {
                                       if (isTrialOrganization) {
                                         const clickedAt = Date.now();
+                                        const trialSnapshot = trialSnapshotRef.current;
                                         const trialState = trialCheckoutState({
-                                          trialEndsAt:
-                                            entitlementTrialEndsAt(entitlements),
-                                          bannerText,
+                                          bannerText:
+                                            trialSnapshot?.entitlements.banner
+                                              ?.text ?? bannerText,
                                           loadedAt:
-                                            trialLoadedAtRef.current ?? clickedAt,
+                                            trialSnapshot?.loadedAt ?? clickedAt,
                                           now: clickedAt,
                                         });
                                         if (trialState.expired) {
