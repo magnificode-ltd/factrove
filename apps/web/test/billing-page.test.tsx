@@ -1149,6 +1149,206 @@ it("keeps trial Subscribe validation independent of checkout polling", async () 
   expect(document.querySelector('[role="dialog"]')).not.toBeNull();
 });
 
+it("keeps trial verification retry state synchronized with the locked controls after polling", async () => {
+  let poll: (() => void) | undefined;
+  vi.spyOn(window, "setInterval").mockImplementation(((callback: TimerHandler) => {
+    poll = callback as () => void;
+    return 1;
+  }) as typeof window.setInterval);
+  setCheckoutCompleted();
+  mockEnabledBilling({
+    banner: {
+      text: "Your free trial ends in 14 days. Choose a plan in Billing.",
+    },
+    memberLimit: 10,
+    subscription: null,
+  });
+  await renderBillingPage(billingProps("owner"));
+
+  vi.mocked(getEntitlements).mockRejectedValueOnce(
+    new FactroveApiError("Billing is temporarily unavailable.", {
+      status: 503,
+      code: "UNAVAILABLE",
+    }),
+  );
+
+  const subscribeButton = buttonByText("Subscribe");
+  await clickButton("Subscribe");
+
+  expect(container.textContent).toContain("Billing is temporarily unavailable.");
+  expect(subscribeButton?.hasAttribute("disabled")).toBe(true);
+  expect(buttonByText("Yearly")?.hasAttribute("disabled")).toBe(true);
+  const extraSeatsInput = container.querySelector<HTMLInputElement>(
+    "#extra-seats-amber_guild-month",
+  );
+  expect(extraSeatsInput?.hasAttribute("disabled")).toBe(true);
+  expect(buttonByText("Retry")).toBeTruthy();
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
+
+  vi.mocked(getEntitlements).mockResolvedValueOnce({
+    status: "active",
+    limits: { members: 10 },
+    banner: {
+      text: "Your free trial ends in 3 days. Choose a plan in Billing.",
+    },
+    billing: { enabled: true },
+  });
+
+  await act(async () => {
+    poll?.();
+  });
+  await flush();
+
+  const dialog = document.querySelector('[role="dialog"]');
+  expect(dialog?.textContent).toContain(
+    "Paying now ends your free trial immediately, with 3 days remaining.",
+  );
+  expect(subscribeButton?.hasAttribute("disabled")).toBe(false);
+  expect(buttonByText("Yearly")?.hasAttribute("disabled")).toBe(false);
+  expect(extraSeatsInput?.hasAttribute("disabled")).toBe(false);
+  expect(buttonLabels()).not.toContain("Retry");
+  expect(createCheckoutSession).not.toHaveBeenCalled();
+});
+
+it("keeps a paid subscription accepted by polling when a delayed trial refresh resolves later", async () => {
+  let poll: (() => void) | undefined;
+  vi.spyOn(window, "setInterval").mockImplementation(((callback: TimerHandler) => {
+    poll = callback as () => void;
+    return 1;
+  }) as typeof window.setInterval);
+  setCheckoutCompleted();
+  mockEnabledBilling({
+    banner: {
+      text: "Your free trial ends in 14 days. Choose a plan in Billing.",
+    },
+    memberLimit: 10,
+    subscription: null,
+  });
+  await renderBillingPage(billingProps("owner"));
+
+  const trialRefresh = deferred<{
+    status: string;
+    limits: { members: number | null };
+    banner: { text: string } | null;
+    billing: { enabled: boolean };
+  }>();
+  vi.mocked(getEntitlements)
+    .mockImplementationOnce(() => trialRefresh.promise)
+    .mockResolvedValueOnce({
+      status: "active",
+      limits: { members: 10 },
+      banner: {
+        text: "Your free trial ends in 14 days. Choose a plan in Billing.",
+      },
+      billing: { enabled: true },
+    });
+  vi.mocked(getBillingSubscription)
+    .mockResolvedValueOnce({
+      subscription: activeProviderSubscription,
+      canManage: true,
+    })
+    .mockResolvedValueOnce({
+      subscription: activeProviderSubscription,
+      canManage: true,
+    });
+
+  act(() => {
+    buttonByText("Subscribe")?.click();
+  });
+  await flush();
+
+  await act(async () => {
+    poll?.();
+  });
+  await flush();
+
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
+  expect(buttonByText("Manage Subscription")).toBeTruthy();
+  expect(buttonByText("Monthly")?.hasAttribute("disabled")).toBe(false);
+  expect(buttonByText("Yearly")?.hasAttribute("disabled")).toBe(false);
+  expect(container.textContent).not.toContain(
+    "Paying now ends your free trial immediately",
+  );
+
+  trialRefresh.resolve({
+    status: "active",
+    limits: { members: 10 },
+    banner: {
+      text: "Your free trial ends in 14 days. Choose a plan in Billing.",
+    },
+    billing: { enabled: true },
+  });
+  await flush();
+
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
+  expect(buttonByText("Manage Subscription")).toBeTruthy();
+  expect(container.textContent).not.toContain(
+    "Paying now ends your free trial immediately",
+  );
+});
+
+it("keeps trial days from the latest accepted refresh when an older poll resolves late", async () => {
+  let poll: (() => void) | undefined;
+  vi.spyOn(window, "setInterval").mockImplementation(((callback: TimerHandler) => {
+    poll = callback as () => void;
+    return 1;
+  }) as typeof window.setInterval);
+  setCheckoutCompleted();
+  mockEnabledBilling({
+    banner: {
+      text: "Your free trial ends in 14 days. Choose a plan in Billing.",
+    },
+    memberLimit: 10,
+    subscription: null,
+    plans: trialOfferedPlans,
+  });
+  await renderBillingPage(billingProps("owner"));
+
+  const pollRefresh = deferred<{
+    status: string;
+    limits: { members: number | null };
+    banner: { text: string } | null;
+    billing: { enabled: boolean };
+  }>();
+  vi.mocked(getEntitlements)
+    .mockImplementationOnce(() => pollRefresh.promise)
+    .mockResolvedValueOnce({
+      status: "active",
+      limits: { members: 10 },
+      banner: {
+        text: "Your free trial ends in 1 day. Choose a plan in Billing.",
+      },
+      billing: { enabled: true },
+    });
+
+  await act(async () => {
+    poll?.();
+  });
+  await flush();
+  await clickButton("Subscribe");
+
+  const dialog = document.querySelector('[role="dialog"]');
+  expect(dialog?.textContent).toContain(
+    "Paying now ends your free trial immediately, with 1 day remaining.",
+  );
+
+  pollRefresh.resolve({
+    status: "active",
+    limits: { members: 10 },
+    banner: {
+      text: "Your free trial ends in 2 days. Choose a plan in Billing.",
+    },
+    billing: { enabled: true },
+  });
+  await flush();
+
+  const dialogAfterPoll = document.querySelector('[role="dialog"]');
+  expect(dialogAfterPoll?.textContent).toContain(
+    "Paying now ends your free trial immediately, with 1 day remaining.",
+  );
+  expect(dialogAfterPoll?.textContent).not.toContain("2 days");
+});
+
 it("does not open checkout when trial refresh reveals an active paid subscription", async () => {
   mockEnabledBilling({
     banner: {

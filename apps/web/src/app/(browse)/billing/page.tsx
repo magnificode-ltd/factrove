@@ -122,12 +122,14 @@ export default function BillingPage() {
     useState<TrialCheckoutDialogTarget | null>(null);
   const [trialCheckoutRefreshPending, setTrialCheckoutRefreshPending] =
     useState(false);
+  const [trialCheckoutRefreshFailed, setTrialCheckoutRefreshFailed] =
+    useState(false);
   const [trialCheckoutPending, setTrialCheckoutPending] = useState(false);
   const [trialCheckoutError, setTrialCheckoutError] = useState<string | null>(
     null,
   );
   const loadSeqRef = useRef(0);
-  const trialCheckoutRefreshSeqRef = useRef(0);
+  const latestAcceptedLoadSeqRef = useRef(0);
   const mountedRef = useRef(true);
   const userSelectedIntervalRef = useRef(false);
   const initialLoadRef = useRef(true);
@@ -199,9 +201,15 @@ export default function BillingPage() {
     window.location.assign(url);
   }, []);
 
-  const loadData = useCallback(async (options: { preserveDialog?: boolean; background?: boolean; preservePageOnFailure?: boolean; sequenceRef?: { current: number } } = {}): Promise<BillingLoadResult | null> => {
-    const sequenceRef = options.sequenceRef ?? loadSeqRef;
-    const seq = ++sequenceRef.current;
+  const clearPendingTrialCheckoutRefresh = useCallback(() => {
+    trialCheckoutRefreshPendingRef.current = false;
+    pendingTrialCheckoutActionRef.current = null;
+    setTrialCheckoutRefreshPending(false);
+    setTrialCheckoutRefreshFailed(false);
+  }, []);
+
+  const loadData = useCallback(async (options: { preserveDialog?: boolean; background?: boolean; preservePageOnFailure?: boolean } = {}): Promise<BillingLoadResult | null> => {
+    const seq = ++loadSeqRef.current;
     if (!options.background) setOwnerOnly(false);
     if (!options.preserveDialog) {
       setChangeDialog(null);
@@ -219,33 +227,38 @@ export default function BillingPage() {
     let entitlementsResponse: EntitlementsResponse;
     try {
       const organization = await getEntitlementsWithOrganization(client);
-      if (!mountedRef.current || seq !== sequenceRef.current) return null;
+      if (!mountedRef.current || seq < latestAcceptedLoadSeqRef.current) return null;
       if (organization === null) {
+        latestAcceptedLoadSeqRef.current = seq;
         organizationIdRef.current = null;
+        clearPendingTrialCheckoutRefresh();
         window.location.assign("/onboarding");
         return null;
       }
       organizationIdRef.current = organization.organizationId;
       entitlementsResponse = organization.entitlements;
     } catch (caught) {
-      if (!mountedRef.current || seq !== sequenceRef.current) return null;
+      if (!mountedRef.current || seq < latestAcceptedLoadSeqRef.current) return null;
       if (options.background && !(caught instanceof FactroveApiError && caught.status === 401)) return null;
       const isAuthError = caught instanceof FactroveApiError && caught.status === 401;
       const isForbidden = caught instanceof FactroveApiError && caught.status === 403 && caught.code === "FORBIDDEN";
       if (options.preservePageOnFailure && !isAuthError && !isForbidden) {
-        setLoadFailedAfterEnabled(true);
+        setTrialCheckoutRefreshFailed(true);
         handleActionError(caught);
         return null;
       }
       organizationIdRef.current = null;
       if (isAuthError) {
         const enabled = await billingEnabledForInstance();
-        if (!mountedRef.current || seq !== sequenceRef.current) return null;
+        if (!mountedRef.current || seq < latestAcceptedLoadSeqRef.current) return null;
+        latestAcceptedLoadSeqRef.current = seq;
         if (enabled) window.location.assign(authPageHref("login", "/billing"));
         else setDisabled(true);
       } else {
+        latestAcceptedLoadSeqRef.current = seq;
         setDisabled(true);
       }
+      clearPendingTrialCheckoutRefresh();
       setEntitlements(null);
       setSubscription(null);
       setOfferedPlans([]);
@@ -258,9 +271,11 @@ export default function BillingPage() {
       return null;
     }
 
-    if (!mountedRef.current || seq !== sequenceRef.current) return null;
+    if (!mountedRef.current || seq < latestAcceptedLoadSeqRef.current) return null;
 
     if (entitlementsResponse.billing?.enabled !== true) {
+      latestAcceptedLoadSeqRef.current = seq;
+      clearPendingTrialCheckoutRefresh();
       setDisabled(true);
       setEntitlements(null);
       setSubscription(null);
@@ -288,7 +303,8 @@ export default function BillingPage() {
         client.listOfferedPlans(),
       ]);
 
-      if (!mountedRef.current || seq !== sequenceRef.current) return null;
+      if (!mountedRef.current || seq < latestAcceptedLoadSeqRef.current) return null;
+      latestAcceptedLoadSeqRef.current = seq;
 
       setEntitlements(entitlementsResponse);
       setSubscription(subscriptionResponse);
@@ -344,7 +360,7 @@ export default function BillingPage() {
           writeSessionStorage(checkoutTransactionStorageKey, returnedTransactionId);
           if (result.confirmed === undefined || result.settled === true || (result.confirmed === true && subscriptionResponse?.source === "provider")) {
             confirmedSubscriptionResponse = (await client.getBillingSubscription()).subscription;
-            if (mountedRef.current && seq === sequenceRef.current) {
+            if (mountedRef.current && seq >= latestAcceptedLoadSeqRef.current) {
               setSubscription(confirmedSubscriptionResponse);
               if (confirmedSubscriptionResponse !== null && !userSelectedIntervalRef.current) {
                 setSelectedInterval(confirmedSubscriptionResponse.interval);
@@ -370,7 +386,7 @@ export default function BillingPage() {
               checkoutTransactionRef.current = returnedTransactionId;
             }
             confirmedSubscriptionResponse = (await client.getBillingSubscription().catch(() => ({ subscription: subscriptionResponse }))).subscription;
-            if (mountedRef.current && seq === sequenceRef.current) {
+            if (mountedRef.current && seq >= latestAcceptedLoadSeqRef.current) {
               setSubscription(confirmedSubscriptionResponse);
               if (confirmedSubscriptionResponse !== null && !userSelectedIntervalRef.current) {
                 setSelectedInterval(confirmedSubscriptionResponse.interval);
@@ -379,7 +395,7 @@ export default function BillingPage() {
           }
         }
       }
-      if (!mountedRef.current || seq !== sequenceRef.current) return null;
+      if (!mountedRef.current || seq < latestAcceptedLoadSeqRef.current) return null;
       const confirmedCheckout = checkoutReturned && transactionConfirmed && !rejectedCheckoutTransactionRef.current && checkoutReturnConfirmed({
         hasConfirmedReturnTransaction: returnedTransactionId !== null && transactionSettled,
         hasOpenCheckout: openCheckoutResponse === true,
@@ -425,12 +441,14 @@ export default function BillingPage() {
       } else {
         paidBannerRefreshRef.current = false;
       }
-      return {
+      const acceptedResult = {
         entitlements: entitlementsResponse,
         subscription: confirmedSubscriptionResponse,
       };
+      resolvePendingTrialCheckoutAction(acceptedResult);
+      return acceptedResult;
     } catch (caught) {
-      if (!mountedRef.current || seq !== sequenceRef.current) return null;
+      if (!mountedRef.current || seq < latestAcceptedLoadSeqRef.current) return null;
 
       const isAuthError = caught instanceof FactroveApiError && caught.status === 401;
       const isForbidden = caught instanceof FactroveApiError && caught.status === 403 && caught.code === "FORBIDDEN";
@@ -438,13 +456,16 @@ export default function BillingPage() {
         setSuspended(entitlementsResponse.status === "suspended");
         setOwnerOnly(true);
       } else if (!options.background) {
-        setLoadFailedAfterEnabled(true);
+        if (options.preservePageOnFailure) setTrialCheckoutRefreshFailed(true);
+        else setLoadFailedAfterEnabled(true);
         handleActionError(caught);
       }
       if (options.preservePageOnFailure && !isAuthError && !isForbidden) {
         return null;
       }
       if (!options.background || (caught instanceof FactroveApiError && (caught.status === 401 || caught.status === 403))) {
+        latestAcceptedLoadSeqRef.current = seq;
+        clearPendingTrialCheckoutRefresh();
         setChangeDialog(null);
         setTrialCheckoutDialog(null);
         setTrialCheckoutError(null);
@@ -457,7 +478,7 @@ export default function BillingPage() {
       }
       return null;
     }
-  }, [handleActionError]);
+  }, [clearPendingTrialCheckoutRefresh, handleActionError]);
 
   // A refused action may mean the caller is no longer an owner, so the server decides what to show.
   const handleFailedAction = useCallback(
@@ -503,25 +524,14 @@ export default function BillingPage() {
     [handleFailedAction, startCheckout],
   );
 
-  const completeTrialCheckoutRefresh = useCallback(
-    async (action: TrialCheckoutPendingAction) => {
-      const refreshed = await loadData({
-        preserveDialog: true,
-        preservePageOnFailure: true,
-        sequenceRef: trialCheckoutRefreshSeqRef,
-      });
-      if (!mountedRef.current) {
-        trialCheckoutRefreshPendingRef.current = false;
-        pendingTrialCheckoutActionRef.current = null;
-        return;
-      }
-      if (refreshed === null) {
+  const resolvePendingTrialCheckoutAction = useCallback(
+    (refreshed: BillingLoadResult) => {
+      const action = pendingTrialCheckoutActionRef.current;
+      if (action === null) {
         return;
       }
 
-      trialCheckoutRefreshPendingRef.current = false;
-      pendingTrialCheckoutActionRef.current = null;
-      setTrialCheckoutRefreshPending(false);
+      clearPendingTrialCheckoutRefresh();
 
       if (
         refreshed.subscription === null &&
@@ -546,7 +556,24 @@ export default function BillingPage() {
 
       void subscribe(action.plan, action.extraSeats);
     },
-    [loadData, subscribe],
+    [clearPendingTrialCheckoutRefresh, subscribe],
+  );
+
+  const completeTrialCheckoutRefresh = useCallback(
+    async () => {
+      await loadData({
+        preserveDialog: true,
+        preservePageOnFailure: true,
+      });
+      if (!mountedRef.current) {
+        clearPendingTrialCheckoutRefresh();
+        return;
+      }
+      if (pendingTrialCheckoutActionRef.current !== null) {
+        setTrialCheckoutRefreshFailed(true);
+      }
+    },
+    [clearPendingTrialCheckoutRefresh, loadData],
   );
 
   const openTrialCheckoutDialog = useCallback(
@@ -561,15 +588,14 @@ export default function BillingPage() {
       trialCheckoutRefreshPendingRef.current = true;
       pendingTrialCheckoutActionRef.current = { plan, extraSeats, opener };
       setTrialCheckoutRefreshPending(true);
-      await completeTrialCheckoutRefresh({ plan, extraSeats, opener });
+      await completeTrialCheckoutRefresh();
     },
     [completeTrialCheckoutRefresh],
   );
 
   const retryFailedLoad = useCallback(() => {
-    const pendingAction = pendingTrialCheckoutActionRef.current;
-    if (pendingAction !== null) {
-      void completeTrialCheckoutRefresh(pendingAction);
+    if (pendingTrialCheckoutActionRef.current !== null) {
+      void completeTrialCheckoutRefresh();
       return;
     }
 
@@ -884,7 +910,7 @@ export default function BillingPage() {
           {actionError !== null && (
             <Alert variant="destructive" className="mb-4">
               <AlertDescription>{actionError}</AlertDescription>
-              {loadFailedAfterEnabled && (
+              {(loadFailedAfterEnabled || trialCheckoutRefreshFailed) && (
                 <Button
                   onClick={() => void retryFailedLoad()}
                 >
