@@ -6,7 +6,7 @@ import { CliConfigService } from "./cli-config.service.js";
 import { CliError } from "./cli-error.js";
 import { FACTROVE_CLIENT } from "./factrove-client.token.js";
 import { resolveProjectRef } from "./project-ref.js";
-import { loadRepoConfig } from "./repo-config.js";
+import { assertRepoConfigMatchesProject, loadRepoConfig } from "./repo-config.js";
 
 @Injectable()
 export class ListCommand {
@@ -43,6 +43,12 @@ export class ListCommand {
             }
             throw error;
           });
+        assertRepoConfigMatchesProject(
+          repo.configPath,
+          repo.config,
+          envelope.project,
+          "`--project` or `--all`",
+        );
         projectId = repo.config.projectId;
         repoProjectName = envelope.project.name;
       }

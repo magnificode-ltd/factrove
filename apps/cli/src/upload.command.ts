@@ -8,7 +8,7 @@ import { CliError } from "./cli-error.js";
 import { FACTROVE_CLIENT } from "./factrove-client.token.js";
 import { helpText } from "./parse-args.js";
 import { resolveProjectRef } from "./project-ref.js";
-import { loadRepoConfig } from "./repo-config.js";
+import { assertRepoConfigMatchesProject, loadRepoConfig, type RepoConfig } from "./repo-config.js";
 import { assertContentMatchesExtension, uploadPartType, UploadFileService } from "./upload-file.service.js";
 
 @Injectable()
@@ -41,7 +41,7 @@ export class UploadCommand {
 
     let projectId: string | undefined;
     let type = explicitType;
-    let repoProjectId: string | undefined;
+    let repoConfig: RepoConfig | undefined;
     let repoConfigPath: string | undefined;
     if (artifactId === null) {
       if (projectReference !== null) {
@@ -49,9 +49,9 @@ export class UploadCommand {
       } else if (!invocation.noProject) {
         const repo = await loadRepoConfig();
         if (repo.kind === "valid") {
-          repoProjectId = repo.config.projectId;
+          repoConfig = repo.config;
           repoConfigPath = repo.configPath;
-          projectId = repoProjectId;
+          projectId = repo.config.projectId;
           if (type === undefined) {
             type = "tech_spec";
           }
@@ -80,7 +80,7 @@ export class UploadCommand {
         name,
         type,
         projectId,
-        repoProjectId,
+        repoConfig,
         repoConfigPath,
         explicitType,
         json: invocation.json,
@@ -102,7 +102,7 @@ type UploadInput = {
   name?: string;
   type?: ArtifactType;
   projectId?: string;
-  repoProjectId?: string;
+  repoConfig?: RepoConfig;
   repoConfigPath?: string;
   explicitType?: ArtifactType;
   json: boolean;
@@ -120,24 +120,35 @@ async function uploadNewArtifact(
     name: input.name,
     type: input.type,
   };
+  const repoConfig = input.repoConfig;
+  const repoConfigPath = input.repoConfigPath;
   try {
+    if (repoConfig !== undefined && repoConfigPath !== undefined) {
+      const envelope = await callApi(apiUrl, () => client.getProject(repoConfig.projectId));
+      assertRepoConfigMatchesProject(
+        repoConfigPath,
+        repoConfig,
+        envelope.project,
+        "`--project` or `--no-project`",
+      );
+    }
     return await callApi(apiUrl, () =>
       client.uploadArtifact({ ...args, ...(input.projectId === undefined ? {} : { projectId: input.projectId }) }),
     );
   } catch (error) {
     if (
-      input.repoProjectId === undefined
-      || input.repoConfigPath === undefined
+      repoConfig === undefined
+      || repoConfigPath === undefined
       || !isInaccessibleProject(error)
     ) {
       throw error;
     }
     if (input.json || !process.stdin.isTTY) {
-      throw inaccessibleProjectError(error, input.repoProjectId, input.repoConfigPath);
+      throw inaccessibleProjectError(error, repoConfig.projectId, repoConfigPath);
     }
-    const uploadUnlinked = await promptUploadWithoutProject(input.repoProjectId, input.repoConfigPath);
+    const uploadUnlinked = await promptUploadWithoutProject(repoConfig.projectId, repoConfigPath);
     if (!uploadUnlinked) {
-      throw inaccessibleProjectError(error, input.repoProjectId, input.repoConfigPath);
+      throw inaccessibleProjectError(error, repoConfig.projectId, repoConfigPath);
     }
     return await callApi(apiUrl, () => client.uploadArtifact({ ...args, type: input.explicitType }));
   }

@@ -1,5 +1,6 @@
-import { execFile } from "node:child_process";
-import { lstat, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import type { Stats } from "node:fs";
+import { link, lstat, rename, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import type { FactroveProjectsClient } from "@factrove/api-client";
@@ -13,7 +14,7 @@ import {
 } from "@factrove/contracts";
 import { callApi } from "./api-call.js";
 import { CliError } from "./cli-error.js";
-import { gitRoot } from "./repo-config.js";
+import { gitRoot, runGit } from "./repo-config.js";
 
 export const PROJECT_INIT_NEXT_STEP =
   "Wrote factrove.json (IDs only, no secrets). Commit it and open a PR so teammates and agents share this project link.";
@@ -40,11 +41,14 @@ export async function runProjectInit(
     throw new CliError("INVALID_INPUT", "factrove project init must run inside a git repository.");
   }
   const configPath = join(root, "factrove.json");
-  if (await configExists(configPath) && !invocation.force) {
-    throw new CliError(
-      "INVALID_INPUT",
-      `factrove.json already exists at ${configPath}. Pass --force to overwrite it.`,
-    );
+  const existingConfig = await inspectConfigFile(configPath);
+  if (existingConfig !== undefined) {
+    if (!existingConfig.isFile()) {
+      throw configNotRegularFileError(configPath);
+    }
+    if (!invocation.force) {
+      throw configAlreadyExistsError(configPath);
+    }
   }
 
   const remoteUrl = await resolveRemoteUrl(root);
@@ -93,11 +97,11 @@ export async function runProjectInit(
     }
   }
 
-  await writeRepoConfigFile(configPath, {
+  await writeRepoConfigFile(root, configPath, {
     projectId,
     repositoryProviderDomain,
     repositoryId,
-  });
+  }, invocation.force);
   if (await isGitIgnored(root)) {
     process.stderr.write(
       "Warning: factrove.json is ignored by git. Update .gitignore so teammates and agents can share the project link.\n",
@@ -209,25 +213,18 @@ async function gitRemoteNames(root: string): Promise<string[]> {
   return stdout.split(/\r?\n/u).map((line) => line.trim()).filter((line) => line.length > 0);
 }
 
-function gitOutput(root: string, args: string[]): Promise<string> {
-  return new Promise((resolve, reject) => {
-    execFile("git", args, { cwd: root }, (error, stdout, stderr) => {
-      if (error) {
-        const detail = stderr.trim() || error.message;
-        reject(new CliError("INVALID_INPUT", `git ${args.join(" ")} failed: ${detail}`));
-        return;
-      }
-      resolve(stdout);
-    });
-  });
+async function gitOutput(root: string, args: string[]): Promise<string> {
+  const { error, stdout, stderr } = await runGit(root, args);
+  if (error) {
+    const detail = stderr.trim() || error.message;
+    throw new CliError("INVALID_INPUT", `git ${args.join(" ")} failed: ${detail}`);
+  }
+  return stdout;
 }
 
-function isGitIgnored(root: string): Promise<boolean> {
-  return new Promise((resolve) => {
-    execFile("git", ["check-ignore", "factrove.json"], { cwd: root }, (error) => {
-      resolve(error === null);
-    });
-  });
+async function isGitIgnored(root: string): Promise<boolean> {
+  const { error } = await runGit(root, ["check-ignore", "factrove.json"]);
+  return error === null;
 }
 
 function hasRepository(project: ProjectDto): boolean {
@@ -298,23 +295,75 @@ async function ask(question: string): Promise<string> {
   }
 }
 
-async function configExists(configPath: string): Promise<boolean> {
+async function inspectConfigFile(configPath: string): Promise<Stats | undefined> {
   try {
-    await lstat(configPath);
-    return true;
+    return await lstat(configPath);
   } catch (error) {
     if (errorCode(error) === "ENOENT") {
-      return false;
+      return undefined;
     }
     const reason = error instanceof Error ? error.message : String(error);
     throw new CliError("INVALID_INPUT", `Could not check factrove.json at ${configPath}: ${reason}`);
   }
 }
 
-async function writeRepoConfigFile(configPath: string, config: ParsedGitRemote & { projectId: string }): Promise<void> {
+function configAlreadyExistsError(configPath: string): CliError {
+  return new CliError(
+    "INVALID_INPUT",
+    `factrove.json already exists at ${configPath}. Pass --force to overwrite it.`,
+  );
+}
+
+function configNotRegularFileError(configPath: string): CliError {
+  return new CliError(
+    "INVALID_INPUT",
+    `factrove.json at ${configPath} is not a regular file; symlinks, directories, and other special files are refused even with --force.`,
+  );
+}
+
+async function writeRepoConfigFile(
+  root: string,
+  configPath: string,
+  config: ParsedGitRemote & { projectId: string },
+  force: boolean,
+): Promise<void> {
+  const tempPath = join(root, `.factrove.json.${randomUUID()}.tmp`);
   try {
-    await writeFile(configPath, `${JSON.stringify(config, null, 2)}\n`, "utf8");
+    await writeFile(tempPath, `${JSON.stringify(config, null, 2)}\n`, {
+      encoding: "utf8",
+      flag: "wx",
+    });
+    if (force) {
+      const target = await inspectConfigFile(configPath);
+      if (target !== undefined && !target.isFile()) {
+        throw configNotRegularFileError(configPath);
+      }
+      await rename(tempPath, configPath);
+    } else {
+      try {
+        await link(tempPath, configPath);
+      } catch (error) {
+        if (errorCode(error) === "EEXIST") {
+          throw configAlreadyExistsError(configPath);
+        }
+        throw error;
+      }
+      await unlink(tempPath);
+    }
   } catch (error) {
+    await unlink(tempPath).catch((cleanupError) => {
+      if (errorCode(cleanupError) !== "ENOENT") {
+        const reason = error instanceof Error ? error.message : String(error);
+        const cleanupReason = cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
+        throw new CliError(
+          "INVALID_INPUT",
+          `Could not write factrove.json at ${configPath}: ${reason}; could not remove temporary file ${tempPath}: ${cleanupReason}`,
+        );
+      }
+    });
+    if (error instanceof CliError) {
+      throw error;
+    }
     const reason = error instanceof Error ? error.message : String(error);
     throw new CliError("INVALID_INPUT", `Could not write factrove.json at ${configPath}: ${reason}`);
   }

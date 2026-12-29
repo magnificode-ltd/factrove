@@ -1,10 +1,10 @@
 import { execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { CliError } from "../src/cli-error.js";
-import { loadRepoConfig } from "../src/repo-config.js";
+import { gitRoot, loadRepoConfig } from "../src/repo-config.js";
 
 const projectId = "22222222-2222-4222-8222-222222222222";
 const config = {
@@ -43,6 +43,149 @@ describe("factrove.json repo lookup", () => {
     expect(await loadRepoConfig(nested)).toEqual({ kind: "no-repo" });
   });
 
+  it("reports malformed JSON without JSON.parse details or file contents", async () => {
+    const root = await makeGitRepo();
+    const configPath = join(root, "factrove.json");
+    const secret = "synthetic-secret-token-42";
+    await writeFile(configPath, `{"projectId": "${secret}", "repositoryProviderDomain": "github.com"`);
+
+    try {
+      await loadRepoConfig(root);
+      throw new Error("expected loadRepoConfig to reject");
+    } catch (error) {
+      expect(error).toBeInstanceOf(CliError);
+      expect((error as Error).message).toBe(`Invalid factrove.json at ${configPath}: invalid JSON syntax.`);
+      expect((error as Error).message).not.toContain(secret);
+    }
+  });
+
+  it("normalizes valid repository fields", async () => {
+    const root = await makeGitRepo();
+    const configPath = join(root, "factrove.json");
+    await writeFile(
+      configPath,
+      JSON.stringify({
+        projectId,
+        repositoryProviderDomain: " GitHub.COM ",
+        repositoryId: " Acme/Acme-Backend ",
+      }),
+    );
+
+    expect(await loadRepoConfig(root)).toEqual({
+      kind: "valid",
+      configPath,
+      config: {
+        projectId,
+        repositoryProviderDomain: "github.com",
+        repositoryId: "acme/acme-backend",
+      },
+    });
+  });
+
+  it("rejects extra keys without echoing file contents", async () => {
+    const root = await makeGitRepo();
+    const configPath = join(root, "factrove.json");
+    const secret = "synthetic-extra-secret-42";
+    await writeFile(configPath, JSON.stringify({ ...config, secret }));
+
+    try {
+      await loadRepoConfig(root);
+      throw new Error("expected loadRepoConfig to reject");
+    } catch (error) {
+      expect(error).toBeInstanceOf(CliError);
+      expect((error as Error).message).toBe(
+        `Invalid factrove.json at ${configPath}: expected exactly the keys projectId, repositoryProviderDomain, and repositoryId; extra keys are not allowed.`,
+      );
+      expect((error as Error).message).not.toContain(secret);
+    }
+  });
+
+  it("rejects invalid repository domains and ids", async () => {
+    const root = await makeGitRepo();
+    const configPath = join(root, "factrove.json");
+
+    await writeFile(
+      configPath,
+      JSON.stringify({ ...config, repositoryProviderDomain: "https://github.com/acme" }),
+    );
+    await expectInvalidConfig(root, configPath, /repositoryProviderDomain must be a hostname/);
+
+    await writeFile(configPath, JSON.stringify({ ...config, repositoryId: "acme" }));
+    await expectInvalidConfig(root, configPath, /repositoryId must be a slash-separated repository path/);
+  });
+
+  it("rejects a config whose repository fields are not both set", async () => {
+    const root = await makeGitRepo();
+    const configPath = join(root, "factrove.json");
+
+    await writeFile(
+      configPath,
+      JSON.stringify({ projectId, repositoryProviderDomain: " ", repositoryId: "acme/backend" }),
+    );
+    await expectInvalidConfig(
+      root,
+      configPath,
+      /repositoryProviderDomain and repositoryId must both be set/,
+    );
+
+    await writeFile(
+      configPath,
+      JSON.stringify({ projectId, repositoryProviderDomain: "github.com", repositoryId: "" }),
+    );
+    await expectInvalidConfig(
+      root,
+      configPath,
+      /repositoryProviderDomain and repositoryId must both be set/,
+    );
+  });
+
+  it("returns the git root without trimming whitespace beyond the trailing newline", async () => {
+    const parent = await makeTemp();
+    const root = join(parent, "repo with trailing space ");
+    await mkdir(root);
+    execFileSync("git", ["init", "-q"], { cwd: root });
+
+    expect(await gitRoot(root)).toBe(root);
+  });
+
+  it("returns undefined when git exits 128 and reports not a git repository", async () => {
+    const directory = await makeTemp();
+    const bin = await fakeGit(
+      "#!/bin/sh\nprintf '%s\\n' 'fatal: not a git repository (or any of the parent directories): .git' >&2\nexit 128\n",
+    );
+
+    await withPath(`${bin}:${process.env.PATH ?? ""}`, async () => {
+      expect(await gitRoot(directory)).toBeUndefined();
+    });
+  });
+
+  it("throws a CliError for git failures other than a missing repository", async () => {
+    const directory = await makeTemp();
+
+    const dubious = await fakeGit(
+      "#!/bin/sh\nprintf '%s\\n' 'fatal: detected dubious ownership in repository at /repo' >&2\nexit 128\n",
+    );
+    await withPath(`${dubious}:${process.env.PATH ?? ""}`, async () => {
+      await expectGitRootError(directory, /dubious ownership/);
+    });
+
+    const wrongExit = await fakeGit(
+      "#!/bin/sh\nprintf '%s\\n' 'fatal: not a git repository (or any of the parent directories): .git' >&2\nexit 1\n",
+    );
+    await withPath(`${wrongExit}:${process.env.PATH ?? ""}`, async () => {
+      await expectGitRootError(directory, /not a git repository/);
+    });
+  });
+
+  it("throws a CliError when git cannot be started", async () => {
+    const directory = await makeTemp();
+    const emptyBin = await makeTemp();
+
+    await withPath(emptyBin, async () => {
+      await expectGitRootError(directory, /git/);
+    });
+  });
+
   it("distinguishes a missing factrove.json from an invalid one", async () => {
     const root = await makeGitRepo();
     expect(await loadRepoConfig(root)).toEqual({
@@ -77,6 +220,26 @@ describe("factrove.json repo lookup", () => {
     await expectInvalidConfig(root, configPath, /repositoryId must be a string/);
   });
 
+  it("rejects a symlinked factrove.json", async () => {
+    const root = await makeGitRepo();
+    const configPath = join(root, "factrove.json");
+    const target = join(root, "config-target.json");
+    await writeFile(target, JSON.stringify(config));
+    await symlink(target, configPath);
+    await expectInvalidConfig(
+      root,
+      configPath,
+      /config must be a regular file, not a symlink or special file/,
+    );
+  });
+
+  it("rejects a factrove.json larger than 16 KiB before reading it", async () => {
+    const root = await makeGitRepo();
+    const configPath = join(root, "factrove.json");
+    await writeFile(configPath, Buffer.alloc(16 * 1024 + 1, 0x20));
+    await expectInvalidConfig(root, configPath, /16 KiB/);
+  });
+
   it("reports an unreadable factrove.json with its path", async () => {
     const root = await makeGitRepo();
     const configPath = join(root, "factrove.json");
@@ -89,6 +252,34 @@ async function makeTemp(): Promise<string> {
   const directory = await mkdtemp(join(tmpdir(), "factrove-repo-config-"));
   cleanup.push(() => rm(directory, { recursive: true, force: true }));
   return directory;
+}
+
+async function fakeGit(script: string): Promise<string> {
+  const bin = await makeTemp();
+  const executable = join(bin, "git");
+  await writeFile(executable, script);
+  await chmod(executable, 0o755);
+  return bin;
+}
+
+async function withPath(pathValue: string, run: () => Promise<void>): Promise<void> {
+  const original = process.env.PATH;
+  process.env.PATH = pathValue;
+  try {
+    await run();
+  } finally {
+    process.env.PATH = original;
+  }
+}
+
+async function expectGitRootError(directory: string, message: RegExp): Promise<void> {
+  try {
+    await gitRoot(directory);
+    throw new Error("expected gitRoot to reject");
+  } catch (error) {
+    expect(error).toBeInstanceOf(CliError);
+    expect((error as Error).message).toMatch(message);
+  }
 }
 
 async function makeGitRepo(): Promise<string> {

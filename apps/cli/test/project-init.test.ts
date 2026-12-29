@@ -1,6 +1,17 @@
-import { describe, expect, it } from "vitest";
+import { execFileSync } from "node:child_process";
+import { lstat, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { FactroveProjectsClient } from "@factrove/api-client";
+import { afterEach, describe, expect, it } from "vitest";
 import { CliError } from "../src/cli-error.js";
-import { parseGitRemoteUrl } from "../src/project-init.command.js";
+import { parseGitRemoteUrl, runProjectInit } from "../src/project-init.command.js";
+
+const cleanup: Array<() => Promise<void>> = [];
+
+afterEach(async () => {
+  await Promise.all(cleanup.splice(0).map((remove) => remove()));
+});
 
 describe("git remote URL parsing", () => {
   const expected = {
@@ -71,6 +82,72 @@ describe("git remote URL parsing", () => {
   });
 });
 
+describe("factrove project init config publishing", () => {
+  it("refuses a symlinked factrove.json with --force and leaves its target unchanged", async () => {
+    const root = await makeGitRepo();
+    const targetDirectory = await makeTemp();
+    const configPath = join(root, "factrove.json");
+    const targetPath = join(targetDirectory, "outside.json");
+    const targetContents = '{"projectId":"outside"}\n';
+    await writeFile(targetPath, targetContents);
+    await symlink(targetPath, configPath);
+    let apiCalled = false;
+    const client = {
+      listProjects: async () => {
+        apiCalled = true;
+        throw new Error("listProjects should not be called");
+      },
+    } as unknown as FactroveProjectsClient;
+
+    await expectCliError(
+      () => inDirectory(root, () => runProjectInit({
+        apiUrl: "http://127.0.0.1:3999",
+        json: true,
+        force: true,
+        yes: true,
+        name: null,
+      }, client)),
+      `factrove.json at ${configPath} is not a regular file; symlinks, directories, and other special files are refused even with --force.`,
+    );
+    expect(apiCalled).toBe(false);
+    expect((await lstat(configPath)).isSymbolicLink()).toBe(true);
+    expect(await readFile(targetPath, "utf8")).toBe(targetContents);
+    expect((await readdir(root)).filter((name) => name.includes(".tmp"))).toEqual([]);
+  });
+
+  it("does not overwrite an existing factrove.json without --force", async () => {
+    const root = await makeGitRepo();
+    const configPath = join(root, "factrove.json");
+    const existing = `${JSON.stringify({
+      projectId: "33333333-3333-4333-8333-333333333333",
+      repositoryProviderDomain: "gitlab.com",
+      repositoryId: "acme/old",
+    }, null, 2)}\n`;
+    await writeFile(configPath, existing);
+    let apiCalled = false;
+    const client = {
+      listProjects: async () => {
+        apiCalled = true;
+        throw new Error("listProjects should not be called");
+      },
+    } as unknown as FactroveProjectsClient;
+
+    await expectCliError(
+      () => inDirectory(root, () => runProjectInit({
+        apiUrl: "http://127.0.0.1:3999",
+        json: true,
+        force: false,
+        yes: true,
+        name: null,
+      }, client)),
+      `factrove.json already exists at ${configPath}. Pass --force to overwrite it.`,
+    );
+    expect(apiCalled).toBe(false);
+    expect(await readFile(configPath, "utf8")).toBe(existing);
+    expect((await readdir(root)).filter((name) => name.includes(".tmp"))).toEqual([]);
+  });
+});
+
 function expectFailure(value: string, message: RegExp): void {
   try {
     parseGitRemoteUrl(value);
@@ -79,5 +156,38 @@ function expectFailure(value: string, message: RegExp): void {
     expect(error).toBeInstanceOf(CliError);
     expect((error as Error).message).toMatch(message);
     expect((error as Error).message).not.toContain("secret");
+  }
+}
+
+async function expectCliError(run: () => Promise<void>, message: string): Promise<void> {
+  try {
+    await run();
+    throw new Error("expected project init to reject");
+  } catch (error) {
+    expect(error).toBeInstanceOf(CliError);
+    expect((error as Error).message).toBe(message);
+  }
+}
+
+async function makeTemp(): Promise<string> {
+  const directory = await mkdtemp(join(tmpdir(), "factrove-project-init-"));
+  cleanup.push(() => rm(directory, { recursive: true, force: true }));
+  return directory;
+}
+
+async function makeGitRepo(): Promise<string> {
+  const directory = await makeTemp();
+  execFileSync("git", ["init", "-q"], { cwd: directory });
+  execFileSync("git", ["remote", "add", "origin", "https://github.com/acme/acme-backend.git"], { cwd: directory });
+  return directory;
+}
+
+async function inDirectory<T>(directory: string, run: () => Promise<T>): Promise<T> {
+  const original = process.cwd();
+  process.chdir(directory);
+  try {
+    return await run();
+  } finally {
+    process.chdir(original);
   }
 }

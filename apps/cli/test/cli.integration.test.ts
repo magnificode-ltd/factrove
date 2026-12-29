@@ -1900,13 +1900,21 @@ describe("factrove.json repo linking", () => {
     const nested = join(root, "packages", "app");
     await mkdir(nested, { recursive: true });
     await writeFile(join(nested, "spec.html"), "<h1>Spec</h1>");
-    const stub = await startStub(() => accepted(11));
+    const stub = await startStub((request) => {
+      if (request.method === "GET" && request.url === `/api/v1/projects/${projectId}`) {
+        return { status: 200, body: { project: projectRecord } };
+      }
+      if (request.method === "POST" && request.url === "/api/v1/artifacts") {
+        return accepted(11);
+      }
+      throw new Error(`unexpected request ${request.method} ${request.url}`);
+    });
 
     const auto = await runCli(["upload", "spec.html", "--api-url", stub.url], { cwd: nested });
     expect(auto.code).toBe(0);
     expect(auto.stdout).toBe(`${artifactId}\n`);
     expect(auto.stderr).toBe("");
-    const autoParts = multipartParts(stub.requests[0]?.contentType ?? "", stub.requests[0]?.body ?? Buffer.alloc(0));
+    const autoParts = multipartParts(stub.requests[1]?.contentType ?? "", stub.requests[1]?.body ?? Buffer.alloc(0));
     expect(autoParts.find((part) => part.name === "projectId")?.data.toString("utf8")).toBe(projectId);
     expect(autoParts.find((part) => part.name === "type")?.data.toString("utf8")).toBe("tech_spec");
 
@@ -1916,11 +1924,17 @@ describe("factrove.json repo linking", () => {
     );
     expect(explicitType.code).toBe(0);
     const explicitParts = multipartParts(
-      stub.requests[1]?.contentType ?? "",
-      stub.requests[1]?.body ?? Buffer.alloc(0),
+      stub.requests[3]?.contentType ?? "",
+      stub.requests[3]?.body ?? Buffer.alloc(0),
     );
     expect(explicitParts.find((part) => part.name === "projectId")?.data.toString("utf8")).toBe(projectId);
     expect(explicitParts.find((part) => part.name === "type")?.data.toString("utf8")).toBe("general");
+    expect(stub.requests.map((request) => `${request.method} ${request.url}`)).toEqual([
+      `GET /api/v1/projects/${projectId}`,
+      "POST /api/v1/artifacts",
+      `GET /api/v1/projects/${projectId}`,
+      "POST /api/v1/artifacts",
+    ]);
   });
 
   it("upload --project overrides factrove.json and --no-project skips it", async () => {
@@ -1999,6 +2013,103 @@ describe("factrove.json repo linking", () => {
     expect(stub.requests).toHaveLength(0);
   });
 
+  it("reports malformed factrove.json without leaking its contents in text and JSON modes", async () => {
+    const root = await makeGitRepo();
+    await writeFile(join(root, "spec.html"), "<h1>Spec</h1>");
+    const configPath = join(root, "factrove.json");
+    const secret = "synthetic-secret-token-42";
+    await writeFile(configPath, `{"projectId": "${secret}", "repositoryProviderDomain": "github.com"`);
+    const stub = await startStub(() => accepted(11));
+
+    const plain = await runCli(["upload", "spec.html", "--api-url", stub.url], { cwd: root });
+    expect(plain.code).toBe(1);
+    expect(plain.stdout).toBe("");
+    expect(plain.stderr).toBe(`INVALID_INPUT: Invalid factrove.json at ${configPath}: invalid JSON syntax.\n`);
+    expect(plain.stderr).not.toContain(secret);
+
+    const json = await runCli(["upload", "spec.html", "--json", "--api-url", stub.url], { cwd: root });
+    expect(json.code).toBe(1);
+    expect(json.stdout).toBe("");
+    expect(json.stderr).not.toContain(secret);
+    const payload = JSON.parse(json.stderr) as { error: { code: string; message: string } };
+    expect(payload.error.code).toBe("INVALID_INPUT");
+    expect(payload.error.message).toBe(`Invalid factrove.json at ${configPath}: invalid JSON syntax.`);
+    expect(stub.requests).toHaveLength(0);
+  });
+
+  it("upload rejects factrove.json when its repository disagrees with the project", async () => {
+    const root = await makeGitRepo();
+    await writeRepoConfig(root, {
+      repositoryProviderDomain: "gitlab.com",
+      repositoryId: "acme/backend",
+    });
+    await writeFile(join(root, "spec.html"), "<h1>Spec</h1>");
+    const stub = await startStub((request) => {
+      if (request.method === "GET" && request.url === `/api/v1/projects/${projectId}`) {
+        return { status: 200, body: { project: projectRecord } };
+      }
+      if (request.method === "POST" && request.url === "/api/v1/artifacts") {
+        return accepted(11);
+      }
+      throw new Error(`unexpected request ${request.method} ${request.url}`);
+    });
+
+    const mismatch = await runCli(["upload", "spec.html", "--api-url", stub.url], { cwd: root });
+    expect(mismatch.code).toBe(1);
+    expect(mismatch.stdout).toBe("");
+    expect(mismatch.stderr).toContain(`factrove.json at ${join(root, "factrove.json")}`);
+    expect(mismatch.stderr).toContain("factrove project init --force");
+    expect(mismatch.stderr).toContain("--project");
+    expect(mismatch.stderr).toContain("--no-project");
+    expect(stub.requests.map((request) => `${request.method} ${request.url}`)).toEqual([
+      `GET /api/v1/projects/${projectId}`,
+    ]);
+
+    const explicit = await runCli(
+      ["upload", "spec.html", "--project", otherProjectId, "--api-url", stub.url],
+      { cwd: root },
+    );
+    expect(explicit.code).toBe(0);
+    expect(explicit.stderr).toBe("");
+    expect(stub.requests).toHaveLength(2);
+    expect(stub.requests[1]?.url).toBe("/api/v1/artifacts");
+  });
+
+  it("list rejects factrove.json when its repository disagrees with the project", async () => {
+    const root = await makeGitRepo();
+    await writeRepoConfig(root, { repositoryId: "acme/other-repo" });
+    const stub = await startStub((request) => {
+      if (request.method === "GET" && request.url === `/api/v1/projects/${projectId}`) {
+        return { status: 200, body: { project: projectRecord } };
+      }
+      if (request.method === "GET" && request.url?.startsWith("/api/v1/artifacts?")) {
+        return { status: 200, body: { items: [] } };
+      }
+      throw new Error(`unexpected request ${request.method} ${request.url}`);
+    });
+
+    const mismatch = await runCli(["list"], { cwd: root, env: { FACTROVE_API_URL: stub.url } });
+    expect(mismatch.code).toBe(1);
+    expect(mismatch.stdout).toBe("");
+    expect(mismatch.stderr).toContain(`factrove.json at ${join(root, "factrove.json")}`);
+    expect(mismatch.stderr).toContain("factrove project init --force");
+    expect(mismatch.stderr).toContain("--project");
+    expect(mismatch.stderr).toContain("--all");
+    expect(stub.requests.map((request) => `${request.method} ${request.url}`)).toEqual([
+      `GET /api/v1/projects/${projectId}`,
+    ]);
+
+    const explicit = await runCli(
+      ["list", "--project", otherProjectId],
+      { cwd: root, env: { FACTROVE_API_URL: stub.url } },
+    );
+    expect(explicit.code).toBe(0);
+    expect(explicit.stdout).toBe("");
+    expect(explicit.stderr).toBe("");
+    expect(stub.requests).toHaveLength(2);
+    expect(stub.requests[1]?.url).toBe(`/api/v1/artifacts?view=mine&projectId=${otherProjectId}`);
+  });
+
   it("prompts to upload without a project when the factrove.json project is inaccessible", async () => {
     const root = await makeGitRepo();
     await writeRepoConfig(root);
@@ -2006,14 +2117,13 @@ describe("factrove.json repo linking", () => {
 
     const inaccessible = () =>
       startStub((request) => {
+        if (request.method === "GET" && request.url === `/api/v1/projects/${projectId}`) {
+          return {
+            status: 404,
+            body: { error: { code: "PROJECT_NOT_FOUND", message: "Project was not found." } },
+          };
+        }
         if (request.method === "POST" && request.url === "/api/v1/artifacts") {
-          const parts = multipartParts(request.contentType ?? "", request.body ?? Buffer.alloc(0));
-          if (parts.find((part) => part.name === "projectId")?.data.toString("utf8") === projectId) {
-            return {
-              status: 404,
-              body: { error: { code: "PROJECT_NOT_FOUND", message: "Project was not found." } },
-            };
-          }
           return accepted(11);
         }
         throw new Error(`unexpected request ${request.method} ${request.url}`);
@@ -2069,14 +2179,13 @@ describe("factrove.json repo linking", () => {
     expect(jsonStub.requests).toHaveLength(1);
 
     const forbiddenStub = await startStub((request) => {
+      if (request.method === "GET" && request.url === `/api/v1/projects/${projectId}`) {
+        return {
+          status: 403,
+          body: { error: { code: "FORBIDDEN", message: "This request origin is not allowed." } },
+        };
+      }
       if (request.method === "POST" && request.url === "/api/v1/artifacts") {
-        const parts = multipartParts(request.contentType ?? "", request.body ?? Buffer.alloc(0));
-        if (parts.find((part) => part.name === "projectId") !== undefined) {
-          return {
-            status: 403,
-            body: { error: { code: "FORBIDDEN", message: "This request origin is not allowed." } },
-          };
-        }
         return accepted(11);
       }
       throw new Error(`unexpected request ${request.method} ${request.url}`);
@@ -3018,14 +3127,21 @@ async function makeGitRepoWithRemotes(remotes: Array<[string, string]>): Promise
   return directory;
 }
 
-async function writeRepoConfig(root: string, configProjectId: string = projectId): Promise<void> {
+async function writeRepoConfig(
+  root: string,
+  overrides: {
+    projectId?: string;
+    repositoryProviderDomain?: string;
+    repositoryId?: string;
+  } = {},
+): Promise<void> {
   await writeFile(
     join(root, "factrove.json"),
     `${JSON.stringify(
       {
-        projectId: configProjectId,
-        repositoryProviderDomain: "github.com",
-        repositoryId: "acme/acme-backend",
+        projectId: overrides.projectId ?? projectId,
+        repositoryProviderDomain: overrides.repositoryProviderDomain ?? "github.com",
+        repositoryId: overrides.repositoryId ?? "acme/acme-backend",
       },
       null,
       2,
