@@ -1,7 +1,7 @@
 /**
  * @vitest-environment happy-dom
  */
-import { act } from "react";
+import { StrictMode, act } from "react";
 Reflect.set(globalThis, "IS_REACT_ACT_ENVIRONMENT", true);
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -293,9 +293,17 @@ function mockEnabledBilling({
   });
 }
 
-async function renderBillingPage(props: Record<string, unknown>) {
+async function renderBillingPage(props: Record<string, unknown>, strict = false) {
   act(() => {
-    root.render(<BillingPage {...props} />);
+    root.render(
+      strict ? (
+        <StrictMode>
+          <BillingPage {...props} />
+        </StrictMode>
+      ) : (
+        <BillingPage {...props} />
+      ),
+    );
   });
   await flush();
 }
@@ -706,6 +714,188 @@ it("omits the seat drop when the selected Team plan has the trial's included sea
     "Tax is calculated at checkout based on your location.",
   );
   expect(dialog?.textContent).not.toContain("Included seats will drop");
+});
+
+it("blocks cancel and Escape while trial checkout is opening, then redirects when it resolves", async () => {
+  mockEnabledBilling({
+    banner: {
+      text: "Your free trial ends in 14 days. Choose a plan in Billing.",
+    },
+    memberLimit: 10,
+    subscription: null,
+    plans: trialOfferedPlans,
+  });
+  await renderBillingPage(billingProps("owner"));
+  await clickButton("Subscribe");
+
+  const checkout = deferred<{ url: string }>();
+  vi.mocked(createCheckoutSession).mockImplementationOnce(() => checkout.promise);
+
+  await act(async () => {
+    dialogButtonByText("Continue to checkout")?.click();
+  });
+  await flush();
+
+  const dialog = document.querySelector('[role="dialog"]');
+  expect(dialog?.textContent).toContain("Opening checkout…");
+  const cancel = dialogButtonByText("Cancel");
+  expect(cancel?.hasAttribute("disabled")).toBe(true);
+  cancel?.click();
+  document.body.dispatchEvent(
+    new KeyboardEvent("keydown", {
+      key: "Escape",
+      bubbles: true,
+      cancelable: true,
+    }),
+  );
+  await flush();
+
+  expect(document.querySelector('[role="dialog"]')).toBe(dialog);
+  expect(assignSpy).not.toHaveBeenCalled();
+
+  checkout.resolve({ url: checkoutUrl });
+  await flush();
+
+  expect(createCheckoutSession).toHaveBeenCalledTimes(1);
+  expect(assignSpy).toHaveBeenCalledWith(checkoutUrl);
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
+});
+
+it("uses the trial plan seats for the notice during an open Standard checkout", async () => {
+  mockEnabledBilling({
+    banner: {
+      text: "Your free trial ends in 14 days. Choose a plan in Billing.",
+    },
+    memberLimit: 1,
+    subscription: null,
+    plans: trialOfferedPlans,
+  });
+  vi.mocked(getBillingSubscription).mockResolvedValue({
+    subscription: null,
+    canManage: true,
+    openCheckout: true,
+    openCheckoutTransactionId,
+  });
+  await renderBillingPage(billingProps("owner"));
+
+  await clickButton("Subscribe");
+
+  const dialog = document.querySelector('[role="dialog"]');
+  expect(dialog?.textContent).toContain(
+    "Paying now ends your free trial immediately, with 14 days remaining.",
+  );
+  expect(dialog?.textContent).toContain(
+    "Included seats will drop from 10 seats to 1 seat.",
+  );
+  expect(createCheckoutSession).not.toHaveBeenCalled();
+});
+
+it("refreshes trial days before opening the confirmation", async () => {
+  mockEnabledBilling({
+    banner: {
+      text: "Your free trial ends in 14 days. Choose a plan in Billing.",
+    },
+    memberLimit: 10,
+    subscription: null,
+    plans: trialOfferedPlans,
+  });
+  await renderBillingPage(billingProps("owner"));
+  vi.mocked(getEntitlements).mockResolvedValueOnce({
+    status: "active",
+    limits: { members: 10 },
+    banner: {
+      text: "Your free trial ends in 3 days. Choose a plan in Billing.",
+    },
+    billing: { enabled: true },
+  });
+
+  await clickButton("Subscribe");
+
+  expect(getEntitlements).toHaveBeenCalledTimes(2);
+  const dialog = document.querySelector('[role="dialog"]');
+  expect(dialog?.textContent).toContain(
+    "Paying now ends your free trial immediately, with 3 days remaining.",
+  );
+  expect(createCheckoutSession).not.toHaveBeenCalled();
+});
+
+it("opens checkout directly when a displayed trial expires before Subscribe", async () => {
+  mockEnabledBilling({
+    banner: {
+      text: "Your free trial ends in 14 days. Choose a plan in Billing.",
+    },
+    memberLimit: 10,
+    subscription: null,
+    plans: trialOfferedPlans,
+  });
+  await renderBillingPage(billingProps("owner"));
+  vi.mocked(getEntitlements).mockResolvedValueOnce({
+    status: "suspended",
+    limits: { members: 0 },
+    banner: null,
+    billing: { enabled: true },
+  });
+
+  await clickButton("Subscribe");
+
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
+  expect(createCheckoutSession).toHaveBeenCalledWith({
+    plan: "standard",
+    interval: "month",
+    extraSeats: 0,
+  });
+  expect(assignSpy).toHaveBeenCalledWith(checkoutUrl);
+});
+
+it("makes the trial checkout confirmation scrollable within the viewport", async () => {
+  mockEnabledBilling({
+    banner: {
+      text: "Your free trial ends in 14 days. Choose a plan in Billing.",
+    },
+    memberLimit: 10,
+    subscription: null,
+    plans: trialOfferedPlans,
+  });
+  await renderBillingPage(billingProps("owner"));
+
+  await clickButton("Subscribe");
+
+  const dialog = document.querySelector(
+    '[data-testid="trial-checkout-dialog"]',
+  );
+  expect(dialog?.className).toContain(
+    "max-h-[min(40rem,calc(100dvh-2rem))]",
+  );
+  expect(dialog?.className).toContain("overflow-y-auto");
+  expect(dialog?.className).not.toContain("overflow-hidden");
+});
+
+it("restores focus to Subscribe after Escape dismissal under Strict Mode", async () => {
+  mockEnabledBilling({
+    banner: {
+      text: "Your free trial ends in 14 days. Choose a plan in Billing.",
+    },
+    memberLimit: 10,
+    subscription: null,
+    plans: trialOfferedPlans,
+  });
+  await renderBillingPage(billingProps("owner"), true);
+
+  const subscribeButton = buttonByText("Subscribe");
+  await clickButton("Subscribe");
+  expect(document.querySelector('[role="dialog"]')).not.toBeNull();
+
+  document.body.dispatchEvent(
+    new KeyboardEvent("keydown", {
+      key: "Escape",
+      bubbles: true,
+      cancelable: true,
+    }),
+  );
+  await flush();
+
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
+  expect(document.activeElement).toBe(subscribeButton);
 });
 
 it("updates Team plan totals live for monthly and yearly extra seats", async () => {
