@@ -150,7 +150,12 @@ function expectProjectFilter(html: string, choice: string) {
   expect(trigger).toContain("w-full");
   expect(trigger).toContain("min-w-0");
   expect(trigger).toContain("max-w-full");
-  expect(trigger).toContain("whitespace-normal");
+  const triggerControl = trigger.match(/<button\b[^>]*>/)?.[0] ?? "";
+  expect(triggerControl).toContain("truncate");
+  expect(triggerControl).toContain("*:data-[slot=select-value]:min-w-0");
+  expect(triggerControl).toContain("*:data-[slot=select-value]:max-w-full");
+  expect(triggerControl).toContain("*:data-[slot=select-value]:truncate");
+  expect(triggerControl).not.toContain("whitespace-normal");
 }
 
 async function renderFilterControl({
@@ -431,7 +436,7 @@ describe("library project filtering", () => {
     const listbox = document.querySelector<HTMLElement>('[role="listbox"]');
     expect(listbox).not.toBeNull();
     expect(listbox?.className).toContain("overflow-x-hidden");
-    expect(listbox?.className).toContain("max-w-full");
+    expect(listbox?.className).toContain("max-w-[calc(100vw-2rem)]");
     expect(listbox?.querySelector('[data-slot="select-separator"]')).not.toBeNull();
 
     const group = listbox?.querySelector<HTMLElement>('[role="group"]');
@@ -450,9 +455,68 @@ describe("library project filtering", () => {
       options.filter((option) => option.getAttribute("data-state") === "checked")
         .map((option) => option.textContent?.trim())
     ).toEqual(["Alpha"]);
-    expect(optionNamed("Alpha").className).toContain("min-w-0");
-    expect(optionNamed("Alpha").className).toContain("max-w-full");
-    expect(optionNamed("Alpha").className).toContain("break-words");
+    const alphaOption = optionNamed("Alpha");
+    expect(alphaOption.className).toContain("min-w-0");
+    expect(alphaOption.className).toContain("max-w-full");
+    expect(alphaOption.className).toContain("truncate");
+    expect(alphaOption.className).toContain("*:[span]:last:min-w-0");
+    expect(alphaOption.className).toContain("*:[span]:last:max-w-full");
+    expect(alphaOption.className).toContain("*:[span]:last:truncate");
+    expect(alphaOption.className).toContain("data-[highlighted]:outline-2");
+    expect(alphaOption.className).toContain("data-[highlighted]:outline-solid");
+    expect(alphaOption.className).toContain("data-[highlighted]:outline-offset-2");
+    expect(alphaOption.className).toContain("data-[highlighted]:outline-peri-d");
+  });
+
+  it("does not navigate when typing on the closed filter trigger", async () => {
+    const assigned = vi.spyOn(window.location, "assign").mockImplementation(() => undefined);
+    try {
+      const filterProjects = [
+        project(alphaProjectId, "Alpha"),
+        project(betaProjectId, "Alpine")
+      ];
+      const container = await renderFilterControl({ filter: "all", filterProjects });
+      const trigger = filterTrigger(container);
+      await act(async () => {
+        trigger.focus();
+        for (const key of "Alpine") {
+          trigger.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+        }
+      });
+      expect(document.querySelector('[role="listbox"]')).toBeNull();
+      expect(assigned).not.toHaveBeenCalled();
+    } finally {
+      assigned.mockRestore();
+    }
+  });
+
+  it("keeps typeahead in the open list and navigates when the highlighted option is selected", async () => {
+    const assigned = vi.spyOn(window.location, "assign").mockImplementation(() => undefined);
+    try {
+      const filterProjects = [
+        project(alphaProjectId, "Alpha"),
+        project(betaProjectId, "Alpine")
+      ];
+      const container = await renderFilterControl({ filter: "all", filterProjects });
+      await openFilterSelect(container);
+      const listbox = document.querySelector<HTMLElement>('[role="listbox"]');
+      if (!listbox) throw new Error("project filter listbox missing");
+      for (const key of "Alpine") {
+        await act(async () => {
+          listbox.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        });
+      }
+      const highlighted = document.activeElement as HTMLElement | null;
+      expect(highlighted?.textContent?.trim()).toBe("Alpine");
+      expect(highlighted?.getAttribute("data-highlighted")).toBe("");
+      await act(async () => {
+        highlighted?.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      });
+      expect(assigned).toHaveBeenCalledWith(`/?project=${betaProjectId}`);
+    } finally {
+      assigned.mockRestore();
+    }
   });
 
   it("navigates to the URL libraryHref produces when an option is selected", async () => {

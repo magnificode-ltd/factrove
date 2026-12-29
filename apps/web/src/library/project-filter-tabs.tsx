@@ -1,6 +1,6 @@
 "use client";
 
-import { useId } from "react";
+import { useId, useState } from "react";
 import type { ProjectDto } from "@factrove/contracts";
 import { Label } from "@/components/ui/label";
 import {
@@ -17,7 +17,8 @@ import type { LibraryView } from "@/library/load-library";
 import type { LibraryProjectFilter } from "@/library/project-filter";
 import { libraryHref, useSharedSwitch } from "@/library/shared-switch";
 
-const optionClass = "min-w-0 max-w-full break-words";
+const optionClass =
+  "min-w-0 max-w-full truncate *:[span]:last:min-w-0 *:[span]:last:max-w-full *:[span]:last:truncate data-[highlighted]:outline-2 data-[highlighted]:outline-solid data-[highlighted]:outline-offset-2 data-[highlighted]:outline-peri-d";
 
 /** Filter the library by one project, keep everything visible, or show only unlinked artifacts. */
 export function ProjectFilterTabs({
@@ -32,6 +33,7 @@ export function ProjectFilterTabs({
   const { on } = useSharedSwitch();
   const labelId = useId();
   const triggerId = useId();
+  const [selectOpen, setSelectOpen] = useState(false);
   const projectFilter = filter === "all" || filter === "unlinked" ? null : filter;
   const selectedProject = projectFilter === null
     ? null
@@ -49,19 +51,24 @@ export function ProjectFilterTabs({
       </Label>
       <Select
         value={filter}
-        onValueChange={(nextFilter) => window.location.assign(libraryHref(view, on, nextFilter))}
+        open={selectOpen}
+        onOpenChange={setSelectOpen}
+        onValueChange={(nextFilter) => {
+          if (!selectOpen) return;
+          window.location.assign(libraryHref(view, on, nextFilter));
+        }}
       >
         <SelectTrigger
           id={triggerId}
           aria-labelledby={labelId}
           data-testid="library-project-filter"
-          className="w-full min-w-0 max-w-full whitespace-normal"
+          className="w-full min-w-0 max-w-full truncate *:data-[slot=select-value]:min-w-0 *:data-[slot=select-value]:max-w-full *:data-[slot=select-value]:truncate"
         >
-          <SelectValue className="min-w-0 max-w-full" placeholder="All projects">
+          <SelectValue className="min-w-0 max-w-full truncate" placeholder="All projects">
             {selectedLabel}
           </SelectValue>
         </SelectTrigger>
-        <SelectContent className="max-w-full min-w-0">
+        <SelectContent className="max-w-[calc(100vw-2rem)] min-w-0">
           <SelectItem value="all" className={optionClass}>All projects</SelectItem>
           <SelectItem value="unlinked" className={optionClass}>Unlinked</SelectItem>
           <SelectSeparator />
