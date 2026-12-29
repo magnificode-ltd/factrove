@@ -203,9 +203,9 @@ export default function BillingPage() {
     }
 
     const client = createWebClient();
-    const entitlementsRequestedAt = Date.now();
 
     let entitlementsResponse: EntitlementsResponse;
+    let entitlementsRequestedAt: number;
     try {
       const organization = await getEntitlementsWithOrganization(client);
       if (!mountedRef.current || seq !== loadSeqRef.current) return;
@@ -216,6 +216,7 @@ export default function BillingPage() {
       }
       organizationIdRef.current = organization.organizationId;
       entitlementsResponse = organization.entitlements;
+      entitlementsRequestedAt = organization.entitlementsRequestedAt;
     } catch (caught) {
       organizationIdRef.current = null;
       if (!mountedRef.current || seq !== loadSeqRef.current) return;

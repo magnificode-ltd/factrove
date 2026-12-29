@@ -930,6 +930,41 @@ it("starts checkout when a delayed trial banner expires before click time", asyn
   expect(assignSpy).toHaveBeenCalledWith(checkoutUrl);
 });
 
+it("anchors the trial countdown to the entitlements request after a slow organization context fetch", async () => {
+  const contextRequestedAt = Date.parse("2026-12-29T00:00:00.000Z");
+  let now = contextRequestedAt;
+  vi.spyOn(Date, "now").mockImplementation(() => now);
+  mockEnabledBilling({
+    banner: {
+      text: "Your free trial ends in 2 days. Choose a plan in Billing.",
+    },
+    memberLimit: 10,
+    subscription: null,
+    plans: trialOfferedPlans,
+  });
+  const delayedContext = deferred<{
+    organization: { id: string; name: string };
+  }>();
+  vi.mocked(getContext).mockImplementationOnce(() => delayedContext.promise);
+  await renderBillingPage(billingProps("owner"));
+
+  now += 30_000;
+  delayedContext.resolve({
+    organization: { id: "org-1", name: "Test organization" },
+  });
+  await flush();
+
+  now += 86_400_000;
+  await clickButton("Subscribe");
+
+  expect(getEntitlements).toHaveBeenCalledTimes(1);
+  const dialog = document.querySelector('[role="dialog"]');
+  expect(dialog?.textContent).toContain(
+    "Paying now ends your free trial immediately, with 1 day remaining.",
+  );
+  expect(createCheckoutSession).not.toHaveBeenCalled();
+});
+
 it("keeps the loaded trial snapshot timestamp when a checkout poll refresh fails", async () => {
   let now = Date.now();
   vi.spyOn(Date, "now").mockImplementation(() => now);
