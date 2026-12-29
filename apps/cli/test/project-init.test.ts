@@ -360,6 +360,57 @@ describe("factrove project init config publishing", () => {
     expect((await readdir(root)).filter((name) => name.includes(".tmp"))).toEqual([]);
   });
 
+  it("does not publish or delete a staging entry replaced during the API wait", async () => {
+    for (const force of [false, true]) {
+      const root = await makeGitRepo();
+      const configPath = join(root, "factrove.json");
+      const existing = "existing config\n";
+      if (force) {
+        await writeFile(configPath, existing);
+      }
+      const replacementContents = "replacement staging contents\n";
+      let tempPath: string | undefined;
+      const client = {
+        listProjects: async () => {
+          const tempName = (await readdir(root)).find((name) => name.includes(".tmp"));
+          if (tempName === undefined) {
+            throw new Error("staging temp file not found");
+          }
+          tempPath = join(root, tempName);
+          await rm(tempPath);
+          await writeFile(tempPath, replacementContents);
+          return {
+            items: [{
+              id: "22222222-2222-4222-8222-222222222222",
+              repositoryProviderDomain: "github.com",
+              repositoryId: "acme/acme-backend",
+            }],
+          };
+        },
+      } as unknown as FactroveProjectsClient;
+
+      await expectCliError(
+        () => inDirectory(root, () => runProjectInit({
+          apiUrl: "http://127.0.0.1:3999",
+          json: true,
+          force,
+          yes: true,
+          name: null,
+        }, client)),
+        `The staging file changed while writing factrove.json at ${configPath}; rerun \`factrove project init\`.`,
+      );
+      if (tempPath === undefined) {
+        throw new Error("staging temp file was not replaced");
+      }
+      expect(await readFile(tempPath, "utf8")).toBe(replacementContents);
+      if (force) {
+        expect(await readFile(configPath, "utf8")).toBe(existing);
+      } else {
+        await expect(lstat(configPath)).rejects.toThrow();
+      }
+    }
+  });
+
   it("preserves a concurrently published factrove.json when copy fallback fails", async () => {
     linkFailure.code = "ENOTSUP";
     copyFileFailure.code = "ENOSPC";

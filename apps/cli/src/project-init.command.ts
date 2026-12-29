@@ -204,7 +204,7 @@ export async function runProjectInit(
       });
     }
 
-    await publishRepoConfigFile(stagedConfig.path, configPath, invocation.force);
+    await publishRepoConfigFile(stagedConfig, configPath, invocation.force);
     if (await isGitIgnored(root)) {
       process.stderr.write(
         "Warning: factrove.json is ignored by git. Update .gitignore so teammates and agents can share the project link.\n",
@@ -221,8 +221,11 @@ export async function runProjectInit(
     }
     process.stdout.write(`${PROJECT_INIT_NEXT_STEP}\n`);
   } finally {
+    const stagingOwned = await stagingEntryMatchesHandle(stagedConfig);
     await stagedConfig.handle.close();
-    await removeTempFile(stagedConfig.path);
+    if (stagingOwned) {
+      await removeTempFile(stagedConfig.path);
+    }
   }
 }
 
@@ -483,6 +486,30 @@ async function removeTempFile(path: string): Promise<void> {
   }
 }
 
+async function stagingEntryMatchesHandle(stagedConfig: StagedConfigFile): Promise<boolean> {
+  let handleStats;
+  let pathStats;
+  try {
+    handleStats = await stagedConfig.handle.stat({ bigint: true });
+    pathStats = await lstat(stagedConfig.path, { bigint: true });
+  } catch {
+    return false;
+  }
+  return pathStats.isFile()
+    && !pathStats.isSymbolicLink()
+    && pathStats.dev === handleStats.dev
+    && pathStats.ino === handleStats.ino;
+}
+
+async function assertStagingEntryOwned(stagedConfig: StagedConfigFile, configPath: string): Promise<void> {
+  if (!await stagingEntryMatchesHandle(stagedConfig)) {
+    throw new CliError(
+      "INVALID_INPUT",
+      `The staging file changed while writing factrove.json at ${configPath}; rerun \`factrove project init\`.`,
+    );
+  }
+}
+
 async function createTempConfigFile(root: string, configPath: string): Promise<StagedConfigFile> {
   const tempPath = join(root, `.factrove.json.${randomUUID()}.tmp`);
   try {
@@ -522,7 +549,7 @@ async function writeTempConfigFile(
 }
 
 async function publishRepoConfigFile(
-  tempPath: string,
+  stagedConfig: StagedConfigFile,
   configPath: string,
   force: boolean,
 ): Promise<void> {
@@ -531,15 +558,17 @@ async function publishRepoConfigFile(
     if (target !== undefined && !target.isFile()) {
       throw configNotRegularFileError(configPath);
     }
+    await assertStagingEntryOwned(stagedConfig, configPath);
     try {
-      await rename(tempPath, configPath);
+      await rename(stagedConfig.path, configPath);
     } catch (error) {
       throw writeConfigError(error, configPath);
     }
     return;
   }
+  await assertStagingEntryOwned(stagedConfig, configPath);
   try {
-    await link(tempPath, configPath);
+    await link(stagedConfig.path, configPath);
   } catch (error) {
     const code = errorCode(error);
     if (code === "EEXIST") {
@@ -548,8 +577,9 @@ async function publishRepoConfigFile(
     if (code === undefined || !HARD_LINK_UNSUPPORTED_CODES.has(code)) {
       throw writeConfigError(error, configPath);
     }
+    await assertStagingEntryOwned(stagedConfig, configPath);
     try {
-      await copyFile(tempPath, configPath, fsConstants.COPYFILE_EXCL);
+      await copyFile(stagedConfig.path, configPath, fsConstants.COPYFILE_EXCL);
     } catch (copyError) {
       if (errorCode(copyError) === "EEXIST") {
         throw configAlreadyExistsError(configPath);
