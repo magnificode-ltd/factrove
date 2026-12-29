@@ -542,6 +542,7 @@ describe("factrove project arguments", () => {
       force: true,
       yes: true,
       name: "Acme backend",
+      link: null,
       json: true,
     });
     expect(parseCliArgs(["project", "init"], isolated)).toMatchObject({
@@ -550,6 +551,17 @@ describe("factrove project arguments", () => {
       force: false,
       yes: false,
       name: null,
+      link: null,
+    });
+    expect(parseCliArgs(["project", "init", "--link", "  Existing notes  "], isolated)).toMatchObject({
+      kind: "project",
+      subcommand: "init",
+      link: "Existing notes",
+    });
+    expect(parseCliArgs(["project", "init", "--link=" + projectId], isolated)).toMatchObject({
+      kind: "project",
+      subcommand: "init",
+      link: projectId,
     });
     expect(parseCliArgs(["project", "create", "  Acme backend  "], isolated)).toMatchObject({
       kind: "project",
@@ -652,6 +664,12 @@ describe("factrove project arguments", () => {
       /project create and set-repo/,
     );
     expect(failure(["project", "init", "--clear-repo"], {}).message).toMatch(/project set-repo/);
+    expect(failure(["project", "init", "--link", "Existing notes", "--yes"], {}).message).toBe(
+      "--link cannot be used with --yes.",
+    );
+    expect(failure(["project", "list", "--link", "Existing notes"], {}).message).toBe(
+      "--link is only valid for the project init command.",
+    );
     expect(failure(["project", "create"], {}).message).toMatch(/Missing project name/);
     expect(failure(["project", "create", "   "], {}).message).toBe("name must be one line of 1 to 120 characters.");
     expect(failure(["project", "create", "Acme", "extra"], {}).message).toMatch(/extra arguments/);
@@ -902,7 +920,7 @@ Use the project id when a name matches no project or more than one project.
 Subcommands:
   list [--json]                                                   List projects.
   create <name> [--repo-domain <domain> --repo-id <slug>] [--json] Create a project.
-  init [--force] [--json] [--yes] [--name <name>]                 Link this git repository to a project.
+  init [--force] [--json] [--yes] [--name <name>] [--link <name|id>]  Link this git repository to a project.
   rename <name|id> --name <new> [--json]                         Rename a project.
   set-repo <name|id> --repo-domain <domain> --repo-id <slug> [--json]  Set a project's repository.
   set-repo <name|id> --clear-repo [--json]                       Clear a project's repository.
@@ -916,8 +934,9 @@ Options:
   --clear-repo            Clear both repository fields on set-repo.
   --project <name|id>     Project for upload, list, or project link.
   --name <name>           Project name for rename or init.
+  --link <name|id>        On init, link an existing unlinked project created by you.
   --force                 On init, overwrite an existing factrove.json.
-  --yes                   On delete, skip the confirmation prompt. On init, skip prompts and use defaults.
+  --yes                   On delete, skip the confirmation prompt. On init, skip prompts and authorize creating a new project.
   --json                  Print one JSON line.
 `,
   configure: `Usage: factrove configure [--api-key <key>] [--api-url <origin>] [--profile <name>]

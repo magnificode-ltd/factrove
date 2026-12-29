@@ -14,6 +14,7 @@ import {
 } from "@factrove/contracts";
 import { callApi } from "./api-call.js";
 import { CliError } from "./cli-error.js";
+import { resolveProjectRef } from "./project-ref.js";
 import { gitRoot, runGit } from "./repo-config.js";
 
 export const PROJECT_INIT_NEXT_STEP =
@@ -25,6 +26,7 @@ export type ProjectInitInvocation = {
   force: boolean;
   yes: boolean;
   name: string | null;
+  link?: string | null;
 };
 
 export type ParsedGitRemote = {
@@ -66,16 +68,47 @@ export async function runProjectInit(
     projectId = match.id;
   } else {
     const interactive = process.stdin.isTTY === true && !invocation.json && !invocation.yes;
-    if (interactive) {
-      const unlinked = envelope.items.filter((project) => !hasRepository(project));
-      const selected = unlinked.length === 0
+    const link = invocation.link ?? null;
+    const unlinked = envelope.items.filter((project) => !hasRepository(project));
+    const callerUserId = link !== null || unlinked.length > 0
+      ? await resolveCallerUserId(invocation.apiUrl, client)
+      : undefined;
+    const eligible = callerUserId === undefined
+      ? []
+      : unlinked.filter((project) => project.createdByUserId === callerUserId);
+
+    if (link !== null) {
+      const selectedId = await callApi(invocation.apiUrl, () => resolveProjectRef(client, link));
+      const selected = envelope.items.find((project) => project.id === selectedId);
+      if (selected === undefined) {
+        throw new CliError("INVALID_INPUT", `No project found for --link "${link}".`);
+      }
+      if (hasRepository(selected)) {
+        throw new CliError(
+          "INVALID_INPUT",
+          `Project "${selected.name}" (${selected.id}) already has repository fields. Choose an unlinked project.`,
+        );
+      }
+      if (callerUserId === undefined) {
+        throw new CliError(
+          "INVALID_INPUT",
+          `Could not determine the caller identity to verify that you created project "${selected.name}" (${selected.id}).`,
+        );
+      }
+      if (selected.createdByUserId !== callerUserId) {
+        throw new CliError(
+          "INVALID_INPUT",
+          `Project "${selected.name}" (${selected.id}) was not created by the caller. Only the project creator can set repository fields.`,
+        );
+      }
+      await linkUnlinkedProject(invocation.apiUrl, client, selected, repositoryProviderDomain, repositoryId);
+      projectId = selected.id;
+    } else if (interactive) {
+      const selected = eligible.length === 0
         ? undefined
-        : await promptUnlinkedProject(unlinked, defaultName);
+        : await promptUnlinkedProject(eligible, defaultName);
       if (selected !== undefined) {
-        await callApi(invocation.apiUrl, () => client.updateProject(selected.id, {
-          repositoryProviderDomain,
-          repositoryId,
-        }));
+        await linkUnlinkedProject(invocation.apiUrl, client, selected, repositoryProviderDomain, repositoryId);
         projectId = selected.id;
       } else {
         const name = await promptNewProjectName(defaultName);
@@ -87,6 +120,18 @@ export async function runProjectInit(
         projectId = created.project.id;
       }
     } else {
+      if (!invocation.yes && eligible.length > 0) {
+        const message = candidateProjectsMessage(eligible, repositoryProviderDomain, repositoryId);
+        if (invocation.json) {
+          process.stdout.write(`${JSON.stringify({
+            error: { code: "INVALID_INPUT", message },
+            projects: eligible.map((project) => ({ id: project.id, name: project.name })),
+          })}\n`);
+          process.exitCode = 1;
+          return;
+        }
+        throw new CliError("INVALID_INPUT", message);
+      }
       const name = validateProjectName(defaultName);
       const created = await callApi(invocation.apiUrl, () => client.createProject({
         name,
@@ -229,12 +274,57 @@ async function isGitIgnored(root: string): Promise<boolean> {
 
 function hasRepository(project: ProjectDto): boolean {
   return normalizeProjectRepositoryProviderDomain(project.repositoryProviderDomain ?? "") !== null
-    && normalizeProjectRepositoryId(project.repositoryId ?? "") !== null;
+    || normalizeProjectRepositoryId(project.repositoryId ?? "") !== null;
+}
+
+async function linkUnlinkedProject(
+  apiUrl: string,
+  client: FactroveProjectsClient,
+  project: ProjectDto,
+  repositoryProviderDomain: string,
+  repositoryId: string,
+): Promise<void> {
+  const current = await callApi(apiUrl, () => client.getProject(project.id));
+  if (hasRepository(current.project)) {
+    throw new CliError(
+      "INVALID_INPUT",
+      `Project "${project.name}" (${project.id}) was linked to a repository in the meantime. Rerun \`factrove project init\` to link this repository.`,
+    );
+  }
+  await callApi(apiUrl, () => client.updateProject(project.id, {
+    repositoryProviderDomain,
+    repositoryId,
+  }));
 }
 
 function repoPartName(repositoryId: string): string {
   const segments = repositoryId.split("/");
   return segments[segments.length - 1] ?? repositoryId;
+}
+
+async function resolveCallerUserId(
+  apiUrl: string,
+  client: FactroveProjectsClient,
+): Promise<string | undefined> {
+  try {
+    const context = await callApi(apiUrl, () => client.getContext());
+    return context.user.id.trim().length > 0 ? context.user.id : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function candidateProjectsMessage(
+  eligible: ProjectDto[],
+  repositoryProviderDomain: string,
+  repositoryId: string,
+): string {
+  const lines = eligible.map((project) => `  ${project.name} (${project.id})`);
+  return [
+    `No project matches ${repositoryProviderDomain}/${repositoryId}. Unlinked projects created by you:`,
+    ...lines,
+    "Rerun with --link <name|id> to link one, or pass --yes to create a new project.",
+  ].join("\n");
 }
 
 function validateProjectName(raw: string): string {

@@ -105,6 +105,7 @@ export type ProjectInvocation =
       force: boolean;
       yes: boolean;
       name: string | null;
+      link: string | null;
     })
   | (CommandOptions & {
       kind: "project";
@@ -173,6 +174,7 @@ const OPTIONS_WITH_VALUES = new Set([
   "--api-key",
   "--artifactId",
   "--endpoint-url",
+  "--link",
   "--name",
   "--project",
   "--repo-domain",
@@ -222,6 +224,7 @@ export function parseCliArgs(argv: readonly string[], env: NodeJS.ProcessEnv = p
   let clearRepository = false;
   let yes = false;
   let force = false;
+  let link: string | undefined;
 
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
@@ -420,6 +423,15 @@ export function parseCliArgs(argv: readonly string[], env: NodeJS.ProcessEnv = p
       project = assignOnce(project, value, "--project");
       continue;
     }
+    if (arg === "--link" || arg.startsWith("--link=")) {
+      const inline = arg.startsWith("--link=");
+      const value = readOption(argv, arg, "--link", index);
+      if (!inline) {
+        index += 1;
+      }
+      link = assignOnce(link, value, "--link");
+      continue;
+    }
     if (arg === "--repo-domain" || arg.startsWith("--repo-domain=")) {
       const inline = arg.startsWith("--repo-domain=");
       const value = readOption(argv, arg, "--repo-domain", index);
@@ -492,6 +504,12 @@ export function parseCliArgs(argv: readonly string[], env: NodeJS.ProcessEnv = p
   }
   if (project !== undefined && command !== "upload" && command !== "list" && !isProjectLink) {
     throw new CliError("INVALID_INPUT", "--project is only valid for the upload, list, and project link commands.");
+  }
+  if (link !== undefined && !isProjectInit) {
+    throw new CliError("INVALID_INPUT", "--link is only valid for the project init command.");
+  }
+  if (isProjectInit && link !== undefined && yes) {
+    throw new CliError("INVALID_INPUT", "--link cannot be used with --yes.");
   }
   if (noProject && command !== "upload") {
     throw new CliError("INVALID_INPUT", "--no-project is only valid for the upload command.");
@@ -782,6 +800,7 @@ export function parseCliArgs(argv: readonly string[], env: NodeJS.ProcessEnv = p
         force,
         yes,
         name: name ?? null,
+        link: link ?? null,
         ...options,
       };
     }

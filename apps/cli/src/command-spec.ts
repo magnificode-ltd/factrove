@@ -215,7 +215,7 @@ Use the project id when a name matches no project or more than one project.
 Subcommands:
   list [--json]                                                   List projects.
   create <name> [--repo-domain <domain> --repo-id <slug>] [--json] Create a project.
-  init [--force] [--json] [--yes] [--name <name>]                 Link this git repository to a project.
+  init [--force] [--json] [--yes] [--name <name>] [--link <name|id>]  Link this git repository to a project.
   rename <name|id> --name <new> [--json]                         Rename a project.
   set-repo <name|id> --repo-domain <domain> --repo-id <slug> [--json]  Set a project's repository.
   set-repo <name|id> --clear-repo [--json]                       Clear a project's repository.
@@ -229,8 +229,9 @@ Options:
   --clear-repo            Clear both repository fields on set-repo.
   --project <name|id>     Project for upload, list, or project link.
   --name <name>           Project name for rename or init.
+  --link <name|id>        On init, link an existing unlinked project created by you.
   --force                 On init, overwrite an existing factrove.json.
-  --yes                   On delete, skip the confirmation prompt. On init, skip prompts and use defaults.
+  --yes                   On delete, skip the confirmation prompt. On init, skip prompts and authorize creating a new project.
   --json                  Print one JSON line.
 `;
 
@@ -319,6 +320,16 @@ export const cliFlags: readonly CliFlagSpec[] = [
     appliesTo: ["upload", "list", "project"],
   },
   {
+    id: "link",
+    names: ["--link"],
+    kind: "string",
+    store: "link",
+    documented: true,
+    description:
+      "On project init, link an existing unlinked project created by you instead of creating a new project. Accepts a project UUID or exact project name. Refuses projects that already have repository fields or were not created by the caller.",
+    appliesTo: ["project"],
+  },
+  {
     id: "noProject",
     names: ["--no-project"],
     kind: "boolean",
@@ -371,7 +382,7 @@ export const cliFlags: readonly CliFlagSpec[] = [
     kind: "boolean",
     store: "yes",
     documented: true,
-    description: "On delete and project delete, skip the confirmation prompt. On project init, skip prompts and use defaults.",
+    description: "On delete and project delete, skip the confirmation prompt. On project init, skip prompts and authorize creating a new project.",
     appliesTo: ["delete", "project"],
   },
   {
@@ -570,7 +581,7 @@ export const cliCommands: readonly CliCommandSpec[] = [
     description:
       "Lists, creates, initializes, renames, sets a repository on, and deletes projects in the caller's active organization. Links artifacts to projects and unlinks them. Project init links the current git repository to a project and writes factrove.json at the repository root. A project reference is a UUID or an exact project name (case-insensitive); use the project id when a name matches no project or more than one project.",
     positionals: [{ name: "subcommand", required: true, description: "list, init, create, rename, set-repo, delete, link, or unlink." }],
-    flags: ["name", "project", "repoDomain", "repoId", "clearRepo", "yes", "force", "json", "output", "apiUrl", "profile"],
+    flags: ["name", "project", "link", "repoDomain", "repoId", "clearRepo", "yes", "force", "json", "output", "apiUrl", "profile"],
     helpText: PROJECT_HELP,
     docsSlug: "project",
   },
@@ -727,9 +738,11 @@ export const cliReferenceNotes: Record<string, string> = {
     "",
     "`factrove project link <artifact-id> --project <name|id>` links an artifact to a project and prints `Linked {artifact-id} to {project-id}.` `factrove project unlink <artifact-id>` removes the link and prints `Unlinked {artifact-id}.`. Both print the updated `{ artifact }` envelope in JSON. A project reference is a UUID or an exact project name (case-insensitive); use the project id when a name matches no project or more than one project.",
     "",
-    "`factrove project init [--force] [--json] [--yes] [--name <name>]` links the current git repository to a project and writes `factrove.json` at the repository root. It must run inside a git repository. It reads the `origin` remote, or the only remote when there is no origin, and infers `repositoryProviderDomain` (such as `github.com`, `gitlab.com`, or a self-hosted domain) and `repositoryId` (such as `acme/acme-backend`). A missing remote, or multiple remotes without `origin`, is `INVALID_INPUT`. If a project in the organization already has that repository pair, init links directly to it.",
+    "`factrove project init [--force] [--json] [--yes] [--name <name>] [--link <name|id>]` links the current git repository to a project and writes `factrove.json` at the repository root. It must run inside a git repository. It reads the `origin` remote, or the only remote when there is no origin, and infers `repositoryProviderDomain` (such as `github.com`, `gitlab.com`, or a self-hosted domain) and `repositoryId` (such as `acme/acme-backend`). A missing remote, or multiple remotes without `origin`, is `INVALID_INPUT`. If a project in the organization already has that repository pair, init links directly to it, regardless of who created it.",
     "",
-    "Otherwise, in a terminal init lists organization projects that have no repository fields and offers to link one of them to the current repository, or to create a new project. Choosing an existing project updates its repository fields. Creating a project uses the repository's last path segment (for example `acme-backend`) as the default name and lets the user accept or change it; `--name` sets that default. `--yes` and `--json` skip prompts and create a new project with the default name. If the matching project already exists, init links to it without prompting. An existing `factrove.json` makes init fail unless `--force` is passed.",
+    "Otherwise, init considers only unlinked projects created by the caller, because only a project's creator can set its repository fields. In a terminal init offers to link one of those projects or create a new one. Choosing an existing project updates its repository fields. Creating a project uses the repository's last path segment (for example `acme-backend`) as the default name and lets the user accept or change it; `--name` sets that default. If the caller identity cannot be determined, init offers only creation. If no eligible unlinked project exists, init creates a new project without prompting.",
+    "",
+    "In non-interactive mode (piped stdin, `--json`, or `--yes`), pass `--link <name|id>` to link one of the eligible unlinked projects. `--link` refuses a project that already has repository fields or was not created by the caller. Without `--link`, when eligible unlinked projects exist, init creates nothing and exits non-zero with an error listing those projects and pointing to `--link <name|id>` or `--yes`. With `--json`, that error is a JSON line on stdout with `error` and a `projects` array of `{id, name}` candidates. `--yes` authorizes creating a new project with the default or `--name` name even when eligible unlinked projects exist. An existing `factrove.json` makes init fail unless `--force` is passed.",
     "",
     "`factrove.json` contains only `projectId`, `repositoryProviderDomain`, and `repositoryId`. It has no secrets. Commit it at the repository root so teammates and agents share the project link. After writing it, init prints `Wrote factrove.json (IDs only, no secrets). Commit it and open a PR so teammates and agents share this project link.` In JSON mode the same guidance is the `nextStep` field. If git ignores `factrove.json`, init warns on stderr and tells the user to update `.gitignore`.",
     "",
@@ -775,7 +788,7 @@ export function flagLabel(flag: CliFlagSpec): string {
         ? "key"
         : flag.store === "artifactId"
           ? "id"
-          : flag.store === "project"
+          : flag.store === "project" || flag.store === "link"
             ? "name|id"
             : flag.store === "repositoryProviderDomain"
               ? "domain"

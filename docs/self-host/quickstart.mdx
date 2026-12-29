@@ -143,7 +143,7 @@ http://localhost:3000/artifacts/{id}
 Run this once inside a git repository that has an `origin` remote:
 
 ```bash
-factrove project init
+factrove --profile self-host project init
 ```
 
 It links the repository to a project in your active organization and writes `factrove.json` at the repository root. `factrove.json` contains IDs only and has no secrets. Commit it and open a PR so teammates and agents share the project link. An agent running this setup should offer to commit `factrove.json` and open a PR instead of leaving it untracked or pushing without asking.

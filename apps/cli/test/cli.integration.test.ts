@@ -16,6 +16,7 @@ const fixturePath = join(repoRoot, "fixtures", "hello.html");
 const artifactId = "123e4567-e89b-42d3-a456-426614174000";
 const projectId = "22222222-2222-4222-8222-222222222222";
 const otherProjectId = "33333333-3333-4333-8333-333333333333";
+const teammateProjectId = "44444444-4444-4444-8444-444444444444";
 const missingRepoHint = "Hint: run `factrove project init` to link this repository to a project.\n";
 
 type CapturedRequest = {
@@ -986,6 +987,11 @@ const projectRecord = {
   updatedAt: "2026-10-18T12:00:00.000Z",
 };
 
+const contextRecord = {
+  user: { id: "local-user", name: "Local User" },
+  organization: { id: "local-org", name: "Local Org" },
+};
+
 function created(sizeBytes: number, accessType: "private" | "org_shared" = "private") {
   return {
     artifact: {
@@ -1644,6 +1650,12 @@ describe("factrove project init", () => {
       if (request.method === "GET" && request.url === "/api/v1/projects") {
         return { status: 200, body: { items: [unlinked] } };
       }
+      if (request.method === "GET" && request.url === "/api/v1/context") {
+        return { status: 200, body: contextRecord };
+      }
+      if (request.method === "GET" && request.url === `/api/v1/projects/${otherProjectId}`) {
+        return { status: 200, body: { project: unlinked } };
+      }
       if (request.method === "PATCH" && request.url === `/api/v1/projects/${otherProjectId}`) {
         const body = JSON.parse(request.body.toString("utf8")) as Record<string, unknown>;
         return { status: 200, body: { project: { ...unlinked, ...body } } };
@@ -1662,9 +1674,11 @@ describe("factrove project init", () => {
     expect(result.text).toContain(nextStepGuidance);
     expect(stub.requests.map((request) => `${request.method} ${request.url}`)).toEqual([
       "GET /api/v1/projects",
+      "GET /api/v1/context",
+      `GET /api/v1/projects/${otherProjectId}`,
       `PATCH /api/v1/projects/${otherProjectId}`,
     ]);
-    expect(stub.requests[1]?.body.toString("utf8")).toBe(JSON.stringify({
+    expect(stub.requests[3]?.body.toString("utf8")).toBe(JSON.stringify({
       repositoryProviderDomain: "git.example.com",
       repositoryId: "acme/acme-backend",
     }));
@@ -1675,7 +1689,7 @@ describe("factrove project init", () => {
     });
   });
 
-  it("creates a project named after the repo part when stdin is not a terminal", async () => {
+  it("refuses to create when eligible unlinked projects exist and stdin is not a terminal", async () => {
     const root = await makeGitRepoWithRemotes([["origin", "https://github.com/acme/acme-backend.git"]]);
     const unlinked = {
       ...projectRecord,
@@ -1687,6 +1701,40 @@ describe("factrove project init", () => {
     const stub = await startStub((request) => {
       if (request.method === "GET" && request.url === "/api/v1/projects") {
         return { status: 200, body: { items: [unlinked] } };
+      }
+      if (request.method === "GET" && request.url === "/api/v1/context") {
+        return { status: 200, body: contextRecord };
+      }
+      throw new Error(`unexpected request ${request.method} ${request.url}`);
+    });
+    const result = await runCli(["project", "init", "--api-url", stub.url], { cwd: root });
+    expect(result.code).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toBe(
+      `INVALID_INPUT: No project matches github.com/acme/acme-backend. Unlinked projects created by you:\n  Existing notes (${otherProjectId})\nRerun with --link <name|id> to link one, or pass --yes to create a new project.\n`,
+    );
+    expect(stub.requests.map((request) => `${request.method} ${request.url}`)).toEqual([
+      "GET /api/v1/projects",
+      "GET /api/v1/context",
+    ]);
+  });
+
+  it("creates a project when non-interactive and no eligible unlinked project exists", async () => {
+    const root = await makeGitRepoWithRemotes([["origin", "https://github.com/acme/acme-backend.git"]]);
+    const teammateUnlinked = {
+      ...projectRecord,
+      id: teammateProjectId,
+      createdByUserId: "teammate-user",
+      name: "Admin notes",
+      repositoryProviderDomain: null,
+      repositoryId: null,
+    };
+    const stub = await startStub((request) => {
+      if (request.method === "GET" && request.url === "/api/v1/projects") {
+        return { status: 200, body: { items: [teammateUnlinked] } };
+      }
+      if (request.method === "GET" && request.url === "/api/v1/context") {
+        return { status: 200, body: contextRecord };
       }
       if (request.method === "POST" && request.url === "/api/v1/projects") {
         const body = JSON.parse(request.body.toString("utf8")) as Record<string, unknown>;
@@ -1700,9 +1748,10 @@ describe("factrove project init", () => {
     expect(result.stderr).toBe("");
     expect(stub.requests.map((request) => `${request.method} ${request.url}`)).toEqual([
       "GET /api/v1/projects",
+      "GET /api/v1/context",
       "POST /api/v1/projects",
     ]);
-    expect(stub.requests[1]?.body.toString("utf8")).toBe(JSON.stringify({
+    expect(stub.requests[2]?.body.toString("utf8")).toBe(JSON.stringify({
       name: "acme-backend",
       repositoryProviderDomain: "github.com",
       repositoryId: "acme/acme-backend",
@@ -1779,6 +1828,9 @@ describe("factrove project init", () => {
       if (request.method === "GET" && request.url === "/api/v1/projects") {
         return { status: 200, body: { items: [unlinked] } };
       }
+      if (request.method === "GET" && request.url === "/api/v1/context") {
+        return { status: 200, body: contextRecord };
+      }
       if (request.method === "POST" && request.url === "/api/v1/projects") {
         const body = JSON.parse(request.body.toString("utf8")) as Record<string, unknown>;
         return { status: 201, body: { project: { ...projectRecord, id: projectId, ...body } } };
@@ -1790,6 +1842,7 @@ describe("factrove project init", () => {
       "init",
       "--name",
       "Acme backend",
+      "--yes",
       "--json",
       "--api-url",
       stub.url,
@@ -1802,7 +1855,12 @@ describe("factrove project init", () => {
       repositoryId: "acme/acme-backend",
       nextStep: nextStepGuidance,
     });
-    expect(stub.requests[1]?.body.toString("utf8")).toBe(JSON.stringify({
+    expect(stub.requests.map((request) => `${request.method} ${request.url}`)).toEqual([
+      "GET /api/v1/projects",
+      "GET /api/v1/context",
+      "POST /api/v1/projects",
+    ]);
+    expect(stub.requests[2]?.body.toString("utf8")).toBe(JSON.stringify({
       name: "Acme backend",
       repositoryProviderDomain: "github.com",
       repositoryId: "acme/acme-backend",
@@ -1810,7 +1868,7 @@ describe("factrove project init", () => {
   });
 
   it("skips prompts even on a terminal with --json or --yes", async () => {
-    for (const flag of ["--json", "--yes"]) {
+    for (const flags of [["--yes"], ["--json", "--yes"]]) {
       const root = await makeGitRepoWithRemotes([["origin", "https://github.com/acme/acme-backend.git"]]);
       const unlinked = {
         ...projectRecord,
@@ -1823,6 +1881,9 @@ describe("factrove project init", () => {
         if (request.method === "GET" && request.url === "/api/v1/projects") {
           return { status: 200, body: { items: [unlinked] } };
         }
+        if (request.method === "GET" && request.url === "/api/v1/context") {
+          return { status: 200, body: contextRecord };
+        }
         if (request.method === "POST" && request.url === "/api/v1/projects") {
           const body = JSON.parse(request.body.toString("utf8")) as Record<string, unknown>;
           return { status: 201, body: { project: { ...projectRecord, id: projectId, ...body } } };
@@ -1830,7 +1891,7 @@ describe("factrove project init", () => {
         throw new Error(`unexpected request ${request.method} ${request.url}`);
       });
       const result = await runCliPromptPty(
-        ["project", "init", flag, "--api-url", stub.url],
+        ["project", "init", ...flags, "--api-url", stub.url],
         "Link this repository",
         "1\n",
         { cwd: root },
@@ -1838,12 +1899,513 @@ describe("factrove project init", () => {
       expect(result.code).toBe(0);
       expect(result.text).not.toContain("Link this repository");
       expect(result.text).toContain(nextStepGuidance);
-      expect(stub.requests[1]?.body.toString("utf8")).toBe(JSON.stringify({
+      expect(stub.requests.map((request) => `${request.method} ${request.url}`)).toEqual([
+        "GET /api/v1/projects",
+        "GET /api/v1/context",
+        "POST /api/v1/projects",
+      ]);
+      expect(stub.requests[2]?.body.toString("utf8")).toBe(JSON.stringify({
         name: "acme-backend",
         repositoryProviderDomain: "github.com",
         repositoryId: "acme/acme-backend",
       }));
     }
+
+    const root = await makeGitRepoWithRemotes([["origin", "https://github.com/acme/acme-backend.git"]]);
+    const unlinked = {
+      ...projectRecord,
+      id: otherProjectId,
+      name: "Existing notes",
+      repositoryProviderDomain: null,
+      repositoryId: null,
+    };
+    const stub = await startStub((request) => {
+      if (request.method === "GET" && request.url === "/api/v1/projects") {
+        return { status: 200, body: { items: [unlinked] } };
+      }
+      if (request.method === "GET" && request.url === "/api/v1/context") {
+        return { status: 200, body: contextRecord };
+      }
+      throw new Error(`unexpected request ${request.method} ${request.url}`);
+    });
+    const jsonOnly = await runCliPromptPty(
+      ["project", "init", "--json", "--api-url", stub.url],
+      "Link this repository",
+      "1\n",
+      { cwd: root },
+    );
+    expect(jsonOnly.code).toBe(1);
+    expect(jsonOnly.text).not.toContain("Link this repository");
+    expect(jsonOnly.text).toContain("Existing notes");
+    expect(stub.requests.map((request) => `${request.method} ${request.url}`)).toEqual([
+      "GET /api/v1/projects",
+      "GET /api/v1/context",
+    ]);
+  });
+
+  it("offers only unlinked projects created by the caller and falls back to creation otherwise", async () => {
+    const callerUnlinked = {
+      ...projectRecord,
+      id: otherProjectId,
+      name: "Existing notes",
+      repositoryProviderDomain: null,
+      repositoryId: null,
+    };
+    const teammateUnlinked = {
+      ...projectRecord,
+      id: teammateProjectId,
+      createdByUserId: "teammate-user",
+      name: "Admin notes",
+      repositoryProviderDomain: null,
+      repositoryId: null,
+    };
+    const root = await makeGitRepoWithRemotes([["origin", "https://github.com/acme/acme-backend.git"]]);
+    const stub = await startStub((request) => {
+      if (request.method === "GET" && request.url === "/api/v1/projects") {
+        return { status: 200, body: { items: [teammateUnlinked, callerUnlinked] } };
+      }
+      if (request.method === "GET" && request.url === "/api/v1/context") {
+        return { status: 200, body: contextRecord };
+      }
+      if (request.method === "GET" && request.url === `/api/v1/projects/${otherProjectId}`) {
+        return { status: 200, body: { project: callerUnlinked } };
+      }
+      if (request.method === "PATCH" && request.url === `/api/v1/projects/${otherProjectId}`) {
+        const body = JSON.parse(request.body.toString("utf8")) as Record<string, unknown>;
+        return { status: 200, body: { project: { ...callerUnlinked, ...body } } };
+      }
+      throw new Error(`unexpected request ${request.method} ${request.url}`);
+    });
+    const offered = await runCliPromptPty(
+      ["project", "init", "--api-url", stub.url],
+      "Link this repository",
+      "1\n",
+      { cwd: root },
+    );
+    expect(offered.code).toBe(0);
+    expect(offered.text).toContain("Projects without a repository:");
+    expect(offered.text).toContain("Existing notes");
+    expect(offered.text).not.toContain("Admin notes");
+    expect(offered.text).toContain(nextStepGuidance);
+    expect(stub.requests.map((request) => `${request.method} ${request.url}`)).toEqual([
+      "GET /api/v1/projects",
+      "GET /api/v1/context",
+      `GET /api/v1/projects/${otherProjectId}`,
+      `PATCH /api/v1/projects/${otherProjectId}`,
+    ]);
+    expect(stub.requests[3]?.body.toString("utf8")).toBe(JSON.stringify({
+      repositoryProviderDomain: "github.com",
+      repositoryId: "acme/acme-backend",
+    }));
+    expect(JSON.parse(await readFile(join(root, "factrove.json"), "utf8"))).toEqual({
+      projectId: otherProjectId,
+      repositoryProviderDomain: "github.com",
+      repositoryId: "acme/acme-backend",
+    });
+
+    const teammateRoot = await makeGitRepoWithRemotes([["origin", "https://github.com/acme/acme-backend.git"]]);
+    const teammateStub = await startStub((request) => {
+      if (request.method === "GET" && request.url === "/api/v1/projects") {
+        return { status: 200, body: { items: [teammateUnlinked] } };
+      }
+      if (request.method === "GET" && request.url === "/api/v1/context") {
+        return { status: 200, body: contextRecord };
+      }
+      if (request.method === "POST" && request.url === "/api/v1/projects") {
+        const body = JSON.parse(request.body.toString("utf8")) as Record<string, unknown>;
+        return { status: 201, body: { project: { ...projectRecord, id: projectId, ...body } } };
+      }
+      throw new Error(`unexpected request ${request.method} ${request.url}`);
+    });
+    const created = await runCliPromptPty(
+      ["project", "init", "--api-url", teammateStub.url],
+      "Create a new project named",
+      "\n",
+      { cwd: teammateRoot },
+    );
+    expect(created.code).toBe(0);
+    expect(created.text).toContain("Create a new project named");
+    expect(created.text).not.toContain("Projects without a repository:");
+    expect(created.text).toContain(nextStepGuidance);
+    expect(teammateStub.requests.map((request) => `${request.method} ${request.url}`)).toEqual([
+      "GET /api/v1/projects",
+      "GET /api/v1/context",
+      "POST /api/v1/projects",
+    ]);
+    expect(teammateStub.requests[2]?.body.toString("utf8")).toBe(JSON.stringify({
+      name: "acme-backend",
+      repositoryProviderDomain: "github.com",
+      repositoryId: "acme/acme-backend",
+    }));
+  });
+
+  it("offers only creation when the caller identity cannot be determined", async () => {
+    const root = await makeGitRepoWithRemotes([["origin", "https://github.com/acme/acme-backend.git"]]);
+    const unlinked = {
+      ...projectRecord,
+      id: otherProjectId,
+      name: "Existing notes",
+      repositoryProviderDomain: null,
+      repositoryId: null,
+    };
+    const stub = await startStub((request) => {
+      if (request.method === "GET" && request.url === "/api/v1/projects") {
+        return { status: 200, body: { items: [unlinked] } };
+      }
+      if (request.method === "GET" && request.url === "/api/v1/context") {
+        return {
+          status: 500,
+          body: { error: { code: "INTERNAL_ERROR", message: "context unavailable" } },
+        };
+      }
+      if (request.method === "POST" && request.url === "/api/v1/projects") {
+        const body = JSON.parse(request.body.toString("utf8")) as Record<string, unknown>;
+        return { status: 201, body: { project: { ...projectRecord, id: projectId, ...body } } };
+      }
+      throw new Error(`unexpected request ${request.method} ${request.url}`);
+    });
+    const result = await runCliPromptPty(
+      ["project", "init", "--api-url", stub.url],
+      "Create a new project named",
+      "\n",
+      { cwd: root },
+    );
+    expect(result.code).toBe(0);
+    expect(result.text).not.toContain("Link this repository");
+    expect(result.text).not.toContain("Projects without a repository:");
+    expect(result.text).toContain(nextStepGuidance);
+    expect(stub.requests.map((request) => `${request.method} ${request.url}`)).toEqual([
+      "GET /api/v1/projects",
+      "GET /api/v1/context",
+      "POST /api/v1/projects",
+    ]);
+  });
+
+  it("links directly to a matching project even when another teammate created it", async () => {
+    const root = await makeGitRepoWithRemotes([["origin", "https://github.com/acme/acme-backend.git"]]);
+    const teammateProject = {
+      ...projectRecord,
+      createdByUserId: "teammate-user",
+    };
+    const stub = await startStub((request) => {
+      if (request.method === "GET" && request.url === "/api/v1/projects") {
+        return { status: 200, body: { items: [teammateProject] } };
+      }
+      throw new Error(`unexpected request ${request.method} ${request.url}`);
+    });
+    const result = await runCli(["project", "init", "--api-url", stub.url], { cwd: root });
+    expect(result.code).toBe(0);
+    expect(result.stdout).toBe(nextStepMessage);
+    expect(result.stderr).toBe("");
+    expect(stub.requests.map((request) => `${request.method} ${request.url}`)).toEqual([
+      "GET /api/v1/projects",
+    ]);
+    expect(JSON.parse(await readFile(join(root, "factrove.json"), "utf8"))).toEqual({
+      projectId,
+      repositoryProviderDomain: "github.com",
+      repositoryId: "acme/acme-backend",
+    });
+  });
+
+  it("reports eligible unlinked candidates as JSON on stdout in non-interactive mode", async () => {
+    const root = await makeGitRepoWithRemotes([["origin", "https://github.com/acme/acme-backend.git"]]);
+    const unlinked = {
+      ...projectRecord,
+      id: otherProjectId,
+      name: "Existing notes",
+      repositoryProviderDomain: null,
+      repositoryId: null,
+    };
+    const stub = await startStub((request) => {
+      if (request.method === "GET" && request.url === "/api/v1/projects") {
+        return { status: 200, body: { items: [unlinked] } };
+      }
+      if (request.method === "GET" && request.url === "/api/v1/context") {
+        return { status: 200, body: contextRecord };
+      }
+      throw new Error(`unexpected request ${request.method} ${request.url}`);
+    });
+    const message = `No project matches github.com/acme/acme-backend. Unlinked projects created by you:\n  Existing notes (${otherProjectId})\nRerun with --link <name|id> to link one, or pass --yes to create a new project.`;
+    const result = await runCli(["project", "init", "--json", "--api-url", stub.url], { cwd: root });
+    expect(result.code).toBe(1);
+    expect(result.stderr).toBe("");
+    expect(JSON.parse(result.stdout)).toEqual({
+      error: {
+        code: "INVALID_INPUT",
+        message,
+      },
+      projects: [
+        { id: otherProjectId, name: "Existing notes" },
+      ],
+    });
+    expect(stub.requests.map((request) => `${request.method} ${request.url}`)).toEqual([
+      "GET /api/v1/projects",
+      "GET /api/v1/context",
+    ]);
+    await expect(lstat(join(root, "factrove.json"))).rejects.toThrow();
+  });
+
+  it("links an eligible unlinked project with --link in non-interactive mode", async () => {
+    const unlinked = {
+      ...projectRecord,
+      id: otherProjectId,
+      name: "Existing notes",
+      repositoryProviderDomain: null,
+      repositoryId: null,
+    };
+    const byNameRoot = await makeGitRepoWithRemotes([["origin", "https://github.com/acme/acme-backend.git"]]);
+    const byNameStub = await startStub((request) => {
+      if (request.method === "GET" && request.url === "/api/v1/projects") {
+        return { status: 200, body: { items: [unlinked] } };
+      }
+      if (request.method === "GET" && request.url === "/api/v1/context") {
+        return { status: 200, body: contextRecord };
+      }
+      if (request.method === "GET" && request.url === `/api/v1/projects/${otherProjectId}`) {
+        return { status: 200, body: { project: unlinked } };
+      }
+      if (request.method === "PATCH" && request.url === `/api/v1/projects/${otherProjectId}`) {
+        const body = JSON.parse(request.body.toString("utf8")) as Record<string, unknown>;
+        return { status: 200, body: { project: { ...unlinked, ...body } } };
+      }
+      throw new Error(`unexpected request ${request.method} ${request.url}`);
+    });
+    const byName = await runCli(
+      ["project", "init", "--link", "Existing notes", "--api-url", byNameStub.url],
+      { cwd: byNameRoot },
+    );
+    expect(byName.code).toBe(0);
+    expect(byName.stdout).toBe(nextStepMessage);
+    expect(byName.stderr).toBe("");
+    expect(byNameStub.requests.map((request) => `${request.method} ${request.url}`)).toEqual([
+      "GET /api/v1/projects",
+      "GET /api/v1/context",
+      "GET /api/v1/projects",
+      `GET /api/v1/projects/${otherProjectId}`,
+      `PATCH /api/v1/projects/${otherProjectId}`,
+    ]);
+    expect(byNameStub.requests[4]?.body.toString("utf8")).toBe(JSON.stringify({
+      repositoryProviderDomain: "github.com",
+      repositoryId: "acme/acme-backend",
+    }));
+    expect(JSON.parse(await readFile(join(byNameRoot, "factrove.json"), "utf8"))).toEqual({
+      projectId: otherProjectId,
+      repositoryProviderDomain: "github.com",
+      repositoryId: "acme/acme-backend",
+    });
+
+    const byIdRoot = await makeGitRepoWithRemotes([["origin", "https://github.com/acme/acme-backend.git"]]);
+    const byIdStub = await startStub((request) => {
+      if (request.method === "GET" && request.url === "/api/v1/projects") {
+        return { status: 200, body: { items: [unlinked] } };
+      }
+      if (request.method === "GET" && request.url === "/api/v1/context") {
+        return { status: 200, body: contextRecord };
+      }
+      if (request.method === "GET" && request.url === `/api/v1/projects/${otherProjectId}`) {
+        return { status: 200, body: { project: unlinked } };
+      }
+      if (request.method === "PATCH" && request.url === `/api/v1/projects/${otherProjectId}`) {
+        const body = JSON.parse(request.body.toString("utf8")) as Record<string, unknown>;
+        return { status: 200, body: { project: { ...unlinked, ...body } } };
+      }
+      throw new Error(`unexpected request ${request.method} ${request.url}`);
+    });
+    const byId = await runCli(
+      ["project", "init", "--link", otherProjectId, "--json", "--api-url", byIdStub.url],
+      { cwd: byIdRoot },
+    );
+    expect(byId.code).toBe(0);
+    expect(byId.stderr).toBe("");
+    expect(JSON.parse(byId.stdout)).toEqual({
+      projectId: otherProjectId,
+      repositoryProviderDomain: "github.com",
+      repositoryId: "acme/acme-backend",
+      nextStep: nextStepGuidance,
+    });
+    expect(byIdStub.requests.map((request) => `${request.method} ${request.url}`)).toEqual([
+      "GET /api/v1/projects",
+      "GET /api/v1/context",
+      `GET /api/v1/projects/${otherProjectId}`,
+      `PATCH /api/v1/projects/${otherProjectId}`,
+    ]);
+  });
+
+  it("rejects linking an unlinked project that another checkout linked in the meantime", async () => {
+    const unlinked = {
+      ...projectRecord,
+      id: otherProjectId,
+      name: "Existing notes",
+      repositoryProviderDomain: null,
+      repositoryId: null,
+    };
+    const linkedNow = {
+      ...unlinked,
+      repositoryProviderDomain: "github.com",
+      repositoryId: "other/repo",
+    };
+    const expectedError = `INVALID_INPUT: Project "Existing notes" (${otherProjectId}) was linked to a repository in the meantime. Rerun \`factrove project init\` to link this repository.\n`;
+
+    const linkRoot = await makeGitRepoWithRemotes([["origin", "https://github.com/acme/acme-backend.git"]]);
+    const linkStub = await startStub((request) => {
+      if (request.method === "GET" && request.url === "/api/v1/projects") {
+        return { status: 200, body: { items: [unlinked] } };
+      }
+      if (request.method === "GET" && request.url === "/api/v1/context") {
+        return { status: 200, body: contextRecord };
+      }
+      if (request.method === "GET" && request.url === `/api/v1/projects/${otherProjectId}`) {
+        return { status: 200, body: { project: linkedNow } };
+      }
+      throw new Error(`unexpected request ${request.method} ${request.url}`);
+    });
+    const staleLink = await runCli(
+      ["project", "init", "--link", "Existing notes", "--api-url", linkStub.url],
+      { cwd: linkRoot },
+    );
+    expect(staleLink.code).toBe(1);
+    expect(staleLink.stdout).toBe("");
+    expect(staleLink.stderr).toBe(expectedError);
+    expect(linkStub.requests.map((request) => `${request.method} ${request.url}`)).toEqual([
+      "GET /api/v1/projects",
+      "GET /api/v1/context",
+      "GET /api/v1/projects",
+      `GET /api/v1/projects/${otherProjectId}`,
+    ]);
+    await expect(stat(join(linkRoot, "factrove.json"))).rejects.toThrow();
+
+    const interactiveRoot = await makeGitRepoWithRemotes([
+      ["origin", "https://github.com/acme/acme-backend.git"],
+    ]);
+    const interactiveStub = await startStub((request) => {
+      if (request.method === "GET" && request.url === "/api/v1/projects") {
+        return { status: 200, body: { items: [unlinked] } };
+      }
+      if (request.method === "GET" && request.url === "/api/v1/context") {
+        return { status: 200, body: contextRecord };
+      }
+      if (request.method === "GET" && request.url === `/api/v1/projects/${otherProjectId}`) {
+        return { status: 200, body: { project: linkedNow } };
+      }
+      throw new Error(`unexpected request ${request.method} ${request.url}`);
+    });
+    const staleInteractive = await runCliPromptPty(
+      ["project", "init", "--api-url", interactiveStub.url],
+      "Link this repository",
+      "1\n",
+      { cwd: interactiveRoot },
+    );
+    expect(staleInteractive.code).toBe(1);
+    expect(staleInteractive.text).toContain("linked to a repository in the meantime");
+    expect(staleInteractive.text).toContain("factrove project init");
+    expect(interactiveStub.requests.map((request) => `${request.method} ${request.url}`)).toEqual([
+      "GET /api/v1/projects",
+      "GET /api/v1/context",
+      `GET /api/v1/projects/${otherProjectId}`,
+    ]);
+    await expect(stat(join(interactiveRoot, "factrove.json"))).rejects.toThrow();
+  });
+
+  it("refuses --link when the project has repository fields, was not created by the caller, or identity is unknown", async () => {
+    const linkedProject = {
+      ...projectRecord,
+      id: otherProjectId,
+      name: "Other repository",
+      repositoryProviderDomain: "gitlab.com",
+      repositoryId: "acme/other",
+    };
+    const linkedRoot = await makeGitRepoWithRemotes([["origin", "https://github.com/acme/acme-backend.git"]]);
+    const linkedStub = await startStub((request) => {
+      if (request.method === "GET" && request.url === "/api/v1/projects") {
+        return { status: 200, body: { items: [linkedProject] } };
+      }
+      if (request.method === "GET" && request.url === "/api/v1/context") {
+        return { status: 200, body: contextRecord };
+      }
+      throw new Error(`unexpected request ${request.method} ${request.url}`);
+    });
+    const linked = await runCli(
+      ["project", "init", "--link", "Other repository", "--api-url", linkedStub.url],
+      { cwd: linkedRoot },
+    );
+    expect(linked.code).toBe(1);
+    expect(linked.stdout).toBe("");
+    expect(linked.stderr).toBe(
+      `INVALID_INPUT: Project "Other repository" (${otherProjectId}) already has repository fields. Choose an unlinked project.\n`,
+    );
+    expect(linkedStub.requests.map((request) => `${request.method} ${request.url}`)).toEqual([
+      "GET /api/v1/projects",
+      "GET /api/v1/context",
+      "GET /api/v1/projects",
+    ]);
+
+    const teammateUnlinked = {
+      ...projectRecord,
+      id: teammateProjectId,
+      createdByUserId: "teammate-user",
+      name: "Admin notes",
+      repositoryProviderDomain: null,
+      repositoryId: null,
+    };
+    const teammateRoot = await makeGitRepoWithRemotes([["origin", "https://github.com/acme/acme-backend.git"]]);
+    const teammateStub = await startStub((request) => {
+      if (request.method === "GET" && request.url === "/api/v1/projects") {
+        return { status: 200, body: { items: [teammateUnlinked] } };
+      }
+      if (request.method === "GET" && request.url === "/api/v1/context") {
+        return { status: 200, body: contextRecord };
+      }
+      throw new Error(`unexpected request ${request.method} ${request.url}`);
+    });
+    const teammate = await runCli(
+      ["project", "init", "--link", "Admin notes", "--api-url", teammateStub.url],
+      { cwd: teammateRoot },
+    );
+    expect(teammate.code).toBe(1);
+    expect(teammate.stdout).toBe("");
+    expect(teammate.stderr).toBe(
+      `INVALID_INPUT: Project "Admin notes" (${teammateProjectId}) was not created by the caller. Only the project creator can set repository fields.\n`,
+    );
+    expect(teammateStub.requests.map((request) => `${request.method} ${request.url}`)).toEqual([
+      "GET /api/v1/projects",
+      "GET /api/v1/context",
+      "GET /api/v1/projects",
+    ]);
+
+    const unlinked = {
+      ...projectRecord,
+      id: otherProjectId,
+      name: "Existing notes",
+      repositoryProviderDomain: null,
+      repositoryId: null,
+    };
+    const unknownRoot = await makeGitRepoWithRemotes([["origin", "https://github.com/acme/acme-backend.git"]]);
+    const unknownStub = await startStub((request) => {
+      if (request.method === "GET" && request.url === "/api/v1/projects") {
+        return { status: 200, body: { items: [unlinked] } };
+      }
+      if (request.method === "GET" && request.url === "/api/v1/context") {
+        return {
+          status: 500,
+          body: { error: { code: "INTERNAL_ERROR", message: "context unavailable" } },
+        };
+      }
+      throw new Error(`unexpected request ${request.method} ${request.url}`);
+    });
+    const unknown = await runCli(
+      ["project", "init", "--link", "Existing notes", "--api-url", unknownStub.url],
+      { cwd: unknownRoot },
+    );
+    expect(unknown.code).toBe(1);
+    expect(unknown.stdout).toBe("");
+    expect(unknown.stderr).toBe(
+      `INVALID_INPUT: Could not determine the caller identity to verify that you created project "Existing notes" (${otherProjectId}).\n`,
+    );
+    expect(unknownStub.requests.map((request) => `${request.method} ${request.url}`)).toEqual([
+      "GET /api/v1/projects",
+      "GET /api/v1/context",
+      "GET /api/v1/projects",
+    ]);
   });
 
   it("refuses an existing factrove.json unless --force is passed", async () => {
@@ -2283,11 +2845,33 @@ describe("factrove.json repo linking", () => {
     expect(jsonError.error.message).toContain("--no-project");
     expect(jsonStub.requests).toHaveLength(1);
 
-    const forbiddenStub = await startStub((request) => {
+    const forbidden = () =>
+      startStub((request) => {
+        if (request.method === "GET" && request.url === `/api/v1/projects/${projectId}`) {
+          return {
+            status: 403,
+            body: { error: { code: "FORBIDDEN", message: "This request origin is not allowed." } },
+          };
+        }
+        if (request.method === "POST" && request.url === "/api/v1/artifacts") {
+          return accepted(11);
+        }
+        throw new Error(`unexpected request ${request.method} ${request.url}`);
+      });
+
+    const forbiddenStub = await forbidden();
+    const forbiddenPlain = await runCli(["upload", "spec.html", "--api-url", forbiddenStub.url], { cwd: root });
+    expect(forbiddenPlain.code).toBe(1);
+    expect(forbiddenPlain.stdout).toBe("");
+    expect(forbiddenPlain.stderr).toBe("FORBIDDEN: This request origin is not allowed.\n");
+    expect(forbiddenPlain.stderr).not.toContain("--no-project");
+    expect(forbiddenStub.requests).toHaveLength(1);
+
+    const membershipStub = await startStub((request) => {
       if (request.method === "GET" && request.url === `/api/v1/projects/${projectId}`) {
         return {
           status: 403,
-          body: { error: { code: "FORBIDDEN", message: "This request origin is not allowed." } },
+          body: { error: { code: "FORBIDDEN", message: "You are no longer a member of this organization." } },
         };
       }
       if (request.method === "POST" && request.url === "/api/v1/artifacts") {
@@ -2295,11 +2879,83 @@ describe("factrove.json repo linking", () => {
       }
       throw new Error(`unexpected request ${request.method} ${request.url}`);
     });
-    const forbidden = await runCli(["upload", "spec.html", "--api-url", forbiddenStub.url], { cwd: root });
-    expect(forbidden.code).toBe(1);
-    expect(forbidden.stderr).toContain("FORBIDDEN");
-    expect(forbidden.stderr).toContain("--no-project");
-    expect(forbiddenStub.requests).toHaveLength(1);
+    const membership = await runCli(["upload", "spec.html", "--api-url", membershipStub.url], { cwd: root });
+    expect(membership.code).toBe(1);
+    expect(membership.stdout).toBe("");
+    expect(membership.stderr).toBe("FORBIDDEN: You are no longer a member of this organization.\n");
+    expect(membership.stderr).not.toContain("--no-project");
+    expect(membershipStub.requests).toHaveLength(1);
+
+    const forbiddenPtyStub = await forbidden();
+    const forbiddenPty = await runCliPromptPty(
+      ["upload", "spec.html", "--api-url", forbiddenPtyStub.url],
+      "Upload without a project?",
+      "y\n",
+      { cwd: root },
+    );
+    expect(forbiddenPty.code).toBe(1);
+    expect(forbiddenPty.text).not.toContain("Upload without a project?");
+    expect(forbiddenPty.text).toContain("FORBIDDEN: This request origin is not allowed.");
+    expect(forbiddenPtyStub.requests).toHaveLength(1);
+  });
+
+  it("offers the unlinked fallback when the factrove.json project disappears during upload", async () => {
+    const root = await makeGitRepo();
+    await writeRepoConfig(root);
+    await writeFile(join(root, "spec.html"), "<h1>Spec</h1>");
+
+    const deletionRace = () => {
+      let uploadAttempts = 0;
+      return startStub((request) => {
+        if (request.method === "GET" && request.url === `/api/v1/projects/${projectId}`) {
+          return { status: 200, body: { project: projectRecord } };
+        }
+        if (request.method === "POST" && request.url === "/api/v1/artifacts") {
+          uploadAttempts += 1;
+          if (uploadAttempts === 1) {
+            return {
+              status: 404,
+              body: { error: { code: "PROJECT_NOT_FOUND", message: "Project was not found." } },
+            };
+          }
+          return accepted(11);
+        }
+        throw new Error(`unexpected request ${request.method} ${request.url}`);
+      });
+    };
+
+    const yesStub = await deletionRace();
+    const yes = await runCliPromptPty(
+      ["upload", "spec.html", "--api-url", yesStub.url],
+      "Upload without a project?",
+      "y\n",
+      { cwd: root },
+    );
+    expect(yes.code).toBe(0);
+    expect(yes.text).toContain("Upload without a project?");
+    expect(yes.text).toContain(artifactId);
+    expect(yesStub.requests.map((request) => `${request.method} ${request.url}`)).toEqual([
+      `GET /api/v1/projects/${projectId}`,
+      "POST /api/v1/artifacts",
+      "POST /api/v1/artifacts",
+    ]);
+    const retryParts = multipartParts(
+      yesStub.requests[2]?.contentType ?? "",
+      yesStub.requests[2]?.body ?? Buffer.alloc(0),
+    );
+    expect(retryParts.find((part) => part.name === "projectId")).toBeUndefined();
+    expect(retryParts.find((part) => part.name === "type")).toBeUndefined();
+
+    const plainStub = await deletionRace();
+    const plain = await runCli(["upload", "spec.html", "--api-url", plainStub.url], { cwd: root });
+    expect(plain.code).toBe(1);
+    expect(plain.stdout).toBe("");
+    expect(plain.stderr).toContain("PROJECT_NOT_FOUND");
+    expect(plain.stderr).toContain("--no-project");
+    expect(plainStub.requests.map((request) => `${request.method} ${request.url}`)).toEqual([
+      `GET /api/v1/projects/${projectId}`,
+      "POST /api/v1/artifacts",
+    ]);
   });
 
   it("list defaults to the factrove.json project and prints a notice on stderr", async () => {

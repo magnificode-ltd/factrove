@@ -156,7 +156,7 @@ async function uploadNewArtifact(
 
 function isInaccessibleProject(error: unknown): error is FactroveApiError {
   return error instanceof FactroveApiError
-    && (error.code === "PROJECT_NOT_FOUND" || error.code === "FORBIDDEN");
+    && error.code === "PROJECT_NOT_FOUND";
 }
 
 function inaccessibleProjectError(

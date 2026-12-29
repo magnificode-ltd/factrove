@@ -31,7 +31,7 @@ Plain upload prints only the artifact id on stdout, so a substitution captures t
 
 A coding agent should fetch `tech_spec` artifacts as context. That type is for specs, design docs, and implementation plans. `general` is the default and usually should not be fetched for a coding task. A document for a QA or marketing person about a feature is `general`. List the specs with `factrove list --type tech_spec`, then `get` those artifacts. Upload a spec with `--type tech_spec`. Change an existing artifact with `factrove update <id> --type tech_spec`. `ftrv` accepts the same flags. `--type` and `factrove update` require factrove 0.1.1 or later.
 
-A coding agent setting up a repository should run `factrove project init` inside the git repository. It links the repository to an organization project and writes `factrove.json` at the repository root. `factrove.json` contains IDs only and has no secrets. After init writes it, offer to commit the file and open a PR so teammates and agents share the project link instead of leaving it untracked or pushing without asking. Inside a linked repository, new uploads attach the project automatically and default `--type` to `tech_spec`, and `factrove list` defaults to that repository's project. For stable automation, scripts and agents should pass explicit flags: `factrove list --project <name|id>` or `factrove list --all`, and `factrove upload --project <name|id>` or `factrove upload --no-project`. See [Projects](#projects).
+A coding agent setting up a repository should run `factrove project init` inside the git repository. It links the repository to an organization project and writes `factrove.json` at the repository root. `factrove.json` contains IDs only and has no secrets. After init writes it, offer to commit the file and open a PR so teammates and agents share the project link instead of leaving it untracked or pushing without asking. Inside a linked repository, new uploads attach the project automatically and default `--type` to `tech_spec`, and `factrove list` defaults to that repository's project. For stable automation, scripts and agents should pass explicit flags: `factrove list --project <name|id>` or `factrove list --all`, and `factrove upload --project <name|id>` or `factrove upload --no-project`. For non-interactive init, pass `--yes` to authorize creating a new project or `--link <name|id>` to select an existing unlinked project. See [Projects](#projects).
 
 ```bash
 artifact_id=$(factrove upload ./page.html --type tech_spec)
@@ -102,16 +102,24 @@ The success line prints the API origin only: the scheme, host, and port. It does
 
 Projects group artifacts in an organization. A project reference is a UUID or an exact project name (case-insensitive); use the project id when a name matches no project or more than one project. A `<name|id>` value that is a UUID is treated as a project id.
 
+Create a project with or without repository fields:
+
 ```bash
-factrove project list
 factrove project create "Acme backend"
 factrove project create "Acme backend" --repo-domain github.com --repo-id acme/backend
-factrove project rename "Acme backend" --name "Acme platform"
-factrove project set-repo "Acme platform" --repo-domain github.com --repo-id acme/backend
-factrove project set-repo "Acme platform" --clear-repo
-factrove project delete "Acme platform" --yes
-factrove project link "$artifact_id" --project "Acme backend"
+```
+
+Capture the project id and reuse it in later commands:
+
+```bash
+factrove project list
+project_id=$(factrove project create "Acme backend")
+factrove project rename "$project_id" --name "Acme platform"
+factrove project set-repo "$project_id" --repo-domain github.com --repo-id acme/backend
+factrove project set-repo "$project_id" --clear-repo
+factrove project link "$artifact_id" --project "$project_id"
 factrove project unlink "$artifact_id"
+factrove project delete "$project_id" --yes
 factrove project init
 ```
 
@@ -123,10 +131,10 @@ factrove project init
 
 Resolution order:
 
-1. If a project in the organization already matches the inferred `(repositoryProviderDomain, repositoryId)`, init links directly to that project.
-2. Otherwise, on a terminal init lists organization projects that do not have repository fields yet (for example projects created earlier in the web app) and offers to link one of them to the current repository, or to create a new project. Selecting an existing project updates its repository fields and writes `factrove.json`.
-3. Creating a new project uses the repository's last path segment as the default name, such as `acme-backend`, and lets the user accept or change it. `--name <name>` sets that default. Init creates the project with the repository fields and writes `factrove.json`.
-4. `--yes` and `--json` skip prompts and create a new project with the default name when no matching project exists. `--force` overwrites an existing `factrove.json`; without it, init reports the existing path and exits.
+1. If a project in the organization already matches the inferred `(repositoryProviderDomain, repositoryId)`, init links directly to that project, even if someone else created it.
+2. Otherwise, init considers only unlinked projects created by the caller, because only a project's creator can set its repository fields. On a terminal init lists those projects and offers to link one of them to the current repository, or to create a new project. If the caller identity cannot be determined, init offers only creation. Selecting an existing project updates its repository fields and writes `factrove.json`.
+3. Creating a new project uses the repository's last path segment as the default name, such as `acme-backend`, and lets the user accept or change it. `--name <name>` sets that default. If there are no eligible unlinked projects, init creates the project without prompting.
+4. In non-interactive mode (piped stdin, `--json`, or `--yes`), pass `--link <name|id>` to link one of the eligible unlinked projects. `--link` refuses a project that already has repository fields or was not created by the caller. Without `--link`, when eligible unlinked projects exist, init creates nothing and exits non-zero with an error listing their names and ids and pointing to `--link <name|id>` or `--yes`. With `--json`, that error is a JSON line on stdout with `error` and a `projects` array of `{id, name}` candidates. `--yes` explicitly authorizes creating a new project with the default or `--name` name even when eligible unlinked projects exist. `--force` overwrites an existing `factrove.json`; without it, init reports the existing path and exits.
 
 After writing `factrove.json`, init prints:
 
