@@ -18,7 +18,7 @@ import type { LibraryProjectFilter } from "@/library/project-filter";
 import { libraryHref, useSharedSwitch } from "@/library/shared-switch";
 
 const optionClass =
-  "min-w-0 max-w-full truncate *:[span]:last:min-w-0 *:[span]:last:max-w-full *:[span]:last:truncate data-[highlighted]:outline-2 data-[highlighted]:outline-solid data-[highlighted]:outline-offset-2 data-[highlighted]:outline-peri-d";
+  "min-w-0 max-w-full h-auto whitespace-normal break-words wrap-anywhere *:[span]:last:min-w-0 *:[span]:last:max-w-full *:[span]:last:h-auto *:[span]:last:whitespace-normal *:[span]:last:break-words *:[span]:last:wrap-anywhere data-[highlighted]:outline-2 data-[highlighted]:outline-solid data-[highlighted]:outline-offset-2 data-[highlighted]:outline-peri-d";
 
 /** Filter the library by one project, keep everything visible, or show only unlinked artifacts. */
 export function ProjectFilterTabs({
