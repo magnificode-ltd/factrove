@@ -436,7 +436,9 @@ describe("library project filtering", () => {
     const listbox = document.querySelector<HTMLElement>('[role="listbox"]');
     expect(listbox).not.toBeNull();
     expect(listbox?.className).toContain("overflow-x-hidden");
+    expect(listbox?.className).toContain("overflow-y-auto");
     expect(listbox?.className).toContain("max-w-[calc(100vw-2rem)]");
+    expect(listbox?.className).toContain("max-h-[calc(100dvh-2rem)]!");
     expect(listbox?.querySelector('[data-slot="select-separator"]')).not.toBeNull();
 
     const group = listbox?.querySelector<HTMLElement>('[role="group"]');

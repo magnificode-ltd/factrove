@@ -68,7 +68,7 @@ export function ProjectFilterTabs({
             {selectedLabel}
           </SelectValue>
         </SelectTrigger>
-        <SelectContent className="max-w-[calc(100vw-2rem)] min-w-0">
+        <SelectContent className="max-w-[calc(100vw-2rem)] min-w-0 max-h-[calc(100dvh-2rem)]! overflow-y-auto">
           <SelectItem value="all" className={optionClass}>All projects</SelectItem>
           <SelectItem value="unlinked" className={optionClass}>Unlinked</SelectItem>
           <SelectSeparator />
