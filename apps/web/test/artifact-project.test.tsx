@@ -146,14 +146,26 @@ async function chooseMenuItem(name: string) {
 
 async function selectProject(value: string) {
   const dialog = document.querySelector('[data-testid="artifact-project-dialog"]');
-  const select = dialog?.querySelector<HTMLSelectElement>('[data-testid="artifact-project-select"]');
-  if (!select) {
+  const control = dialog?.querySelector<HTMLButtonElement>('[data-testid="artifact-project-select"]');
+  if (!dialog || !control) {
     throw new Error("project select missing");
   }
-  await act(async () => {
-    select.value = value;
-    select.dispatchEvent(new Event("change", { bubbles: true }));
-  });
+  if (control.getAttribute("aria-expanded") !== "true") {
+    await click(control);
+  }
+  const option = [...dialog.querySelectorAll<HTMLElement>('[role="option"]')].find(
+    (candidate) => candidate.dataset.value === value
+  );
+  if (!option) {
+    throw new Error(`project option ${value} missing`);
+  }
+  await click(option);
+}
+
+function projectSelectTitle(): string | null {
+  return document
+    .querySelector('[data-testid="artifact-project-select"]')
+    ?.getAttribute("title") ?? null;
 }
 
 function projectBadgeLabel(): string | undefined {
@@ -245,8 +257,21 @@ describe("artifact project linking", () => {
 
     const dialog = document.querySelector('[data-testid="artifact-project-dialog"]');
     expect(dialog?.textContent).toContain("Link to project");
-    const options = [...(dialog?.querySelectorAll("option") ?? [])].map((option) => option.textContent);
-    expect(options).toEqual(["Unlinked", "Alpha (github.com · acme/alpha)", "Beta"]);
+    const control = dialog?.querySelector<HTMLButtonElement>('[data-testid="artifact-project-select"]');
+    expect(control?.getAttribute("aria-haspopup")).toBe("listbox");
+    expect(control?.getAttribute("aria-expanded")).toBe("false");
+    await click(control);
+    expect(control?.getAttribute("aria-expanded")).toBe("true");
+    const options = [...(dialog?.querySelectorAll<HTMLElement>('[role="option"]') ?? [])].map((option) =>
+      [...option.querySelectorAll("span")]
+        .map((span) => span.textContent?.trim())
+        .filter(Boolean)
+    );
+    expect(options).toEqual([
+      ["Unlinked"],
+      ["Alpha", "github.com · acme/alpha"],
+      ["Beta"]
+    ]);
     expect(buttonNamed(dialog ?? document, "Link to project").disabled).toBe(true);
 
     await selectProject(alphaId);
@@ -266,6 +291,114 @@ describe("artifact project linking", () => {
     expect(document.activeElement).toBe(trigger);
   });
 
+  it("keeps the project combobox inside the dialog and truncates long labels accessibly", async () => {
+    stubProjectFetch();
+    const longName = "A project name that is far too long for a narrow dialog";
+    const repositoryId = "acme/a-repository-with-a-name-that-is-also-far-too-long";
+    const repository = `github.com · ${repositoryId}`;
+    const longLabel = `${longName} (${repository})`;
+    const longProjects = [
+      project(alphaId, longName, "github.com", repositoryId),
+      project(betaId, "Beta")
+    ];
+    const { trigger } = renderRow(artifact(null), { projects: longProjects });
+    await openMenu(trigger);
+    await chooseMenuItem("Link to project");
+
+    const dialog = document.querySelector<HTMLElement>('[data-testid="artifact-project-dialog"]');
+    const field = dialog?.querySelector("label")?.parentElement;
+    const control = dialog?.querySelector<HTMLButtonElement>('[data-testid="artifact-project-select"]');
+    if (!dialog || !field || !control) {
+      throw new Error("project dialog fields missing");
+    }
+
+    expect(field.className).toContain("grid");
+    expect(field.className).toContain("w-full");
+    expect(field.className).toContain("min-w-0");
+    expect(field.className).toContain("max-w-full");
+    expect(control.className).toContain("w-full");
+    expect(control.className).toContain("min-w-0");
+    expect(control.className).toContain("max-w-full");
+    expect(control.getAttribute("role")).toBe("combobox");
+    expect(control.getAttribute("aria-haspopup")).toBe("listbox");
+    expect(control.getAttribute("title")).toBe("Unlinked");
+    expect(control.getAttribute("aria-label")).toBe("Project: Unlinked");
+
+    await selectProject(alphaId);
+    expect(control.getAttribute("title")).toBe(longLabel);
+    expect(control.getAttribute("aria-label")).toBe(`Project: ${longLabel}`);
+    const selectedLines = [...control.querySelectorAll("span")];
+    expect(selectedLines.map((span) => span.textContent?.trim())).toEqual([longName, repository]);
+    expect(
+      selectedLines.every(
+        (span) =>
+          span.className.includes("min-w-0") &&
+          span.className.includes("max-w-full") &&
+          span.className.includes("truncate")
+      )
+    ).toBe(true);
+    expect(selectedLines[1]?.className).toContain("text-xs");
+
+    await click(control);
+    expect(control.getAttribute("aria-expanded")).toBe("true");
+    const listbox = dialog.querySelector<HTMLElement>('[role="listbox"]');
+    const option = dialog.querySelector<HTMLElement>(`[role="option"][data-value="${alphaId}"]`);
+    if (!listbox || !option) {
+      throw new Error("project options missing");
+    }
+    expect(listbox.className).toContain("w-full");
+    expect(listbox.className).toContain("min-w-0");
+    expect(listbox.className).toContain("max-w-full");
+    expect(option.className).toContain("w-full");
+    expect(option.className).toContain("min-w-0");
+    expect(option.className).toContain("max-w-full");
+    expect(option.getAttribute("title")).toBe(longLabel);
+    expect(option.getAttribute("aria-label")).toBe(longLabel);
+    const optionLines = [...option.querySelectorAll("span")];
+    expect(optionLines.map((span) => span.textContent?.trim())).toEqual([longName, repository]);
+    expect(
+      optionLines.every(
+        (span) =>
+          span.className.includes("min-w-0") &&
+          span.className.includes("max-w-full") &&
+          span.className.includes("truncate")
+      )
+    ).toBe(true);
+  });
+
+  it("lets keyboard users move through and choose project options", async () => {
+    stubProjectFetch();
+    const { trigger } = renderRow(artifact(null));
+    await openMenu(trigger);
+    await chooseMenuItem("Link to project");
+
+    const dialog = document.querySelector<HTMLElement>('[data-testid="artifact-project-dialog"]');
+    const control = dialog?.querySelector<HTMLButtonElement>('[data-testid="artifact-project-select"]');
+    if (!dialog || !control) {
+      throw new Error("project dialog fields missing");
+    }
+    expect(document.activeElement).toBe(control);
+
+    act(() => {
+      control.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    });
+    expect(control.getAttribute("aria-expanded")).toBe("true");
+    const listboxId = control.getAttribute("aria-controls");
+    expect(control.getAttribute("aria-activedescendant")).toBe(`${listboxId}-option-0`);
+
+    act(() => {
+      control.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    });
+    expect(control.getAttribute("aria-activedescendant")).toBe(`${listboxId}-option-1`);
+
+    act(() => {
+      control.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    expect(control.getAttribute("aria-expanded")).toBe("false");
+    expect(control.getAttribute("title")).toBe("Alpha (github.com · acme/alpha)");
+    expect(buttonNamed(dialog, "Link to project").disabled).toBe(false);
+  });
+
   it("changes and clears a library row's project from the row menu", async () => {
     const calls = stubProjectFetch();
     const { container, trigger, onProjectChanged } = renderRow(artifact(alphaId), {
@@ -276,7 +409,7 @@ describe("artifact project linking", () => {
     await chooseMenuItem("Change project");
 
     let dialog = document.querySelector('[data-testid="artifact-project-dialog"]');
-    expect(dialog?.querySelector<HTMLSelectElement>('[data-testid="artifact-project-select"]')?.value).toBe(alphaId);
+    expect(projectSelectTitle()).toBe("Alpha (github.com · acme/alpha)");
     expect(buttonNamed(dialog ?? document, "Change project").disabled).toBe(true);
     await selectProject(betaId);
     await click(buttonNamed(dialog ?? document, "Change project"));
@@ -292,7 +425,7 @@ describe("artifact project linking", () => {
     expect(menuItems()).toContain("Change project");
     await chooseMenuItem("Change project");
     dialog = document.querySelector('[data-testid="artifact-project-dialog"]');
-    expect(dialog?.querySelector<HTMLSelectElement>('[data-testid="artifact-project-select"]')?.value).toBe(betaId);
+    expect(projectSelectTitle()).toBe("Beta");
     await selectProject("");
     await click(buttonNamed(dialog ?? document, "Unlink"));
     expect(calls).toEqual([
@@ -316,7 +449,7 @@ describe("artifact project linking", () => {
     expect(menuItems()).toContain("Change project");
     await chooseMenuItem("Change project");
     const dialog = document.querySelector('[data-testid="artifact-project-dialog"]');
-    expect(dialog?.querySelector<HTMLSelectElement>('[data-testid="artifact-project-select"]')?.value).toBe(alphaId);
+    expect(projectSelectTitle()).toBe("Alpha (github.com · acme/alpha)");
     await selectProject(betaId);
     await click(buttonNamed(dialog ?? document, "Change project"));
     expect(calls).toEqual([{ method: "PATCH", projectId: betaId }]);

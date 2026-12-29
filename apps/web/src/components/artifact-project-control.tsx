@@ -10,7 +10,7 @@ import { authPageHref } from "@/auth/return-path";
 import { focusEnabled } from "@/components/confirm-dialog";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
-import { projectNameFor, projectOptionLabel } from "@/projects/format";
+import { projectNameFor, projectOptionLabel, projectRepositoryLabel } from "@/projects/format";
 
 export type ArtifactProjectHandle = {
   open: (returnFocus?: HTMLButtonElement | null) => void;
@@ -43,24 +43,54 @@ export function ArtifactProjectControl({
 }) {
   const [open, setOpen] = useState(false);
   const [selection, setSelection] = useState(projectId ?? "");
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [activeOption, setActiveOption] = useState(0);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const overlayRef = useRef<HTMLDivElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
-  const selectRef = useRef<HTMLSelectElement>(null);
+  const selectRef = useRef<HTMLButtonElement>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
   const confirmRef = useRef<HTMLButtonElement>(null);
   const pendingRef = useRef(false);
   const returnFocusRef = useRef<HTMLElement | null>(null);
   const titleId = useId();
   const descriptionId = useId();
+  const labelId = useId();
   const selectId = useId();
+  const listboxId = `${selectId}-listbox`;
   const dialogId = `artifact-project-${artifactId}`;
   const destination = returnTo ?? `/artifacts/${encodeURIComponent(artifactId)}`;
   const currentProjectName = projectNameFor(projects, projectId) ?? projectName;
   const currentSelection = projectId ?? "";
   const confirmDisabled = pending || selection === currentSelection;
+  const unlinkedChoice = { value: "", name: "Unlinked", repository: null, label: "Unlinked" };
+  const choices = [
+    unlinkedChoice,
+    ...projects.map((project) => ({
+      value: project.id,
+      name: project.name,
+      repository: projectRepositoryLabel(project),
+      label: projectOptionLabel(project)
+    })),
+    ...(projectId !== null && !projects.some((project) => project.id === projectId)
+      ? [
+          {
+            value: projectId,
+            name: projectName ?? "Current project",
+            repository: null,
+            label: projectName ?? "Current project"
+          }
+        ]
+      : [])
+  ];
+  const selectedIndex = Math.max(
+    choices.findIndex((choice) => choice.value === selection),
+    0
+  );
+  const activeIndex = Math.min(activeOption, choices.length - 1);
+  const selectedChoice = choices.find((choice) => choice.value === selection) ?? unlinkedChoice;
 
   function focusFilterTab() {
     if (!focusEnabled(document.querySelector<HTMLElement>('nav[aria-label="Filter artifacts by project"] [aria-current="page"]'))) {
@@ -105,6 +135,7 @@ export function ArtifactProjectControl({
       }
       event.preventDefault();
       returnFocusRef.current = triggerRef.current;
+      setPickerOpen(false);
       setOpen(false);
       setError(null);
     };
@@ -122,6 +153,8 @@ export function ArtifactProjectControl({
       triggerRef.current = returnFocus;
     }
     setSelection(projectId ?? "");
+    setActiveOption(0);
+    setPickerOpen(false);
     setError(null);
     setOpen(true);
   }
@@ -131,6 +164,7 @@ export function ArtifactProjectControl({
       return;
     }
     returnFocusRef.current = triggerRef.current;
+    setPickerOpen(false);
     setOpen(false);
     setError(null);
   }
@@ -140,6 +174,73 @@ export function ArtifactProjectControl({
       openDialog(returnFocus);
     }
   }));
+
+  function optionId(index: number) {
+    return `${listboxId}-option-${index}`;
+  }
+
+  function choose(value: string) {
+    setSelection(value);
+    setPickerOpen(false);
+    selectRef.current?.focus();
+  }
+
+  function togglePicker() {
+    if (pending) {
+      return;
+    }
+    if (pickerOpen) {
+      setPickerOpen(false);
+      return;
+    }
+    setActiveOption(selectedIndex);
+    setPickerOpen(true);
+  }
+
+  function onSelectKeyDown(event: KeyboardEvent<HTMLButtonElement>) {
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      if (!pickerOpen) {
+        setActiveOption(selectedIndex);
+        setPickerOpen(true);
+        return;
+      }
+      const step = event.key === "ArrowDown" ? 1 : -1;
+      setActiveOption((activeOption + step + choices.length) % choices.length);
+      return;
+    }
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      if (pickerOpen) {
+        choose(choices[activeIndex]?.value ?? "");
+      } else {
+        togglePicker();
+      }
+      return;
+    }
+    if (!pickerOpen) {
+      return;
+    }
+    if (event.key === "Home") {
+      event.preventDefault();
+      setActiveOption(0);
+      return;
+    }
+    if (event.key === "End") {
+      event.preventDefault();
+      setActiveOption(choices.length - 1);
+      return;
+    }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      setPickerOpen(false);
+      return;
+    }
+    if (event.key === "Tab") {
+      setPickerOpen(false);
+    }
+  }
 
   function trapTab(event: KeyboardEvent<HTMLDivElement>) {
     if (event.key !== "Tab") {
@@ -187,6 +288,7 @@ export function ArtifactProjectControl({
       onProjectChanged(envelope.artifact);
       pendingRef.current = false;
       setPending(false);
+      setPickerOpen(false);
       setOpen(false);
     } catch (caught) {
       setError(artifactProjectError(caught, destination));
@@ -244,7 +346,7 @@ export function ArtifactProjectControl({
         aria-labelledby={titleId}
         aria-describedby={descriptionId}
         data-testid="artifact-project-dialog"
-        className="w-full max-w-md overflow-hidden rounded-[14px] border border-border bg-white p-5 shadow-[0_24px_48px_-24px_color-mix(in_srgb,var(--peri-d)_60%,transparent)]"
+        className="w-full min-w-0 max-w-md overflow-hidden rounded-[14px] border border-border bg-white p-5 shadow-[0_24px_48px_-24px_color-mix(in_srgb,var(--peri-d)_60%,transparent)]"
         onKeyDown={trapTab}
       >
         <h2 id={titleId} className="break-words text-lg font-extrabold tracking-tight text-ink">
@@ -253,27 +355,80 @@ export function ArtifactProjectControl({
         <p id={descriptionId} className="mt-2 break-words text-sm leading-relaxed text-muted-foreground">
           {description}
         </p>
-        <div className="mt-4 grid gap-2">
-          <Label htmlFor={selectId}>Project</Label>
-          <select
+        <div className="mt-4 grid w-full min-w-0 max-w-full gap-2">
+          <Label id={labelId} htmlFor={selectId} className="w-full min-w-0 max-w-full">
+            Project
+          </Label>
+          <button
             ref={selectRef}
+            type="button"
             id={selectId}
+            role="combobox"
+            aria-haspopup="listbox"
+            aria-expanded={pickerOpen}
+            aria-controls={listboxId}
+            aria-activedescendant={pickerOpen ? optionId(activeIndex) : undefined}
+            aria-label={`Project: ${selectedChoice.label}`}
+            title={selectedChoice.label}
             data-testid="artifact-project-select"
-            value={selection}
             disabled={pending}
-            onChange={(event) => setSelection(event.target.value)}
-            className="h-11 rounded-lg border border-input bg-white px-3 text-base focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-peri-d disabled:pointer-events-none disabled:cursor-not-allowed disabled:bg-input/50 disabled:opacity-50"
+            onClick={togglePicker}
+            onKeyDown={onSelectKeyDown}
+            className="flex w-full min-w-0 max-w-full min-h-11 flex-col justify-center gap-0.5 rounded-lg border border-input bg-white px-3 py-1 text-left cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-peri-d disabled:pointer-events-none disabled:cursor-not-allowed disabled:bg-input/50 disabled:opacity-50"
           >
-            <option value="">Unlinked</option>
-            {projects.map((project) => (
-              <option key={project.id} value={project.id}>
-                {projectOptionLabel(project)}
-              </option>
-            ))}
-            {projectId !== null && !projects.some((project) => project.id === projectId) ? (
-              <option value={projectId}>{projectName ?? "Current project"}</option>
+            <span
+              className="min-w-0 max-w-full truncate text-sm font-medium text-ink"
+              title={selectedChoice.name}
+            >
+              {selectedChoice.name}
+            </span>
+            {selectedChoice.repository ? (
+              <span
+                className="min-w-0 max-w-full truncate text-xs text-muted-foreground"
+                title={selectedChoice.repository}
+              >
+                {selectedChoice.repository}
+              </span>
             ) : null}
-          </select>
+          </button>
+          <div
+            id={listboxId}
+            role="listbox"
+            aria-labelledby={labelId}
+            hidden={!pickerOpen}
+            className="flex w-full min-w-0 max-w-full flex-col gap-0.5 rounded-lg border border-border bg-white px-1 py-1 shadow-sm"
+          >
+            {choices.map((choice, index) => (
+              <div
+                key={choice.value}
+                id={optionId(index)}
+                role="option"
+                aria-selected={choice.value === selection}
+                aria-label={choice.label}
+                tabIndex={-1}
+                data-value={choice.value}
+                data-active={pickerOpen && index === activeIndex ? "true" : undefined}
+                title={choice.label}
+                onClick={() => choose(choice.value)}
+                className="flex w-full min-w-0 max-w-full flex-col gap-0.5 rounded-md px-3 py-1.5 text-left cursor-pointer hover:bg-lilac aria-selected:bg-lilac data-[active=true]:bg-lilac"
+              >
+                <span
+                  className="min-w-0 max-w-full truncate text-sm font-medium text-ink"
+                  title={choice.name}
+                >
+                  {choice.name}
+                </span>
+                {choice.repository ? (
+                  <span
+                    className="min-w-0 max-w-full truncate text-xs text-muted-foreground"
+                    title={choice.repository}
+                  >
+                    {choice.repository}
+                  </span>
+                ) : null}
+              </div>
+            ))}
+          </div>
         </div>
         {error ? (
           <p role="alert" className="mt-3 break-words text-sm text-destructive">
