@@ -12,6 +12,7 @@ import ArtifactPage from "../src/app/(browse)/artifacts/[id]/page";
 const api = vi.hoisted(() => ({
   getContext: vi.fn(),
   listArtifacts: vi.fn(),
+  listProjects: vi.fn(),
   getArtifact: vi.fn(),
   getArtifactShare: vi.fn(),
   uploadArtifact: vi.fn()
@@ -25,6 +26,7 @@ const artifact: ArtifactDto = {
   id: "123e4567-e89b-42d3-a456-426614174000",
   creatorUserId: "local-user",
   organizationId: "local-org",
+  projectId: null,
   accessType: "org_shared",
   type: "general",
   filename: "123e4567-e89b-42d3-a456-426614174000.html",
@@ -43,6 +45,7 @@ const artifact: ArtifactDto = {
 beforeEach(() => {
   api.getContext.mockReset();
   api.listArtifacts.mockReset();
+  api.listProjects.mockReset();
   api.getArtifact.mockReset();
   api.getArtifactShare.mockReset();
   api.getArtifactShare.mockResolvedValue({ share: { shared: false, shareUrl: null, passwordProtected: false } });
@@ -51,6 +54,7 @@ beforeEach(() => {
     organization: { id: "local-org", name: "Local Organization" }
   });
   api.listArtifacts.mockResolvedValue({ items: [] });
+  api.listProjects.mockResolvedValue({ items: [] });
 });
 
 describe("library page", () => {
@@ -90,6 +94,72 @@ describe("library page", () => {
     expect(on).toContain(">Quarterly plan</a>");
     expect(on).toContain('href="/?shared=1"');
     expect(api.listArtifacts).not.toHaveBeenCalledWith({ view: "org" });
+  });
+
+  it("passes a project filter to the artifact query and renders its tabs", async () => {
+    const project = {
+      id: "223e4567-e89b-42d3-a456-426614174020",
+      organizationId: "local-org",
+      createdByUserId: "local-user",
+      name: "Alpha",
+      repositoryProviderDomain: "github.com",
+      repositoryId: "acme/alpha",
+      createdAt: "2026-10-11T10:00:00.000Z",
+      updatedAt: "2026-10-11T10:00:00.000Z"
+    };
+    api.listProjects.mockResolvedValue({ items: [project] });
+    api.listArtifacts.mockImplementation(async (query: { view?: string; projectId?: string }) => ({
+      items: query.projectId === project.id
+        ? [{ ...artifact, accessType: "private", projectId: project.id }]
+        : []
+    }));
+    const html = renderToStaticMarkup(
+      await HomePage({ searchParams: Promise.resolve({ project: project.id }) })
+    );
+    expect(api.listArtifacts).toHaveBeenCalledWith({ view: "mine", projectId: project.id });
+    expect(html).toContain(">Quarterly plan</a>");
+    expect(html).toContain(">All artifacts</span>");
+    expect(html).toContain(">Unlinked artifacts</span>");
+    expect(html).toContain(">Alpha</span>");
+    expect(html).toContain('title="Project: Alpha"');
+    expect(html).toContain('aria-current="page"');
+    expect(html).toContain(`href="/?project=${project.id}"`);
+  });
+
+  it("filters unlinked artifacts in the app and ignores an invalid project parameter", async () => {
+    api.listProjects.mockResolvedValue({
+      items: [
+        {
+          id: "223e4567-e89b-42d3-a456-426614174020",
+          organizationId: "local-org",
+          createdByUserId: "local-user",
+          name: "Alpha",
+          repositoryProviderDomain: null,
+          repositoryId: null,
+          createdAt: "2026-10-11T10:00:00.000Z",
+          updatedAt: "2026-10-11T10:00:00.000Z"
+        }
+      ]
+    });
+    const unlinked = renderToStaticMarkup(
+      await HomePage({ searchParams: Promise.resolve({ project: "unlinked" }) })
+    );
+    expect(api.listArtifacts).toHaveBeenCalledWith({ view: "mine" });
+    expect(unlinked).toContain(">Unlinked artifacts</span>");
+    expect(unlinked).toContain('aria-current="page"');
+    expect(unlinked).toContain("No unlinked artifacts.");
+
+    api.listArtifacts.mockReset();
+    api.listArtifacts.mockResolvedValue({ items: [] });
+    const ignored = renderToStaticMarkup(
+      await HomePage({ searchParams: Promise.resolve({ project: "not-a-project" }) })
+    );
+    expect(api.listArtifacts).toHaveBeenCalledWith({ view: "mine" });
+    expect(ignored).toContain(">All artifacts</span>");
+    expect(ignored).toContain('aria-current="page"');
+    expect(ignored).not.toContain(">Current project</span>");
+    expect(ignored).not.toContain("not-a-project");
+    expect(ignored).toContain("No artifacts yet");
   });
 
   it("renders the loading and unexpected-error states", () => {

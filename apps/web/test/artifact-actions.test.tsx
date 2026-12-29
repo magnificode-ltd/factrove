@@ -21,6 +21,7 @@ const artifact: ArtifactDto = {
   id,
   creatorUserId: "local-user",
   organizationId: null,
+  projectId: null,
   accessType: "private",
   type: "general",
   filename: `${id}.html`,

@@ -35,10 +35,22 @@ import {
   ARTIFACT_TYPE_MESSAGE,
   RENAME_ARTIFACT_REQUEST_MESSAGE,
   UPDATE_ARTIFACT_ACCESS_REQUEST_MESSAGE,
+  UPDATE_ARTIFACT_PROJECT_REQUEST_MESSAGE,
   UPDATE_ARTIFACT_TYPE_REQUEST_MESSAGE,
+  UPDATE_PROJECT_REQUEST_MESSAGE,
+  CREATE_PROJECT_REQUEST_MESSAGE,
+  PROJECT_NAME_MESSAGE,
+  PROJECT_REPOSITORY_ID_MESSAGE,
+  PROJECT_REPOSITORY_PAIR_MESSAGE,
+  PROJECT_REPOSITORY_PROVIDER_DOMAIN_MESSAGE,
   renameArtifactRequestSchema,
+  updateArtifactProjectRequestSchema,
   updateArtifactTypeRequestSchema,
   updateArtifactAccessRequestSchema,
+  createProjectRequestSchema,
+  updateProjectRequestSchema,
+  projectEnvelopeSchema,
+  projectListEnvelopeSchema,
   publicArtifactEnvelopeSchema,
   publicUnlockEnvelopeSchema,
   publicUnlockRequestSchema,
@@ -198,6 +210,14 @@ const artifactIdParam: PathParameter = {
   schema: z.string().uuid()
 };
 
+const projectIdParam: PathParameter = {
+  name: "id",
+  description: "Project UUID in the caller's active organization.",
+  schema: z.string().uuid()
+};
+
+const projectIdQuerySchema = z.string().uuid();
+
 const shareTokenParam: PathParameter = {
   name: "token",
   description: "Public share token from the owner share URL. The stored column is a hash, not this value.",
@@ -229,7 +249,8 @@ const uploadFormSchema = z.object({
   file: z.string().describe("One non-empty .html or .htm file, at most 10 MiB."),
   accessType: accessTypeSchema.optional(),
   type: artifactTypeSchema.optional().describe("Artifact type. Defaults to general when omitted. Unknown values are 400 INVALID_REQUEST."),
-  name: artifactNameField.optional()
+  name: artifactNameField.optional(),
+  projectId: projectIdQuerySchema.optional().describe("Optional project id in the caller's active organization. Omit to leave the artifact unlinked.")
 });
 
 const replaceFormSchema = z.object({
@@ -271,6 +292,11 @@ export const namedSchemas: Record<string, z.ZodType> = {
   ContentFormat: contentFormatSchema,
   ArtifactEnvelope: artifactEnvelopeSchema,
   ArtifactListEnvelope: artifactListEnvelopeSchema,
+  ProjectEnvelope: projectEnvelopeSchema,
+  ProjectListEnvelope: projectListEnvelopeSchema,
+  CreateProjectRequest: createProjectRequestSchema,
+  UpdateProjectRequest: updateProjectRequestSchema,
+  UpdateArtifactProjectRequest: updateArtifactProjectRequestSchema,
   ContextEnvelope: contextEnvelopeSchema,
   HealthEnvelope: healthEnvelopeSchema,
   ShareEnvelope: shareEnvelopeSchema,
@@ -569,12 +595,12 @@ export const httpOperations: HttpOperation[] = [
     tags: ["Artifacts"],
     summary: "Upload an HTML or Markdown file",
     description:
-      "Accepts one non-empty `.html`, `.htm`, `.md`, or `.markdown` file as multipart field `file`, optional `accessType` (`private` default, or `org_shared`), optional `type` (`general` default, or `tech_spec`), and optional `name`. The extension chooses the stored format. `.html` and `.htm` store `text/html`. `.md` and `.markdown` store `text/markdown`. The multipart part Content-Type is ignored. There is no `format` field. `type` is the purpose, not the file format. An unknown `type` is `400 INVALID_REQUEST` with message `type must be tech_spec or general.` and stores no row. `name` is one line of 1 to 120 characters. When `name` is omitted, the stored name is the file name without `.html`, `.htm`, `.md`, or `.markdown` when that stem is one line of 1 to 120 characters. An empty stem, a stem longer than 120 characters, or a stem that is not one line stores null, and the upload still succeeds. An invalid submitted `name` is `400 INVALID_REQUEST` and stores no row. An empty file, invalid UTF-8, or a NUL byte is `400 INVALID_REQUEST`. Maximum size is 10 MiB. Each request creates a new artifact. The object is written first, then the row. A storage failure leaves no row. Cookie-authenticated writes also require Origin or Referer to be WEB_ORIGIN or PUBLIC_BASE_URL.",
+      "Accepts one non-empty `.html`, `.htm`, `.md`, or `.markdown` file as multipart field `file`, optional `accessType` (`private` default, or `org_shared`), optional `type` (`general` default, or `tech_spec`), optional `name`, and optional `projectId`. The extension chooses the stored format. `.html` and `.htm` store `text/html`. `.md` and `.markdown` store `text/markdown`. The multipart part Content-Type is ignored. There is no `format` field. `type` is the purpose, not the file format. An unknown `type` is `400 INVALID_REQUEST` with message `type must be tech_spec or general.` and stores no row. `name` is one line of 1 to 120 characters. When `name` is omitted, the stored name is the file name without `.html`, `.htm`, `.md`, or `.markdown` when that stem is one line of 1 to 120 characters. An empty stem, a stem longer than 120 characters, or a stem that is not one line stores null, and the upload still succeeds. An invalid submitted `name` is `400 INVALID_REQUEST` and stores no row. Optional `projectId` links the new artifact to a project in the caller's active organization. A project from another organization is `404 PROJECT_NOT_FOUND` and stores no row or object. An empty file, invalid UTF-8, or a NUL byte is `400 INVALID_REQUEST`. Maximum size is 10 MiB. Each request creates a new artifact. The object is written first, then the row. A storage failure leaves no row. Cookie-authenticated writes also require Origin or Referer to be WEB_ORIGIN or PUBLIC_BASE_URL.",
     security: "sessionOrApiKey",
     requestBody: {
       contentType: "multipart/form-data",
       required: true,
-      description: "One file, an optional access type, an optional artifact type, and an optional library name.",
+      description: "One file, an optional access type, an optional artifact type, an optional library name, and an optional project id.",
       schema: uploadFormSchema,
       schemaName: "UploadForm"
     },
@@ -590,6 +616,10 @@ export const httpOperations: HttpOperation[] = [
       },
       "401": { description: "Missing credentials. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
       "403": { description: "No organization membership is `ORGANIZATION_SETUP_REQUIRED`. A cookie write from a disallowed origin is `FORBIDDEN`.", schemaName: "ApiError" },
+      "404": {
+        description: "The project id is unknown or belongs to another organization. Code `PROJECT_NOT_FOUND`. No artifact row is stored.",
+        schemaName: "ApiError"
+      },
       "413": { description: "The file is larger than 10 MiB. Code `FILE_TOO_LARGE`.", schemaName: "ApiError" },
       "415": { description: "The file is not `.html`, `.htm`, `.md`, or `.markdown`. Code `UNSUPPORTED_FILE_TYPE`.", schemaName: "ApiError" },
       "503": {
@@ -655,7 +685,7 @@ export const httpOperations: HttpOperation[] = [
     tags: ["Artifacts"],
     summary: "Share an artifact with the organization, or make it private",
     description:
-      "Owner only. The body picks the change.\n\n**Share with the organization.** JSON body `{ \"accessType\": \"org_shared\", \"organizationId\": \"<current organization id>\" }` switches a private artifact to `org_shared` and sets `organizationId` to that id. The id must be the caller's current membership. The only explicit row lock is the artifact. The organization foreign-key check takes an implicit KEY SHARE lock on the organization row. The update does not lock the user, the session, or membership rows. It re-checks membership and, for a session, that the session is still present and unexpired, in the conditional UPDATE. That statement is the linearization point. A different current organization at that snapshot is `409 ORGANIZATION_CHANGED` and does not write. A membership removal, organization deletion, active-organization change, or session revocation that commits before the statement reads its rows returns 409, 400, or `401 UNAUTHENTICATED` with no write. An authorization change that commits after that snapshot can land before the transaction commits and does not cancel the share. A deadlock, serialization failure, or lock timeout retries once and then returns `409 ORGANIZATION_CHANGED` with no write. About 16 seconds is the budget for those two attempts, not a deadline for this endpoint. The update matches the id, the creator, and `accessType` private, so concurrent requests leave one organization-shared row. An artifact that is already `org_shared` returns 200 and does not change its organization, share token, or share password, for any confirmed organizationId and whether or not the caller has a current organization. Sharing does not create or remove a public share.\n\n**Make private.** JSON body `{ \"accessType\": \"private\" }`, with no `organizationId`, changes an `org_shared` artifact to `private`. Only the creator can then open it in Factrove. A public link and its password are a separate setting and stay as they are, so anyone who has the link can still open it until `DELETE /artifacts/{id}/share` revokes it. `organizationId` stays. The creator must still be a member of the artifact's organization. Members lose access to detail, the organization list, and content at once, including through a content grant issued earlier. The artifact is locked, after its organization, before the session, membership, and access are checked and written. An artifact that is already `private` returns 200 with no write. A lock conflict retries once and then returns `409 ORGANIZATION_CHANGED` with no write.\n\nCookie-authenticated writes need Origin or Referer to be WEB_ORIGIN or PUBLIC_BASE_URL.",
+      "Owner only. The body picks the change.\n\n**Share with the organization.** JSON body `{ \"accessType\": \"org_shared\", \"organizationId\": \"<current organization id>\" }` switches a private artifact to `org_shared` and sets `organizationId` to that id. The id must be the caller's current membership. Moving an artifact from another organization into the caller's active organization clears its `projectId` atomically. The only explicit row lock is the artifact. The organization foreign-key check takes an implicit KEY SHARE lock on the organization row. The update does not lock the user, the session, or membership rows. It re-checks membership and, for a session, that the session is still present and unexpired, in the conditional UPDATE. That statement is the linearization point. A different current organization at that snapshot is `409 ORGANIZATION_CHANGED` and does not write. A membership removal, organization deletion, active-organization change, or session revocation that commits before the statement reads its rows returns 409, 400, or `401 UNAUTHENTICATED` with no write. An authorization change that commits after that snapshot can land before the transaction commits and does not cancel the share. A deadlock, serialization failure, or lock timeout retries once and then returns `409 ORGANIZATION_CHANGED` with no write. About 16 seconds is the budget for those two attempts, not a deadline for this endpoint. The update matches the id, the creator, and `accessType` private, so concurrent requests leave one organization-shared row. An artifact that is already `org_shared` returns 200 and does not change its organization, share token, or share password, for any confirmed organizationId and whether or not the caller has a current organization. Sharing does not create or remove a public share.\n\n**Make private.** JSON body `{ \"accessType\": \"private\" }`, with no `organizationId`, changes an `org_shared` artifact to `private`. Only the creator can then open it in Factrove. A public link and its password are a separate setting and stay as they are, so anyone who has the link can still open it until `DELETE /artifacts/{id}/share` revokes it. `organizationId` stays. The creator must still be a member of the artifact's organization. Members lose access to detail, the organization list, and content at once, including through a content grant issued earlier. The artifact is locked, after its organization, before the session, membership, and access are checked and written. An artifact that is already `private` returns 200 with no write. A lock conflict retries once and then returns `409 ORGANIZATION_CHANGED` with no write.\n\nCookie-authenticated writes need Origin or Referer to be WEB_ORIGIN or PUBLIC_BASE_URL.",
     security: "owner",
     pathParameters: [artifactIdParam],
     requestBody: {
@@ -778,6 +808,46 @@ export const httpOperations: HttpOperation[] = [
     }
   },
   {
+    operationId: "updateArtifactProject",
+    method: "patch",
+    path: "/api/v1/artifacts/{id}/project",
+    tags: ["Artifacts"],
+    summary: "Link, change, or unlink an artifact's project",
+    description:
+      "Owner only. Sets `projectId` to a project in the caller's active organization and in the artifact's organization, changes it to another project in that organization, or clears it with `projectId: null`. The artifact creator is the only caller who can change the link; organization role is not consulted, matching rename, type, and delete. The caller's active organization must match the artifact's organization. The authenticated membership and credential are rechecked atomically with the link write, so a membership removal, active-organization change, session revocation, or API-key revocation that commits while the request waits returns `404 ARTIFACT_NOT_FOUND` and leaves `projectId` unchanged. A missing artifact, a caller who is not the creator, or an artifact outside the active organization also returns `404 ARTIFACT_NOT_FOUND`. A project id from another organization returns the same `404 PROJECT_NOT_FOUND` as an unknown project and never links the artifact. Deleting a project clears this field and keeps its artifacts. Content, name, type, access, organization, and share columns stay unchanged.",
+    security: "owner",
+    pathParameters: [artifactIdParam],
+    requestBody: {
+      contentType: "application/json",
+      required: true,
+      description: "The project id to link or change, or null to unlink.",
+      schema: updateArtifactProjectRequestSchema,
+      schemaName: "UpdateArtifactProjectRequest"
+    },
+    responses: {
+      "200": {
+        description: "The same artifact with the new project link.",
+        schema: artifactEnvelopeSchema,
+        schemaName: "ArtifactEnvelope"
+      },
+      "400": {
+        description: `The body must be { "projectId": "<project uuid>" } or { "projectId": null } and nothing else. Any other object shape, malformed JSON, or invalid UUID is \`400 INVALID_REQUEST\` with message \`${UPDATE_ARTIFACT_PROJECT_REQUEST_MESSAGE}\` A body larger than 102,400 bytes is \`413 FILE_TOO_LARGE\`.`,
+        schemaName: "ApiError"
+      },
+      "401": { description: "Missing credentials. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
+      "403": { description: "No organization membership is `ORGANIZATION_SETUP_REQUIRED`. A cookie write from a disallowed origin is `FORBIDDEN`.", schemaName: "ApiError" },
+      "404": {
+        description: "Unknown artifact, a caller who is not its creator, an artifact outside the active organization, or a project from another organization. Codes `ARTIFACT_NOT_FOUND` and `PROJECT_NOT_FOUND`.",
+        schemaName: "ApiError"
+      },
+      "413": {
+        description: "The JSON body is larger than 102,400 bytes. Code `FILE_TOO_LARGE` with message `The request is too large.`",
+        schemaName: "ApiError"
+      },
+      "500": apiErrorResponse
+    }
+  },
+  {
     operationId: "deleteArtifact",
     method: "delete",
     path: "/api/v1/artifacts/{id}",
@@ -815,13 +885,171 @@ export const httpOperations: HttpOperation[] = [
     }
   },
   {
+    operationId: "createProject",
+    method: "post",
+    path: "/api/v1/projects",
+    tags: ["Projects"],
+    summary: "Create a project",
+    description:
+      "Creates a project owned by the caller's active organization. Any current organization member may create a project; organization role is not consulted, matching artifact creation. `name` is normalized to NFC and trimmed, then must be one line of 1 to 120 Unicode code points. `repositoryProviderDomain` and `repositoryId` are optional, nullable strings. On write both are trimmed and lowercased, and an empty or whitespace-only string becomes null. The domain is a hostname such as `github.com`, `gitlab.com`, or a self-hosted `git.example.com`: dot-separated DNS labels of letters, digits, and hyphens, at most 253 characters, without a scheme, port, path, or whitespace. The repository id is a slash-separated path with at least two segments, such as `acme/backend` or `team/subgroup/backend`, at most 255 characters, and each segment uses letters, digits, dots, hyphens, or underscores without empty segments or spaces. They must be both set or both null after normalization; setting only one is `400 INVALID_REQUEST` with message `"+ PROJECT_REPOSITORY_PAIR_MESSAGE + "` Linked repositories are unique per organization; a duplicate pair is `409 PROJECT_CONFLICT`. Multiple projects without a repository are allowed. Cookie-authenticated writes require an allowed Origin.",
+    security: "sessionOrApiKey",
+    requestBody: {
+      contentType: "application/json",
+      required: true,
+      description: "The project name and optional linked git repository.",
+      schema: createProjectRequestSchema,
+      schemaName: "CreateProjectRequest"
+    },
+    responses: {
+      "201": {
+        description: "The new project.",
+        schema: projectEnvelopeSchema,
+        schemaName: "ProjectEnvelope"
+      },
+      "400": {
+        description: `Invalid project name, git field, or pairing. An invalid name is \`400 INVALID_REQUEST\` with message \`${PROJECT_NAME_MESSAGE}\` Git fields use \`${PROJECT_REPOSITORY_PROVIDER_DOMAIN_MESSAGE}\` and \`${PROJECT_REPOSITORY_ID_MESSAGE}\` and must be paired: \`${PROJECT_REPOSITORY_PAIR_MESSAGE}\` Any other body shape is \`400 INVALID_REQUEST\` with message \`${CREATE_PROJECT_REQUEST_MESSAGE}\``,
+        schemaName: "ApiError"
+      },
+      "401": { description: "Missing credentials. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
+      "403": { description: "No organization membership is `ORGANIZATION_SETUP_REQUIRED`. A cookie write from a disallowed origin is `FORBIDDEN`.", schemaName: "ApiError" },
+      "409": {
+        description: "A project in this organization already uses that git host and repository id. Code `PROJECT_CONFLICT`.",
+        schemaName: "ApiError"
+      },
+      "413": {
+        description: "The JSON body is larger than 102,400 bytes. Code `FILE_TOO_LARGE` with message `The request is too large.`",
+        schemaName: "ApiError"
+      },
+      "500": apiErrorResponse,
+      "503": {
+        description: "Organization access could not be checked. Code `ACCESS_CHECK_UNAVAILABLE`.",
+        schemaName: "ApiError"
+      }
+    }
+  },
+  {
+    operationId: "listProjects",
+    method: "get",
+    path: "/api/v1/projects",
+    tags: ["Projects"],
+    summary: "List projects in the active organization",
+    description:
+      "Lists projects owned by the caller's active organization. Any current organization member may list them; organization role is not consulted. Projects in another organization are not included. Sorted by createdAt descending, then id descending. The whole list is returned.",
+    security: "sessionOrApiKey",
+    responses: {
+      "200": {
+        description: "Projects owned by the active organization.",
+        schema: projectListEnvelopeSchema,
+        schemaName: "ProjectListEnvelope"
+      },
+      "401": { description: "Missing credentials. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
+      "403": { description: "No organization membership is `ORGANIZATION_SETUP_REQUIRED`.", schemaName: "ApiError" },
+      "409": {
+        description: "Authenticated, with several memberships and no active organization that matches one of them. Code `ORGANIZATION_SELECTION_REQUIRED`.",
+        schemaName: "ApiError"
+      }
+    }
+  },
+  {
+    operationId: "getProject",
+    method: "get",
+    path: "/api/v1/projects/{id}",
+    tags: ["Projects"],
+    summary: "Get a project",
+    description:
+      "Reads one project owned by the caller's active organization. Any current organization member may read it; organization role is not consulted. An unknown project and a project owned by another organization return the same `404 PROJECT_NOT_FOUND`.",
+    security: "sessionOrApiKey",
+    pathParameters: [projectIdParam],
+    responses: {
+      "200": {
+        description: "The project.",
+        schema: projectEnvelopeSchema,
+        schemaName: "ProjectEnvelope"
+      },
+      "400": { description: "The id is not a UUID. Code `INVALID_REQUEST`.", schemaName: "ApiError" },
+      "401": { description: "Missing credentials. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
+      "403": { description: "No organization membership is `ORGANIZATION_SETUP_REQUIRED`.", schemaName: "ApiError" },
+      "404": {
+        description: "The project is unknown or belongs to another organization. Code `PROJECT_NOT_FOUND`.",
+        schemaName: "ApiError"
+      }
+    }
+  },
+  {
+    operationId: "updateProject",
+    method: "patch",
+    path: "/api/v1/projects/{id}",
+    tags: ["Projects"],
+    summary: "Update or rename a project",
+    description:
+      "Creator only. Changes any supplied project fields and leaves omitted fields unchanged. Organization role is not consulted, matching artifact rename and type updates: only the user recorded in `createdByUserId`, acting in the project's active organization while still a member, can update it; another member gets the same `404 PROJECT_NOT_FOUND` as an unknown id or a project in another organization. `name` is normalized like create. Supplied `repositoryProviderDomain` and `repositoryId` are trimmed and lowercased, and an empty string becomes null. A supplied domain must be a hostname without a scheme, port, path, or whitespace, and a supplied repository id must be a slash-separated path with at least two segments and no spaces or empty segments. After merging with the stored fields, the pair must still be both set or both null; otherwise the response is `400 INVALID_REQUEST` with message `"+ PROJECT_REPOSITORY_PAIR_MESSAGE + "` Send both fields as null to unlink the repository. A duplicate linked repository is `409 PROJECT_CONFLICT`.",
+    security: "owner",
+    pathParameters: [projectIdParam],
+    requestBody: {
+      contentType: "application/json",
+      required: true,
+      description: "At least one project field to change.",
+      schema: updateProjectRequestSchema,
+      schemaName: "UpdateProjectRequest"
+    },
+    responses: {
+      "200": {
+        description: "The updated project.",
+        schema: projectEnvelopeSchema,
+        schemaName: "ProjectEnvelope"
+      },
+      "400": {
+        description: `Invalid body shape, project name, git field, or final repository pairing. Codes include \`INVALID_REQUEST\` with messages \`${PROJECT_NAME_MESSAGE}\`, \`${PROJECT_REPOSITORY_PROVIDER_DOMAIN_MESSAGE}\`, \`${PROJECT_REPOSITORY_ID_MESSAGE}\`, \`${PROJECT_REPOSITORY_PAIR_MESSAGE}\`, and \`${UPDATE_PROJECT_REQUEST_MESSAGE}\`.`,
+        schemaName: "ApiError"
+      },
+      "401": { description: "Missing credentials. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
+      "403": { description: "No organization membership is `ORGANIZATION_SETUP_REQUIRED`. A cookie write from a disallowed origin is `FORBIDDEN`.", schemaName: "ApiError" },
+      "404": {
+        description: "The project is unknown, belongs to another organization, or the caller is not its creator. Code `PROJECT_NOT_FOUND`.",
+        schemaName: "ApiError"
+      },
+      "409": {
+        description: "Another project in this organization already uses that linked repository. Code `PROJECT_CONFLICT`.",
+        schemaName: "ApiError"
+      },
+      "413": {
+        description: "The JSON body is larger than 102,400 bytes. Code `FILE_TOO_LARGE` with message `The request is too large.`",
+        schemaName: "ApiError"
+      },
+      "500": apiErrorResponse
+    }
+  },
+  {
+    operationId: "deleteProject",
+    method: "delete",
+    path: "/api/v1/projects/{id}",
+    tags: ["Projects"],
+    summary: "Delete a project",
+    description:
+      "Creator only, using the same ownership rule as update: organization role is not consulted. Deletes the project and keeps all artifacts linked to it, clearing their `projectId` (`ON DELETE SET NULL`). Another member, an unknown id, and a project owned by another organization return `404 PROJECT_NOT_FOUND`. The response has no body.",
+    security: "owner",
+    pathParameters: [projectIdParam],
+    responses: {
+      "204": {
+        description: "The project is deleted. Linked artifacts stay in the organization and become unlinked. The response has no body."
+      },
+      "401": { description: "Missing credentials. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
+      "403": { description: "No organization membership is `ORGANIZATION_SETUP_REQUIRED`. A cookie write from a disallowed origin is `FORBIDDEN`.", schemaName: "ApiError" },
+      "404": {
+        description: "The project is unknown, belongs to another organization, or the caller is not its creator. Code `PROJECT_NOT_FOUND`.",
+        schemaName: "ApiError"
+      },
+      "500": apiErrorResponse
+    }
+  },
+  {
     operationId: "listArtifacts",
     method: "get",
     path: "/api/v1/artifacts",
     tags: ["Artifacts"],
     summary: "List artifacts for the caller",
     description:
-      "`view=mine` (default) is artifacts the caller created. A session lists those artifacts in every organization. An API key lists only the ones that already belong to the key's organization. `view=org` is org_shared artifacts in the caller's current organization, including other creators. For an API key that organization is the key's. Claimed rows are omitted from both views. `state=deletion_pending` lists claimed artifacts in the caller's active organization and ignores `view`. Only an owner of that organization can call it. A member is `403 FORBIDDEN`. Optional `type` is `tech_spec` or `general` and keeps only that type. Omit `type` to return every type. An unknown type is `400 INVALID_REQUEST` with message `type must be tech_spec or general.` An unknown `state` is `400 INVALID_REQUEST` with message `state must be deletion_pending.` A caller with no organization is `403 ORGANIZATION_SETUP_REQUIRED`. Several memberships and no active organization is `409 ORGANIZATION_SELECTION_REQUIRED`. Sorted by createdAt descending, then id descending. The whole list is returned.",
+      "`view=mine` (default) is artifacts the caller created. A session lists those artifacts in every organization. An API key lists only the ones that already belong to the key's organization. `view=org` is org_shared artifacts in the caller's current organization, including other creators. For an API key that organization is the key's. Claimed rows are omitted from both views. `state=deletion_pending` lists claimed artifacts in the caller's active organization and ignores `view`. Only an owner of that organization can call it. A member is `403 FORBIDDEN`. Optional `type` is `tech_spec` or `general` and keeps only that type. Omit `type` to return every type. Optional `projectId` keeps only artifacts linked to that project in the caller's active organization. A project from another organization is `404 PROJECT_NOT_FOUND`. Each item's `projectId` is returned only when the artifact belongs to the caller's active organization; artifacts in another organization have `projectId: null`. An unknown type is `400 INVALID_REQUEST` with message `type must be tech_spec or general.` An unknown `state` is `400 INVALID_REQUEST` with message `state must be deletion_pending.` An invalid project id is `400 INVALID_REQUEST`. A caller with no organization is `403 ORGANIZATION_SETUP_REQUIRED`. Several memberships and no active organization is `409 ORGANIZATION_SELECTION_REQUIRED`. Sorted by createdAt descending, then id descending. The whole list is returned.",
     security: "sessionOrApiKey",
     queryParameters: [
       {
@@ -841,6 +1069,12 @@ export const httpOperations: HttpOperation[] = [
         required: false,
         description: "`tech_spec` or `general`. Omit it to return every type.",
         schema: artifactTypeSchema
+      },
+      {
+        name: "projectId",
+        required: false,
+        description: "Project UUID in the caller's active organization. Omit it to return artifacts from every project and unlinked artifacts.",
+        schema: projectIdQuerySchema
       }
     ],
     responses: {
@@ -849,7 +1083,7 @@ export const httpOperations: HttpOperation[] = [
         schema: artifactListEnvelopeSchema,
         schemaName: "ArtifactListEnvelope"
       },
-      "400": { description: "Invalid view, type, or state. Code `INVALID_REQUEST`.", schemaName: "ApiError" },
+      "400": { description: "Invalid view, type, state, or project id. Code `INVALID_REQUEST`.", schemaName: "ApiError" },
       "401": { description: "Missing credentials. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
       "403": {
         description: "No organization membership is `ORGANIZATION_SETUP_REQUIRED`. `state=deletion_pending` for a caller who is not an owner is `FORBIDDEN`.",
@@ -857,6 +1091,10 @@ export const httpOperations: HttpOperation[] = [
       },
       "409": {
         description: "Authenticated, with several memberships and no active organization that matches one of them. Code `ORGANIZATION_SELECTION_REQUIRED`.",
+        schemaName: "ApiError"
+      },
+      "404": {
+        description: "The project id is unknown or belongs to another organization. Code `PROJECT_NOT_FOUND`.",
         schemaName: "ApiError"
       }
     }
@@ -868,7 +1106,7 @@ export const httpOperations: HttpOperation[] = [
     tags: ["Artifacts"],
     summary: "Get artifact metadata",
     description:
-      "Owner and, for org_shared artifacts, organization members can read this. Missing credentials, an invalid key, and anyone who cannot read the artifact get the same 404 as an unknown id. This route does not return 401. An authenticated caller with no organization gets `403 ORGANIZATION_SETUP_REQUIRED` before the artifact is loaded. A session-authenticated response may append `?access=` on `contentUrl` so the sandboxed iframe can load the viewer HTML without cookies. Stored Markdown also adds `format=html` so that URL is rendered HTML. The grant is tied to that session and the current content revision. API-key responses omit that grant.",
+      "Owner and, for org_shared artifacts, organization members can read this. Missing credentials, an invalid key, and anyone who cannot read the artifact get the same 404 as an unknown id. This route does not return 401. An authenticated caller with no organization gets `403 ORGANIZATION_SETUP_REQUIRED` before the artifact is loaded. The artifact's `projectId` is returned only when it belongs to the caller's active organization; otherwise it is null. A session-authenticated response may append `?access=` on `contentUrl` so the sandboxed iframe can load the viewer HTML without cookies. Stored Markdown also adds `format=html` so that URL is rendered HTML. The grant is tied to that session and the current content revision. API-key responses omit that grant.",
     security: "sessionOrApiKey",
     pathParameters: [artifactIdParam],
     responses: {
@@ -1251,7 +1489,7 @@ export const httpOperations: HttpOperation[] = [
     tags: ["Organization"],
     summary: "Remove a member",
     description:
-      "Session cookie only. An API key is rejected. Only an owner of the current organization can call it. The organization and the caller's role are read from the caller's membership inside the transaction, never from the request. `artifacts` is required. `version` is required and is the fingerprint from the removal preview. A different artifact set is `409 MEMBER_CHANGED`. `transfer` moves that member's artifacts in this organization to `recipientMemberId`, who must be a current member of the same organization and not the member being removed. The recipient may be the acting owner. `privateArtifacts` is `keep_private` or `share_with_org`. Private artifacts stay private for the recipient, or all of them become shared with the organization. Artifacts that are already shared stay shared. Public links and passwords stay in place, and the new holder can revoke them. `delete` makes the artifacts private for the acting owner, clears their share token, share token hash, and password hash, and claims them in that same write. A claim is final. After commit, each claimed object is deleted and then its row. A claim that was already on a row is not replaced. A transfer leaves that row claimed, makes it private, clears its share, and links this removal's audit. The removed member's API keys for this organization stop working in that same transaction. A storage failure, or a follow-up read that fails, leaves the claim and includes `failedToDelete` and `supportEmail`, which is `EMAIL_FROM_ADDRESS`, on both delete and transfer. An owner finishes a claimed row with `DELETE /api/v1/artifacts/{id}`. Owners list them with `GET /api/v1/artifacts?state=deletion_pending`. No address is hardcoded. The membership delete, the artifact change, and an audit row commit together. Email is sent after that commit. A send failure does not undo the removal. An unknown member is `404 MEMBER_NOT_FOUND`. A member or recipient who was already removed from this organization is `409 MEMBER_CHANGED`. A recipient in another organization, the member being removed, or a missing `artifacts` choice is `400 INVALID_REQUEST`. Removing yourself or an owner is `403 FORBIDDEN`. Cookie writes require an allowed Origin.",
+      "Session cookie only. An API key is rejected. Only an owner of the current organization can call it. The organization and the caller's role are read from the caller's membership inside the transaction, never from the request. `artifacts` is required. `version` is required and is the fingerprint from the removal preview. A different artifact set is `409 MEMBER_CHANGED`. `transfer` moves that member's artifacts in this organization to `recipientMemberId`, who must be a current member of the same organization and not the member being removed. The recipient may be the acting owner. `privateArtifacts` is `keep_private` or `share_with_org`. Private artifacts stay private for the recipient, or all of them become shared with the organization. Artifacts that are already shared stay shared. Public links and passwords stay in place, and the new holder can revoke them. `delete` makes the artifacts private for the acting owner, clears their share token, share token hash, and password hash, and claims them in that same write. A claim is final. After commit, each claimed object is deleted and then its row. A claim that was already on a row is not replaced. A transfer leaves that row claimed, makes it private, clears its share, and links this removal's audit. Projects created by the member are preserved, never deleted: transfer assigns them to the recipient, or to the acting owner when the owner is the recipient, and delete assigns them to the acting owner so they can be managed with the Projects routes. The removed member's API keys for this organization stop working in that same transaction. A storage failure, or a follow-up read that fails, leaves the claim and includes `failedToDelete` and `supportEmail`, which is `EMAIL_FROM_ADDRESS`, on both delete and transfer. An owner finishes a claimed row with `DELETE /api/v1/artifacts/{id}`. Owners list them with `GET /api/v1/artifacts?state=deletion_pending`. No address is hardcoded. The membership delete, the artifact change, and an audit row commit together. Email is sent after that commit. A send failure does not undo the removal. An unknown member is `404 MEMBER_NOT_FOUND`. A member or recipient who was already removed from this organization is `409 MEMBER_CHANGED`. A recipient in another organization, the member being removed, or a missing `artifacts` choice is `400 INVALID_REQUEST`. Removing yourself or an owner is `403 FORBIDDEN`. Cookie writes require an allowed Origin.",
     security: "session",
     pathParameters: [memberIdParam],
     requestBody: {

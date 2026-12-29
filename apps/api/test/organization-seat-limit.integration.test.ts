@@ -166,7 +166,7 @@ describe("organization seat limit", () => {
     const ada = await owner("limit-b");
     const created = await sendWithToken(ada.cookie, nextEmail("limit-b1"));
     expect(created.response.status).toBe(201);
-    await prisma.$executeRaw`UPDATE invitation SET "lastSentAt" = CURRENT_TIMESTAMP - interval '2 minutes' WHERE id = ${created.body.invitation!.id}`;
+    await prisma.$executeRaw`UPDATE invitation SET "lastSentAt" = date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - interval '2 minutes' WHERE id = ${created.body.invitation!.id}`;
     const resent = await postJson(`/organization/invitations/${created.body.invitation!.id}/resend`, ada.cookie, undefined);
     expect(resent.response.status).toBe(200);
     expect(resent.body.delivery).toBe("queued");

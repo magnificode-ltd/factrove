@@ -21,6 +21,9 @@ import {
 const execFileAsync = promisify(execFile);
 const apiRoot = fileURLToPath(new URL("..", import.meta.url));
 const schemaPath = fileURLToPath(new URL("../prisma/schema.prisma", import.meta.url));
+const projectMigrationPath = fileURLToPath(
+  new URL("../prisma/migrations/20261227000000_add_projects/migration.sql", import.meta.url),
+);
 const configPath = fileURLToPath(new URL("../auth-schema.config.ts", import.meta.url));
 const testDatabaseName = "factrove_test";
 
@@ -162,9 +165,137 @@ describe("PostgreSQL artifact persistence", () => {
       "20261223150000_checkout_intent_send_deadline",
       "20261223160000_subscription_pending_dispatch_may_have_sent",
       "20261223170000_checkout_transaction_send_refused",
+      "20261227000000_add_projects",
       "20261228120000_add_customer_ownership",
       "20261228130000_subscription_pending_recovery_transaction",
     ]);
+  });
+
+  it("keeps the artifact project foreign key UUID in Prisma and the migration", async () => {
+    const schema = await readFile(schemaPath, "utf8");
+    expect(schema).toMatch(/projectId\s+String\?\s+@map\("project_id"\)\s+@db\.Uuid/);
+    const columns = await prisma.$queryRaw<Array<{ table_name: string; column_name: string; data_type: string }>>`
+      SELECT c.relname AS table_name,
+             a.attname AS column_name,
+             format_type(a.atttypid, a.atttypmod) AS data_type
+      FROM pg_catalog.pg_attribute AS a
+      JOIN pg_catalog.pg_class AS c ON c.oid = a.attrelid
+      WHERE c.relname IN ('artifact', 'project')
+        AND a.attname IN ('project_id', 'id')
+        AND NOT a.attisdropped
+    `;
+    expect(columns.find((row) => row.table_name === "artifact" && row.column_name === "project_id")?.data_type).toBe("uuid");
+    expect(columns.find((row) => row.table_name === "project" && row.column_name === "id")?.data_type).toBe("uuid");
+  });
+
+  it("matches the Prisma composite project foreign key and clears links before deletion", async () => {
+    const generated = await execFileAsync("pnpm", [
+      "exec",
+      "prisma",
+      "migrate",
+      "diff",
+      "--from-empty",
+      "--to-schema-datamodel",
+      "prisma/schema.prisma",
+      "--script",
+    ], { cwd: apiRoot });
+    const compositeForeignKey = 'ALTER TABLE "artifact" ADD CONSTRAINT "artifact_organization_id_project_id_fkey" FOREIGN KEY ("organization_id", "project_id") REFERENCES "project"("organization_id", "id") ON DELETE RESTRICT ON UPDATE RESTRICT;';
+    expect(generated.stdout).toContain(compositeForeignKey);
+    const migration = await readFile(projectMigrationPath, "utf8");
+    expect(migration).toContain(compositeForeignKey);
+    expect(migration).toContain("CREATE TRIGGER factrove_clear_project_links");
+    expect(migration).not.toContain("ALTER DATABASE");
+    const triggers = await prisma.$queryRaw<Array<{ name: string }>>`
+      SELECT tgname AS name
+      FROM pg_trigger
+      WHERE tgname = 'factrove_clear_project_links'
+        AND NOT tgisinternal
+    `;
+    expect(triggers.map((row) => row.name)).toEqual(["factrove_clear_project_links"]);
+  });
+
+  it("updates artifact project links atomically only while the creator is still a member", async () => {
+    const projectId = randomUUID();
+    await prisma.project.create({
+      data: {
+        id: projectId,
+        organizationId: localOrganizationFixture.id,
+        createdByUserId: localUserFixture.id,
+        name: "Membership project",
+      },
+    });
+    try {
+      const memberId = randomUUID();
+      const sessionId = randomUUID();
+      await prisma.member.create({
+        data: {
+          id: memberId,
+          organizationId: localOrganizationFixture.id,
+          userId: localUserFixture.id,
+          createdAt: new Date(),
+        },
+      });
+      await prisma.session.create({
+        data: {
+          id: sessionId,
+          expiresAt: new Date(Date.now() + 60_000),
+          token: `${sessionId}-token`,
+          userId: localUserFixture.id,
+        },
+      });
+      const artifact = await repository.create(artifactInput({ projectId }));
+      expect(artifact.projectId).toBe(projectId);
+
+      const cleared = await repository.updateProject({
+        id: artifact.id,
+        creatorUserId: localUserFixture.id,
+        organizationId: localOrganizationFixture.id,
+        projectId: null,
+        membershipId: memberId,
+        sessionId,
+        apiKeyId: null,
+      });
+      expect(cleared?.projectId).toBeNull();
+      const relinked = await repository.updateProject({
+        id: artifact.id,
+        creatorUserId: localUserFixture.id,
+        organizationId: localOrganizationFixture.id,
+        projectId,
+        membershipId: memberId,
+        sessionId,
+        apiKeyId: null,
+      });
+      expect(relinked?.projectId).toBe(projectId);
+
+      await prisma.member.deleteMany({
+        where: { userId: localUserFixture.id, organizationId: localOrganizationFixture.id },
+      });
+      await prisma.member.create({
+        data: {
+          id: randomUUID(),
+          organizationId: localOrganizationFixture.id,
+          userId: localUserFixture.id,
+          createdAt: new Date(),
+        },
+      });
+      const denied = await repository.updateProject({
+        id: artifact.id,
+        creatorUserId: localUserFixture.id,
+        organizationId: localOrganizationFixture.id,
+        projectId: null,
+        membershipId: memberId,
+        sessionId,
+        apiKeyId: null,
+      });
+      expect(denied).toBeNull();
+      expect((await prisma.artifact.findUniqueOrThrow({ where: { id: artifact.id } })).projectId).toBe(projectId);
+    } finally {
+      await prisma.artifact.deleteMany();
+      await prisma.project.delete({ where: { id: projectId } });
+      await prisma.member.deleteMany({
+        where: { userId: localUserFixture.id, organizationId: localOrganizationFixture.id },
+      });
+    }
   });
 
   it("rejects a mime type other than html or markdown", async () => {
@@ -200,6 +331,7 @@ describe("PostgreSQL artifact persistence", () => {
       "member",
       "member_removal_audit",
       "organization",
+      "project",
       "session",
       "subscription",
       "user",
@@ -207,22 +339,79 @@ describe("PostgreSQL artifact persistence", () => {
     ]);
 
     const foreignKeys = await prisma.$queryRaw<
-      { column_name: string; foreign_table: string; delete_rule: string }[]
+      {
+        constraint_name: string;
+        column_name: string;
+        foreign_column_name: string;
+        foreign_table: string;
+        delete_rule: string;
+        update_rule: string;
+      }[]
     >`
-      SELECT kcu.column_name, ccu.table_name AS foreign_table, rc.delete_rule
-      FROM information_schema.table_constraints tc
-      JOIN information_schema.key_column_usage kcu
-        ON tc.constraint_name = kcu.constraint_name AND tc.table_schema = kcu.table_schema
-      JOIN information_schema.constraint_column_usage ccu
-        ON ccu.constraint_name = tc.constraint_name AND ccu.table_schema = tc.table_schema
-      JOIN information_schema.referential_constraints rc
-        ON rc.constraint_name = tc.constraint_name AND rc.constraint_schema = tc.table_schema
-      WHERE tc.table_schema = 'public' AND tc.table_name = 'artifact' AND tc.constraint_type = 'FOREIGN KEY'
-      ORDER BY kcu.column_name
+      SELECT
+        c.conname AS constraint_name,
+        source.attname AS column_name,
+        destination.attname AS foreign_column_name,
+        foreign_table.relname AS foreign_table,
+        CASE c.confdeltype
+          WHEN 'r' THEN 'RESTRICT'
+          WHEN 'n' THEN 'SET NULL'
+          WHEN 'c' THEN 'CASCADE'
+          WHEN 'a' THEN 'NO ACTION'
+          ELSE c.confdeltype::text
+        END AS delete_rule,
+        CASE c.confupdtype
+          WHEN 'r' THEN 'RESTRICT'
+          WHEN 'n' THEN 'SET NULL'
+          WHEN 'c' THEN 'CASCADE'
+          WHEN 'a' THEN 'NO ACTION'
+          ELSE c.confupdtype::text
+        END AS update_rule
+      FROM pg_constraint c
+      JOIN pg_class foreign_table ON foreign_table.oid = c.confrelid
+      JOIN LATERAL unnest(c.conkey) WITH ORDINALITY AS source_ref(attnum, ordinality) ON true
+      JOIN pg_attribute source
+        ON source.attrelid = c.conrelid AND source.attnum = source_ref.attnum
+      JOIN LATERAL unnest(c.confkey) WITH ORDINALITY AS destination_ref(attnum, ordinality) ON true
+        AND destination_ref.ordinality = source_ref.ordinality
+      JOIN pg_attribute destination
+        ON destination.attrelid = c.confrelid AND destination.attnum = destination_ref.attnum
+      WHERE c.conrelid = 'artifact'::regclass AND c.contype = 'f'
+      ORDER BY c.conname, source_ref.ordinality
     `;
     expect(foreignKeys).toEqual([
-      { column_name: "creator_user_id", foreign_table: "user", delete_rule: "RESTRICT" },
-      { column_name: "organization_id", foreign_table: "organization", delete_rule: "RESTRICT" },
+      {
+        constraint_name: "artifact_creator_user_id_fkey",
+        column_name: "creator_user_id",
+        foreign_column_name: "id",
+        foreign_table: "user",
+        delete_rule: "RESTRICT",
+        update_rule: "CASCADE",
+      },
+      {
+        constraint_name: "artifact_organization_id_fkey",
+        column_name: "organization_id",
+        foreign_column_name: "id",
+        foreign_table: "organization",
+        delete_rule: "RESTRICT",
+        update_rule: "CASCADE",
+      },
+      {
+        constraint_name: "artifact_organization_id_project_id_fkey",
+        column_name: "organization_id",
+        foreign_column_name: "organization_id",
+        foreign_table: "project",
+        delete_rule: "RESTRICT",
+        update_rule: "RESTRICT",
+      },
+      {
+        constraint_name: "artifact_organization_id_project_id_fkey",
+        column_name: "project_id",
+        foreign_column_name: "id",
+        foreign_table: "project",
+        delete_rule: "RESTRICT",
+        update_rule: "RESTRICT",
+      },
     ]);
 
     const memberIndexes = await prisma.$queryRaw<{ indexdef: string }[]>`
@@ -244,7 +433,18 @@ describe("PostgreSQL artifact persistence", () => {
       "artifact_creator_created_id_idx",
       "artifact_org_access_created_id_idx",
       "artifact_pkey",
+      "artifact_project_id_idx",
       "artifact_share_token_hash_key",
+    ]);
+
+    const projectIndexes = await prisma.$queryRaw<{ indexname: string }[]>`
+      SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND tablename = 'project' ORDER BY indexname
+    `;
+    expect(projectIndexes.map((row) => row.indexname)).toEqual([
+      "project_organization_id_id_key",
+      "project_organization_id_idx",
+      "project_organization_repository_pair_idx",
+      "project_pkey",
     ]);
 
     const createdAtType = await prisma.$queryRaw<{ data_type: string }[]>`

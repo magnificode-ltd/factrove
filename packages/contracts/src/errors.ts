@@ -76,6 +76,18 @@ export const apiErrorCatalog = [
       "The artifact id is unknown, the caller cannot read it, or the public share token is not active. Rename and delete also use this body when the caller is not the creator, including an organization admin or another member who can read an org_shared artifact. Those cases share this body."
   },
   {
+    status: 404,
+    code: "PROJECT_NOT_FOUND",
+    description:
+      "No project with that id belongs to the caller's active organization. A project from another organization uses the same response. Uploading or linking an artifact to a project from another organization also uses this response."
+  },
+  {
+    status: 409,
+    code: "PROJECT_CONFLICT",
+    description:
+      "A linked repository already belongs to a different project in this organization. Non-git projects are not limited."
+  },
+  {
     status: 409,
     code: "CONTENT_CONFLICT",
     description:

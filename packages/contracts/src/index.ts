@@ -130,6 +130,37 @@ export {
 
 export { invitationReturnPath, safeNextPath } from "./return-path.js";
 
+export {
+  CREATE_PROJECT_REQUEST_MESSAGE,
+  PROJECT_CONFLICT_MESSAGE,
+  PROJECT_NAME_MAX_LENGTH,
+  PROJECT_NAME_MESSAGE,
+  PROJECT_NOT_FOUND_MESSAGE,
+  PROJECT_REPOSITORY_ID_MAX_LENGTH,
+  PROJECT_REPOSITORY_ID_MESSAGE,
+  PROJECT_REPOSITORY_PAIR_MESSAGE,
+  PROJECT_REPOSITORY_PROVIDER_DOMAIN_MAX_LENGTH,
+  PROJECT_REPOSITORY_PROVIDER_DOMAIN_MESSAGE,
+  UPDATE_ARTIFACT_PROJECT_REQUEST_MESSAGE,
+  UPDATE_PROJECT_REQUEST_MESSAGE,
+  createProjectRequestSchema,
+  normalizeProjectName,
+  normalizeProjectRepositoryId,
+  normalizeProjectRepositoryProviderDomain,
+  projectDtoSchema,
+  projectEnvelopeSchema,
+  projectListEnvelopeSchema,
+  projectRepositoryPairIsValid,
+  updateArtifactProjectRequestSchema,
+  updateProjectRequestSchema,
+  type CreateProjectRequest,
+  type ProjectDto,
+  type ProjectEnvelope,
+  type ProjectListEnvelope,
+  type UpdateArtifactProjectRequest,
+  type UpdateProjectRequest
+} from "./projects.js";
+
 export const accessTypeSchema = z.enum(["private", "org_shared"]);
 // Add a value here and in the artifact_type enum in apps/api/prisma/schema.prisma.
 export const ARTIFACT_TYPES = ["tech_spec", "general"] as const;
@@ -185,6 +216,7 @@ export const artifactDtoSchema = z.object({
   id: z.string().uuid(),
   creatorUserId: z.string(),
   organizationId: z.string().nullable(),
+  projectId: z.string().uuid().nullable().optional(),
   accessType: accessTypeSchema,
   type: artifactTypeSchema,
   filename: z.string(),

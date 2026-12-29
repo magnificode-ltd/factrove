@@ -18,6 +18,7 @@ function artifact(accessType: ArtifactDto["accessType"] = "private", name: strin
     id,
     creatorUserId: "local-user",
     organizationId: accessType === "private" ? null : "local-org",
+    projectId: null,
     accessType,
     type: "general",
     filename: `${id}.html`,

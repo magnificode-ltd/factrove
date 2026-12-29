@@ -33,17 +33,22 @@ export type InvitationPreviewRecord = {
   expiresAt: Date;
 };
 
-export type InvitationCursor = {
-  createdAt: Date;
-  id: string;
-};
-
 export type MemberRecord = {
   id: string;
   name: string;
   email: string;
   role: string;
   createdAt: Date;
+};
+
+export type InvitationPage = {
+  cursorValid: boolean;
+  rows: InvitationRecord[];
+};
+
+export type MemberPage = {
+  cursorValid: boolean;
+  rows: MemberRecord[];
 };
 
 export type LockedMember = {
@@ -101,7 +106,7 @@ export class OrganizationsRepository {
       FROM session
       WHERE id = ${sessionId}
         AND "userId" = ${userId}
-        AND "expiresAt" > CURRENT_TIMESTAMP
+        AND "expiresAt" > (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
     `;
     return rows.length === 1;
   }
@@ -183,13 +188,13 @@ export class OrganizationsRepository {
   async cooldownSeconds(db: InvitationDb, organizationId: string, email: string): Promise<number> {
     const rows = await db.$queryRaw<Array<{ seconds: number | null }>>`
       SELECT CEIL(
-        EXTRACT(EPOCH FROM (MAX("lastSentAt") + interval '60 seconds' - CURRENT_TIMESTAMP))
+        EXTRACT(EPOCH FROM (MAX("lastSentAt") + interval '60 seconds' - (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')))
       )::int AS seconds
       FROM invitation
       WHERE "organizationId" = ${organizationId}
         AND lower(email) = ${email}
         AND "lastSentAt" IS NOT NULL
-        AND "lastSentAt" > CURRENT_TIMESTAMP - interval '60 seconds'
+        AND "lastSentAt" > (CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - interval '60 seconds'
     `;
     const seconds = Number(rows[0]?.seconds ?? 0);
     return Number.isFinite(seconds) && seconds > 0 ? seconds : 0;
@@ -217,11 +222,11 @@ export class OrganizationsRepository {
         ${input.email},
         'member',
         'pending',
-        CURRENT_TIMESTAMP + interval '7 days',
-        CURRENT_TIMESTAMP,
+        date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC') + interval '7 days',
+        date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC'),
         ${input.inviterId},
         ${input.tokenHash},
-        CURRENT_TIMESTAMP
+        date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
       )
       RETURNING id, email, role, status, "expiresAt", "lastSentAt", "createdAt"
     `;
@@ -236,8 +241,8 @@ export class OrganizationsRepository {
       UPDATE invitation
       SET "tokenHash" = ${input.tokenHash},
           status = 'pending',
-          "expiresAt" = CURRENT_TIMESTAMP + interval '7 days',
-          "lastSentAt" = CURRENT_TIMESTAMP
+          "expiresAt" = date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC') + interval '7 days',
+          "lastSentAt" = date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
       WHERE id = ${input.id}
         AND "organizationId" = ${input.organizationId}
         AND status IN ('pending', 'expired')
@@ -294,10 +299,10 @@ export class OrganizationsRepository {
     return db.$executeRaw`
       UPDATE session
       SET "activeOrganizationId" = ${organizationId},
-          "updatedAt" = CURRENT_TIMESTAMP
+          "updatedAt" = date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
       WHERE id = ${sessionId}
         AND "userId" = ${userId}
-        AND "expiresAt" > CURRENT_TIMESTAMP
+        AND "expiresAt" > (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
     `;
   }
 
@@ -320,7 +325,7 @@ export class OrganizationsRepository {
           "expiresAt",
           "lastSentAt",
           "createdAt",
-          ("expiresAt" <= CURRENT_TIMESTAMP) AS "isExpired"
+          ("expiresAt" <= (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')) AS "isExpired"
         FROM invitation
         WHERE id = ${id}
           AND "organizationId" = ${organizationId}
@@ -339,7 +344,7 @@ export class OrganizationsRepository {
         "expiresAt",
         "lastSentAt",
         "createdAt",
-        ("expiresAt" <= CURRENT_TIMESTAMP) AS "isExpired"
+        ("expiresAt" <= (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')) AS "isExpired"
       FROM invitation
       WHERE id = ${id}
         AND "organizationId" = ${organizationId}
@@ -359,7 +364,7 @@ export class OrganizationsRepository {
         "expiresAt",
         "lastSentAt",
         "createdAt",
-        ("expiresAt" <= CURRENT_TIMESTAMP) AS "isExpired"
+        ("expiresAt" <= (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')) AS "isExpired"
       FROM invitation
       WHERE id = ${id}
       FOR UPDATE
@@ -388,54 +393,85 @@ export class OrganizationsRepository {
       JOIN "user" AS u ON u.id = i."inviterId"
       WHERE i."tokenHash" = ${tokenHash}
         AND i.status = 'pending'
-        AND i."expiresAt" > CURRENT_TIMESTAMP
+        AND i."expiresAt" > (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
     `;
     return rows[0] ?? null;
-  }
-
-  async cursorCreatedAt(db: InvitationDb, organizationId: string, id: string): Promise<Date | null> {
-    const rows = await db.$queryRaw<Array<{ createdAt: Date }>>`
-      SELECT "createdAt"
-      FROM invitation
-      WHERE id = ${id}
-        AND "organizationId" = ${organizationId}
-    `;
-    return rows[0]?.createdAt ?? null;
   }
 
   async listInvitations(
     db: InvitationDb,
     organizationId: string,
     limit: number,
-    cursor: InvitationCursor | null,
-  ): Promise<InvitationRecord[]> {
-    if (cursor) {
-      return db.$queryRaw<InvitationRecord[]>`
-        SELECT id, email, role, status, "expiresAt", "lastSentAt", "createdAt"
-        FROM invitation
-        WHERE "organizationId" = ${organizationId}
-          AND ("createdAt", id) < (${cursor.createdAt}, ${cursor.id})
-        ORDER BY "createdAt" DESC, id DESC
+    cursor: string | null,
+  ): Promise<InvitationPage> {
+    const rows = await db.$queryRaw<Array<{
+      cursorValid: boolean;
+      rows: Array<{
+        id: string;
+        email: string;
+        role: string | null;
+        status: string;
+        expiresAt: string | Date;
+        lastSentAt: string | Date | null;
+        createdAt: string | Date;
+      }>;
+    }>>`
+      SELECT
+        (
+          ${cursor}::text IS NULL
+          OR EXISTS (
+            SELECT 1
+            FROM invitation AS cursor_invitation
+            WHERE cursor_invitation.id = ${cursor}::text
+              AND cursor_invitation."organizationId" = ${organizationId}
+          )
+        ) AS "cursorValid",
+        COALESCE(
+          jsonb_agg(
+            jsonb_build_object(
+              'id', page.id,
+              'email', page.email,
+              'role', page.role,
+              'status', page.status,
+              'expiresAt', page."expiresAt",
+              'lastSentAt', page."lastSentAt",
+              'createdAt', page."createdAt"
+            )
+            ORDER BY page."createdAt" DESC, page.id DESC
+          ),
+          '[]'::jsonb
+        ) AS rows
+      FROM (
+        SELECT i.id, i.email, i.role, i.status, i."expiresAt", i."lastSentAt", i."createdAt"
+        FROM invitation AS i
+        WHERE i."organizationId" = ${organizationId}
+          AND (
+            ${cursor}::text IS NULL
+            OR EXISTS (
+              SELECT 1
+              FROM invitation AS cursor_invitation
+              WHERE cursor_invitation.id = ${cursor}::text
+                AND cursor_invitation."organizationId" = ${organizationId}
+                AND (i."createdAt", i.id) < (cursor_invitation."createdAt", cursor_invitation.id)
+            )
+          )
+        ORDER BY i."createdAt" DESC, i.id DESC
         LIMIT ${limit}
-      `;
-    }
-    return db.$queryRaw<InvitationRecord[]>`
-      SELECT id, email, role, status, "expiresAt", "lastSentAt", "createdAt"
-      FROM invitation
-      WHERE "organizationId" = ${organizationId}
-      ORDER BY "createdAt" DESC, id DESC
-      LIMIT ${limit}
+      ) AS page
     `;
-  }
-
-  async memberCursor(db: InvitationDb, organizationId: string, id: string): Promise<Date | null> {
-    const rows = await db.$queryRaw<Array<{ createdAt: Date }>>`
-      SELECT "createdAt"
-      FROM member
-      WHERE id = ${id}
-        AND "organizationId" = ${organizationId}
-    `;
-    return rows[0]?.createdAt ?? null;
+    const page = rows[0];
+    return {
+      cursorValid: page?.cursorValid ?? false,
+      rows: (page?.rows ?? []).map((row) => ({
+        id: row.id,
+        email: row.email,
+        role: row.role,
+        status: row.status,
+        expiresAt: timestampFromJson(row.expiresAt),
+        lastSentAt: row.lastSentAt === null ? null : timestampFromJson(row.lastSentAt),
+        createdAt: timestampFromJson(row.createdAt),
+      })),
+    };
   }
 
   // Joined date ascending, then id. The cursor is exclusive.
@@ -443,27 +479,71 @@ export class OrganizationsRepository {
     db: InvitationDb,
     organizationId: string,
     limit: number,
-    cursor: InvitationCursor | null,
-  ): Promise<MemberRecord[]> {
-    if (cursor) {
-      return db.$queryRaw<MemberRecord[]>`
+    cursor: string | null,
+  ): Promise<MemberPage> {
+    const rows = await db.$queryRaw<Array<{
+      cursorValid: boolean;
+      rows: Array<{
+        id: string;
+        name: string;
+        email: string;
+        role: string;
+        createdAt: string | Date;
+      }>;
+    }>>`
+      SELECT
+        (
+          ${cursor}::text IS NULL
+          OR EXISTS (
+            SELECT 1
+            FROM member AS cursor_member
+            WHERE cursor_member.id = ${cursor}::text
+              AND cursor_member."organizationId" = ${organizationId}
+          )
+        ) AS "cursorValid",
+        COALESCE(
+          jsonb_agg(
+            jsonb_build_object(
+              'id', page.id,
+              'name', page.name,
+              'email', page.email,
+              'role', page.role,
+              'createdAt', page."createdAt"
+            )
+            ORDER BY page."createdAt" ASC, page.id ASC
+          ),
+          '[]'::jsonb
+        ) AS rows
+      FROM (
         SELECT m.id, u.name, u.email, m.role, m."createdAt"
         FROM member AS m
         JOIN "user" AS u ON u.id = m."userId"
         WHERE m."organizationId" = ${organizationId}
-          AND (m."createdAt", m.id) > (${cursor.createdAt}, ${cursor.id})
+          AND (
+            ${cursor}::text IS NULL
+            OR EXISTS (
+              SELECT 1
+              FROM member AS cursor_member
+              WHERE cursor_member.id = ${cursor}::text
+                AND cursor_member."organizationId" = ${organizationId}
+                AND (m."createdAt", m.id) > (cursor_member."createdAt", cursor_member.id)
+            )
+          )
         ORDER BY m."createdAt" ASC, m.id ASC
         LIMIT ${limit}
-      `;
-    }
-    return db.$queryRaw<MemberRecord[]>`
-      SELECT m.id, u.name, u.email, m.role, m."createdAt"
-      FROM member AS m
-      JOIN "user" AS u ON u.id = m."userId"
-      WHERE m."organizationId" = ${organizationId}
-      ORDER BY m."createdAt" ASC, m.id ASC
-      LIMIT ${limit}
+      ) AS page
     `;
+    const page = rows[0];
+    return {
+      cursorValid: page?.cursorValid ?? false,
+      rows: (page?.rows ?? []).map((row) => ({
+        id: row.id,
+        name: row.name,
+        email: row.email,
+        role: row.role,
+        createdAt: timestampFromJson(row.createdAt),
+      })),
+    };
   }
 
   async listPendingInvitations(db: InvitationDb, organizationId: string, limit: number): Promise<InvitationRecord[]> {
@@ -472,7 +552,7 @@ export class OrganizationsRepository {
       FROM invitation
       WHERE "organizationId" = ${organizationId}
         AND status = 'pending'
-        AND "expiresAt" > CURRENT_TIMESTAMP
+        AND "expiresAt" > (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
       ORDER BY "createdAt" DESC, id DESC
       LIMIT ${limit}
     `;
@@ -572,7 +652,7 @@ export class OrganizationsRepository {
         UPDATE apikey
         SET "key" = ${invalidated},
             enabled = false,
-            "updatedAt" = CURRENT_TIMESTAMP
+            "updatedAt" = date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
         WHERE id = ${row.id}
           AND "key" NOT LIKE 'invalidated:%'
       `;
@@ -618,6 +698,41 @@ export class OrganizationsRepository {
   // A claimed row is not moved. Removal resumes that deletion instead.
   async lockMemberArtifacts(db: InvitationDb, userId: string, organizationId: string): Promise<MemberArtifactRow[]> {
     return this.listMemberArtifacts(db, userId, organizationId, true);
+  }
+
+  async memberProjectIds(db: InvitationDb, userId: string, organizationId: string): Promise<string[]> {
+    const rows = await db.project.findMany({
+      where: { createdByUserId: userId, organizationId },
+      select: { id: true },
+      orderBy: { id: "asc" },
+    });
+    return rows.map((row) => row.id);
+  }
+
+  async reassignMemberProjects(
+    db: InvitationDb,
+    input: {
+      ids: readonly string[];
+      fromUserId: string;
+      organizationId: string;
+      toUserId: string;
+    },
+  ): Promise<number> {
+    if (input.ids.length === 0) {
+      return 0;
+    }
+    const updated = await db.project.updateMany({
+      where: {
+        id: { in: [...input.ids] },
+        organizationId: input.organizationId,
+        createdByUserId: input.fromUserId,
+      },
+      data: {
+        createdByUserId: input.toUserId,
+        updatedAt: new Date(),
+      },
+    });
+    return updated.count;
   }
 
   async reassignMemberArtifacts(
@@ -745,4 +860,16 @@ function requiredRow(rows: InvitationRecord[]): InvitationRecord {
     throw new Error("Invitation insert did not return a row.");
   }
   return row;
+}
+
+function timestampFromJson(value: string | Date): Date {
+  if (value instanceof Date) {
+    return value;
+  }
+  const normalized = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(value) ? value : `${value}Z`;
+  const timestamp = new Date(normalized);
+  if (Number.isNaN(timestamp.getTime())) {
+    throw new Error("Database timestamp is invalid.");
+  }
+  return timestamp;
 }

@@ -217,6 +217,7 @@ describe("Members page", () => {
     expect(container.textContent).toContain("Transfer artifacts");
     expect(container.textContent).toContain("Delete artifacts");
     expect(container.textContent).toContain("2 have a public link");
+    expect(container.textContent).toContain("Projects they created stay in the organization and become owned by you");
 
     const radios = [...container.querySelectorAll<HTMLInputElement>('input[name="artifact-action"]')];
     expect(radios).toHaveLength(2);

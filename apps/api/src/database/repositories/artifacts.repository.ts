@@ -1,7 +1,6 @@
 import { Inject, Injectable } from "@nestjs/common";
 import type { ArtifactType } from "@factrove/contracts";
 import { Prisma, type Artifact } from "@prisma/client";
-import { createdByMemberIdFrom } from "../../auth/api-key-scope.js";
 import type {
   ArtifactRecord,
   CreateArtifactInput,
@@ -9,6 +8,11 @@ import type {
   UpdateArtifactInput,
 } from "../types/artifact-record.js";
 import { PrismaService } from "../prisma.service.js";
+import {
+  actorAuthorizationSql,
+  lockActorCredential,
+  lockActorMembershipPrefix,
+} from "./actor-membership.js";
 import {
   attachArtifactDeletionAudit,
   callerMayDeleteArtifact,
@@ -27,6 +31,22 @@ export class ArtifactMembershipError extends Error {
   override readonly name = "ArtifactMembershipError";
 }
 
+export class ArtifactProjectNotFoundError extends Error {
+  override readonly name = "ArtifactProjectNotFoundError";
+}
+
+function artifactProjectConstraintError(error: unknown): ArtifactProjectNotFoundError | undefined {
+  if (!(error instanceof Prisma.PrismaClientKnownRequestError)) {
+    return undefined;
+  }
+  const metaCode = typeof error.meta?.code === "string" ? error.meta.code : "";
+  if (error.message.includes("cannot link project")
+    || ((error.code === "P2003" || error.code === "P2010" || metaCode === "23503") && error.message.includes("project"))) {
+    return new ArtifactProjectNotFoundError();
+  }
+  return undefined;
+}
+
 export type ArtifactOwner = {
   creatorUserId: string;
   organizationId: string;
@@ -37,6 +57,7 @@ const ARTIFACT_RETURNING = Prisma.sql`
     id::text AS id,
     creator_user_id AS "creatorUserId",
     organization_id AS "organizationId",
+    project_id::text AS "projectId",
     access_type::text AS "accessType",
     type::text AS type,
     name,
@@ -69,6 +90,7 @@ function toArtifactRecord(row: Artifact): ArtifactRecord {
     id: row.id,
     creatorUserId: row.creatorUserId,
     organizationId: row.organizationId,
+    projectId: row.projectId,
     accessType: row.accessType,
     type: row.type,
     name: row.name,
@@ -93,60 +115,50 @@ export class ArtifactsRepository {
   async create(input: CreateArtifactInput): Promise<ArtifactRecord> {
     return this.prisma.$transaction(async (tx) => {
       if (input.membership) {
-        // Lock order: the user, then the organization, then that membership,
-        // then the API key. A removal locks the same prefix before it
-        // invalidates keys. A new membership for the same user does not match
-        // the id that authenticated this request.
-        await tx.$queryRaw`SELECT id FROM "user" WHERE id = ${input.creatorUserId} FOR UPDATE`;
-        const organization = await tx.$queryRaw<Array<{ id: string }>>`
-          SELECT id FROM organization WHERE id = ${input.organizationId} FOR UPDATE
-        `;
-        if (organization.length !== 1) {
-          throw new ArtifactMembershipError();
-        }
-        const membership = await tx.$queryRaw<Array<{ id: string }>>`
-          SELECT id
-          FROM member
-          WHERE id = ${input.membership.memberId}
-            AND "userId" = ${input.creatorUserId}
-            AND "organizationId" = ${input.organizationId}
-          FOR SHARE
-        `;
-        if (membership.length !== 1) {
-          throw new ArtifactMembershipError();
-        }
-        if (input.membership.apiKeyId) {
-          const keys = await tx.$queryRaw<Array<{ key_digest: string; enabled: boolean | null; metadata: string | null }>>`
-            SELECT "key" AS key_digest, enabled, metadata
-            FROM apikey
-            WHERE id = ${input.membership.apiKeyId}
-            FOR UPDATE
-          `;
-          const key = keys[0];
-          if (
-            !key
-            || key.enabled === false
-            || key.key_digest.startsWith("invalidated:")
-            || createdByMemberIdFrom(key.metadata) !== input.membership.memberId
-          ) {
-            throw new ArtifactMembershipError();
-          }
+        await lockActorMembershipPrefix(tx, {
+          organizationId: input.organizationId,
+          userId: input.creatorUserId,
+          membership: input.membership,
+        }, ArtifactMembershipError);
+      }
+      if (input.projectId !== undefined && input.projectId !== null) {
+        const project = await tx.project.findFirst({
+          where: { id: input.projectId, organizationId: input.organizationId },
+          select: { id: true },
+        });
+        if (!project) {
+          throw new ArtifactProjectNotFoundError();
         }
       }
-      const row = await tx.artifact.create({
-        data: {
-          id: input.id,
-          creatorUserId: input.creatorUserId,
-          organizationId: input.organizationId,
-          accessType: input.accessType,
-          type: input.type ?? "general",
-          mimeType: input.mimeType,
-          sizeBytes: input.sizeBytes,
-          name: input.name ?? null,
-          objectKey: input.objectKey ?? `${input.id}.html`,
-          uploadedAt: input.uploadedAt ?? null,
-        },
-      });
+      let row: Artifact;
+      try {
+        row = await tx.artifact.create({
+          data: {
+            id: input.id,
+            creatorUserId: input.creatorUserId,
+            organizationId: input.organizationId,
+            projectId: input.projectId ?? null,
+            accessType: input.accessType,
+            type: input.type ?? "general",
+            mimeType: input.mimeType,
+            sizeBytes: input.sizeBytes,
+            name: input.name ?? null,
+            objectKey: input.objectKey ?? `${input.id}.html`,
+            uploadedAt: input.uploadedAt ?? null,
+          },
+        });
+      } catch (error) {
+        const projectError = artifactProjectConstraintError(error);
+        if (projectError) {
+          throw projectError;
+        }
+        throw error;
+      }
+      await lockActorCredential(tx, {
+        organizationId: input.organizationId,
+        userId: input.creatorUserId,
+        membership: input.membership,
+      }, ArtifactMembershipError);
       return toArtifactRecord(row);
     });
   }
@@ -356,11 +368,105 @@ export class ArtifactsRepository {
     });
   }
 
+  // Sets, changes, or clears the project only while the creator still matches and
+  // the artifact is still in the organization that was checked. The conditional
+  // update checks the creator membership in the same statement. A project id in
+  // another organization is treated as missing, and the database guard rejects a
+  // cross-organization link or clears it when an artifact changes organization.
+  async updateProject(input: {
+    id: string;
+    creatorUserId: string;
+    organizationId: string;
+    projectId: string | null;
+    membershipId: string | null;
+    sessionId: string | null;
+    apiKeyId: string | null;
+  }): Promise<ArtifactRecord | null> {
+    const membership = input.membershipId === null
+      ? null
+      : { memberId: input.membershipId, sessionId: input.sessionId, apiKeyId: input.apiKeyId };
+    if (membership === null) {
+      return null;
+    }
+    try {
+      return await this.prisma.$transaction(async (tx) => {
+        await lockActorMembershipPrefix(tx, {
+          organizationId: input.organizationId,
+          userId: input.creatorUserId,
+          membership,
+        }, ArtifactMembershipError);
+        if (input.projectId !== null) {
+          const project = await tx.project.findFirst({
+            where: { id: input.projectId, organizationId: input.organizationId },
+            select: { id: true },
+          });
+          if (!project) {
+            throw new ArtifactProjectNotFoundError();
+          }
+        }
+        await tx.$queryRaw`SELECT id FROM artifact WHERE id = ${input.id}::uuid FOR UPDATE`;
+        const projectSql = input.projectId === null
+          ? Prisma.sql`project_id = NULL`
+          : Prisma.sql`project_id = ${input.projectId}::uuid`;
+        let rows: ArtifactRecord[];
+        try {
+          rows = await tx.$queryRaw<ArtifactRecord[]>`
+            UPDATE artifact
+            SET ${projectSql},
+                updated_at = CURRENT_TIMESTAMP
+            WHERE id = ${input.id}::uuid
+              AND creator_user_id = ${input.creatorUserId}
+              AND organization_id = ${input.organizationId}
+              AND deletion_claim IS NULL
+              AND ${actorAuthorizationSql({
+                creatorUserId: input.creatorUserId,
+                organizationId: input.organizationId,
+                membershipId: membership.memberId,
+                sessionId: membership.sessionId,
+                apiKeyId: membership.apiKeyId,
+              })}
+            ${ARTIFACT_RETURNING}
+          `;
+        } catch (error) {
+          const projectError = artifactProjectConstraintError(error);
+          if (projectError) {
+            throw projectError;
+          }
+          throw error;
+        }
+        await lockActorCredential(tx, {
+          organizationId: input.organizationId,
+          userId: input.creatorUserId,
+          membership,
+        }, ArtifactMembershipError);
+        if (rows.length !== 1) {
+          if (input.projectId !== null) {
+            const project = await tx.project.findFirst({
+              where: { id: input.projectId, organizationId: input.organizationId },
+              select: { id: true },
+            });
+            if (!project) {
+              throw new ArtifactProjectNotFoundError();
+            }
+          }
+          return null;
+        }
+        return rows[0] ?? null;
+      });
+    } catch (error) {
+      if (error instanceof ArtifactMembershipError) {
+        return null;
+      }
+      throw error;
+    }
+  }
+
   async update(id: string, input: UpdateArtifactInput): Promise<ArtifactRecord> {
     const row = await this.prisma.artifact.update({
       where: { id },
       data: {
         organizationId: input.organizationId,
+        projectId: input.projectId,
         accessType: input.accessType,
         mimeType: input.mimeType,
         sizeBytes: input.sizeBytes,
@@ -584,12 +690,16 @@ export class ArtifactsRepository {
     return this.prisma.$transaction((tx) => finishArtifactDeletion(tx, input));
   }
 
-  listPendingDeletions(organizationId: string, type?: ArtifactType): Promise<ArtifactRecord[]> {
+  async listPendingDeletions(organizationId: string, type?: ArtifactType, projectId?: string): Promise<ArtifactRecord[]> {
+    if (projectId !== undefined) {
+      await this.requireProjectInOrganization(organizationId, projectId);
+    }
     return this.prisma.artifact.findMany({
       where: {
         organizationId,
         deletionClaim: { not: null },
         ...(type === undefined ? {} : { type }),
+        ...(projectId === undefined ? {} : { projectId }),
       },
       orderBy: [{ createdAt: "desc" }, { id: "desc" }],
     }).then((rows) => rows.map(toArtifactRecord));
@@ -607,6 +717,7 @@ export class ArtifactsRepository {
         id::text AS id,
         creator_user_id AS "creatorUserId",
         organization_id AS "organizationId",
+        project_id::text AS "projectId",
         access_type::text AS "accessType",
         type::text AS type,
         name,
@@ -640,6 +751,7 @@ export class ArtifactsRepository {
         id: true,
         creatorUserId: true,
         organizationId: true,
+        projectId: true,
         accessType: true,
         type: true,
         name: true,
@@ -667,28 +779,51 @@ export class ArtifactsRepository {
       if (input.organizationId === null) {
         return [];
       }
+      if (input.projectId !== undefined) {
+        await this.requireProjectInOrganization(input.organizationId, input.projectId);
+      }
       const rows = await this.prisma.artifact.findMany({
         where: {
           organizationId: input.organizationId,
           accessType: "org_shared",
           deletionClaim: null,
           ...(input.type === undefined ? {} : { type: input.type }),
+          ...(input.projectId === undefined ? {} : { projectId: input.projectId }),
         },
         orderBy: [{ createdAt: "desc" }, { id: "desc" }],
       });
       return rows.map(toArtifactRecord);
     }
 
+    if (input.projectId !== undefined) {
+      if (input.organizationId === null) {
+        throw new ArtifactProjectNotFoundError();
+      }
+      await this.requireProjectInOrganization(input.organizationId, input.projectId);
+    }
+
     const rows = await this.prisma.artifact.findMany({
       where: {
         creatorUserId: input.userId,
         deletionClaim: null,
-        ...(input.mineOrganizationId ? { organizationId: input.mineOrganizationId } : {}),
+        ...(input.projectId === undefined
+          ? (input.mineOrganizationId ? { organizationId: input.mineOrganizationId } : {})
+          : { organizationId: input.organizationId!, projectId: input.projectId }),
         ...(input.type === undefined ? {} : { type: input.type }),
       },
       orderBy: [{ createdAt: "desc" }, { id: "desc" }],
     });
     return rows.map(toArtifactRecord);
+  }
+
+  private async requireProjectInOrganization(organizationId: string, projectId: string): Promise<void> {
+    const project = await this.prisma.project.findFirst({
+      where: { id: projectId, organizationId },
+      select: { id: true },
+    });
+    if (!project) {
+      throw new ArtifactProjectNotFoundError();
+    }
   }
 }
 
@@ -782,7 +917,11 @@ async function shareWithOrganizationInTransaction(
   // extra lock or version check around that window.
   const updated = await tx.$executeRaw`
     UPDATE artifact
-    SET access_type = 'org_shared'::"access_type",
+    SET project_id = CASE
+          WHEN organization_id = ${input.organizationId} THEN project_id
+          ELSE NULL
+        END,
+        access_type = 'org_shared'::"access_type",
         organization_id = ${input.organizationId},
         updated_at = CURRENT_TIMESTAMP
     WHERE id = ${input.id}::uuid
@@ -839,7 +978,7 @@ async function makePrivateInTransaction(
         FROM "session"
         WHERE "session".id = ${input.sessionId}
           AND "session"."userId" = artifact.creator_user_id
-          AND "session"."expiresAt" > clock_timestamp()
+          AND "session"."expiresAt" > (clock_timestamp() AT TIME ZONE 'UTC')
       )
     `;
   const rows = await tx.$queryRaw<ArtifactRecord[]>`
@@ -864,7 +1003,7 @@ async function makePrivateInTransaction(
       FROM "session"
       WHERE id = ${input.sessionId}
         AND "userId" = ${input.creatorUserId}
-        AND "expiresAt" > clock_timestamp()
+        AND "expiresAt" > (clock_timestamp() AT TIME ZONE 'UTC')
     `;
     if (sessions.length === 0) {
       return { outcome: "unauthenticated" };
@@ -918,7 +1057,7 @@ function shareAuthorizationSql(input: {
       FROM "session"
       WHERE "session".id = ${input.sessionId}
         AND "session"."userId" = artifact.creator_user_id
-        AND "session"."expiresAt" > clock_timestamp()
+        AND "session"."expiresAt" > (clock_timestamp() AT TIME ZONE 'UTC')
         AND (
           (
             "session"."activeOrganizationId" = ${input.organizationId}
@@ -980,7 +1119,7 @@ async function classifyShareRefusal(
       FROM "session"
       WHERE id = ${input.sessionId}
         AND "userId" = ${input.creatorUserId}
-        AND "expiresAt" > clock_timestamp()
+        AND "expiresAt" > (clock_timestamp() AT TIME ZONE 'UTC')
     `;
     if (sessions.length === 0) {
       return { outcome: "unauthenticated" };
@@ -1011,7 +1150,7 @@ async function readCurrentOrganizationId(
       FROM "session"
       WHERE id = ${sessionId}
         AND "userId" = ${userId}
-        AND "expiresAt" > clock_timestamp()
+        AND "expiresAt" > (clock_timestamp() AT TIME ZONE 'UTC')
     `;
     const active = sessions[0]?.activeOrganizationId;
     activeOrganizationId = typeof active === "string" && active.length > 0 ? active : null;

@@ -4,6 +4,7 @@ export type ArtifactRecord = {
   id: string;
   creatorUserId: string;
   organizationId: string;
+  projectId: string | null;
   accessType: AccessType;
   type: ArtifactType;
   name: string | null;
@@ -25,6 +26,7 @@ export type CreateArtifactInput = {
   id: string;
   creatorUserId: string;
   organizationId: string;
+  projectId?: string | null;
   accessType: AccessType;
   type?: ArtifactType;
   mimeType: string;
@@ -37,12 +39,14 @@ export type CreateArtifactInput = {
   // for the same user does not pass.
   membership?: {
     memberId: string;
+    sessionId: string | null;
     apiKeyId: string | null;
   };
 };
 
 export type UpdateArtifactInput = {
   organizationId?: string;
+  projectId?: string | null;
   accessType?: AccessType;
   mimeType?: string;
   sizeBytes?: number;
@@ -52,6 +56,7 @@ export type UpdateArtifactInput = {
 export type ListArtifactsInput = {
   view: ArtifactView;
   type?: ArtifactType;
+  projectId?: string;
   userId: string;
   organizationId: string | null;
   // Set for an API key. view=mine then includes only that organization.

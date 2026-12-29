@@ -73,6 +73,7 @@ export function buildOpenApiDocument(options?: { version?: string }): OpenApiDoc
       { name: "Health", description: "Process liveness." },
       { name: "Auth", description: "Sessions and API keys." },
       { name: "Artifacts", description: "Upload, list, rename, delete, detail, and content." },
+      { name: "Projects", description: "Create, list, read, update, and delete organization projects." },
       { name: "Shares", description: "Owner public-link and password controls." },
       { name: "Public", description: "Anonymous share detail, unlock, and HTML." }
     ],

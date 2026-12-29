@@ -31,6 +31,7 @@ function artifact(id: string, accessType: ArtifactDto["accessType"], creatorUser
     id,
     creatorUserId,
     organizationId: accessType === "private" ? null : organization.id,
+    projectId: null,
     accessType,
     type: "general",
     filename: `${id}.html`,

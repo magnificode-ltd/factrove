@@ -7,6 +7,7 @@ import { Button } from "@/components/ui/button";
 import { Wordmark } from "@/components/wordmark";
 import { cn } from "@/lib/utils";
 import type { LibraryView } from "@/library/load-library";
+import type { LibraryProjectFilter } from "@/library/project-filter";
 
 export const headerLinkClass =
   "inline-flex h-8 shrink-0 items-center rounded-md px-2 text-sm font-medium text-muted-foreground no-underline hover:bg-lilac hover:text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-peri-d";
@@ -194,11 +195,29 @@ export function ModeNote() {
   );
 }
 
-export function LibraryTabs({ view }: { view: LibraryView | "none" }) {
+function libraryTabHref(view: "mine" | "org", filter: LibraryProjectFilter): string {
+  const params = new URLSearchParams();
+  if (view === "org") {
+    params.set("view", "org");
+  }
+  if (filter !== "all") {
+    params.set("project", filter);
+  }
+  const query = params.toString();
+  return query ? `/?${query}` : "/";
+}
+
+export function LibraryTabs({
+  view,
+  filter = "all"
+}: {
+  view: LibraryView | "none";
+  filter?: LibraryProjectFilter;
+}) {
   return (
     <nav className="inline-flex items-center gap-0.5 rounded-lg bg-lilac p-0.5" aria-label="Artifact lists">
-      <TabLink href="/" tab="mine" current={view === "mine"} label="My artifacts" />
-      <TabLink href="/?view=org" tab="org" current={view === "org"} label="Organization artifacts" />
+      <TabLink href={libraryTabHref("mine", filter)} tab="mine" current={view === "mine"} label="My artifacts" />
+      <TabLink href={libraryTabHref("org", filter)} tab="org" current={view === "org"} label="Organization artifacts" />
     </nav>
   );
 }

@@ -1,13 +1,14 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import type { ArtifactDto, ContextEnvelope } from "@factrove/contracts";
+import type { ArtifactDto, ContextEnvelope, ProjectDto } from "@factrove/contracts";
 import { ArtifactCard } from "@/components/artifact-card";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { cn } from "@/lib/utils";
+import { filterArtifactsByProject, type LibraryProjectFilter } from "@/library/project-filter";
 import { useSharedSwitch } from "@/library/shared-switch";
 
 const SWITCH_ID = "org-shared-switch";
@@ -23,17 +24,24 @@ type Moves = { source: ArtifactDto[]; byId: Record<string, ArtifactDto>; lastId:
 export function MyArtifacts({
   context,
   now,
-  items
+  items,
+  projects = [],
+  filter = "all"
 }: {
   context: ContextEnvelope;
   now: number;
   items: ArtifactDto[];
+  projects?: ProjectDto[];
+  filter?: LibraryProjectFilter;
 }) {
   const { on, setOn } = useSharedSwitch();
   const [moves, setMoves] = useState<Moves>({ source: items, byId: {}, lastId: null });
   // Moves made on an earlier list from the server are out of date.
   const current = moves.source === items ? moves : { source: items, byId: {}, lastId: null };
-  const artifacts = items.map((artifact) => current.byId[artifact.id] ?? artifact);
+  const artifacts = filterArtifactsByProject(
+    items.map((artifact) => current.byId[artifact.id] ?? artifact),
+    filter
+  );
   const privateItems = artifacts.filter((artifact) => artifact.accessType === "private");
   const sharedItems = artifacts.filter((artifact) => artifact.accessType === "org_shared");
   const hasShared = sharedItems.length > 0;
@@ -41,6 +49,14 @@ export function MyArtifacts({
   const listSpacing = bothLists ? "mt-4" : hasShared ? "mt-6" : "mt-10";
 
   function move(next: ArtifactDto) {
+    setMoves((previous) => ({
+      source: items,
+      byId: { ...(previous.source === items ? previous.byId : {}), [next.id]: next },
+      lastId: next.id
+    }));
+  }
+
+  function changeProject(next: ArtifactDto) {
     setMoves((previous) => ({
       source: items,
       byId: { ...(previous.source === items ? previous.byId : {}), [next.id]: next },
@@ -60,7 +76,10 @@ export function MyArtifacts({
       if (focused && focused !== document.body && focused.isConnected) {
         return;
       }
-      const target = document.getElementById(`artifact-access-${id}`) ?? document.getElementById(SWITCH_ID);
+      const target = document.getElementById(`artifact-access-${id}`)
+        ?? document.getElementById(SWITCH_ID)
+        ?? document.querySelector<HTMLElement>('nav[aria-label="Filter artifacts by project"] [aria-current="page"]')
+        ?? document.querySelector<HTMLElement>('nav[aria-label="Filter artifacts by project"] [data-filter="all"]');
       // The reader stays where they are. Without this the page jumps to the focused element.
       target?.focus({ preventScroll: true });
     }, 0);
@@ -78,6 +97,8 @@ export function MyArtifacts({
           canShare={artifact.creatorUserId === context.user.id}
           organization={context.organization}
           onMove={move}
+          projects={projects}
+          onProjectChanged={changeProject}
         />
       ))}
     </ul>

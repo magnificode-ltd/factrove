@@ -23,6 +23,13 @@ export const LIFECYCLE_LOCK_KEY = 4_217_001;
 export const EVENT_RETENTION_DAYS = 90;
 export const ORGANIZATION_PAGE_SIZE = 100;
 
+const ORGANIZATION_HAS_CONTENT: Prisma.OrganizationWhereInput = {
+  OR: [
+    { artifacts: { some: {} } },
+    { projects: { some: {} } },
+  ],
+};
+
 export type LifecycleSummary = {
   ran: boolean;
   budgetExceeded: boolean;
@@ -345,7 +352,10 @@ export class LifecycleJob {
       // deletion_7d). Nothing is recorded, so content that turns up later is warned about before any purge.
       if (
         (due.kind === "deletion_7d" || due.kind === "deletion_1d") &&
-        (await this.prisma.artifact.findFirst({ where: { organizationId: org.id }, select: { id: true } })) === null
+        (await this.prisma.organization.findFirst({
+          where: { id: org.id, ...ORGANIZATION_HAS_CONTENT },
+          select: { id: true },
+        })) === null
       ) {
         continue;
       }
@@ -488,7 +498,7 @@ export class LifecycleJob {
       return;
     }
     const candidates: string[] = [];
-    for await (const org of this.organizations({ artifacts: { some: {} } })) {
+    for await (const org of this.organizations(ORGANIZATION_HAS_CONTENT)) {
       if (this.overBudget(summary)) {
         return;
       }

@@ -38,7 +38,7 @@ export function normalizeInvitationEmail(email: string): string {
 }
 
 // Pending rows past expiresAt become expired and lose their hash. The clock is
-// PostgreSQL CURRENT_TIMESTAMP, so a caller cannot pass an application time.
+// PostgreSQL CURRENT_TIMESTAMP converted to UTC, matching legacy TIMESTAMP storage.
 // Call this before inserting a replacement so a stale pending row frees the
 // one-pending-email slot.
 export async function expireStalePendingInvitations(
@@ -51,7 +51,7 @@ export async function expireStalePendingInvitations(
       SET status = ${INVITATION_EXPIRED},
           "tokenHash" = NULL
       WHERE status = ${INVITATION_PENDING}
-        AND "expiresAt" <= CURRENT_TIMESTAMP
+        AND "expiresAt" <= (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
         AND "organizationId" = ${scope.organizationId}
     `;
   }
@@ -60,7 +60,7 @@ export async function expireStalePendingInvitations(
     SET status = ${INVITATION_EXPIRED},
         "tokenHash" = NULL
     WHERE status = ${INVITATION_PENDING}
-      AND "expiresAt" <= CURRENT_TIMESTAMP
+      AND "expiresAt" <= (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
   `;
 }
 

@@ -88,9 +88,10 @@ describe("organization invitations", () => {
   it("lists members for any member and pending invitations for an owner", async () => {
     const ada = await owner("roster");
     const bea = await register({ email: nextEmail("roster-member"), password: "password-123", name: "Bea Member" });
+    const beaMemberId = randomUUID();
     await prisma.member.create({
       data: {
-        id: randomUUID(),
+        id: beaMemberId,
         organizationId: ada.organizationId,
         userId: bea.userId,
         role: "member",
@@ -104,7 +105,7 @@ describe("organization invitations", () => {
     expect(stale.response.status).toBe(201);
     await prisma.$executeRaw`
       UPDATE invitation
-      SET "expiresAt" = CURRENT_TIMESTAMP - interval '1 minute'
+      SET "expiresAt" = date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - interval '1 minute'
       WHERE id = ${stale.body.invitation.id}
     `;
 
@@ -144,6 +145,80 @@ describe("organization invitations", () => {
     const badCursor = await getJson("/organization/members?cursor=missing-member", ada.cookie);
     expect(badCursor.response.status).toBe(400);
     expect(badCursor.body.error?.code).toBe("INVALID_REQUEST");
+
+    await prisma.member.delete({ where: { id: beaMemberId } });
+    const removedCursor = await getJson(`/organization/members?limit=1&cursor=${beaMemberId}`, ada.cookie);
+    expect(removedCursor.response.status).toBe(400);
+    expect(removedCursor.body.error?.code).toBe("INVALID_REQUEST");
+  });
+
+  it("paginates invitations atomically and rejects a cursor invitation that was removed", async () => {
+    const ada = await owner("invitation-pages");
+    const firstInvitation = await postJson("/organization/invitations", ada.cookie, {
+      email: nextEmail("invitation-page-a"),
+    });
+    const secondInvitation = await postJson("/organization/invitations", ada.cookie, {
+      email: nextEmail("invitation-page-b"),
+    });
+    expect(firstInvitation.response.status).toBe(201);
+    expect(secondInvitation.response.status).toBe(201);
+
+    const first = await getJson("/organization/invitations?limit=1", ada.cookie);
+    expect(first.response.status).toBe(200);
+    expect(first.body.invitations).toHaveLength(1);
+    expect(first.body.nextCursor).toBe(first.body.invitations?.[0]?.id);
+    const second = await getJson(`/organization/invitations?limit=1&cursor=${first.body.nextCursor}`, ada.cookie);
+    expect(second.response.status).toBe(200);
+    expect(second.body.invitations).toHaveLength(1);
+    expect(second.body.invitations?.[0]?.id).not.toBe(first.body.invitations?.[0]?.id);
+    expect(second.body.nextCursor).toBeNull();
+
+    const badCursor = await getJson("/organization/invitations?cursor=missing-invitation", ada.cookie);
+    expect(badCursor.response.status).toBe(400);
+    expect(badCursor.body.error?.code).toBe("INVALID_REQUEST");
+
+    await prisma.invitation.delete({ where: { id: first.body.nextCursor ?? "" } });
+    const removedCursor = await getJson(`/organization/invitations?limit=1&cursor=${first.body.nextCursor}`, ada.cookie);
+    expect(removedCursor.response.status).toBe(400);
+    expect(removedCursor.body.error?.code).toBe("INVALID_REQUEST");
+  });
+
+  it("does not return invitation emails when the session is revoked while the list waits", async () => {
+    await withRepeatableReadDatabase(async () => {
+      const ada = await owner("revoked-invitations");
+      const invited = nextEmail("revoked-invitation");
+      const created = await postJson("/organization/invitations", ada.cookie, { email: invited });
+      expect(created.response.status).toBe(201);
+      const session = await prisma.session.findFirstOrThrow({ where: { userId: ada.userId } });
+      const revoked = await revokeSessionWhileWaitingOnUserLock(ada.userId, session.id, ada.cookie, "/organization/invitations");
+      expect(revoked.response.status).toBe(401);
+      expect(revoked.body.error?.code).toBe("UNAUTHENTICATED");
+      expect(revoked.body.invitations).toBeUndefined();
+      expect(JSON.stringify(revoked.body)).not.toContain(invited);
+    });
+  });
+
+  it("does not return member emails when the session is revoked while the list waits", async () => {
+    await withRepeatableReadDatabase(async () => {
+      const ada = await owner("revoked-members");
+      const bea = await register({ email: nextEmail("revoked-member"), password: "password-123", name: "Bea Member" });
+      await prisma.member.create({
+        data: {
+          id: randomUUID(),
+          organizationId: ada.organizationId,
+          userId: bea.userId,
+          role: "member",
+          createdAt: new Date(),
+        },
+      });
+      const session = await prisma.session.findFirstOrThrow({ where: { userId: ada.userId } });
+      const revoked = await revokeSessionWhileWaitingOnUserLock(ada.userId, session.id, ada.cookie, "/organization/members");
+      expect(revoked.response.status).toBe(401);
+      expect(revoked.body.error?.code).toBe("UNAUTHENTICATED");
+      expect(revoked.body.members).toBeUndefined();
+      expect(JSON.stringify(revoked.body)).not.toContain(ada.email);
+      expect(JSON.stringify(revoked.body)).not.toContain(bea.email);
+    });
   });
 
   it("creates, lists, resends, and revokes without returning a secret", async () => {
@@ -182,7 +257,7 @@ describe("organization invitations", () => {
       expect(page.body.invitations.map((item: { id: string }) => item.id)).toContain(created.body.invitation.id);
       expect(JSON.stringify(page.body)).not.toContain(row.tokenHash);
 
-      await prisma.$executeRaw`UPDATE invitation SET "lastSentAt" = CURRENT_TIMESTAMP - interval '2 minutes' WHERE id = ${row.id}`;
+      await prisma.$executeRaw`UPDATE invitation SET "lastSentAt" = date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - interval '2 minutes' WHERE id = ${row.id}`;
       const resent = await postJson(`/organization/invitations/${row.id}/resend`, ada.cookie, undefined);
       expect(resent.response.status).toBe(200);
       expect(resent.body.delivery).toBe("queued");
@@ -334,7 +409,7 @@ describe("organization invitations", () => {
     });
     expect(live.body).not.toHaveProperty("userId");
     const before = await prisma.invitation.findUniqueOrThrow({ where: { id: created.body.invitation.id } });
-    await prisma.$executeRaw`UPDATE invitation SET "expiresAt" = CURRENT_TIMESTAMP - interval '1 minute' WHERE id = ${before.id}`;
+    await prisma.$executeRaw`UPDATE invitation SET "expiresAt" = date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - interval '1 minute' WHERE id = ${before.id}`;
     const expired = await postJson("/invitations/preview", undefined, { token }, { forwardedFor: "198.51.100.21" });
     const unknown = await postJson("/invitations/preview", undefined, { token: createInvitationToken() }, { forwardedFor: "198.51.100.22" });
     expect(expired.response.status).toBe(404);
@@ -417,7 +492,7 @@ describe("organization invitations", () => {
     const ada = await owner("race");
     const resendAddress = nextEmail("resend-race");
     const resendInvite = await postJson("/organization/invitations", ada.cookie, { email: resendAddress });
-    await prisma.$executeRaw`UPDATE invitation SET "lastSentAt" = CURRENT_TIMESTAMP - interval '2 minutes' WHERE id = ${resendInvite.body.invitation.id}`;
+    await prisma.$executeRaw`UPDATE invitation SET "lastSentAt" = date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - interval '2 minutes' WHERE id = ${resendInvite.body.invitation.id}`;
     const resendToken = await replaceToken(resendInvite.body.invitation.id);
     const previousHash = (await prisma.invitation.findUniqueOrThrow({ where: { id: resendInvite.body.invitation.id } })).tokenHash;
     const resendUser = await register( { email: resendAddress, password: "password-123", name: "Resend Race" });
@@ -519,11 +594,11 @@ describe("organization invitations", () => {
     const hourInvite = await postJson("/organization/invitations", hourly.cookie, { email: nextEmail("hour") });
     expect(hourInvite.response.status).toBe(201);
     for (let index = 0; index < 2; index += 1) {
-      await prisma.$executeRaw`UPDATE invitation SET "lastSentAt" = CURRENT_TIMESTAMP - interval '2 minutes' WHERE id = ${hourInvite.body.invitation.id}`;
+      await prisma.$executeRaw`UPDATE invitation SET "lastSentAt" = date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - interval '2 minutes' WHERE id = ${hourInvite.body.invitation.id}`;
       const resent = await postJson(`/organization/invitations/${hourInvite.body.invitation.id}/resend`, hourly.cookie, undefined);
       expect(resent.response.status).toBe(200);
     }
-    await prisma.$executeRaw`UPDATE invitation SET "lastSentAt" = CURRENT_TIMESTAMP - interval '2 minutes' WHERE id = ${hourInvite.body.invitation.id}`;
+    await prisma.$executeRaw`UPDATE invitation SET "lastSentAt" = date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - interval '2 minutes' WHERE id = ${hourInvite.body.invitation.id}`;
     const fourth = await postJson(`/organization/invitations/${hourInvite.body.invitation.id}/resend`, hourly.cookie, undefined);
     expect(fourth.response.status).toBe(429);
     expect(fourth.response.headers.get("retry-after")).toBeTruthy();
@@ -588,7 +663,10 @@ describe("organization invitations", () => {
           id, "organizationId", email, role, status, "expiresAt", "createdAt", "inviterId", "tokenHash", "lastSentAt"
         ) VALUES (
           $1, $2, $3, 'member', 'canceled',
-          CURRENT_TIMESTAMP + interval '7 days', CURRENT_TIMESTAMP, $4, NULL, CURRENT_TIMESTAMP
+          date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC') + interval '7 days',
+          date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC'),
+          $4, NULL,
+          date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
         )`,
         [randomUUID(), ada.organizationId, address, clerk.userId],
       );
@@ -624,8 +702,8 @@ describe("organization invitations", () => {
       UPDATE invitation
       SET status = 'expired',
           "tokenHash" = NULL,
-          "expiresAt" = CURRENT_TIMESTAMP - interval '2 days',
-          "lastSentAt" = CURRENT_TIMESTAMP - interval '2 minutes'
+          "expiresAt" = date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - interval '2 days',
+          "lastSentAt" = date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - interval '2 minutes'
       WHERE id = ${olderId}
     `;
     const newer = await postJson("/organization/invitations", ada.cookie, { email: address });
@@ -633,8 +711,8 @@ describe("organization invitations", () => {
     const newerId = newer.body.invitation.id;
     await prisma.$executeRaw`
       UPDATE invitation
-      SET "expiresAt" = CURRENT_TIMESTAMP - interval '1 minute',
-          "lastSentAt" = CURRENT_TIMESTAMP - interval '2 minutes'
+      SET "expiresAt" = date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - interval '1 minute',
+          "lastSentAt" = date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC') - interval '2 minutes'
       WHERE id = ${newerId}
     `;
     const resent = await postJson(`/organization/invitations/${olderId}/resend`, ada.cookie, undefined);
@@ -857,6 +935,98 @@ describe("organization invitations", () => {
         AND pid <> pg_backend_pid()
     `;
     throw new Error(`Timed out waiting for organization lock waiters: ${JSON.stringify(activity)}`);
+  }
+
+  async function waitForUserLockWaiters(minimum: number): Promise<void> {
+    const started = Date.now();
+    while (Date.now() - started < 3_000) {
+      const rows = await prisma.$queryRaw<Array<{ count: number }>>`
+        SELECT COUNT(*)::int AS count
+        FROM pg_stat_activity
+        WHERE datname = current_database()
+          AND wait_event_type = 'Lock'
+          AND query ILIKE '%FROM "user"%'
+          AND query ILIKE '%FOR UPDATE%'
+      `;
+      if (Number(rows[0]?.count ?? 0) >= minimum) {
+        return;
+      }
+      await delay(20);
+    }
+    const activity = await prisma.$queryRaw<Array<{ state: string | null; wait_event: string | null; query: string | null }>>`
+      SELECT state, wait_event_type AS wait_event, LEFT(query, 240) AS query
+      FROM pg_stat_activity
+      WHERE datname = current_database()
+        AND pid <> pg_backend_pid()
+    `;
+    throw new Error(`Timed out waiting for user lock waiters: ${JSON.stringify(activity)}`);
+  }
+
+  async function revokeSessionWhileWaitingOnUserLock(
+    userId: string,
+    sessionId: string,
+    cookie: string,
+    path: string,
+  ): Promise<{ response: Response; body: Payload }> {
+    const databaseUrl = process.env.DATABASE_URL;
+    if (!databaseUrl) {
+      throw new Error("DATABASE_URL is not set.");
+    }
+    const client = new Client({ connectionString: databaseUrl });
+    await client.connect();
+    let committed = false;
+    let pending: Promise<{ response: Response; body: Payload }> | undefined;
+    try {
+      await client.query("BEGIN");
+      await client.query(`SELECT id FROM "user" WHERE id = $1 FOR UPDATE`, [userId]);
+      pending = getJson(path, cookie);
+      await waitForUserLockWaiters(1);
+      await client.query(`DELETE FROM session WHERE id = $1`, [sessionId]);
+      await client.query("COMMIT");
+      committed = true;
+      return await pending;
+    } finally {
+      if (!committed) {
+        await client.query("ROLLBACK").catch(() => undefined);
+        if (pending) {
+          await Promise.allSettled([pending]);
+        }
+      }
+      await client.end();
+    }
+  }
+
+  async function withRepeatableReadDatabase(run: () => Promise<void>): Promise<void> {
+    if (!isolated) {
+      throw new Error("The isolated database is not available.");
+    }
+    const admin = new Client({ connectionString: isolated.adminUrl });
+    await admin.connect();
+    let settingChanged = false;
+    try {
+      await admin.query(`ALTER DATABASE "${isolated.databaseName}" SET default_transaction_isolation = 'repeatable read'`);
+      settingChanged = true;
+      const appPrisma = app.get(PrismaService);
+      await appPrisma.$disconnect();
+      await appPrisma.$connect();
+      await prisma.$disconnect();
+      await prisma.$connect();
+      const rows = await appPrisma.$queryRaw<Array<{ setting: string }>>`
+        SELECT current_setting('default_transaction_isolation') AS setting
+      `;
+      expect(rows[0]?.setting).toBe("repeatable read");
+      await run();
+    } finally {
+      if (settingChanged) {
+        await admin.query(`ALTER DATABASE "${isolated.databaseName}" RESET default_transaction_isolation`);
+      }
+      await admin.end();
+      const appPrisma = app.get(PrismaService);
+      await appPrisma.$disconnect();
+      await appPrisma.$connect();
+      await prisma.$disconnect();
+      await prisma.$connect();
+    }
   }
 });
 

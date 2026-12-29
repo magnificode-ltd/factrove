@@ -4,6 +4,7 @@ import {
   accessTypeSchema,
   artifactDtoSchema,
   artifactTypeSchema,
+  projectDtoSchema,
   ARTIFACT_TYPE_MESSAGE,
   DEFAULT_ARTIFACT_TYPE,
   artifactNameFromFilename,
@@ -16,7 +17,10 @@ import {
   UPDATE_ARTIFACT_TYPE_REQUEST_MESSAGE,
   renameArtifactRequestSchema,
   updateArtifactTypeRequestSchema,
+  updateArtifactProjectRequestSchema,
   updateArtifactAccessRequestSchema,
+  UPDATE_ARTIFACT_PROJECT_REQUEST_MESSAGE,
+  PROJECT_NOT_FOUND_MESSAGE,
   publicArtifactSchema,
   publicUnlockRequestSchema,
   shareStateSchema,
@@ -30,10 +34,17 @@ import {
   type PublicUnlockEnvelope,
   type ShareState,
   type UpdateArtifactAccessRequest,
+  type UpdateArtifactProjectRequest,
   type StoredMimeType,
 } from "@factrove/contracts";
 import { Prisma } from "@prisma/client";
-import { ArtifactMembershipError, ArtifactsRepository, PrismaService, type ArtifactRecord } from "../database/index.js";
+import {
+  ArtifactMembershipError,
+  ArtifactProjectNotFoundError,
+  ArtifactsRepository,
+  PrismaService,
+  type ArtifactRecord,
+} from "../database/index.js";
 import { ENTITLEMENTS, type Entitlements } from "../entitlements/entitlements.js";
 import { convertHtmlToMarkdown } from "../rendering/convert-html-to-markdown.js";
 import { HtmlConversionError, readBoundedHtml } from "../rendering/html-to-markdown.js";
@@ -133,6 +144,7 @@ export class ArtifactsService {
     }
     const mimeType = requiredMimeType(upload.filename);
     const submittedName = readSubmittedName(fields);
+    const projectId = readSubmittedProjectId(fields);
     const name = submittedName === undefined ? artifactNameFromFilename(upload.filename) : submittedName;
 
     const id = randomUUID();
@@ -158,16 +170,24 @@ export class ArtifactsService {
         organizationId: actor.organization.id,
         accessType,
         type: artifactType,
+        projectId: projectId ?? null,
         mimeType,
         sizeBytes: upload.bytes.byteLength,
         name,
         objectKey,
         uploadedAt: new Date(),
-        membership: { memberId: actor.membershipId, apiKeyId: actor.apiKey?.id ?? null },
+        membership: {
+          memberId: actor.membershipId,
+          sessionId: actor.sessionId,
+          apiKeyId: actor.apiKey?.id ?? null,
+        },
       });
-      return this.toDto(record, null);
+      return this.toDto(record, null, actor.organization.id);
     } catch (error) {
       await this.deleteOrphan(id, objectKey);
+      if (error instanceof ArtifactProjectNotFoundError) {
+        throw projectNotFound();
+      }
       if (error instanceof ArtifactMembershipError) {
         throw new ApiErrorException(403, "FORBIDDEN", "You are no longer a member of this organization.");
       }
@@ -176,6 +196,7 @@ export class ArtifactsService {
   }
 
   async replaceContent(request: HeaderSource, id: string, file: unknown, body: unknown): Promise<ArtifactDto> {
+    const actor = await this.actors.requireCurrentOrganization(request);
     const record = await this.requireOwner(request, id);
     const fields = formFields(body);
     assertNoIdentityFields(fields);
@@ -195,7 +216,7 @@ export class ArtifactsService {
     const artifactType = readSubmittedType(fields);
 
     const replaced = await this.publishReplacement(record, upload.bytes, mimeType, name, artifactType);
-    return this.toDto(replaced, null);
+    return this.toDto(replaced, null, actor.organization.id);
   }
 
   // Owner only. private -> org_shared in the organization the caller confirmed, or org_shared -> private.
@@ -215,7 +236,7 @@ export class ArtifactsService {
       return this.makePrivate(actor, record.id, issuer);
     }
     if (record.accessType === "org_shared") {
-      return this.toDto(record, issuer);
+      return this.toDto(record, issuer, actor.organization.id);
     }
     if (confirmed.organizationId !== actor.organization.id) {
       throw new ApiErrorException(409, "ORGANIZATION_CHANGED", ORGANIZATION_CHANGED_MESSAGE);
@@ -247,9 +268,9 @@ export class ArtifactsService {
       if (outcome.record.organizationId !== record.organizationId) {
         throw new ApiErrorException(409, "ORGANIZATION_CHANGED", ORGANIZATION_CHANGED_MESSAGE);
       }
-      return this.toDto(outcome.record, issuer);
+      return this.toDto(outcome.record, issuer, actor.organization.id);
     }
-    return this.toDto(outcome.record, issuer);
+    return this.toDto(outcome.record, issuer, actor.organization.id);
   }
 
   // The repository reads the row again under lock, so nothing read above decides the write.
@@ -269,7 +290,7 @@ export class ArtifactsService {
     if (outcome.outcome === "conflict") {
       throw new ApiErrorException(409, "ORGANIZATION_CHANGED", ORGANIZATION_CHANGED_MESSAGE);
     }
-    return this.toDto(outcome.record, issuer);
+    return this.toDto(outcome.record, issuer, actor.organization.id);
   }
 
   // Owner only. The name changes. Content, access, organization, and share columns do not.
@@ -281,7 +302,7 @@ export class ArtifactsService {
       throw artifactNotFound();
     }
     const actor = await this.actors.resolve(request);
-    return this.toDto(updated, this.grantIssuer(request, actor));
+    return this.toDto(updated, this.grantIssuer(request, actor), actor?.organization?.id ?? null);
   }
 
   // Owner only. The type changes. Content, name, access, organization, and share columns do not.
@@ -300,7 +321,40 @@ export class ArtifactsService {
     if (!updated) {
       throw artifactNotFound();
     }
-    return this.toDto(updated, this.grantIssuer(request, actor));
+    return this.toDto(updated, this.grantIssuer(request, actor), actor.organization.id);
+  }
+
+  // Owner only. Links, changes, or clears the project in the caller's active
+  // organization. The artifact must be in that organization too, and the project
+  // lookup is scoped to the same organization so another organization's id is 404.
+  async updateProject(request: HeaderSource, id: string, readBody: () => unknown): Promise<ArtifactDto> {
+    const actor = await this.actors.requireCurrentOrganization(request);
+    const record = await this.requireOwner(request, id);
+    if (record.organizationId !== actor.organization.id) {
+      throw artifactNotFound();
+    }
+    const projectId = readUpdateArtifactProjectBody(readBody());
+    let updated: ArtifactRecord | null;
+    try {
+      updated = await this.artifacts.updateProject({
+        id: record.id,
+        creatorUserId: record.creatorUserId,
+        organizationId: record.organizationId,
+        projectId,
+        membershipId: actor.membershipId,
+        sessionId: actor.sessionId,
+        apiKeyId: actor.apiKey?.id ?? null,
+      });
+    } catch (error) {
+      if (error instanceof ArtifactProjectNotFoundError) {
+        throw projectNotFound();
+      }
+      throw error;
+    }
+    if (!updated) {
+      throw artifactNotFound();
+    }
+    return this.toDto(updated, this.grantIssuer(request, actor), actor.organization.id);
   }
 
   // Claims the row, or resumes a claim that is already there, then deletes
@@ -500,20 +554,38 @@ export class ArtifactsService {
     view: ArtifactView,
     type?: ArtifactType,
     state?: "deletion_pending",
+    projectId?: string,
   ): Promise<ArtifactDto[]> {
     const actor = await this.actors.requireCurrentOrganization(request);
     if (state === "deletion_pending") {
       await this.requireDeletionListOwner(actor);
-      const records = await this.artifacts.listPendingDeletions(actor.organization.id, type);
-      return records.map((record) => this.toDto(record, null));
+      let records: ArtifactRecord[];
+      try {
+        records = await this.artifacts.listPendingDeletions(actor.organization.id, type, projectId);
+      } catch (error) {
+        if (error instanceof ArtifactProjectNotFoundError) {
+          throw projectNotFound();
+        }
+        throw error;
+      }
+      return records.map((record) => this.toDto(record, null, actor.organization.id));
     }
-    const records = await this.artifacts.list({
-      view,
-      ...(type === undefined ? {} : { type }),
-      userId: actor.user.id,
-      organizationId: actor.organization.id,
-      mineOrganizationId: actor.via === "api-key" ? actor.organization.id : undefined,
-    });
+    let records: ArtifactRecord[];
+    try {
+      records = await this.artifacts.list({
+        view,
+        ...(type === undefined ? {} : { type }),
+        ...(projectId === undefined ? {} : { projectId }),
+        userId: actor.user.id,
+        organizationId: actor.organization.id,
+        mineOrganizationId: actor.via === "api-key" ? actor.organization.id : undefined,
+      });
+    } catch (error) {
+      if (error instanceof ArtifactProjectNotFoundError) {
+        throw projectNotFound();
+      }
+      throw error;
+    }
     const otherOrganizationIds = [
       ...new Set(records.map((record) => record.organizationId)),
     ].filter((id) => id !== actor.organization.id);
@@ -530,7 +602,7 @@ export class ArtifactsService {
     }
     return records
       .filter((record) => !suspendedOrganizations.has(record.organizationId))
-      .map((record) => this.toDto(record, null));
+      .map((record) => this.toDto(record, null, actor.organization.id));
   }
 
   async shareState(request: HeaderSource, id: string): Promise<ShareState> {
@@ -793,7 +865,7 @@ export class ArtifactsService {
   async getById(request: HeaderSource, id: string): Promise<ArtifactDto> {
     const actor = await this.actors.resolve(request);
     const record = await this.requireReadable(request, id, undefined, undefined);
-    return this.toDto(record, this.grantIssuer(request, actor));
+    return this.toDto(record, this.grantIssuer(request, actor), actor?.organization?.id ?? null);
   }
 
   async openContent(
@@ -1074,7 +1146,7 @@ export class ArtifactsService {
       FROM "session"
       WHERE id = ${sessionId}
         AND "userId" = ${userId}
-        AND "expiresAt" > clock_timestamp()
+        AND "expiresAt" > (clock_timestamp() AT TIME ZONE 'UTC')
       LIMIT 1
     `);
     return rows.length === 1;
@@ -1097,7 +1169,7 @@ export class ArtifactsService {
     return membership !== null;
   }
 
-  private toDto(record: ArtifactRecord, issuer: ContentGrantIssuer | null): ArtifactDto {
+  private toDto(record: ArtifactRecord, issuer: ContentGrantIssuer | null, activeOrganizationId: string | null): ArtifactDto {
     if (record.uploadedAt === null || !isStoredMimeType(record.mimeType)) {
       throw new ApiErrorException(500, "INTERNAL_ERROR", "An unexpected error occurred.");
     }
@@ -1122,6 +1194,7 @@ export class ArtifactsService {
       id: record.id,
       creatorUserId: record.creatorUserId,
       organizationId: record.organizationId,
+      projectId: activeOrganizationId !== null && record.organizationId === activeOrganizationId ? record.projectId : null,
       accessType: record.accessType,
       type: artifactType.data,
       filename: publicFilename(record.id, mimeType),
@@ -1341,6 +1414,10 @@ function artifactNotFound(): ApiErrorException {
   return new ApiErrorException(404, "ARTIFACT_NOT_FOUND", "Artifact was not found.");
 }
 
+function projectNotFound(): ApiErrorException {
+  return new ApiErrorException(404, "PROJECT_NOT_FOUND", PROJECT_NOT_FOUND_MESSAGE);
+}
+
 function contentConflict(): ApiErrorException {
   return new ApiErrorException(
     409,
@@ -1400,6 +1477,14 @@ function readUpdateAccessBody(body: unknown): UpdateArtifactAccessRequest {
     throw new ApiErrorException(400, "INVALID_REQUEST", UPDATE_ARTIFACT_ACCESS_REQUEST_MESSAGE);
   }
   return parsed.data;
+}
+
+function readUpdateArtifactProjectBody(body: unknown): UpdateArtifactProjectRequest["projectId"] {
+  const parsed = updateArtifactProjectRequestSchema.safeParse(body);
+  if (!parsed.success) {
+    throw new ApiErrorException(400, "INVALID_REQUEST", UPDATE_ARTIFACT_PROJECT_REQUEST_MESSAGE);
+  }
+  return parsed.data.projectId;
 }
 
 function readCreateShareInput(body: unknown): CreateShareRequest {
@@ -1486,6 +1571,17 @@ function readSubmittedName(fields: Record<string, unknown>): string | undefined 
     throw new ApiErrorException(400, "INVALID_REQUEST", ARTIFACT_NAME_MESSAGE);
   }
   return name;
+}
+
+function readSubmittedProjectId(fields: Record<string, unknown>): string | undefined {
+  if (!Object.hasOwn(fields, "projectId")) {
+    return undefined;
+  }
+  const parsed = projectDtoSchema.shape.id.safeParse(fields.projectId);
+  if (!parsed.success) {
+    throw new ApiErrorException(400, "INVALID_REQUEST", "projectId must be a UUID.");
+  }
+  return parsed.data;
 }
 
 function readSubmittedType(fields: Record<string, unknown>): ArtifactType | undefined {

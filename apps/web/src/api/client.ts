@@ -1,4 +1,4 @@
-import { createFactroveClient, type FactroveClient } from "@factrove/api-client";
+import { createFactroveClient, type FactroveClient, type FactroveProjectsClient } from "@factrove/api-client";
 import { browserApiUrl } from "@/public-config";
 
 export interface WebClientOptions {
@@ -7,7 +7,7 @@ export interface WebClientOptions {
   cookie?: string;
 }
 
-export function createWebClient(options: WebClientOptions = {}): FactroveClient {
+export function createWebClient(options: WebClientOptions = {}): FactroveProjectsClient {
   const baseUrl = options.baseUrl ?? browserApiUrl();
   const requestFetch = options.fetch ?? fetch;
   return createFactroveClient({

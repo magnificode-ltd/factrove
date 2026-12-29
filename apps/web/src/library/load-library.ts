@@ -1,13 +1,32 @@
-import { FactroveApiError, type FactroveClient } from "@factrove/api-client";
-import type { ArtifactDto, ArtifactView, ContextEnvelope } from "@factrove/contracts";
+import { FactroveApiError, type FactroveClient, type FactroveProjectsClient } from "@factrove/api-client";
+import type { ArtifactDto, ArtifactView, ContextEnvelope, ProjectDto } from "@factrove/contracts";
 import { unavailableMessage } from "@/api/errors";
+import { filterArtifactsByProject, type LibraryProjectFilter } from "@/library/project-filter";
 import { isAccessSuspended, suspendedRedirectPath } from "@/organization/access";
+import { loadProjectsOrEmpty } from "@/projects/load-projects";
 
 export type LibraryView = ArtifactView;
 
 export type LibraryModel =
-  | { status: "ready"; view: LibraryView; context: ContextEnvelope; items: ArtifactDto[]; pending?: ArtifactDto[] }
-  | { status: "empty"; view: LibraryView; context: ContextEnvelope; pending?: ArtifactDto[] }
+  | {
+      status: "ready";
+      view: LibraryView;
+      context: ContextEnvelope;
+      items: ArtifactDto[];
+      pending?: ArtifactDto[];
+      projects?: ProjectDto[];
+      filter?: LibraryProjectFilter;
+      filterUnavailable?: LibraryProjectFilter;
+    }
+  | {
+      status: "empty";
+      view: LibraryView;
+      context: ContextEnvelope;
+      pending?: ArtifactDto[];
+      projects?: ProjectDto[];
+      filter?: LibraryProjectFilter;
+      filterUnavailable?: LibraryProjectFilter;
+    }
   | { status: "no-organization"; view: "org"; context: ContextEnvelope }
   | { status: "setup-required"; view: LibraryView }
   | { status: "suspended"; view: LibraryView; redirectTo: string | null }
@@ -25,18 +44,25 @@ export function showSharedFromParam(value: string | string[] | undefined): boole
   return raw === "1";
 }
 
-export async function loadLibrary(client: FactroveClient, view: LibraryView): Promise<LibraryModel> {
+export async function loadLibrary(
+  client: FactroveProjectsClient,
+  view: LibraryView,
+  filter: LibraryProjectFilter = "all"
+): Promise<LibraryModel> {
   try {
-    const [context, list, pending] = await Promise.all([
+    const query = filter !== "all" && filter !== "unlinked" ? { view, projectId: filter } : { view };
+    const [context, list, pending, projects] = await Promise.all([
       client.getContext(),
-      client.listArtifacts({ view }),
+      client.listArtifacts(query),
       loadPendingDeletions(client),
+      loadProjectsOrEmpty(client),
     ]);
     if (view === "org" && context.organization === null) {
       return { status: "no-organization", view, context };
     }
-    if (list.items.length === 0) return { status: "empty", view, context, pending };
-    return { status: "ready", view, context, items: list.items, pending };
+    const items = filterArtifactsByProject(list.items, filter);
+    if (items.length === 0) return { status: "empty", view, context, pending, projects, filter };
+    return { status: "ready", view, context, items, pending, projects, filter };
   } catch (error) {
     if (error instanceof FactroveApiError && error.status === 401) {
       return { status: "signed-out", view };
@@ -46,6 +72,19 @@ export async function loadLibrary(client: FactroveClient, view: LibraryView): Pr
     }
     if (isAccessSuspended(error)) {
       return { status: "suspended", view, redirectTo: await suspendedRedirectPath(client, "/") };
+    }
+    if (
+      filter !== "all"
+      && filter !== "unlinked"
+      && error instanceof FactroveApiError
+      && error.status === 404
+      && error.code === "PROJECT_NOT_FOUND"
+    ) {
+      const fallback = await loadLibrary(client, view, "all");
+      if (fallback.status === "ready" || fallback.status === "empty") {
+        return { ...fallback, filterUnavailable: filter };
+      }
+      return fallback;
     }
     return { status: "unavailable", view, message: unavailableMessage(error) };
   }

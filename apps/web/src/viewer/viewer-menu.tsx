@@ -3,8 +3,9 @@
 import { useRef, type ComponentProps } from "react";
 import { MoreHorizontal } from "lucide-react";
 import { DropdownMenu } from "radix-ui";
-import type { ArtifactDto, ArtifactType, ContextEnvelope, StoredFormat } from "@factrove/contracts";
+import type { ArtifactDto, ArtifactType, ContextEnvelope, ProjectDto, StoredFormat } from "@factrove/contracts";
 import { ArtifactActions, type ArtifactActionHandle } from "@/components/artifact-actions";
+import { ArtifactProjectControl, type ArtifactProjectHandle } from "@/components/artifact-project-control";
 import { copyToClipboard } from "@/components/copy-button";
 import { DocsLink } from "@/components/docs-link";
 import { MakePrivateControl, type MakePrivateHandle } from "@/components/make-private-control";
@@ -13,6 +14,7 @@ import { SourceCodeLink } from "@/components/source-code-link";
 import { Button } from "@/components/ui/button";
 import { artifactStoredFormat, isEmbeddableContentUrl } from "@/format";
 import { cn } from "@/lib/utils";
+import { projectNameFor } from "@/projects/format";
 import { downloadStoredFile, viewStoredSource } from "@/viewer/stored-content-actions";
 
 const menuItemClass =
@@ -28,13 +30,17 @@ export function ViewerMenu({
   storedFormat,
   owner = false,
   organization = null,
+  artifactOrganizationId = null,
+  projectId = null,
+  projects = [],
   showOrgShare = false,
   makePrivate = null,
   onRenamed,
   onTypeChanged,
   onDeleted,
   onShared,
-  onAudienceChange
+  onAudienceChange,
+  onProjectChanged
 }: {
   artifactId?: string;
   name?: string | null;
@@ -45,6 +51,9 @@ export function ViewerMenu({
   storedFormat?: StoredFormat;
   owner?: boolean;
   organization?: ContextEnvelope["organization"] | null;
+  artifactOrganizationId?: string | null;
+  projectId?: string | null;
+  projects?: readonly ProjectDto[];
   showOrgShare?: boolean;
   /** Set for the owner of an organization-shared artifact. */
   makePrivate?: Omit<ComponentProps<typeof MakePrivateControl>, "artifactId" | "ref"> | null;
@@ -53,13 +62,22 @@ export function ViewerMenu({
   onDeleted?: () => void;
   onShared?: (artifact: ArtifactDto) => void;
   onAudienceChange?: (organization: ContextEnvelope["organization"]) => void;
+  onProjectChanged?: (artifact: ArtifactDto) => void;
 }) {
   const menuRef = useRef<HTMLButtonElement>(null);
   const actionsRef = useRef<ArtifactActionHandle>(null);
   const orgRef = useRef<OrgShareHandle>(null);
   const privateRef = useRef<MakePrivateHandle>(null);
+  const projectRef = useRef<ArtifactProjectHandle>(null);
   const canManage = owner && Boolean(artifactId) && onRenamed !== undefined && onDeleted !== undefined;
   const canShareOrg = showOrgShare && organization !== null && Boolean(artifactId) && onShared !== undefined;
+  const canManageProject =
+    owner &&
+    Boolean(artifactId) &&
+    organization !== null &&
+    artifactOrganizationId === organization.id &&
+    onProjectChanged !== undefined &&
+    (projects.length > 0 || projectId !== null);
   const canOpenStored = Boolean(artifactId && contentUrl && isEmbeddableContentUrl(contentUrl));
   const storedKind = canOpenStored ? artifactStoredFormat({ storedFormat, mimeType }) : null;
 
@@ -115,6 +133,14 @@ export function ViewerMenu({
                 }}
               >
                 Copy ID
+              </DropdownMenu.Item>
+            ) : null}
+            {canManageProject ? (
+              <DropdownMenu.Item
+                className={menuItemClass}
+                onSelect={() => openFromMenu((trigger) => projectRef.current?.open(trigger))}
+              >
+                {projectId ? "Change project" : "Link to project"}
               </DropdownMenu.Item>
             ) : null}
             {canOpenStored && storedKind && contentUrl && artifactId ? (
@@ -186,6 +212,17 @@ export function ViewerMenu({
         />
       ) : null}
       {makePrivate && artifactId ? <MakePrivateControl ref={privateRef} artifactId={artifactId} {...makePrivate} /> : null}
+      {canManageProject && artifactId && onProjectChanged ? (
+        <ArtifactProjectControl
+          ref={projectRef}
+          artifactId={artifactId}
+          projectId={projectId}
+          projectName={projectNameFor(projects, projectId)}
+          projects={projects}
+          organizationName={organization?.name ?? null}
+          onProjectChanged={onProjectChanged}
+        />
+      ) : null}
       {canShareOrg && organization && artifactId ? (
         <OrgShareControl
           ref={orgRef}

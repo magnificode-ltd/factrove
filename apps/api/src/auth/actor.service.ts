@@ -287,7 +287,7 @@ export class ActorService {
       await tx.$executeRaw`
         UPDATE apikey
         SET metadata = ${JSON.stringify({ createdByUserId, createdByMemberId: memberId })},
-            "updatedAt" = CURRENT_TIMESTAMP
+            "updatedAt" = date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
         WHERE id = ${keyId}
       `;
       return memberId;

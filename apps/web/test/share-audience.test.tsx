@@ -16,6 +16,7 @@ import { keepLink } from "../src/components/share-control";
 import { ViewerScreen } from "../src/viewer/viewer-screen";
 
 const id = "123e4567-e89b-42d3-a456-426614174000";
+const projectId = "223e4567-e89b-42d3-a456-426614174020";
 const shareUrl = `https://library.example.com/share/${id}/${"a".repeat(43)}`;
 const organization: ContextEnvelope["organization"] = { id: "local-org", name: "Local Organization" };
 const closed: ShareState = { shared: false, shareUrl: null, passwordProtected: false };
@@ -37,6 +38,7 @@ function artifact(overrides: Partial<ArtifactDto> = {}): ArtifactDto {
     id,
     creatorUserId: "local-user",
     organizationId: "local-org",
+    projectId: null,
     accessType: "private",
     type: "general",
     filename: `${id}.html`,
@@ -525,6 +527,75 @@ describe("who can open an artifact", () => {
     await openMenu();
     expect(menuItems()).toContain("Share with Local Organization");
     expect(menuItems()).not.toContain("Make private");
+  });
+
+  it("clears the viewer project badge when organization sharing moves the artifact into the active organization", async () => {
+    const api = shareApi(closed, "private");
+    render(
+      <ViewerScreen
+        state={{
+          status: "ready",
+          artifact: artifact({ organizationId: "source-org", projectId }),
+          organization,
+          owner: true,
+          share: closed
+        }}
+      />
+    );
+    expect(document.querySelector('[data-testid="artifact-project"]')).not.toBeNull();
+
+    await click(trigger());
+    await click(radio(1));
+
+    expect(api.methods).toEqual(["PATCH org_shared local-org"]);
+    expect(badge().getAttribute("data-access")).toBe("org_shared");
+    expect(document.querySelector('[data-testid="artifact-project"]')).toBeNull();
+  });
+
+  it("clears the viewer project badge from the menu share flow and reports the moved organization", async () => {
+    const calls: Array<{ method: string; body: unknown }> = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const json = (body: unknown) =>
+        new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
+      if (url.endsWith("/context")) {
+        return json({ user: { id: "local-user", name: "Local User" }, organization });
+      }
+      if (init?.method === "PATCH") {
+        const body = JSON.parse(String(init.body));
+        calls.push({ method: init.method, body });
+        return json({
+          artifact: artifact({
+            accessType: "org_shared",
+            organizationId: organization.id,
+            projectId: null
+          })
+        });
+      }
+      return new Response("<p>Hello</p>");
+    });
+    render(
+      <ViewerScreen
+        state={{
+          status: "ready",
+          artifact: artifact({ organizationId: "source-org", projectId }),
+          organization,
+          owner: true,
+          share: closed
+        }}
+      />
+    );
+    expect(document.querySelector('[data-testid="artifact-project"]')).not.toBeNull();
+
+    await chooseFromMenu("Share with Local Organization");
+    await click(dialogButton("Share with Local Organization"));
+
+    expect(calls).toEqual([
+      { method: "PATCH", body: { accessType: "org_shared", organizationId: organization.id } }
+    ]);
+    expect(toast.success).toHaveBeenCalledWith("Shared with ⁨Local Organization⁩");
+    expect(badge().getAttribute("data-access")).toBe("org_shared");
+    expect(document.querySelector('[data-testid="artifact-project"]')).toBeNull();
   });
 
   it("keeps the dialog and the true state when making private fails, from the viewer", async () => {

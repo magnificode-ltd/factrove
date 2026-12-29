@@ -6,6 +6,7 @@ import { ContextController } from "./context.controller.js";
 import { EntitlementsController } from "./entitlements.controller.js";
 import { OnboardingController } from "./onboarding.controller.js";
 import { OrganizationController } from "./organization.controller.js";
+import { ProjectsController } from "./projects.controller.js";
 import { PublicArtifactsController } from "./public-artifacts.controller.js";
 
 @Module({
@@ -16,6 +17,7 @@ import { PublicArtifactsController } from "./public-artifacts.controller.js";
     ArtifactsController,
     OnboardingController,
     OrganizationController,
+    ProjectsController,
     PublicArtifactsController,
   ],
   exports: [ServicesModule],

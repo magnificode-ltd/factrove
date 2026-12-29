@@ -21,6 +21,7 @@ model User {
   members       Member[]
   invitations   Invitation[]
   artifacts     Artifact[]
+  projects      Project[]
 
   @@unique([email])
   @@map("user")
@@ -85,6 +86,7 @@ model Organization {
   members                   Member[]
   invitations               Invitation[]
   artifacts                 Artifact[]
+  projects                  Project[]
   apiKeys                   Apikey[]
   subscription              Subscription?
   billingNotices            BillingNotice[]
@@ -135,6 +137,28 @@ model Invitation {
   @@map("invitation")
 }
 
+// An organization-owned grouping for artifacts. Git repository fields are both
+// null or both set; a partial unique index prevents duplicate linked repos per
+// organization without limiting non-git projects.
+
+model Project {
+  id                       String       @id @default(uuid()) @db.Uuid
+  organizationId           String       @map("organization_id")
+  organization             Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  createdByUserId          String       @map("created_by_user_id")
+  createdBy                User         @relation(fields: [createdByUserId], references: [id], onDelete: Restrict)
+  name                     String       @db.VarChar(120)
+  repositoryProviderDomain String?      @map("repository_provider_domain") @db.VarChar(253)
+  repositoryId             String?      @map("repository_id") @db.VarChar(255)
+  createdAt                DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt                DateTime     @updatedAt @map("updated_at") @db.Timestamptz(3)
+  artifacts                Artifact[]
+
+  @@index([organizationId], map: "project_organization_id_idx")
+  @@unique([organizationId, id], map: "project_organization_id_id_key")
+  @@map("project")
+}
+
 enum AccessType {
   private
   org_shared
@@ -157,6 +181,8 @@ model Artifact {
   creator           User                    @relation(fields: [creatorUserId], references: [id], onDelete: Restrict)
   organizationId    String                  @map("organization_id")
   organization      Organization            @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  projectId         String?                 @map("project_id") @db.Uuid
+  project           Project?                @relation(fields: [organizationId, projectId], references: [organizationId, id], onDelete: Restrict, onUpdate: Restrict)
   accessType        AccessType              @default(private) @map("access_type")
   // Artifact kind. general when a create request omits type.
   type              ArtifactType            @default(general) @map("type")
@@ -188,6 +214,7 @@ model Artifact {
 
   @@index([creatorUserId, createdAt(sort: Desc), id(sort: Desc)], map: "artifact_creator_created_id_idx")
   @@index([organizationId, accessType, createdAt(sort: Desc), id(sort: Desc)], map: "artifact_org_access_created_id_idx")
+  @@index([projectId], map: "artifact_project_id_idx")
   @@map("artifact")
 }
 

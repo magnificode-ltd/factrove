@@ -2,6 +2,7 @@ import { redirect } from "next/navigation";
 import { createRequestClient } from "@/api/server-client";
 import { pendingInvitationPath } from "@/auth/pending-invitation";
 import { libraryViewFromParam, loadLibrary, showSharedFromParam } from "@/library/load-library";
+import { libraryProjectFilterFromParam } from "@/library/project-filter";
 import { LibraryScreen } from "@/library/library-screen";
 
 export const dynamic = "force-dynamic";
@@ -9,10 +10,14 @@ export const dynamic = "force-dynamic";
 export default async function HomePage({
   searchParams
 }: {
-  searchParams: Promise<{ view?: string | string[]; shared?: string | string[] }>;
+  searchParams: Promise<{ view?: string | string[]; shared?: string | string[]; project?: string | string[] }>;
 }) {
   const params = await searchParams;
-  const state = await loadLibrary(await createRequestClient(), libraryViewFromParam(params.view));
+  const state = await loadLibrary(
+    await createRequestClient(),
+    libraryViewFromParam(params.view),
+    libraryProjectFilterFromParam(params.project)
+  );
   if (state.status === "setup-required") {
     redirect((await pendingInvitationPath()) ?? "/onboarding");
   }

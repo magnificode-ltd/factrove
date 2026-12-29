@@ -1,6 +1,6 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
-import type { ArtifactDto, ContextEnvelope } from "@factrove/contracts";
+import type { ArtifactDto, ContextEnvelope, ProjectDto } from "@factrove/contracts";
 import { createWebClient } from "../src/api/client";
 import { accessLabel, artifactStoredFormat, artifactTypeLabel, formatBytes, formatRelativeTime, formatUploadedAt, storedFormatLabel } from "../src/format";
 import { docsUrl } from "../src/docs";
@@ -35,6 +35,7 @@ function artifact(
     id,
     creatorUserId,
     organizationId: "local-org",
+    projectId: null,
     accessType,
     type: "general",
     filename: `${id}.html`,
@@ -48,6 +49,19 @@ function artifact(
     contentUrl: `http://localhost:3001/api/v1/artifacts/${id}/content`,
     shared: false,
     passwordProtected: false
+  };
+}
+
+function project(id: string, name: string, repositoryProviderDomain: string | null = null, repositoryId: string | null = null): ProjectDto {
+  return {
+    id,
+    organizationId: "local-org",
+    createdByUserId: "local-user",
+    name,
+    repositoryProviderDomain,
+    repositoryId,
+    createdAt: "2026-10-11T10:00:00.000Z",
+    updatedAt: "2026-10-11T10:00:00.000Z"
   };
 }
 
@@ -329,6 +343,7 @@ describe("viewer", () => {
     const item = artifact(mineId, "private");
     const fetchImpl = stubFetch(async (url) => {
       if (url.endsWith("/context")) return jsonResponse(context);
+      if (url.endsWith("/projects")) return jsonResponse({ items: [] });
       if (url.endsWith("/share")) return jsonResponse({ share: { shared: false, shareUrl: null, passwordProtected: false } });
       expect(url).toBe(`http://localhost:3001/api/v1/artifacts/${mineId}`);
       return jsonResponse({ artifact: item });
@@ -356,6 +371,31 @@ describe("viewer", () => {
     expect(html).not.toContain("Hello from Factrove");
     expect(html).not.toContain("<script");
     expect(html).not.toContain("dangerouslySetInnerHTML");
+  });
+
+  it("loads project names for the viewer bar and shows the project badge", async () => {
+    const projectId = "223e4567-e89b-42d3-a456-426614174020";
+    const item = { ...artifact(mineId, "private"), projectId };
+    const projects = [project(projectId, "Alpha", "github.com", "acme/alpha")];
+    const fetchImpl = stubFetch(async (url) => {
+      if (url.endsWith("/context")) return jsonResponse(context);
+      if (url.endsWith("/projects")) return jsonResponse({ items: projects });
+      if (url.endsWith("/share")) return jsonResponse({ share: { shared: false, shareUrl: null, passwordProtected: false } });
+      expect(url).toBe(`http://localhost:3001/api/v1/artifacts/${mineId}`);
+      return jsonResponse({ artifact: item });
+    });
+    const client = createWebClient({ baseUrl: "http://localhost:3001", fetch: fetchImpl });
+    const state = await loadArtifact(client, mineId);
+    if (state.status !== "ready") {
+      throw new Error("artifact should load");
+    }
+    expect(state.projects).toEqual(projects);
+    const html = renderToStaticMarkup(<ViewerScreen state={state} />);
+    expect(html).toContain('data-testid="artifact-project"');
+    expect(html).toContain(`data-project="${projectId}"`);
+    expect(html).toContain(`title="Project: Alpha"`);
+    expect(html).toContain(">Alpha</span>");
+    expect(html).not.toContain(`>${projectId.slice(0, 8)}</span>`);
   });
 
   it("hides organization sharing unless the owner has a private artifact and an organization", () => {

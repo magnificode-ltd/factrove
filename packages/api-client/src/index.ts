@@ -19,6 +19,8 @@ import {
   offeredPlansResponseSchema,
   organizationMemberListSchema,
   planChangePreviewResponseSchema,
+  projectEnvelopeSchema,
+  projectListEnvelopeSchema,
   publicArtifactEnvelopeSchema,
   publicUnlockEnvelopeSchema,
   SHARE_GRANT_HEADER,
@@ -37,6 +39,7 @@ import {
   type ContentMediaType,
   type ContextEnvelope,
   type CreateOrganizationResponse,
+  type CreateProjectRequest,
   type EntitlementsResponse,
   type InvitationEnvelope,
   type InvitationList,
@@ -46,7 +49,10 @@ import {
   type OfferedPlansResponse,
   type OrganizationMemberList,
   type PlanChangePreviewResponse,
+  type ProjectEnvelope,
+  type ProjectListEnvelope,
   type RemoveMemberRequest,
+  type UpdateProjectRequest,
   type PublicArtifactEnvelope,
   type PublicUnlockEnvelope,
   type ShareEnvelope
@@ -84,6 +90,7 @@ export interface UploadArtifactInput {
   accessType?: AccessType;
   type?: ArtifactType;
   name?: string;
+  projectId?: string;
 }
 
 export interface ReplaceArtifactContentInput {
@@ -155,7 +162,7 @@ export interface FactroveClient {
   updateArtifactType(id: string, type: ArtifactType): Promise<ArtifactEnvelope>;
   /** Deletes the artifact and its stored HTML. The response is empty. */
   deleteArtifact(id: string): Promise<void>;
-  listArtifacts(input?: { view?: "mine" | "org"; type?: ArtifactType; state?: "deletion_pending" }): Promise<ArtifactListEnvelope>;
+  listArtifacts(input?: { view?: "mine" | "org"; type?: ArtifactType; state?: "deletion_pending"; projectId?: string }): Promise<ArtifactListEnvelope>;
   getArtifact(id: string): Promise<ArtifactEnvelope>;
   getArtifactContent(id: string, input?: { format?: ContentFormat }): Promise<ArtifactContent>;
   getArtifactShare(id: string): Promise<ShareEnvelope>;
@@ -166,6 +173,22 @@ export interface FactroveClient {
   /** grant is sent in the x-factrove-share-grant header, never in the URL. */
   getPublicArtifact(id: string, token: string, input?: { grant?: string }): Promise<PublicArtifactEnvelope>;
   unlockPublicArtifact(id: string, token: string, password: string): Promise<PublicUnlockEnvelope>;
+}
+
+/** Project and artifact-project operations, implemented by createFactroveClient. */
+export interface FactroveProjectsClient extends FactroveClient {
+  /** Creates a project in the caller's active organization. */
+  createProject(input: CreateProjectRequest): Promise<ProjectEnvelope>;
+  /** Lists projects in the caller's active organization. */
+  listProjects(): Promise<ProjectListEnvelope>;
+  /** Reads one project in the caller's active organization. */
+  getProject(id: string): Promise<ProjectEnvelope>;
+  /** Updates or renames a project. Creator only. */
+  updateProject(id: string, input: UpdateProjectRequest): Promise<ProjectEnvelope>;
+  /** Deletes a project and unlinks its artifacts. Creator only. */
+  deleteProject(id: string): Promise<void>;
+  /** Links, changes, or clears an artifact's project. Creator only; null unlinks. */
+  updateArtifactProject(id: string, projectId: string | null): Promise<ArtifactEnvelope>;
 }
 
 function normalizeBaseUrl(baseUrl: string): string {
@@ -211,7 +234,7 @@ function readRetryAfterSeconds(headers?: Headers): number | undefined {
   return Number.isFinite(seconds) && seconds >= 0 ? seconds : undefined;
 }
 
-export function createFactroveClient(options: FactroveClientOptions): FactroveClient {
+export function createFactroveClient(options: FactroveClientOptions): FactroveProjectsClient {
   const root = `${normalizeBaseUrl(options.baseUrl)}${API_PREFIX}`;
   const requestFetch = options.fetch ?? globalThis.fetch;
 
@@ -456,12 +479,36 @@ export function createFactroveClient(options: FactroveClientOptions): FactroveCl
         },
         createOrganizationResponseSchema
       ),
-    uploadArtifact: ({ file, filename, accessType, type, name }) => {
+    createProject: (input) =>
+      request(
+        "/projects",
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(input)
+        },
+        projectEnvelopeSchema
+      ),
+    listProjects: () => request("/projects", { method: "GET" }, projectListEnvelopeSchema),
+    getProject: (id) => request(`/projects/${encodeURIComponent(id)}`, { method: "GET" }, projectEnvelopeSchema),
+    updateProject: (id, input) =>
+      request(
+        `/projects/${encodeURIComponent(id)}`,
+        {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(input)
+        },
+        projectEnvelopeSchema
+      ),
+    deleteProject: (id) => requestEmpty(`/projects/${encodeURIComponent(id)}`, { method: "DELETE" }),
+    uploadArtifact: ({ file, filename, accessType, type, name, projectId }) => {
       const form = new FormData();
       form.append("file", file, filename);
       if (accessType !== undefined) form.append("accessType", accessType);
       if (type !== undefined) form.append("type", type);
       if (name !== undefined) form.append("name", name);
+      if (projectId !== undefined) form.append("projectId", projectId);
       return request("/artifacts", { method: "POST", body: form }, artifactEnvelopeSchema);
     },
     replaceArtifactContent: (id, { file, filename, type, name }) => {
@@ -511,8 +558,18 @@ export function createFactroveClient(options: FactroveClientOptions): FactroveCl
         },
         artifactEnvelopeSchema
       ),
+    updateArtifactProject: (id, projectId) =>
+      request(
+        `/artifacts/${encodeURIComponent(id)}/project`,
+        {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ projectId })
+        },
+        artifactEnvelopeSchema
+      ),
     deleteArtifact: (id) => requestEmpty(`/artifacts/${encodeURIComponent(id)}`, { method: "DELETE" }),
-    listArtifacts: ({ view = "mine", type, state } = {}) => {
+    listArtifacts: ({ view = "mine", type, state, projectId } = {}) => {
       const query = new URLSearchParams();
       if (state === undefined) {
         query.set("view", view);
@@ -520,6 +577,7 @@ export function createFactroveClient(options: FactroveClientOptions): FactroveCl
         query.set("state", state);
       }
       if (type !== undefined) query.set("type", type);
+      if (projectId !== undefined) query.set("projectId", projectId);
       return request(`/artifacts?${query.toString()}`, { method: "GET" }, artifactListEnvelopeSchema);
     },
     getArtifact: (id) => request(`/artifacts/${encodeURIComponent(id)}`, { method: "GET" }, artifactEnvelopeSchema),
