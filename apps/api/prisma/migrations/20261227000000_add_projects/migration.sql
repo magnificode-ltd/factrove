@@ -111,20 +111,3 @@ $$;
 CREATE TRIGGER factrove_project_organization_guard
 BEFORE UPDATE OF organization_id ON project
 FOR EACH ROW EXECUTE FUNCTION factrove_project_organization_guard();
-
--- Invitation timestamps are timezone-less TIMESTAMP values written by the old
--- application with the database session's local CURRENT_TIMESTAMP. This release
--- interprets them as UTC, and the historical zone is not recorded per row. Expire
--- pending invitations that existed before this cutover so their lifetime cannot be
--- extended by an unknown offset, and clear legacy cooldown timestamps so resends
--- start from UTC immediately.
-UPDATE invitation
-SET status = 'expired',
-    "tokenHash" = NULL,
-    "lastSentAt" = NULL
-WHERE status = 'pending';
-
-UPDATE invitation
-SET "lastSentAt" = NULL
-WHERE status <> 'pending'
-  AND "lastSentAt" IS NOT NULL;

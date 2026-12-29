@@ -78,21 +78,22 @@ export class OrganizationMembershipService {
     const cursor = readCursor(query.cursor);
     const page = await this.prisma.$transaction(async (tx) => {
       await this.lockOwner(tx, actor);
-      if (cursor !== null && (await this.organizations.cursorCreatedAt(tx, actor.organization.id, cursor)) === null) {
-        throw new ApiErrorException(400, "INVALID_REQUEST", CURSOR_MESSAGE);
-      }
-      return this.organizations.listInvitations(
+      const page = await this.organizations.listInvitations(
         tx,
         actor.organization.id,
         limit + 1,
-        cursor === null ? null : cursor,
+        cursor,
       );
-    }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
-    const visible = page.slice(0, limit);
+      if (cursor !== null && !page.cursorValid) {
+        throw new ApiErrorException(400, "INVALID_REQUEST", CURSOR_MESSAGE);
+      }
+      return page;
+    });
+    const visible = page.rows.slice(0, limit);
     const last = visible[visible.length - 1];
     return {
       invitations: visible.map(toInvitation),
-      nextCursor: page.length > limit && last ? last.id : null,
+      nextCursor: page.rows.length > limit && last ? last.id : null,
     };
   }
 
@@ -111,16 +112,16 @@ export class OrganizationMembershipService {
       if (!membership) {
         throw new ApiErrorException(403, "ORGANIZATION_SETUP_REQUIRED", "Create an organization to continue.");
       }
-      if (cursor !== null && (await this.organizations.memberCursor(tx, actor.organization.id, cursor)) === null) {
-        throw new ApiErrorException(400, "INVALID_REQUEST", CURSOR_MESSAGE);
-      }
-      const rows = await this.organizations.listMembers(
+      const page = await this.organizations.listMembers(
         tx,
         actor.organization.id,
         limit + 1,
-        cursor === null ? null : cursor,
+        cursor,
       );
-      const visible = rows.slice(0, limit);
+      if (cursor !== null && !page.cursorValid) {
+        throw new ApiErrorException(400, "INVALID_REQUEST", CURSOR_MESSAGE);
+      }
+      const visible = page.rows.slice(0, limit);
       const last = visible[visible.length - 1];
       const pending = membership.role === "owner"
         ? await this.organizations.listPendingInvitations(tx, actor.organization.id, INVITATION_LIST_MAX_LIMIT)
@@ -129,9 +130,9 @@ export class OrganizationMembershipService {
         caller: { id: membership.id, role: memberRole(membership.role) },
         members: visible.map(toMember),
         invitations: pending.map(toInvitation),
-        nextCursor: rows.length > limit && last ? last.id : null,
+        nextCursor: page.rows.length > limit && last ? last.id : null,
       };
-    }, { isolationLevel: Prisma.TransactionIsolationLevel.RepeatableRead });
+    });
   }
 
   async create(request: HeaderSource, body: unknown): Promise<InvitationEnvelope> {

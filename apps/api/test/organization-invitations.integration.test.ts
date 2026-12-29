@@ -183,6 +183,40 @@ describe("organization invitations", () => {
     expect(removedCursor.body.error?.code).toBe("INVALID_REQUEST");
   });
 
+  it("does not return invitation emails when the session is revoked while the list waits", async () => {
+    const ada = await owner("revoked-invitations");
+    const invited = nextEmail("revoked-invitation");
+    const created = await postJson("/organization/invitations", ada.cookie, { email: invited });
+    expect(created.response.status).toBe(201);
+    const session = await prisma.session.findFirstOrThrow({ where: { userId: ada.userId } });
+    const revoked = await revokeSessionWhileWaitingOnUserLock(ada.userId, session.id, ada.cookie, "/organization/invitations");
+    expect(revoked.response.status).toBe(401);
+    expect(revoked.body.error?.code).toBe("UNAUTHENTICATED");
+    expect(revoked.body.invitations).toBeUndefined();
+    expect(JSON.stringify(revoked.body)).not.toContain(invited);
+  });
+
+  it("does not return member emails when the session is revoked while the list waits", async () => {
+    const ada = await owner("revoked-members");
+    const bea = await register({ email: nextEmail("revoked-member"), password: "password-123", name: "Bea Member" });
+    await prisma.member.create({
+      data: {
+        id: randomUUID(),
+        organizationId: ada.organizationId,
+        userId: bea.userId,
+        role: "member",
+        createdAt: new Date(),
+      },
+    });
+    const session = await prisma.session.findFirstOrThrow({ where: { userId: ada.userId } });
+    const revoked = await revokeSessionWhileWaitingOnUserLock(ada.userId, session.id, ada.cookie, "/organization/members");
+    expect(revoked.response.status).toBe(401);
+    expect(revoked.body.error?.code).toBe("UNAUTHENTICATED");
+    expect(revoked.body.members).toBeUndefined();
+    expect(JSON.stringify(revoked.body)).not.toContain(ada.email);
+    expect(JSON.stringify(revoked.body)).not.toContain(bea.email);
+  });
+
   it("creates, lists, resends, and revokes without returning a secret", async () => {
     const ada = await owner("ada");
     const logs: string[] = [];
@@ -897,6 +931,65 @@ describe("organization invitations", () => {
         AND pid <> pg_backend_pid()
     `;
     throw new Error(`Timed out waiting for organization lock waiters: ${JSON.stringify(activity)}`);
+  }
+
+  async function waitForUserLockWaiters(minimum: number): Promise<void> {
+    const started = Date.now();
+    while (Date.now() - started < 3_000) {
+      const rows = await prisma.$queryRaw<Array<{ count: number }>>`
+        SELECT COUNT(*)::int AS count
+        FROM pg_stat_activity
+        WHERE datname = current_database()
+          AND wait_event_type = 'Lock'
+          AND query ILIKE '%FROM "user"%'
+          AND query ILIKE '%FOR UPDATE%'
+      `;
+      if (Number(rows[0]?.count ?? 0) >= minimum) {
+        return;
+      }
+      await delay(20);
+    }
+    const activity = await prisma.$queryRaw<Array<{ state: string | null; wait_event: string | null; query: string | null }>>`
+      SELECT state, wait_event_type AS wait_event, LEFT(query, 240) AS query
+      FROM pg_stat_activity
+      WHERE datname = current_database()
+        AND pid <> pg_backend_pid()
+    `;
+    throw new Error(`Timed out waiting for user lock waiters: ${JSON.stringify(activity)}`);
+  }
+
+  async function revokeSessionWhileWaitingOnUserLock(
+    userId: string,
+    sessionId: string,
+    cookie: string,
+    path: string,
+  ): Promise<{ response: Response; body: Payload }> {
+    const databaseUrl = process.env.DATABASE_URL;
+    if (!databaseUrl) {
+      throw new Error("DATABASE_URL is not set.");
+    }
+    const client = new Client({ connectionString: databaseUrl });
+    await client.connect();
+    let committed = false;
+    let pending: Promise<{ response: Response; body: Payload }> | undefined;
+    try {
+      await client.query("BEGIN");
+      await client.query(`SELECT id FROM "user" WHERE id = $1 FOR UPDATE`, [userId]);
+      pending = getJson(path, cookie);
+      await waitForUserLockWaiters(1);
+      await client.query(`DELETE FROM session WHERE id = $1`, [sessionId]);
+      await client.query("COMMIT");
+      committed = true;
+      return await pending;
+    } finally {
+      if (!committed) {
+        await client.query("ROLLBACK").catch(() => undefined);
+        if (pending) {
+          await Promise.allSettled([pending]);
+        }
+      }
+      await client.end();
+    }
   }
 });
 

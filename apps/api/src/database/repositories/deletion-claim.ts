@@ -1,4 +1,5 @@
 import { Prisma } from "@prisma/client";
+import { lockOrganizationPurge } from "../../organizations/purge.js";
 
 // A deletion claim is final. The row stays claimed until the stored object
 // and the row are both gone. Nothing clears the token.
@@ -300,6 +301,7 @@ export async function claimOrganizationArtifactsForPurge(
   db: ClaimDb,
   input: { organizationId: string; token: string },
 ): Promise<string[]> {
+  await lockOrganizationPurge(db);
   const rows = await db.$queryRaw<Array<{ id: string }>>`
     WITH locked AS (
       SELECT id FROM artifact

@@ -694,7 +694,7 @@ describe("invitation tokens and API key creator migration", () => {
   });
 });
 
-describe("invitation UTC cutover", () => {
+describe("project migration invitation preservation", () => {
   const projectMigrationName = "20261227000000_add_projects";
   let isolated: IsolatedDatabase | undefined;
   let client: Client | undefined;
@@ -724,30 +724,29 @@ describe("invitation UTC cutover", () => {
     }
   });
 
-  it("expires pending invitations and clears legacy cooldown timestamps at the cutover", async () => {
+  it("leaves existing invitations untouched when the project migration runs", async () => {
     if (!client) {
-      throw new Error("Cutover database client was not initialized.");
+      throw new Error("Project migration database client was not initialized.");
     }
     await client.query("BEGIN");
-    await client.query("SET LOCAL timezone = 'Asia/Jerusalem'");
     await client.query(`
       INSERT INTO "user" ("id", "name", "email", "emailVerified", "createdAt", "updatedAt")
-      VALUES ('cutover-user', 'Cutover User', 'cutover@example.com', true, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+      VALUES ('project-migration-user', 'Project Migration User', 'project-migration@example.com', true, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
     `);
     await client.query(`
       INSERT INTO organization ("id", "name", "slug", "createdAt")
-      VALUES ('cutover-org', 'Cutover Org', 'cutover-org', CURRENT_TIMESTAMP)
+      VALUES ('project-migration-org', 'Project Migration Org', 'project-migration-org', CURRENT_TIMESTAMP)
     `);
     await client.query(`
       INSERT INTO invitation (
         id, "organizationId", email, role, status, "expiresAt", "createdAt", "inviterId", "tokenHash", "lastSentAt"
       ) VALUES
-        ('cutover-pending', 'cutover-org', 'pending@example.com', 'member', 'pending',
-         CURRENT_TIMESTAMP + interval '7 days', CURRENT_TIMESTAMP, 'cutover-user', '${"a".repeat(64)}', CURRENT_TIMESTAMP),
-        ('cutover-accepted', 'cutover-org', 'accepted@example.com', 'member', 'accepted',
-         CURRENT_TIMESTAMP + interval '7 days', CURRENT_TIMESTAMP, 'cutover-user', NULL, CURRENT_TIMESTAMP),
-        ('cutover-expired', 'cutover-org', 'expired@example.com', 'member', 'expired',
-         CURRENT_TIMESTAMP - interval '7 days', CURRENT_TIMESTAMP, 'cutover-user', NULL, CURRENT_TIMESTAMP)
+        ('invitation-pending', 'project-migration-org', 'pending@example.com', 'member', 'pending',
+         '2027-01-01 00:00:00', '2026-12-20 08:00:00', 'project-migration-user', '${"a".repeat(64)}', '2026-12-20 09:00:00'),
+        ('invitation-accepted', 'project-migration-org', 'accepted@example.com', 'member', 'accepted',
+         '2027-01-01 00:00:00', '2026-12-20 08:00:00', 'project-migration-user', NULL, '2026-12-20 09:00:00'),
+        ('invitation-expired', 'project-migration-org', 'expired@example.com', 'member', 'expired',
+         '2026-12-19 00:00:00', '2026-12-18 08:00:00', 'project-migration-user', NULL, '2026-12-18 09:00:00')
     `);
     await client.query("COMMIT");
 
@@ -755,14 +754,15 @@ describe("invitation UTC cutover", () => {
     await client.query(projectMigrationSql);
     await client.query("COMMIT");
 
-    const rows = await client.query<{ id: string; status: string; tokenHash: string | null; lastSentAt: Date | null }>(
-      `SELECT id, status, "tokenHash", "lastSentAt" FROM invitation ORDER BY id`,
+    const rows = await client.query<{ id: string; status: string; tokenHash: string | null; lastSentAt: string | null }>(
+      `SELECT id, status, "tokenHash", "lastSentAt"::text AS "lastSentAt" FROM invitation ORDER BY id`,
     );
     expect(rows.rows).toEqual([
-      { id: "cutover-accepted", status: "accepted", tokenHash: null, lastSentAt: null },
-      { id: "cutover-expired", status: "expired", tokenHash: null, lastSentAt: null },
-      { id: "cutover-pending", status: "expired", tokenHash: null, lastSentAt: null },
+      { id: "invitation-accepted", status: "accepted", tokenHash: null, lastSentAt: "2026-12-20 09:00:00" },
+      { id: "invitation-expired", status: "expired", tokenHash: null, lastSentAt: "2026-12-18 09:00:00" },
+      { id: "invitation-pending", status: "pending", tokenHash: "a".repeat(64), lastSentAt: "2026-12-20 09:00:00" },
     ]);
+    expect(projectMigrationSql).not.toContain("UPDATE invitation");
     expect(projectMigrationSql).not.toContain("ALTER DATABASE");
   });
 });

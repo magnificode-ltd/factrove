@@ -8,6 +8,8 @@ import { Test } from "@nestjs/testing";
 import { PrismaClient } from "@prisma/client";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { AppModule } from "@factrove/api/dist/app.module.js";
+import { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
+import { ORG_PURGE_LOCK_KEY } from "@factrove/api/dist/organizations/purge.js";
 import { API_CONFIG, type ApiConfig } from "@factrove/api/dist/services/api-config.js";
 import { BLOB_STORE, type BlobStore } from "@factrove/api/dist/storage/blob-store.js";
 import { EMAIL_SENDER, type OutboundEmail } from "@factrove/api/dist/mail/email-sender.js";
@@ -19,7 +21,8 @@ import { CLOCK } from "../src/billing/clock.js";
 import { GRANT_ENDS_AT } from "../src/billing/grant.js";
 import { LIFECYCLE_LOCK_KEY, LifecycleJob } from "../src/billing/lifecycle.job.js";
 import { LIFECYCLE_CONFIG, type LifecycleConfig } from "../src/billing/lifecycle-config.js";
-import { CoreOrgPurge, ORG_PURGE, type Recheck } from "../src/billing/purge-port.js";
+import { CoreOrgPurge, ORG_PURGE, type OrgPurge, type Recheck } from "../src/billing/purge-port.js";
+import { BillingReconciliation } from "../src/billing/reconciliation.js";
 import { TEST_AUTH_SECRET } from "../../../apps/api/test/auth-session.js";
 import { createIsolatedDatabase, dropIsolatedDatabase, type IsolatedDatabase } from "../../../apps/api/test/isolated-database.js";
 
@@ -165,6 +168,40 @@ async function addProject(organizationId: string, userId: string): Promise<strin
     data: { id, organizationId, createdByUserId: userId, name: "Project" },
   });
   return id;
+}
+
+function newJob(orgPurge: OrgPurge): LifecycleJob {
+  return new LifecycleJob(
+    app.get(PrismaService),
+    app.get(CLOCK),
+    app.get(EMAIL_SENDER),
+    app.get(BillingAlerts),
+    orgPurge,
+    app.get(LIFECYCLE_CONFIG),
+    app.get(BillingReconciliation),
+    app.get(BillingService),
+  );
+}
+
+async function purgeLockWaiting(): Promise<boolean> {
+  const started = Date.now();
+  while (Date.now() - started < 3_000) {
+    const rows = await prisma.$queryRaw<Array<{ waiting: number }>>`
+      SELECT COUNT(*)::int AS waiting
+      FROM pg_locks
+      WHERE locktype = 'advisory'
+        AND NOT granted
+        AND objsubid = 1
+        AND classid = 0::oid
+        AND objid = ${ORG_PURGE_LOCK_KEY}::oid
+        AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+    `;
+    if ((rows[0]?.waiting ?? 0) > 0) {
+      return true;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  return false;
 }
 
 async function addSubscription(organizationId: string, provider: string, currentPeriodEnd: Date): Promise<void> {
@@ -884,6 +921,105 @@ describe("lifecycle job", () => {
     await lock;
 
     expect(await purge).toBeNull();
+    expect((await prisma.project.findUnique({ where: { id: projectId } }))?.organizationId).toBe(org.organizationId);
+    expect(await prisma.artifact.findUnique({ where: { id: artifactId }, select: { projectId: true, deletionClaim: true } })).toEqual({
+      projectId,
+      deletionClaim: null,
+    });
+  });
+
+  it("serializes a concurrent lifecycle run with the destructive purge transaction", async () => {
+    await addMarker();
+    lifecycleConfig.purgeLive = true;
+    const org = await seedOrganization("purge-concurrent", CREATED, 1, 0);
+    const artifactId = await addArtifact(org.organizationId, org.ownerUserId);
+    const projectId = await addProject(org.organizationId, org.ownerUserId);
+    await prisma.artifact.update({ where: { id: artifactId }, data: { projectId } });
+    await addWarning(org.organizationId, at(14));
+    clock.current = at(45);
+
+    const port = app.get(CoreOrgPurge);
+    let rechecks = 0;
+    let reachedFinal = () => {};
+    const finalRechecked = new Promise<void>((resolve) => {
+      reachedFinal = resolve;
+    });
+    let releaseFinal = () => {};
+    const finalReleased = new Promise<void>((resolve) => {
+      releaseFinal = resolve;
+    });
+    const pausedPort: OrgPurge = {
+      countArtifacts: (id) => port.countArtifacts(id),
+      purge: (id, recheck, shouldStop, deadlineExceeded) =>
+        port.purge(
+          id,
+          async (db) => {
+            const eligible = await recheck(db);
+            rechecks += 1;
+            if (eligible && rechecks === 2) {
+              reachedFinal();
+              await finalReleased;
+            }
+            return eligible;
+          },
+          shouldStop,
+          deadlineExceeded,
+        ),
+    };
+    const firstJob = newJob(pausedPort);
+    const secondJob = newJob(port);
+
+    const firstRun = firstJob.run().catch(() => undefined);
+    await finalRechecked;
+
+    // Drop the outer lifecycle transaction's lock, as a restart or timeout would.
+    const lockPid = (firstJob as unknown as { lockPid: number }).lockPid;
+    expect(lockPid).toBeGreaterThan(0);
+    await prisma.$queryRaw`SELECT pg_terminate_backend(${lockPid}::int)`;
+
+    const secondRun = secondJob.run();
+    const blocked = await purgeLockWaiting();
+    releaseFinal();
+    await Promise.all([firstRun, secondRun]);
+
+    expect(blocked).toBe(true);
+    expect(await prisma.project.count({ where: { organizationId: org.organizationId } })).toBe(0);
+    expect(await prisma.artifact.count({ where: { organizationId: org.organizationId } })).toBe(0);
+  });
+
+  it("rolls back the claim and project delete when the deadline passes during the final recheck", async () => {
+    await addMarker();
+    lifecycleConfig.purgeLive = true;
+    const org = await seedOrganization("deadline-recheck", CREATED, 1, 0);
+    const artifactId = await addArtifact(org.organizationId, org.ownerUserId);
+    const projectId = await addProject(org.organizationId, org.ownerUserId);
+    await prisma.artifact.update({ where: { id: artifactId }, data: { projectId } });
+    await addWarning(org.organizationId, at(14));
+    clock.current = at(45);
+
+    const port = app.get(CoreOrgPurge);
+    let rechecks = 0;
+    const deadlineJobRef: { job?: LifecycleJob } = {};
+    const deadlineJob = newJob({
+      countArtifacts: (id) => port.countArtifacts(id),
+      purge: (id, recheck, shouldStop, deadlineExceeded) =>
+        port.purge(
+          id,
+          async (db) => {
+            const eligible = await recheck(db);
+            rechecks += 1;
+            if (eligible && rechecks === 2) {
+              (deadlineJobRef.job as unknown as { deadline: number }).deadline = Date.now() - 1;
+            }
+            return eligible;
+          },
+          shouldStop,
+          deadlineExceeded,
+        ),
+    });
+    deadlineJobRef.job = deadlineJob;
+
+    await deadlineJob.run();
     expect((await prisma.project.findUnique({ where: { id: projectId } }))?.organizationId).toBe(org.organizationId);
     expect(await prisma.artifact.findUnique({ where: { id: artifactId }, select: { projectId: true, deletionClaim: true } })).toEqual({
       projectId,

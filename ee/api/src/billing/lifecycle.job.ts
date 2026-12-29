@@ -548,7 +548,6 @@ export class LifecycleJob {
       const recheck: Recheck = async (db) => {
         const fresh = await db.organization.findUnique({ where: { id }, select: ORGANIZATION_SELECT });
         if (
-          !(await this.lockHeld(db)) ||
           fresh === null ||
           (await this.purgeVerdict(db, fresh, marker.ranAt, this.clock.now())) !== "eligible"
         ) {
@@ -564,13 +563,22 @@ export class LifecycleJob {
           if (creating !== null) {
             return false;
           }
-          return (await purgeStateFingerprint(db, id)) === fingerprint;
+          if ((await purgeStateFingerprint(db, id)) !== fingerprint) {
+            return false;
+          }
+          // Check lock ownership and the deadline last, after every eligibility query.
+          return await this.lockHeld(db);
         } catch {
           return false;
         }
       };
       try {
-        const result = await this.orgPurge.purge(id, recheck, () => this.overBudget(summary));
+        const result = await this.orgPurge.purge(
+          id,
+          recheck,
+          () => this.overBudget(summary),
+          () => Date.now() > this.deadline,
+        );
         if (result === null) {
           this.logger.log("Purge skipped for organization " + id + ": it is no longer eligible.");
           continue;
