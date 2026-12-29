@@ -1857,10 +1857,9 @@ describe("factrove project init", () => {
     });
     expect(stub.requests.map((request) => `${request.method} ${request.url}`)).toEqual([
       "GET /api/v1/projects",
-      "GET /api/v1/context",
       "POST /api/v1/projects",
     ]);
-    expect(stub.requests[2]?.body.toString("utf8")).toBe(JSON.stringify({
+    expect(stub.requests[1]?.body.toString("utf8")).toBe(JSON.stringify({
       name: "Acme backend",
       repositoryProviderDomain: "github.com",
       repositoryId: "acme/acme-backend",
@@ -1901,10 +1900,9 @@ describe("factrove project init", () => {
       expect(result.text).toContain(nextStepGuidance);
       expect(stub.requests.map((request) => `${request.method} ${request.url}`)).toEqual([
         "GET /api/v1/projects",
-        "GET /api/v1/context",
         "POST /api/v1/projects",
       ]);
-      expect(stub.requests[2]?.body.toString("utf8")).toBe(JSON.stringify({
+      expect(stub.requests[1]?.body.toString("utf8")).toBe(JSON.stringify({
         name: "acme-backend",
         repositoryProviderDomain: "github.com",
         repositoryId: "acme/acme-backend",
@@ -2178,7 +2176,6 @@ describe("factrove project init", () => {
     expect(yesResult.stderr).toBe("");
     expect(yesStub.requests.map((request) => `${request.method} ${request.url}`)).toEqual([
       "GET /api/v1/projects",
-      "GET /api/v1/context",
       "POST /api/v1/projects",
     ]);
     expect(JSON.parse(await readFile(join(yesRoot, "factrove.json"), "utf8"))).toEqual({

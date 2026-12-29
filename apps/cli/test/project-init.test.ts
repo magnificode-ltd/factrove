@@ -8,24 +8,25 @@ import { CliError } from "../src/cli-error.js";
 import { parseGitRemoteUrl, runProjectInit } from "../src/project-init.command.js";
 
 const cleanup: Array<() => Promise<void>> = [];
-const hardLinkFailure = vi.hoisted(() => ({ code: null as string | null }));
+const copyFileFailure = vi.hoisted(() => ({ code: null as string | null }));
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
   return {
     ...actual,
-    link: async (existingPath: string, newPath: string) => {
-      const code = hardLinkFailure.code;
+    copyFile: async (sourcePath: string, destinationPath: string, mode?: number) => {
+      const code = copyFileFailure.code;
       if (code !== null) {
-        throw Object.assign(new Error(`simulated ${code} hard-link failure`), { code });
+        await actual.writeFile(destinationPath, "partial", { encoding: "utf8" });
+        throw Object.assign(new Error(`simulated ${code} copy failure`), { code });
       }
-      return actual.link(existingPath, newPath);
+      return actual.copyFile(sourcePath, destinationPath, mode);
     },
   };
 });
 
 afterEach(async () => {
-  hardLinkFailure.code = null;
+  copyFileFailure.code = null;
   await Promise.all(cleanup.splice(0).map((remove) => remove()));
 });
 
@@ -170,8 +171,7 @@ describe("factrove project init config publishing", () => {
     expect((await readdir(root)).filter((name) => name.includes(".tmp"))).toEqual([]);
   });
 
-  it("falls back to exclusive creation when hard links are unsupported", async () => {
-    hardLinkFailure.code = "ENOTSUP";
+  it("creates factrove.json exclusively when no target exists", async () => {
     const root = await makeGitRepo();
     const configPath = join(root, "factrove.json");
     const projectId = "22222222-2222-4222-8222-222222222222";
@@ -205,8 +205,7 @@ describe("factrove project init config publishing", () => {
     expect((await readdir(root)).filter((name) => name.includes(".tmp"))).toEqual([]);
   });
 
-  it("reports an existing factrove.json when exclusive fallback creation hits EEXIST", async () => {
-    hardLinkFailure.code = "ENOTSUP";
+  it("reports an existing factrove.json when publication hits EEXIST", async () => {
     const root = await makeGitRepo();
     const configPath = join(root, "factrove.json");
     const existing = `${JSON.stringify({
@@ -239,8 +238,7 @@ describe("factrove project init config publishing", () => {
     expect((await readdir(root)).filter((name) => name.includes(".tmp"))).toEqual([]);
   });
 
-  it("keeps temp-file replacement with --force when hard links are unsupported", async () => {
-    hardLinkFailure.code = "ENOTSUP";
+  it("keeps temp-file replacement with --force", async () => {
     const root = await makeGitRepo();
     const configPath = join(root, "factrove.json");
     const projectId = "22222222-2222-4222-8222-222222222222";
@@ -269,6 +267,68 @@ describe("factrove project init config publishing", () => {
       repositoryId: "acme/acme-backend",
     }, null, 2)}\n`);
     expect((await readdir(root)).filter((name) => name.includes(".tmp"))).toEqual([]);
+  });
+
+  it("removes a partially created factrove.json and its temp file when copyFile fails", async () => {
+    copyFileFailure.code = "ENOSPC";
+    const root = await makeGitRepo();
+    const configPath = join(root, "factrove.json");
+    const client = {
+      listProjects: async () => ({ items: [] }),
+      createProject: async () => ({
+        project: { id: "22222222-2222-4222-8222-222222222222" },
+      }),
+    } as unknown as FactroveProjectsClient;
+
+    await expectCliError(
+      () => inDirectory(root, () => runProjectInit({
+        apiUrl: "http://127.0.0.1:3999",
+        json: true,
+        force: false,
+        yes: true,
+        name: null,
+      }, client)),
+      `Could not write factrove.json at ${configPath}: simulated ENOSPC copy failure`,
+    );
+    await expect(lstat(configPath)).rejects.toThrow();
+    expect((await readdir(root)).filter((name) => name.includes(".tmp"))).toEqual([]);
+  });
+
+  it("treats a blank caller id as a failed lookup when eligibility is required", async () => {
+    const root = await makeGitRepo();
+    const configPath = join(root, "factrove.json");
+    let created = false;
+    const client = {
+      listProjects: async () => ({
+        items: [{
+          id: "11111111-1111-4111-8111-111111111111",
+          name: "Existing notes",
+          repositoryProviderDomain: null,
+          repositoryId: null,
+        }],
+      }),
+      getContext: async () => ({
+        user: { id: "   ", name: "Blank caller" },
+        organization: null,
+      }),
+      createProject: async () => {
+        created = true;
+        return { project: { id: "22222222-2222-4222-8222-222222222222" } };
+      },
+    } as unknown as FactroveProjectsClient;
+
+    await expectCliError(
+      () => inDirectory(root, () => runProjectInit({
+        apiUrl: "http://127.0.0.1:3999",
+        json: false,
+        force: false,
+        yes: false,
+        name: null,
+      }, client)),
+      "Could not determine the caller identity.",
+    );
+    expect(created).toBe(false);
+    await expect(lstat(configPath)).rejects.toThrow();
   });
 });
 

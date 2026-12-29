@@ -117,6 +117,7 @@ project_id=$(factrove project create "Acme CLI walkthrough")
 factrove project rename "$project_id" --name "Acme platform"
 factrove project set-repo "$project_id" --repo-domain github.com --repo-id acme/cli-walkthrough
 factrove project set-repo "$project_id" --clear-repo
+artifact_id=$(factrove upload ./page.html --type tech_spec --no-project)
 factrove project link "$artifact_id" --project "$project_id"
 factrove project unlink "$artifact_id"
 factrove project delete "$project_id" --yes

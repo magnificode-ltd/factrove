@@ -159,6 +159,20 @@ describe("factrove.json repo lookup", () => {
     });
   });
 
+  it("returns undefined when git stops at a mount boundary", async () => {
+    const directory = await makeTemp();
+    const bin = await fakeGit(
+      "#!/bin/sh\n"
+        + "printf '%s\\n' 'fatal: not a git repository (or any parent up to mount point /)' >&2\n"
+        + "printf '%s\\n' 'Stopping at filesystem boundary (GIT_DISCOVERY_ACROSS_FILESYSTEM not set).' >&2\n"
+        + "exit 128\n",
+    );
+
+    await withPath(`${bin}:${process.env.PATH ?? ""}`, async () => {
+      expect(await gitRoot(directory)).toBeUndefined();
+    });
+  });
+
   it("maps git failures to fixed diagnostics without leaking git output", async () => {
     const directory = await makeTemp();
 
@@ -177,7 +191,7 @@ describe("factrove.json repo lookup", () => {
     });
 
     const brokenWorktree = await fakeGit(
-      "#!/bin/sh\nprintf '%s\\n' 'fatal: not a git repository: /repo/.git/worktrees/broken' >&2\nexit 128\n",
+      "#!/bin/sh\nprintf '%s\\n' 'fatal: not a git repository: /repo/fatal: not a git repository (or any of the parent directories): .git' >&2\nexit 128\n",
     );
     await withPath(`${brokenWorktree}:${process.env.PATH ?? ""}`, async () => {
       await expectGitRootError(directory, /^git failed while inspecting this repository\.$/);

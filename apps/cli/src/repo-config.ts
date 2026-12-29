@@ -200,7 +200,7 @@ export function assertRepoConfigMatchesProject(
 }
 
 async function readRepoConfigFile(configPath: string): Promise<string> {
-  const inspected = await lstat(configPath);
+  const inspected = await lstat(configPath, { bigint: true });
   if (!inspected.isFile()) {
     throw invalidConfigFileError(configPath);
   }
@@ -214,15 +214,17 @@ async function readRepoConfigFile(configPath: string): Promise<string> {
     throw error;
   }
   try {
-    const info = await handle.stat();
+    const info = await handle.stat({ bigint: true });
     if (
       !info.isFile()
+      || info.ino === 0n
+      || inspected.ino === 0n
       || info.dev !== inspected.dev
-      || (info.ino !== 0 && info.ino !== inspected.ino)
+      || info.ino !== inspected.ino
     ) {
       throw invalidConfigFileError(configPath);
     }
-    if (info.size > MAX_CONFIG_BYTES) {
+    if (info.size > BigInt(MAX_CONFIG_BYTES)) {
       throw configTooLargeError(configPath);
     }
     const buffer = Buffer.alloc(MAX_CONFIG_BYTES + 1);
@@ -260,7 +262,10 @@ function invalidConfigFileError(configPath: string): CliError {
 export async function gitRoot(cwd: string = process.cwd()): Promise<string | undefined> {
   const { error, stdout, stderr } = await runGit(cwd, ["rev-parse", "--show-toplevel"]);
   if (error) {
-    if (error.code === 128 && stderr.includes("not a git repository (or any of the parent directories)")) {
+    if (
+      error.code === 128
+      && /^fatal: not a git repository \(or any (?:of the parent directories\)|parent up to mount point(?: [^)]*)?\))/m.test(stderr)
+    ) {
       return undefined;
     }
     throw new CliError("INVALID_INPUT", gitFailureMessage(error));
