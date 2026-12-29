@@ -158,6 +158,13 @@ async function addArtifact(organizationId: string, userId: string): Promise<void
   });
 }
 
+async function addProject(organizationId: string, userId: string): Promise<void> {
+  const id = randomUUID();
+  await prisma.project.create({
+    data: { id, organizationId, createdByUserId: userId, name: "Project" },
+  });
+}
+
 async function addSubscription(organizationId: string, provider: string, currentPeriodEnd: Date): Promise<void> {
   await prisma.subscription.create({
     data: {
@@ -199,6 +206,7 @@ async function runDays(org: { organizationId: string; ownerEmails: string[] }, f
       events.push([day, "purged"]);
       // The real purge removes the content, so the organization stops being a candidate.
       await prisma.artifact.deleteMany({ where: { organizationId: org.organizationId } });
+      await prisma.project.deleteMany({ where: { organizationId: org.organizationId } });
     }
   }
   return events;
@@ -288,6 +296,7 @@ beforeEach(async () => {
   (app.get(BillingAlerts) as unknown as { lastSent: Map<string, number> }).lastSent.clear();
   await prisma.billingGrantRun.deleteMany();
   await prisma.artifact.deleteMany();
+  await prisma.project.deleteMany();
 });
 
 describe("lifecycle job", () => {
@@ -561,6 +570,33 @@ describe("lifecycle job", () => {
     const events = await runDays(org, 10, 46);
     expect(events.map(([d]) => d)).toEqual([11, 14, 37, 43, 44]);
     expect(events[4][1]).toBe("purged");
+  });
+
+  it("warns with projects named and purges a project-only organization", async () => {
+    await addMarker();
+    lifecycleConfig.purgeLive = true;
+    const org = await seedOrganization("project-only-purge", CREATED, 1, 0);
+    await addProject(org.organizationId, org.ownerUserId);
+    const events = await runDays(org, 10, 46);
+    expect(events.map(([d]) => d)).toEqual([11, 14, 37, 43, 44]);
+    expect(events[4][1]).toBe("purged");
+
+    const sent = noticesTo(org.ownerEmails);
+    const accessEnded = sent.find((message) => message.subject.startsWith("Access to "));
+    expect(accessEnded).toBeDefined();
+    expect(accessEnded?.text).toContain("projects");
+    const reminders = sent.filter((message) => message.subject.includes("will be deleted"));
+    expect(reminders).toHaveLength(2);
+    expect(reminders.every((message) => message.subject.includes("projects") && message.text.includes("projects"))).toBe(true);
+
+    const reminder = reminders[reminders.length - 1];
+    expect(reminder).toBeDefined();
+    const stated = reminder?.subject.match(/from (\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2}) UTC/);
+    expect(stated).not.toBeNull();
+    const statedAt = new Date(stated![1] + "T" + stated![2] + "Z");
+    const purgedAt = new Date(at(events[4][0]).getTime() + 60 * 60 * 1000);
+    expect(purgedAt.getTime()).toBeGreaterThanOrEqual(statedAt.getTime());
+    expect(await prisma.project.count({ where: { organizationId: org.organizationId } })).toBe(0);
   });
 
   it.each([
