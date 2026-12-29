@@ -97,8 +97,8 @@ export function ArtifactProjectControl({
   const selectedChoice = choices.find((choice) => choice.value === selection) ?? unlinkedChoice;
 
   function focusFilterTab() {
-    if (!focusEnabled(document.querySelector<HTMLElement>('nav[aria-label="Filter artifacts by project"] [aria-current="page"]'))) {
-      focusEnabled(document.querySelector<HTMLElement>('nav[aria-label="Filter artifacts by project"] [data-filter="all"]'));
+    if (!focusEnabled(document.querySelector<HTMLElement>('[data-testid="library-project-filter"]'))) {
+      focusEnabled(document.getElementById(`artifact-access-${artifactId}`));
     }
   }
 

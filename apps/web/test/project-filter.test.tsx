@@ -1,5 +1,10 @@
+/** @vitest-environment happy-dom */
+import { act } from "react";
+
+Reflect.set(globalThis, "IS_REACT_ACT_ENVIRONMENT", true);
+import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ArtifactDto, ContextEnvelope, ProjectDto } from "@factrove/contracts";
 import { createWebClient } from "../src/api/client";
 import { LibraryScreen } from "../src/library/library-screen";
@@ -70,6 +75,18 @@ const projects = [
   project(betaProjectId, "Beta")
 ];
 
+let root: Root | undefined;
+
+afterEach(() => {
+  act(() => {
+    root?.unmount();
+  });
+  root = undefined;
+  document.body.innerHTML = "";
+  vi.unstubAllGlobals();
+  vi.clearAllMocks();
+});
+
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 }
@@ -107,18 +124,101 @@ async function loadFiltered(
   return { state, urls };
 }
 
-function filterTabHtml(html: string, filter: string): string {
-  const escaped = filter.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return html.match(new RegExp(`<a\\b[^>]*data-filter="${escaped}"[^>]*>[\\s\\S]*?</a>`))?.[0] ?? "";
+function filterLabelHtml(html: string): string {
+  return html.match(/<label\b[^>]*>Project<\/label>/)?.[0] ?? "";
 }
 
-function filterLabelClasses(tab: string): string[] {
-  const label = tab.match(/<span class="([^"]*)">[^<]*<\/span>/)?.[1] ?? "";
-  return label.split(" ").filter(Boolean);
+function filterTriggerHtml(html: string): string {
+  return html.match(/<button\b[^>]*data-testid="library-project-filter"[^>]*>[\s\S]*?<\/button>/)?.[0] ?? "";
+}
+
+function expectProjectFilter(html: string, choice: string) {
+  const label = filterLabelHtml(html);
+  const trigger = filterTriggerHtml(html);
+  expect(label).not.toBe("");
+  expect(trigger).not.toBe("");
+  expect(trigger).toContain('role="combobox"');
+  expect(trigger).toContain(`>${choice}</span>`);
+  const labelId = label.match(/\bid="([^"]+)"/)?.[1] ?? "";
+  const triggerId = trigger.match(/\bid="([^"]+)"/)?.[1] ?? "";
+  expect(labelId).not.toBe("");
+  expect(triggerId).not.toBe("");
+  expect(trigger).toContain(`aria-labelledby="${labelId}"`);
+  expect(label).toContain(`for="${triggerId}"`);
+  expect(label).toContain("min-w-0");
+  expect(label).toContain("max-w-full");
+  expect(trigger).toContain("w-full");
+  expect(trigger).toContain("min-w-0");
+  expect(trigger).toContain("max-w-full");
+  const triggerControl = trigger.match(/<button\b[^>]*>/)?.[0] ?? "";
+  expect(triggerControl).toContain("truncate");
+  expect(triggerControl).toContain("*:data-[slot=select-value]:min-w-0");
+  expect(triggerControl).toContain("*:data-[slot=select-value]:max-w-full");
+  expect(triggerControl).toContain("*:data-[slot=select-value]:truncate");
+  expect(triggerControl).not.toContain("whitespace-normal");
+}
+
+async function renderFilterControl({
+  view = "mine",
+  filter = "all",
+  on = false,
+  filterProjects = projects
+}: {
+  view?: "mine" | "org";
+  filter?: "all" | "unlinked" | string;
+  on?: boolean;
+  filterProjects?: readonly ProjectDto[];
+} = {}) {
+  act(() => {
+    root?.unmount();
+  });
+  document.body.innerHTML = "";
+  const container = document.createElement("div");
+  document.body.append(container);
+  root = createRoot(container);
+  await act(async () => {
+    root?.render(
+      <SharedSwitchProvider initial={on} filter={filter}>
+        <ProjectFilterTabs view={view} filter={filter} projects={filterProjects} />
+      </SharedSwitchProvider>
+    );
+  });
+  return container;
+}
+
+function filterTrigger(container: HTMLElement): HTMLButtonElement {
+  const trigger = container.querySelector<HTMLButtonElement>('[data-testid="library-project-filter"]');
+  if (!trigger) {
+    throw new Error("project filter trigger missing");
+  }
+  return trigger;
+}
+
+async function openFilterSelect(container: HTMLElement): Promise<HTMLButtonElement> {
+  const trigger = filterTrigger(container);
+  await act(async () => {
+    trigger.click();
+  });
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  return trigger;
+}
+
+function filterOptions(): HTMLElement[] {
+  return [...document.querySelectorAll<HTMLElement>('[role="option"]')];
+}
+
+function optionNamed(name: string): HTMLElement {
+  const option = filterOptions().find((item) => item.textContent?.trim() === name);
+  if (!option) {
+    throw new Error(`project filter option ${name} missing`);
+  }
+  return option;
 }
 
 describe("library project filtering", () => {
-  it("lists every artifact by default and keeps the All artifacts tab current", async () => {
+  it("lists every artifact by default and shows All projects as the selected filter", async () => {
     const { state, urls } = await loadFiltered("all");
     expect(urls).toContain("http://localhost:3001/api/v1/artifacts?view=mine");
     expect(urls.some((url) => url.includes("projectId"))).toBe(false);
@@ -132,12 +232,7 @@ describe("library project filtering", () => {
     expect(html).toContain(">Alpha notes</a>");
     expect(html).toContain(">Beta notes</a>");
     expect(html).toContain(">Loose notes</a>");
-    expect(filterTabHtml(html, "all")).toContain('aria-current="page"');
-    expect(filterTabHtml(html, "all")).toContain(">All artifacts</span>");
-    expect(filterTabHtml(html, "unlinked")).not.toContain("aria-current");
-    expect(filterTabHtml(html, alphaProjectId)).not.toContain("aria-current");
-    expect(filterTabHtml(html, alphaProjectId)).toContain(">Alpha</span>");
-    expect(filterTabHtml(html, alphaProjectId)).toContain(`href="/?project=${alphaProjectId}"`);
+    expectProjectFilter(html, "All projects");
     expect(html).toContain('data-testid="artifact-project"');
     expect(html).toContain(">Alpha</span>");
   });
@@ -155,8 +250,7 @@ describe("library project filtering", () => {
     expect(html).toContain(">Loose notes</a>");
     expect(html).not.toContain(">Alpha notes</a>");
     expect(html).not.toContain(">Beta notes</a>");
-    expect(filterTabHtml(html, "unlinked")).toContain('aria-current="page"');
-    expect(filterTabHtml(html, "all")).not.toContain("aria-current");
+    expectProjectFilter(html, "Unlinked");
   });
 
   it("asks the API for one project in both views and keeps only its artifacts", async () => {
@@ -171,9 +265,7 @@ describe("library project filtering", () => {
     expect(mineHtml).toContain(">Alpha notes</a>");
     expect(mineHtml).not.toContain(">Beta notes</a>");
     expect(mineHtml).not.toContain(">Loose notes</a>");
-    expect(filterTabHtml(mineHtml, alphaProjectId)).toContain('aria-current="page"');
-    expect(filterTabHtml(mineHtml, alphaProjectId)).toContain(">Alpha</span>");
-    expect(mineHtml).toContain(`href="/?project=${alphaProjectId}"`);
+    expectProjectFilter(mineHtml, "Alpha");
 
     const org = await loadFiltered(alphaProjectId, { view: "org" });
     expect(org.urls).toContain(`http://localhost:3001/api/v1/artifacts?view=org&projectId=${alphaProjectId}`);
@@ -181,12 +273,10 @@ describe("library project filtering", () => {
     if (org.state.status !== "ready") return;
     expect(org.state.items.map((item) => item.id)).toEqual([alphaArtifactId]);
     const orgHtml = renderToStaticMarkup(<LibraryScreen state={org.state} />);
-    expect(filterTabHtml(orgHtml, alphaProjectId)).toContain(`href="/?view=org&amp;project=${alphaProjectId}"`);
-    expect(filterTabHtml(orgHtml, alphaProjectId)).toContain('aria-current="page"');
-    expect(orgHtml).toContain(`href="/?view=org&amp;project=${alphaProjectId}"`);
+    expectProjectFilter(orgHtml, "Alpha");
   });
 
-  it("shows a Current project tab when the filtered project is not in the projects list", async () => {
+  it("shows Current project when the filtered project is not in the projects list", async () => {
     const { state } = await loadFiltered(alphaProjectId, { projectsFail: true });
     expect(state.status).toBe("ready");
     if (state.status !== "ready") return;
@@ -195,9 +285,7 @@ describe("library project filtering", () => {
     expect(state.items.map((item) => item.id)).toEqual([alphaArtifactId]);
 
     const html = renderToStaticMarkup(<LibraryScreen state={state} />);
-    expect(filterTabHtml(html, alphaProjectId)).toContain('aria-current="page"');
-    expect(filterTabHtml(html, alphaProjectId)).toContain(">Current project</span>");
-    expect(filterTabHtml(html, alphaProjectId)).toContain(`href="/?project=${alphaProjectId}"`);
+    expectProjectFilter(html, "Current project");
     expect(html).toContain(alphaProjectId.slice(0, 8));
     expect(html).toContain(`title="${alphaProjectId}"`);
   });
@@ -218,9 +306,8 @@ describe("library project filtering", () => {
 
       const html = renderToStaticMarkup(<LibraryScreen state={state} />);
       expect(html).toContain("That project filter is unavailable. Showing all artifacts instead.");
-      expect(filterTabHtml(html, "all")).toContain('aria-current="page"');
-      expect(filterTabHtml(html, "all")).toContain(">All artifacts</span>");
-      expect(filterTabHtml(html, filter)).toBe("");
+      expectProjectFilter(html, "All projects");
+      expect(filterTriggerHtml(html)).not.toContain(filter);
       expect(html).toContain(">Alpha notes</a>");
       expect(html).toContain(">Beta notes</a>");
       expect(html).toContain(">Loose notes</a>");
@@ -233,20 +320,16 @@ describe("library project filtering", () => {
         <ProjectFilterTabs view="mine" filter={unknownProjectId} projects={projects} />
       </SharedSwitchProvider>
     );
-    expect(filterTabHtml(unknown, unknownProjectId)).toContain(">Current project</span>");
-    expect(filterTabHtml(unknown, unknownProjectId)).toContain('aria-current="page"');
-    expect(filterTabHtml(unknown, unknownProjectId)).toContain(`href="/?project=${unknownProjectId}"`);
-    expect(filterTabHtml(unknown, "all")).not.toContain("aria-current");
-    expect(filterTabHtml(unknown, alphaProjectId)).not.toContain("aria-current");
+    expectProjectFilter(unknown, "Current project");
+    expect(filterTriggerHtml(unknown)).not.toContain(">All projects</span>");
 
     const known = renderToStaticMarkup(
       <SharedSwitchProvider initial={false} filter={alphaProjectId}>
         <ProjectFilterTabs view="mine" filter={alphaProjectId} projects={projects} />
       </SharedSwitchProvider>
     );
-    expect(filterTabHtml(known, alphaProjectId)).toContain(">Alpha</span>");
-    expect(filterTabHtml(known, alphaProjectId)).toContain('aria-current="page"');
-    expect(filterTabHtml(known, alphaProjectId)).not.toContain("Current project");
+    expectProjectFilter(known, "Alpha");
+    expect(filterTriggerHtml(known)).not.toContain("Current project");
   });
 
   it("names the filtered empty state for known projects and falls back for unknown ones", () => {
@@ -256,9 +339,8 @@ describe("library project filtering", () => {
       />
     );
     expect(emptyKnown).toContain("No artifacts linked to Alpha.");
-    expect(filterTabHtml(emptyKnown, alphaProjectId)).toContain('aria-current="page"');
-    expect(filterTabHtml(emptyKnown, alphaProjectId)).toContain(">Alpha</span>");
-    expect(filterTabHtml(emptyKnown, unknownProjectId)).toBe("");
+    expectProjectFilter(emptyKnown, "Alpha");
+    expect(filterTriggerHtml(emptyKnown)).not.toContain("Current project");
 
     const emptyUnknown = renderToStaticMarkup(
       <LibraryScreen
@@ -266,8 +348,7 @@ describe("library project filtering", () => {
       />
     );
     expect(emptyUnknown).toContain("No artifacts linked to this project.");
-    expect(filterTabHtml(emptyUnknown, unknownProjectId)).toContain(">Current project</span>");
-    expect(filterTabHtml(emptyUnknown, unknownProjectId)).toContain('aria-current="page"');
+    expectProjectFilter(emptyUnknown, "Current project");
 
     const emptyUnlinked = renderToStaticMarkup(
       <LibraryScreen
@@ -275,7 +356,7 @@ describe("library project filtering", () => {
       />
     );
     expect(emptyUnlinked).toContain("No unlinked artifacts.");
-    expect(filterTabHtml(emptyUnlinked, "unlinked")).toContain('aria-current="page"');
+    expectProjectFilter(emptyUnlinked, "Unlinked");
   });
 
   it("parses the project query parameter and applies the same filter to artifacts", () => {
@@ -309,24 +390,194 @@ describe("library project filtering", () => {
     expect(state.items.map((item) => item.id)).toEqual([alphaArtifactId]);
 
     const html = renderToStaticMarkup(<LibraryScreen state={state} />);
-    expect(filterTabHtml(html, alphaProjectId)).toContain('aria-current="page"');
+    expectProjectFilter(html, "Alpha");
     expect(html).toContain(">Alpha notes</a>");
     expect(html).not.toContain(">Beta notes</a>");
   });
 
-  it("positions the selected filter label above its pill in both views", () => {
+  it("labels the Select above the trigger and keeps its controls within narrow layouts", () => {
     for (const view of ["mine", "org"] as const) {
       for (const filter of ["all", "unlinked", alphaProjectId, unknownProjectId] as const) {
+        const choice = filter === "all"
+          ? "All projects"
+          : filter === "unlinked"
+            ? "Unlinked"
+            : filter === alphaProjectId
+              ? "Alpha"
+              : "Current project";
         const html = renderToStaticMarkup(
           <SharedSwitchProvider initial={false} filter={filter}>
             <ProjectFilterTabs view={view} filter={filter} projects={projects} />
           </SharedSwitchProvider>
         );
-        const tab = filterTabHtml(html, filter);
-        expect(tab, `${view}/${filter}`).toContain('aria-current="page"');
-        expect(tab, `${view}/${filter}`).toContain('<span aria-hidden="true" class="ft-tab-pill"></span>');
-        expect(filterLabelClasses(tab), `${view}/${filter}`).toContain("relative");
+        expectProjectFilter(html, choice);
+        expect(html, `${view}/${filter}`).toContain(
+          "mt-6 flex w-full min-w-0 max-w-full flex-col gap-1"
+        );
+        expect(
+          html.indexOf(">Project</label>"),
+          `${view}/${filter}`
+        ).toBeLessThan(html.indexOf('data-testid="library-project-filter"'));
       }
     }
+  });
+
+  it("renders grouped options, marks the current project, and opens from the keyboard", async () => {
+    const container = await renderFilterControl({ filter: alphaProjectId });
+    const trigger = filterTrigger(container);
+    await act(async () => {
+      trigger.focus();
+      trigger.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    const listbox = document.querySelector<HTMLElement>('[role="listbox"]');
+    expect(listbox).not.toBeNull();
+    expect(listbox?.className).toContain("overflow-x-hidden");
+    expect(listbox?.className).toContain("overflow-y-auto");
+    expect(listbox?.className).toContain("max-w-[calc(100vw-2rem)]");
+    expect(listbox?.className).toContain("max-h-[calc(100dvh-2rem)]!");
+    expect(listbox?.querySelector('[data-slot="select-separator"]')).not.toBeNull();
+
+    const group = listbox?.querySelector<HTMLElement>('[role="group"]');
+    const label = group?.querySelector<HTMLElement>('[data-slot="select-label"]');
+    expect(label?.textContent?.trim()).toBe("Projects");
+    expect(group?.getAttribute("aria-labelledby")).toBe(label?.id);
+
+    const options = filterOptions();
+    expect(options.map((option) => option.textContent?.trim())).toEqual([
+      "All projects",
+      "Unlinked",
+      "Alpha",
+      "Beta"
+    ]);
+    expect(
+      options.filter((option) => option.getAttribute("data-state") === "checked")
+        .map((option) => option.textContent?.trim())
+    ).toEqual(["Alpha"]);
+    const alphaOption = optionNamed("Alpha");
+    expect(alphaOption.className).toContain("min-w-0");
+    expect(alphaOption.className).toContain("max-w-full");
+    expect(alphaOption.className).toContain("h-auto");
+    expect(alphaOption.className).toContain("whitespace-normal");
+    expect(alphaOption.className).toContain("break-words");
+    expect(alphaOption.className).toContain("wrap-anywhere");
+    expect(alphaOption.className).toContain("*:[span]:last:min-w-0");
+    expect(alphaOption.className).toContain("*:[span]:last:max-w-full");
+    expect(alphaOption.className).toContain("*:[span]:last:h-auto");
+    expect(alphaOption.className).toContain("*:[span]:last:whitespace-normal");
+    expect(alphaOption.className).toContain("*:[span]:last:break-words");
+    expect(alphaOption.className).toContain("*:[span]:last:wrap-anywhere");
+    expect(alphaOption.className).not.toContain("truncate");
+    expect(alphaOption.className).toContain("data-[highlighted]:outline-2");
+    expect(alphaOption.className).toContain("data-[highlighted]:outline-solid");
+    expect(alphaOption.className).toContain("data-[highlighted]:outline-offset-2");
+    expect(alphaOption.className).toContain("data-[highlighted]:outline-peri-d");
+  });
+
+  it("does not navigate when typing on the closed filter trigger", async () => {
+    const assigned = vi.spyOn(window.location, "assign").mockImplementation(() => undefined);
+    try {
+      const filterProjects = [
+        project(alphaProjectId, "Alpha"),
+        project(betaProjectId, "Alpine")
+      ];
+      const container = await renderFilterControl({ filter: "all", filterProjects });
+      const trigger = filterTrigger(container);
+      await act(async () => {
+        trigger.focus();
+        for (const key of "Alpine") {
+          trigger.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+        }
+      });
+      expect(document.querySelector('[role="listbox"]')).toBeNull();
+      expect(assigned).not.toHaveBeenCalled();
+    } finally {
+      assigned.mockRestore();
+    }
+  });
+
+  it("keeps typeahead in the open list and navigates when the highlighted option is selected", async () => {
+    const assigned = vi.spyOn(window.location, "assign").mockImplementation(() => undefined);
+    try {
+      const filterProjects = [
+        project(alphaProjectId, "Alpha"),
+        project(betaProjectId, "Alpine")
+      ];
+      const container = await renderFilterControl({ filter: "all", filterProjects });
+      await openFilterSelect(container);
+      const listbox = document.querySelector<HTMLElement>('[role="listbox"]');
+      if (!listbox) throw new Error("project filter listbox missing");
+      for (const key of "Alpine") {
+        await act(async () => {
+          listbox.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+          await new Promise((resolve) => setTimeout(resolve, 0));
+        });
+      }
+      const highlighted = document.activeElement as HTMLElement | null;
+      expect(highlighted?.textContent?.trim()).toBe("Alpine");
+      expect(highlighted?.getAttribute("data-highlighted")).toBe("");
+      await act(async () => {
+        highlighted?.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      });
+      expect(assigned).toHaveBeenCalledWith(`/?project=${betaProjectId}`);
+    } finally {
+      assigned.mockRestore();
+    }
+  });
+
+  it("navigates to the URL libraryHref produces when an option is selected", async () => {
+    const assigned = vi.spyOn(window.location, "assign").mockImplementation(() => undefined);
+    const cases = [
+      { view: "mine", filter: "unlinked", on: false, option: "All projects", href: "/" },
+      { view: "mine", filter: "all", on: false, option: "Unlinked", href: "/?project=unlinked" },
+      {
+        view: "mine",
+        filter: "all",
+        on: true,
+        option: "Alpha",
+        href: `/?shared=1&project=${alphaProjectId}`
+      },
+      {
+        view: "org",
+        filter: "all",
+        on: false,
+        option: "Beta",
+        href: `/?view=org&project=${betaProjectId}`
+      }
+    ] as const;
+    try {
+      for (const entry of cases) {
+        const container = await renderFilterControl({
+          view: entry.view,
+          filter: entry.filter,
+          on: entry.on
+        });
+        await openFilterSelect(container);
+        await act(async () => {
+          optionNamed(entry.option).click();
+        });
+      }
+      expect(assigned.mock.calls.map(([href]) => href)).toEqual(cases.map((entry) => entry.href));
+    } finally {
+      assigned.mockRestore();
+    }
+  });
+
+  it("shows Current project as the selected fallback option and keeps its URL", async () => {
+    const container = await renderFilterControl({ filter: unknownProjectId });
+    await openFilterSelect(container);
+
+    const options = filterOptions();
+    expect(options.map((option) => option.textContent?.trim())).toEqual([
+      "All projects",
+      "Unlinked",
+      "Alpha",
+      "Beta",
+      "Current project"
+    ]);
+    expect(optionNamed("Current project").getAttribute("data-state")).toBe("checked");
   });
 });

@@ -1,37 +1,24 @@
 "use client";
 
+import { useId, useState } from "react";
 import type { ProjectDto } from "@factrove/contracts";
-import { cn } from "@/lib/utils";
+import { Label } from "@/components/ui/label";
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectLabel,
+  SelectSeparator,
+  SelectTrigger,
+  SelectValue
+} from "@/components/ui/select";
 import type { LibraryView } from "@/library/load-library";
 import type { LibraryProjectFilter } from "@/library/project-filter";
 import { libraryHref, useSharedSwitch } from "@/library/shared-switch";
 
-const filterTabClass = (current: boolean) =>
-  cn(
-    "relative inline-flex min-h-8 h-auto max-w-full min-w-0 shrink items-center justify-center rounded-md px-3 text-sm font-medium whitespace-normal no-underline focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-peri-d",
-    current
-      ? "text-ink"
-      : "text-muted-foreground hover:bg-[color-mix(in_srgb,white_72%,transparent)] hover:text-ink"
-  );
-
-function FilterLink({
-  href,
-  filter,
-  current,
-  label
-}: {
-  href: string;
-  filter: LibraryProjectFilter;
-  current: boolean;
-  label: string;
-}) {
-  return (
-    <a href={href} data-filter={filter} aria-current={current ? "page" : undefined} className={filterTabClass(current)}>
-      {current ? <span aria-hidden="true" className="ft-tab-pill" /> : null}
-      <span className="relative min-w-0 max-w-full break-words">{label}</span>
-    </a>
-  );
-}
+const optionClass =
+  "min-w-0 max-w-full h-auto whitespace-normal break-words wrap-anywhere *:[span]:last:min-w-0 *:[span]:last:max-w-full *:[span]:last:h-auto *:[span]:last:whitespace-normal *:[span]:last:break-words *:[span]:last:wrap-anywhere data-[highlighted]:outline-2 data-[highlighted]:outline-solid data-[highlighted]:outline-offset-2 data-[highlighted]:outline-peri-d";
 
 /** Filter the library by one project, keep everything visible, or show only unlinked artifacts. */
 export function ProjectFilterTabs({
@@ -44,29 +31,60 @@ export function ProjectFilterTabs({
   projects: readonly ProjectDto[];
 }) {
   const { on } = useSharedSwitch();
+  const labelId = useId();
+  const triggerId = useId();
+  const [selectOpen, setSelectOpen] = useState(false);
   const projectFilter = filter === "all" || filter === "unlinked" ? null : filter;
-  const hasProjectTab = projectFilter !== null && projects.some((project) => project.id === projectFilter);
+  const selectedProject = projectFilter === null
+    ? null
+    : projects.find((project) => project.id === projectFilter) ?? null;
+  const selectedLabel = filter === "all"
+    ? "All projects"
+    : filter === "unlinked"
+      ? "Unlinked"
+      : selectedProject?.name ?? "Current project";
+  const hasProjectOption = projectFilter !== null && selectedProject !== null;
   return (
-    <nav className="mt-6 inline-flex max-w-full flex-wrap items-center gap-0.5 rounded-lg bg-lilac p-0.5" aria-label="Filter artifacts by project">
-      <FilterLink href={libraryHref(view, on, "all")} filter="all" current={filter === "all"} label="All artifacts" />
-      <FilterLink href={libraryHref(view, on, "unlinked")} filter="unlinked" current={filter === "unlinked"} label="Unlinked artifacts" />
-      {projects.map((project) => (
-        <FilterLink
-          key={project.id}
-          href={libraryHref(view, on, project.id)}
-          filter={project.id}
-          current={filter === project.id}
-          label={project.name}
-        />
-      ))}
-      {projectFilter !== null && !hasProjectTab ? (
-        <FilterLink
-          href={libraryHref(view, on, projectFilter)}
-          filter={projectFilter}
-          current
-          label="Current project"
-        />
-      ) : null}
-    </nav>
+    <div className="mt-6 flex w-full min-w-0 max-w-full flex-col gap-1">
+      <Label id={labelId} htmlFor={triggerId} className="block w-full min-w-0 max-w-full">
+        Project
+      </Label>
+      <Select
+        value={filter}
+        open={selectOpen}
+        onOpenChange={setSelectOpen}
+        onValueChange={(nextFilter) => {
+          if (!selectOpen) return;
+          window.location.assign(libraryHref(view, on, nextFilter));
+        }}
+      >
+        <SelectTrigger
+          id={triggerId}
+          aria-labelledby={labelId}
+          data-testid="library-project-filter"
+          className="w-full min-w-0 max-w-full truncate *:data-[slot=select-value]:min-w-0 *:data-[slot=select-value]:max-w-full *:data-[slot=select-value]:truncate"
+        >
+          <SelectValue className="min-w-0 max-w-full truncate" placeholder="All projects">
+            {selectedLabel}
+          </SelectValue>
+        </SelectTrigger>
+        <SelectContent className="max-w-[calc(100vw-2rem)] min-w-0 max-h-[calc(100dvh-2rem)]! overflow-y-auto">
+          <SelectItem value="all" className={optionClass}>All projects</SelectItem>
+          <SelectItem value="unlinked" className={optionClass}>Unlinked</SelectItem>
+          <SelectSeparator />
+          <SelectGroup className="min-w-0 max-w-full">
+            <SelectLabel className={optionClass}>Projects</SelectLabel>
+            {projects.map((project) => (
+              <SelectItem key={project.id} value={project.id} className={optionClass}>
+                {project.name}
+              </SelectItem>
+            ))}
+            {projectFilter !== null && !hasProjectOption ? (
+              <SelectItem value={projectFilter} className={optionClass}>Current project</SelectItem>
+            ) : null}
+          </SelectGroup>
+        </SelectContent>
+      </Select>
+    </div>
   );
 }
