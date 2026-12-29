@@ -110,12 +110,14 @@ Use a named profile, and pass `--profile cloud` on every later command. Configur
   </Tab>
 </Tabs>
 
+Passing the profile also applies to repository setup: `factrove --profile cloud project init`.
+
 ## Link a repository
 
 Run this once inside a git repository that has an `origin` remote:
 
 ```bash
-factrove --profile cloud project init
+factrove project init
 ```
 
 It links the repository to a project in your active organization and writes `factrove.json` at the repository root. `factrove.json` contains IDs only and has no secrets. Commit it and open a PR so teammates and agents share the project link. An agent running this setup should offer to commit `factrove.json` and open a PR instead of leaving it untracked or pushing without asking.

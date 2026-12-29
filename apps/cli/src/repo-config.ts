@@ -1,7 +1,7 @@
 import { execFile, type ExecFileException } from "node:child_process";
-import { constants as fsConstants } from "node:fs";
-import { open } from "node:fs/promises";
-import { join } from "node:path";
+import { accessSync, constants as fsConstants, statSync } from "node:fs";
+import { lstat, open } from "node:fs/promises";
+import { delimiter, isAbsolute, join } from "node:path";
 import {
   createProjectRequestSchema,
   normalizeProjectRepositoryId,
@@ -32,21 +32,75 @@ const REPO_CONFIG_KEYS = new Set(["projectId", "repositoryProviderDomain", "repo
 const MAX_CONFIG_BYTES = 16 * 1024;
 const CONFIG_OPEN_FLAGS = fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK;
 const GIT_TIMEOUT_MS = 10_000;
-const GIT_HARDENING_ARGS = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null"];
+const GIT_NOT_FOUND_MESSAGE = "git is not installed or not on PATH.";
 
 export function runGit(cwd: string, args: string[]): Promise<GitResult> {
-  const env = { ...process.env };
+  const executable = resolveGitExecutable();
+  if (executable === undefined) {
+    return Promise.reject(new CliError("INVALID_INPUT", GIT_NOT_FOUND_MESSAGE));
+  }
+  const env: NodeJS.ProcessEnv = { ...process.env, LC_ALL: "C", LANG: "C" };
   delete env.FACTROVE_API_KEY;
+  if (process.platform === "win32") {
+    env.NoDefaultCurrentDirectoryInExePath = "1";
+  }
   return new Promise((resolve) => {
     execFile(
-      "git",
-      [...GIT_HARDENING_ARGS, ...args],
+      executable,
+      args,
       { cwd, env, timeout: GIT_TIMEOUT_MS },
       (error, stdout, stderr) => {
         resolve({ stdout, stderr, error });
       },
     );
   });
+}
+
+export function gitFailureMessage(error: ExecFileException): string {
+  if (error.code === "ENOENT" || error.code === "EACCES") {
+    return GIT_NOT_FOUND_MESSAGE;
+  }
+  if (error.killed === true || error.code === "ETIMEDOUT") {
+    return "git timed out.";
+  }
+  return "git failed while inspecting this repository.";
+}
+
+function resolveGitExecutable(): string | undefined {
+  const names = process.platform === "win32" ? windowsGitNames() : ["git"];
+  const directories = (process.env.PATH ?? "").split(delimiter);
+  for (const directory of directories) {
+    if (directory.length === 0 || directory === "." || !isAbsolute(directory)) {
+      continue;
+    }
+    for (const name of names) {
+      const candidate = join(directory, name);
+      if (isExecutableFile(candidate)) {
+        return candidate;
+      }
+    }
+  }
+  return undefined;
+}
+
+function windowsGitNames(): string[] {
+  const extensions = (process.env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD")
+    .split(";")
+    .filter((extension) => extension.length > 0)
+    .map((extension) => extension.toLowerCase());
+  return [...extensions.map((extension) => `git${extension}`), "git"];
+}
+
+function isExecutableFile(path: string): boolean {
+  try {
+    if (!statSync(path).isFile()) {
+      return false;
+    }
+    accessSync(path, process.platform === "win32" ? fsConstants.F_OK : fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export async function loadRepoConfig(cwd: string = process.cwd()): Promise<RepoConfigResult> {
@@ -146,6 +200,10 @@ export function assertRepoConfigMatchesProject(
 }
 
 async function readRepoConfigFile(configPath: string): Promise<string> {
+  const inspected = await lstat(configPath);
+  if (!inspected.isFile()) {
+    throw invalidConfigFileError(configPath);
+  }
   let handle: Awaited<ReturnType<typeof open>>;
   try {
     handle = await open(configPath, CONFIG_OPEN_FLAGS);
@@ -157,19 +215,39 @@ async function readRepoConfigFile(configPath: string): Promise<string> {
   }
   try {
     const info = await handle.stat();
-    if (!info.isFile()) {
+    if (
+      !info.isFile()
+      || info.dev !== inspected.dev
+      || (info.ino !== 0 && info.ino !== inspected.ino)
+    ) {
       throw invalidConfigFileError(configPath);
     }
     if (info.size > MAX_CONFIG_BYTES) {
-      throw new CliError(
-        "INVALID_INPUT",
-        `Invalid factrove.json at ${configPath}: config exceeds the 16 KiB size limit.`,
-      );
+      throw configTooLargeError(configPath);
     }
-    return await handle.readFile("utf8");
+    const buffer = Buffer.alloc(MAX_CONFIG_BYTES + 1);
+    let bytesRead = 0;
+    while (bytesRead < buffer.length) {
+      const read = await handle.read(buffer, bytesRead, buffer.length - bytesRead, bytesRead);
+      if (read.bytesRead === 0) {
+        break;
+      }
+      bytesRead += read.bytesRead;
+    }
+    if (bytesRead > MAX_CONFIG_BYTES) {
+      throw configTooLargeError(configPath);
+    }
+    return buffer.subarray(0, bytesRead).toString("utf8");
   } finally {
     await handle.close();
   }
+}
+
+function configTooLargeError(configPath: string): CliError {
+  return new CliError(
+    "INVALID_INPUT",
+    `Invalid factrove.json at ${configPath}: config exceeds the 16 KiB size limit.`,
+  );
 }
 
 function invalidConfigFileError(configPath: string): CliError {
@@ -182,13 +260,12 @@ function invalidConfigFileError(configPath: string): CliError {
 export async function gitRoot(cwd: string = process.cwd()): Promise<string | undefined> {
   const { error, stdout, stderr } = await runGit(cwd, ["rev-parse", "--show-toplevel"]);
   if (error) {
-    if (error.code === 128 && /not a git repository/i.test(stderr)) {
+    if (error.code === 128 && stderr.includes("not a git repository (or any of the parent directories)")) {
       return undefined;
     }
-    const detail = stderr.trim() || error.message;
-    throw new CliError("INVALID_INPUT", `git rev-parse --show-toplevel failed: ${detail}`);
+    throw new CliError("INVALID_INPUT", gitFailureMessage(error));
   }
-  const root = stdout.replace(/\r?\n$/, "");
+  const root = stdout.endsWith("\n") ? stdout.slice(0, -1) : stdout;
   return root.length === 0 ? undefined : root;
 }
 

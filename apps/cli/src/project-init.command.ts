@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import type { Stats } from "node:fs";
-import { link, lstat, rename, unlink, writeFile } from "node:fs/promises";
+import { constants as fsConstants, type Stats } from "node:fs";
+import { link, lstat, open, rename, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import type { FactroveProjectsClient } from "@factrove/api-client";
@@ -13,12 +13,19 @@ import {
   type ProjectDto,
 } from "@factrove/contracts";
 import { callApi } from "./api-call.js";
-import { CliError } from "./cli-error.js";
+import { CliError, formatFailure } from "./cli-error.js";
+import { ARTIFACT_ID } from "./command-spec.js";
 import { resolveProjectRef } from "./project-ref.js";
-import { gitRoot, runGit } from "./repo-config.js";
+import { gitFailureMessage, gitRoot, runGit } from "./repo-config.js";
 
 export const PROJECT_INIT_NEXT_STEP =
   "Wrote factrove.json (IDs only, no secrets). Commit it and open a PR so teammates and agents share this project link.";
+
+const HARD_LINK_UNSUPPORTED_CODES = new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS", "EXDEV"]);
+const EXCLUSIVE_CONFIG_OPEN_FLAGS = fsConstants.O_WRONLY
+  | fsConstants.O_CREAT
+  | fsConstants.O_EXCL
+  | (fsConstants.O_NOFOLLOW ?? 0);
 
 export type ProjectInitInvocation = {
   apiUrl: string;
@@ -62,6 +69,7 @@ export async function runProjectInit(
     normalizeProjectRepositoryProviderDomain(project.repositoryProviderDomain ?? "") === repositoryProviderDomain
     && normalizeProjectRepositoryId(project.repositoryId ?? "") === repositoryId,
   );
+  const supportsHardLinks = await detectHardLinkPublication(root, configPath);
 
   let projectId: string;
   if (match !== undefined) {
@@ -70,15 +78,30 @@ export async function runProjectInit(
     const interactive = process.stdin.isTTY === true && !invocation.json && !invocation.yes;
     const link = invocation.link ?? null;
     const unlinked = envelope.items.filter((project) => !hasRepository(project));
-    const callerUserId = link !== null || unlinked.length > 0
-      ? await resolveCallerUserId(invocation.apiUrl, client)
-      : undefined;
+    let callerUserId: string | undefined;
+    if (link !== null || unlinked.length > 0) {
+      try {
+        callerUserId = await resolveCallerUserId(invocation.apiUrl, client);
+      } catch (error) {
+        if (link === null && (invocation.yes || interactive)) {
+          callerUserId = undefined;
+        } else {
+          if (invocation.json) {
+            process.stdout.write(formatFailure(error, true));
+            process.exitCode = 1;
+            return;
+          }
+          throw error;
+        }
+      }
+    }
     const eligible = callerUserId === undefined
       ? []
       : unlinked.filter((project) => project.createdByUserId === callerUserId);
 
     if (link !== null) {
-      const selectedId = await callApi(invocation.apiUrl, () => resolveProjectRef(client, link));
+      const projectRef = ARTIFACT_ID.test(link) ? link.toLowerCase() : link;
+      const selectedId = await callApi(invocation.apiUrl, () => resolveProjectRef(client, projectRef));
       const selected = envelope.items.find((project) => project.id === selectedId);
       if (selected === undefined) {
         throw new CliError("INVALID_INPUT", `No project found for --link "${link}".`);
@@ -146,7 +169,7 @@ export async function runProjectInit(
     projectId,
     repositoryProviderDomain,
     repositoryId,
-  }, invocation.force);
+  }, invocation.force, supportsHardLinks);
   if (await isGitIgnored(root)) {
     process.stderr.write(
       "Warning: factrove.json is ignored by git. Update .gitignore so teammates and agents can share the project link.\n",
@@ -259,16 +282,15 @@ async function gitRemoteNames(root: string): Promise<string[]> {
 }
 
 async function gitOutput(root: string, args: string[]): Promise<string> {
-  const { error, stdout, stderr } = await runGit(root, args);
+  const { error, stdout } = await runGit(root, args);
   if (error) {
-    const detail = stderr.trim() || error.message;
-    throw new CliError("INVALID_INPUT", `git ${args.join(" ")} failed: ${detail}`);
+    throw new CliError("INVALID_INPUT", gitFailureMessage(error));
   }
   return stdout;
 }
 
 async function isGitIgnored(root: string): Promise<boolean> {
-  const { error } = await runGit(root, ["check-ignore", "factrove.json"]);
+  const { error } = await runGit(root, ["check-ignore", "--no-index", "-q", "--", "factrove.json"]);
   return error === null;
 }
 
@@ -306,12 +328,8 @@ async function resolveCallerUserId(
   apiUrl: string,
   client: FactroveProjectsClient,
 ): Promise<string | undefined> {
-  try {
-    const context = await callApi(apiUrl, () => client.getContext());
-    return context.user.id.trim().length > 0 ? context.user.id : undefined;
-  } catch {
-    return undefined;
-  }
+  const context = await callApi(apiUrl, () => client.getContext());
+  return context.user.id.trim().length > 0 ? context.user.id : undefined;
 }
 
 function candidateProjectsMessage(
@@ -411,15 +429,89 @@ function configNotRegularFileError(configPath: string): CliError {
   );
 }
 
+async function detectHardLinkPublication(root: string, configPath: string): Promise<boolean> {
+  const sourcePath = join(root, `.factrove.json.${randomUUID()}.probe-source.tmp`);
+  const targetPath = join(root, `.factrove.json.${randomUUID()}.probe-target.tmp`);
+  try {
+    await writeFile(sourcePath, "", { encoding: "utf8", flag: "wx" });
+    try {
+      await link(sourcePath, targetPath);
+      return true;
+    } catch (error) {
+      const code = errorCode(error);
+      if (code !== undefined && HARD_LINK_UNSUPPORTED_CODES.has(code)) {
+        return false;
+      }
+      throw error;
+    }
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new CliError("INVALID_INPUT", `Could not prepare factrove.json publication at ${configPath}: ${reason}`);
+  } finally {
+    await removeTempFile(targetPath);
+    await removeTempFile(sourcePath);
+  }
+}
+
+async function removeTempFile(path: string): Promise<void> {
+  try {
+    await unlink(path);
+  } catch (error) {
+    if (errorCode(error) !== "ENOENT") {
+      const reason = error instanceof Error ? error.message : String(error);
+      throw new CliError("INVALID_INPUT", `Could not remove temporary file ${path}: ${reason}`);
+    }
+  }
+}
+
+async function writeRepoConfigExclusively(configPath: string, content: string): Promise<void> {
+  let handle: Awaited<ReturnType<typeof open>>;
+  try {
+    handle = await open(configPath, EXCLUSIVE_CONFIG_OPEN_FLAGS);
+  } catch (error) {
+    if (errorCode(error) === "EEXIST") {
+      throw configAlreadyExistsError(configPath);
+    }
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new CliError("INVALID_INPUT", `Could not write factrove.json at ${configPath}: ${reason}`);
+  }
+  try {
+    await handle.writeFile(content, { encoding: "utf8" });
+    await handle.close();
+  } catch (error) {
+    await handle.close().catch(() => undefined);
+    try {
+      await unlink(configPath);
+    } catch (cleanupError) {
+      if (errorCode(cleanupError) !== "ENOENT") {
+        const reason = error instanceof Error ? error.message : String(error);
+        const cleanupReason = cleanupError instanceof Error ? cleanupError.message : String(cleanupError);
+        throw new CliError(
+          "INVALID_INPUT",
+          `Could not write factrove.json at ${configPath}: ${reason}; could not remove ${configPath}: ${cleanupReason}`,
+        );
+      }
+    }
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new CliError("INVALID_INPUT", `Could not write factrove.json at ${configPath}: ${reason}`);
+  }
+}
+
 async function writeRepoConfigFile(
   root: string,
   configPath: string,
   config: ParsedGitRemote & { projectId: string },
   force: boolean,
+  supportsHardLinks: boolean,
 ): Promise<void> {
+  const content = `${JSON.stringify(config, null, 2)}\n`;
+  if (!force && !supportsHardLinks) {
+    await writeRepoConfigExclusively(configPath, content);
+    return;
+  }
   const tempPath = join(root, `.factrove.json.${randomUUID()}.tmp`);
   try {
-    await writeFile(tempPath, `${JSON.stringify(config, null, 2)}\n`, {
+    await writeFile(tempPath, content, {
       encoding: "utf8",
       flag: "wx",
     });

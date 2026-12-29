@@ -3,13 +3,29 @@ import { lstat, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { FactroveProjectsClient } from "@factrove/api-client";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { CliError } from "../src/cli-error.js";
 import { parseGitRemoteUrl, runProjectInit } from "../src/project-init.command.js";
 
 const cleanup: Array<() => Promise<void>> = [];
+const hardLinkFailure = vi.hoisted(() => ({ code: null as string | null }));
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  return {
+    ...actual,
+    link: async (existingPath: string, newPath: string) => {
+      const code = hardLinkFailure.code;
+      if (code !== null) {
+        throw Object.assign(new Error(`simulated ${code} hard-link failure`), { code });
+      }
+      return actual.link(existingPath, newPath);
+    },
+  };
+});
 
 afterEach(async () => {
+  hardLinkFailure.code = null;
   await Promise.all(cleanup.splice(0).map((remove) => remove()));
 });
 
@@ -151,6 +167,107 @@ describe("factrove project init config publishing", () => {
     );
     expect(apiCalled).toBe(false);
     expect(await readFile(configPath, "utf8")).toBe(existing);
+    expect((await readdir(root)).filter((name) => name.includes(".tmp"))).toEqual([]);
+  });
+
+  it("falls back to exclusive creation when hard links are unsupported", async () => {
+    hardLinkFailure.code = "ENOTSUP";
+    const root = await makeGitRepo();
+    const configPath = join(root, "factrove.json");
+    const projectId = "22222222-2222-4222-8222-222222222222";
+    let createdRequest: unknown;
+    const client = {
+      listProjects: async () => ({ items: [] }),
+      createProject: async (request: unknown) => {
+        createdRequest = request;
+        return { project: { id: projectId } };
+      },
+    } as unknown as FactroveProjectsClient;
+
+    await inDirectory(root, () => runProjectInit({
+      apiUrl: "http://127.0.0.1:3999",
+      json: true,
+      force: false,
+      yes: true,
+      name: null,
+    }, client));
+
+    expect(createdRequest).toEqual({
+      name: "acme-backend",
+      repositoryProviderDomain: "github.com",
+      repositoryId: "acme/acme-backend",
+    });
+    expect(await readFile(configPath, "utf8")).toBe(`${JSON.stringify({
+      projectId,
+      repositoryProviderDomain: "github.com",
+      repositoryId: "acme/acme-backend",
+    }, null, 2)}\n`);
+    expect((await readdir(root)).filter((name) => name.includes(".tmp"))).toEqual([]);
+  });
+
+  it("reports an existing factrove.json when exclusive fallback creation hits EEXIST", async () => {
+    hardLinkFailure.code = "ENOTSUP";
+    const root = await makeGitRepo();
+    const configPath = join(root, "factrove.json");
+    const existing = `${JSON.stringify({
+      projectId: "33333333-3333-4333-8333-333333333333",
+      repositoryProviderDomain: "gitlab.com",
+      repositoryId: "acme/old",
+    }, null, 2)}\n`;
+    let apiMutated = false;
+    const client = {
+      listProjects: async () => ({ items: [] }),
+      createProject: async () => {
+        apiMutated = true;
+        await writeFile(configPath, existing);
+        return { project: { id: "22222222-2222-4222-8222-222222222222" } };
+      },
+    } as unknown as FactroveProjectsClient;
+
+    await expectCliError(
+      () => inDirectory(root, () => runProjectInit({
+        apiUrl: "http://127.0.0.1:3999",
+        json: true,
+        force: false,
+        yes: true,
+        name: null,
+      }, client)),
+      `factrove.json already exists at ${configPath}. Pass --force to overwrite it.`,
+    );
+    expect(apiMutated).toBe(true);
+    expect(await readFile(configPath, "utf8")).toBe(existing);
+    expect((await readdir(root)).filter((name) => name.includes(".tmp"))).toEqual([]);
+  });
+
+  it("keeps temp-file replacement with --force when hard links are unsupported", async () => {
+    hardLinkFailure.code = "ENOTSUP";
+    const root = await makeGitRepo();
+    const configPath = join(root, "factrove.json");
+    const projectId = "22222222-2222-4222-8222-222222222222";
+    await writeFile(configPath, "old\n");
+    const client = {
+      listProjects: async () => ({
+        items: [{
+          id: projectId,
+          repositoryProviderDomain: "github.com",
+          repositoryId: "acme/acme-backend",
+        }],
+      }),
+    } as unknown as FactroveProjectsClient;
+
+    await inDirectory(root, () => runProjectInit({
+      apiUrl: "http://127.0.0.1:3999",
+      json: true,
+      force: true,
+      yes: true,
+      name: null,
+    }, client));
+
+    expect(await readFile(configPath, "utf8")).toBe(`${JSON.stringify({
+      projectId,
+      repositoryProviderDomain: "github.com",
+      repositoryId: "acme/acme-backend",
+    }, null, 2)}\n`);
     expect((await readdir(root)).filter((name) => name.includes(".tmp"))).toEqual([]);
   });
 });

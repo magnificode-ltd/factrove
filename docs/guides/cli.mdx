@@ -102,7 +102,7 @@ The success line prints the API origin only: the scheme, host, and port. It does
 
 Projects group artifacts in an organization. A project reference is a UUID or an exact project name (case-insensitive); use the project id when a name matches no project or more than one project. A `<name|id>` value that is a UUID is treated as a project id.
 
-Create a project with or without repository fields:
+Create a project with or without repository fields (these are alternatives):
 
 ```bash
 factrove project create "Acme backend"
@@ -113,9 +113,9 @@ Capture the project id and reuse it in later commands:
 
 ```bash
 factrove project list
-project_id=$(factrove project create "Acme backend")
+project_id=$(factrove project create "Acme CLI walkthrough")
 factrove project rename "$project_id" --name "Acme platform"
-factrove project set-repo "$project_id" --repo-domain github.com --repo-id acme/backend
+factrove project set-repo "$project_id" --repo-domain github.com --repo-id acme/cli-walkthrough
 factrove project set-repo "$project_id" --clear-repo
 factrove project link "$artifact_id" --project "$project_id"
 factrove project unlink "$artifact_id"
@@ -132,9 +132,9 @@ factrove project init
 Resolution order:
 
 1. If a project in the organization already matches the inferred `(repositoryProviderDomain, repositoryId)`, init links directly to that project, even if someone else created it.
-2. Otherwise, init considers only unlinked projects created by the caller, because only a project's creator can set its repository fields. On a terminal init lists those projects and offers to link one of them to the current repository, or to create a new project. If the caller identity cannot be determined, init offers only creation. Selecting an existing project updates its repository fields and writes `factrove.json`.
+2. Otherwise, init considers only unlinked projects created by the caller, because only a project's creator can set its repository fields. On a terminal init lists those projects and offers to link one of them to the current repository, or to create a new project. If the caller identity lookup fails on a terminal, init offers only creation and creates only after the user chooses it. Selecting an existing project updates its repository fields and writes `factrove.json`.
 3. Creating a new project uses the repository's last path segment as the default name, such as `acme-backend`, and lets the user accept or change it. `--name <name>` sets that default. If there are no eligible unlinked projects, init creates the project without prompting.
-4. In non-interactive mode (piped stdin, `--json`, or `--yes`), pass `--link <name|id>` to link one of the eligible unlinked projects. `--link` refuses a project that already has repository fields or was not created by the caller. Without `--link`, when eligible unlinked projects exist, init creates nothing and exits non-zero with an error listing their names and ids and pointing to `--link <name|id>` or `--yes`. With `--json`, that error is a JSON line on stdout with `error` and a `projects` array of `{id, name}` candidates. `--yes` explicitly authorizes creating a new project with the default or `--name` name even when eligible unlinked projects exist. `--force` overwrites an existing `factrove.json`; without it, init reports the existing path and exits.
+4. In non-interactive mode (piped stdin, `--json`, or `--yes`), pass `--link <name|id>` to link one of the eligible unlinked projects. `--link` refuses a project that already has repository fields or was not created by the caller; UUID references are matched case-insensitively. Without `--link`, when eligible unlinked projects exist, init creates nothing and exits non-zero with an error listing their names and ids and pointing to `--link <name|id>` or `--yes`. With `--json`, that error is a JSON line on stdout with `error` and a `projects` array of `{id, name}` candidates. `--yes` explicitly authorizes creating a new project with the default or `--name` name even when eligible unlinked projects exist. If the caller identity lookup fails when eligibility matters (non-interactive mode without `--yes` or `--link`, or with `--link`), init exits non-zero without creating or updating anything; text mode prints the error on stderr and `--json` prints a JSON error object on stdout. With `--yes`, init can create a new project without a successful lookup. `--force` overwrites an existing `factrove.json`; without it, init reports the existing path and exits.
 
 After writing `factrove.json`, init prints:
 

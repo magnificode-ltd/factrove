@@ -1,10 +1,10 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, type ExecFileException } from "node:child_process";
 import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { CliError } from "../src/cli-error.js";
-import { gitRoot, loadRepoConfig } from "../src/repo-config.js";
+import { gitFailureMessage, gitRoot, loadRepoConfig } from "../src/repo-config.js";
 
 const projectId = "22222222-2222-4222-8222-222222222222";
 const config = {
@@ -159,22 +159,39 @@ describe("factrove.json repo lookup", () => {
     });
   });
 
-  it("throws a CliError for git failures other than a missing repository", async () => {
+  it("maps git failures to fixed diagnostics without leaking git output", async () => {
     const directory = await makeTemp();
 
     const dubious = await fakeGit(
-      "#!/bin/sh\nprintf '%s\\n' 'fatal: detected dubious ownership in repository at /repo' >&2\nexit 128\n",
+      "#!/bin/sh\nprintf '%s\\n' 'fatal: detected dubious ownership in repository at /repo with synthetic-secret-token' >&2\nexit 128\n",
     );
     await withPath(`${dubious}:${process.env.PATH ?? ""}`, async () => {
-      await expectGitRootError(directory, /dubious ownership/);
+      await expectGitRootError(directory, /^git failed while inspecting this repository\.$/);
     });
 
     const wrongExit = await fakeGit(
       "#!/bin/sh\nprintf '%s\\n' 'fatal: not a git repository (or any of the parent directories): .git' >&2\nexit 1\n",
     );
     await withPath(`${wrongExit}:${process.env.PATH ?? ""}`, async () => {
-      await expectGitRootError(directory, /not a git repository/);
+      await expectGitRootError(directory, /^git failed while inspecting this repository\.$/);
     });
+
+    const brokenWorktree = await fakeGit(
+      "#!/bin/sh\nprintf '%s\\n' 'fatal: not a git repository: /repo/.git/worktrees/broken' >&2\nexit 128\n",
+    );
+    await withPath(`${brokenWorktree}:${process.env.PATH ?? ""}`, async () => {
+      await expectGitRootError(directory, /^git failed while inspecting this repository\.$/);
+    });
+  });
+
+  it("maps missing executables and timeouts to fixed diagnostics", () => {
+    expect(gitFailureMessage({ code: "ENOENT" } as unknown as ExecFileException)).toBe(
+      "git is not installed or not on PATH.",
+    );
+    expect(gitFailureMessage({ killed: true } as unknown as ExecFileException)).toBe("git timed out.");
+    expect(gitFailureMessage({ code: 128 } as unknown as ExecFileException)).toBe(
+      "git failed while inspecting this repository.",
+    );
   });
 
   it("throws a CliError when git cannot be started", async () => {
@@ -182,8 +199,44 @@ describe("factrove.json repo lookup", () => {
     const emptyBin = await makeTemp();
 
     await withPath(emptyBin, async () => {
-      await expectGitRootError(directory, /git/);
+      await expectGitRootError(directory, /^git is not installed or not on PATH\.$/);
     });
+  });
+
+  it("ignores empty, current-directory, and relative PATH entries when resolving git", async () => {
+    const directory = await makeTemp();
+    const executable = join(directory, "git");
+    await writeFile(executable, "#!/bin/sh\nprintf '/fake/repo\\n'\n");
+    await chmod(executable, 0o755);
+
+    await withPath(".:./bin:relative:", async () => {
+      await expectGitRootError(directory, /^git is not installed or not on PATH\.$/);
+    });
+  });
+
+  it("sets the git locale, removes FACTROVE_API_KEY, and removes only a trailing newline", async () => {
+    const directory = await makeTemp();
+    const bin = await fakeGit(
+      "#!/bin/sh\n"
+        + "if [ \"$LC_ALL\" != \"C\" ] || [ \"$LANG\" != \"C\" ] || [ -n \"${FACTROVE_API_KEY:-}\" ]; then\n"
+        + "  printf 'environment mismatch\\n' >&2\n"
+        + "  exit 1\n"
+        + "fi\n"
+        + "printf '/fake/repo\\r\\n'\n",
+    );
+    const originalKey = process.env.FACTROVE_API_KEY;
+    process.env.FACTROVE_API_KEY = "synthetic-secret-token";
+    try {
+      await withPath(`${bin}:${process.env.PATH ?? ""}`, async () => {
+        expect(await gitRoot(directory)).toBe("/fake/repo\r");
+      });
+    } finally {
+      if (originalKey === undefined) {
+        delete process.env.FACTROVE_API_KEY;
+      } else {
+        process.env.FACTROVE_API_KEY = originalKey;
+      }
+    }
   });
 
   it("distinguishes a missing factrove.json from an invalid one", async () => {
@@ -220,10 +273,11 @@ describe("factrove.json repo lookup", () => {
     await expectInvalidConfig(root, configPath, /repositoryId must be a string/);
   });
 
-  it("rejects a symlinked factrove.json", async () => {
+  it("rejects a symlinked factrove.json even when its target is outside the checkout", async () => {
     const root = await makeGitRepo();
     const configPath = join(root, "factrove.json");
-    const target = join(root, "config-target.json");
+    const targetDirectory = await makeTemp();
+    const target = join(targetDirectory, "config-target.json");
     await writeFile(target, JSON.stringify(config));
     await symlink(target, configPath);
     await expectInvalidConfig(
@@ -231,6 +285,18 @@ describe("factrove.json repo lookup", () => {
       configPath,
       /config must be a regular file, not a symlink or special file/,
     );
+  });
+
+  it("accepts a factrove.json exactly at the 16 KiB limit", async () => {
+    const root = await makeGitRepo();
+    const configPath = join(root, "factrove.json");
+    const serialized = JSON.stringify(config);
+    await writeFile(configPath, `${serialized}${" ".repeat(16 * 1024 - serialized.length)}`);
+    expect(await loadRepoConfig(root)).toEqual({
+      kind: "valid",
+      configPath,
+      config,
+    });
   });
 
   it("rejects a factrove.json larger than 16 KiB before reading it", async () => {
