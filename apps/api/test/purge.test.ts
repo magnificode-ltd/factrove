@@ -108,5 +108,4 @@ describe("purgeOrganizationContent", () => {
     expect(store.byId.has(htmlId)).toBe(true);
     expect(store.byId.has(markdownId)).toBe(true);
   });
-
 });

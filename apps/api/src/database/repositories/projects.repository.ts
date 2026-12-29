@@ -9,7 +9,6 @@ import type {
 } from "../types/project-record.js";
 import { PrismaService } from "../prisma.service.js";
 import { lockActorCredential, lockActorMembershipPrefix } from "./actor-membership.js";
-import { lockOrganizationPurge } from "../../organizations/purge.js";
 
 export class ProjectMembershipError extends Error {
   override readonly name = "ProjectMembershipError";
@@ -184,10 +183,7 @@ export class ProjectsRepository {
   }
 
   async deleteByOrganization(organizationId: string): Promise<number> {
-    return this.prisma.$transaction(async (tx) => {
-      await lockOrganizationPurge(tx);
-      const deleted = await tx.project.deleteMany({ where: { organizationId } });
-      return deleted.count;
-    });
+    const deleted = await this.prisma.project.deleteMany({ where: { organizationId } });
+    return deleted.count;
   }
 }

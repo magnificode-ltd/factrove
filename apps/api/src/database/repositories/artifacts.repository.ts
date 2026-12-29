@@ -676,9 +676,7 @@ export class ArtifactsRepository {
   }
 
   claimOrganizationForPurge(organizationId: string, token: string): Promise<string[]> {
-    return this.prisma.$transaction(async (tx) =>
-      claimOrganizationArtifactsForPurge(tx, { organizationId, token }),
-    );
+    return claimOrganizationArtifactsForPurge(this.prisma, { organizationId, token });
   }
 
   finishDeletion(input: {

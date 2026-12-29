@@ -7,7 +7,6 @@
 import { Inject, Injectable, Logger } from "@nestjs/common";
 import type { Prisma } from "@prisma/client";
 import { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
-import { LIFECYCLE_LOCK_KEY } from "@factrove/api/dist/organizations/purge.js";
 import { EMAIL_SENDER, type EmailSender } from "@factrove/api/dist/mail/email-sender.js";
 import { BillingAlerts } from "./alerts.js";
 import { BillingService } from "./billing.service.js";
@@ -20,7 +19,7 @@ import { GRANT_ENDS_AT } from "./grant.js";
 import { DELETE_AFTER_DAYS } from "./plans.js";
 import { ORG_PURGE, type OrgPurge, type Recheck } from "./purge-port.js";
 
-export { LIFECYCLE_LOCK_KEY };
+export const LIFECYCLE_LOCK_KEY = 4_217_001;
 export const EVENT_RETENTION_DAYS = 90;
 export const ORGANIZATION_PAGE_SIZE = 100;
 
@@ -107,17 +106,14 @@ export class LifecycleJob {
   ) {}
 
   async run(): Promise<LifecycleSummary> {
-    const summary = await this.runLocked(async (summary, runStartedAt) => {
+    return this.runLocked(async (summary, runStartedAt) => {
       await this.step("expiry", () => this.expireCheckouts(summary, runStartedAt), summary);
       await this.step("notices", () => this.sendNotices(summary), summary);
       await this.step("events", () => this.billing.processPendingEvents(this.deadline), summary);
       await this.step("reconcile", () => this.reconcile(summary, runStartedAt), summary);
+      await this.step("purge", () => this.purgeExpired(summary), summary);
       await this.step("retention", () => this.deleteOldEvents(summary), summary);
     });
-    if (summary.ran) {
-      await this.step("purge", () => this.purgeExpired(summary), summary);
-    }
-    return summary;
   }
 
   async runExpiry(): Promise<LifecycleSummary> {
@@ -552,6 +548,7 @@ export class LifecycleJob {
       const recheck: Recheck = async (db) => {
         const fresh = await db.organization.findUnique({ where: { id }, select: ORGANIZATION_SELECT });
         if (
+          !(await this.lockHeld(db)) ||
           fresh === null ||
           (await this.purgeVerdict(db, fresh, marker.ranAt, this.clock.now())) !== "eligible"
         ) {
@@ -567,21 +564,13 @@ export class LifecycleJob {
           if (creating !== null) {
             return false;
           }
-          if ((await purgeStateFingerprint(db, id)) !== fingerprint) {
-            return false;
-          }
-          return true;
+          return (await purgeStateFingerprint(db, id)) === fingerprint;
         } catch {
           return false;
         }
       };
       try {
-        const result = await this.orgPurge.purge(
-          id,
-          recheck,
-          () => this.overBudget(summary),
-          () => Date.now() > this.deadline,
-        );
+        const result = await this.orgPurge.purge(id, recheck, () => this.overBudget(summary));
         if (result === null) {
           this.logger.log("Purge skipped for organization " + id + ": it is no longer eligible.");
           continue;

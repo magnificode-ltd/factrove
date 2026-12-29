@@ -2,9 +2,10 @@ import { Inject, Injectable } from "@nestjs/common";
 import type { Prisma } from "@prisma/client";
 
 import { PrismaService } from "@factrove/api/dist/database/prisma.service.js";
+import { ArtifactsRepository } from "@factrove/api/dist/database/repositories/artifacts.repository.js";
 import { ArtifactsService } from "@factrove/api/dist/services/artifacts.service.js";
 import { claimOrganizationArtifactsForPurge } from "@factrove/api/dist/database/repositories/deletion-claim.js";
-import { lockOrganizationPurge, purgeOrganizationContent } from "@factrove/api/dist/organizations/purge.js";
+import { purgeOrganizationContent } from "@factrove/api/dist/organizations/purge.js";
 
 // The one place ee deletes organization content; it reuses core's owner-delete
 // order (stored object first, then the row), so a storage error keeps the row and the next run retries.
@@ -24,12 +25,7 @@ export interface OrgPurge {
   countArtifacts(organizationId: string): Promise<number>;
   // Returns null when the recheck said no and nothing was claimed.
   // shouldStop is asked before each artifact deletion; once true the rest stay claimed for the next run.
-  purge(
-    organizationId: string,
-    recheck: Recheck,
-    shouldStop: () => boolean,
-    deadlineExceeded?: () => boolean,
-  ): Promise<PurgeResult | null>;
+  purge(organizationId: string, recheck: Recheck, shouldStop: () => boolean): Promise<PurgeResult | null>;
 }
 
 class ClaimRolledBack extends Error {}
@@ -46,6 +42,7 @@ export async function lockOrganization(tx: Pick<Prisma.TransactionClient, "$exec
 export class CoreOrgPurge implements OrgPurge {
   constructor(
     @Inject(PrismaService) private readonly prisma: PrismaService,
+    @Inject(ArtifactsRepository) private readonly artifacts: ArtifactsRepository,
     @Inject(ArtifactsService) private readonly service: ArtifactsService,
   ) {}
 
@@ -53,12 +50,7 @@ export class CoreOrgPurge implements OrgPurge {
     return this.prisma.artifact.count({ where: { organizationId } });
   }
 
-  async purge(
-    organizationId: string,
-    recheck: Recheck,
-    shouldStop: () => boolean,
-    deadlineExceeded: () => boolean = () => false,
-  ): Promise<PurgeResult | null> {
+  async purge(organizationId: string, recheck: Recheck, shouldStop: () => boolean): Promise<PurgeResult | null> {
     let skipped = false;
     try {
       const result = await purgeOrganizationContent(
@@ -66,18 +58,12 @@ export class CoreOrgPurge implements OrgPurge {
           claimOrganizationArtifacts: (id) =>
             this.prisma.$transaction(
               async (tx) => {
-                // Hold the lifecycle lock until commit, across every recheck, so another lifecycle
-                // run cannot proceed with this purge while it is deciding whether to commit.
-                await lockOrganizationPurge(tx);
-                // Checkout and subscription writes take this organization lock before changing
-                // access, so once both locks are held they cannot commit until this purge ends.
                 await lockOrganization(tx, id);
                 if (!(await recheck(tx))) {
                   skipped = true;
                   return [];
                 }
-                // The claim runs in this transaction, so it holds the purge and organization locks
-                // until the claim is committed.
+                // The claim runs in this transaction, so it holds the organization lock until the claim is committed.
                 const claimed = await claimOrganizationArtifactsForPurge(tx, { organizationId: id, token: newToken() });
                 // Projects are deleted in the same locked transaction so a rejected recheck cannot
                 // remove them or clear artifact links, and their foreign key is gone atomically.
@@ -85,10 +71,6 @@ export class CoreOrgPurge implements OrgPurge {
                 // The claim and project delete may have waited on row locks. Check again before
                 // the commit makes either final; losing eligibility rolls both back.
                 if (!(await recheck(tx))) {
-                  throw new ClaimRolledBack();
-                }
-                // Eligibility queries can outlive the run deadline. Check it last, before commit.
-                if (deadlineExceeded()) {
                   throw new ClaimRolledBack();
                 }
                 return claimed;
