@@ -4,6 +4,8 @@ import {
   checkoutPollDue,
   checkoutReturnConfirmed,
   focusAfterCheckoutNoticeDismissal,
+  trialCheckoutDaysRemaining,
+  trialCheckoutNoticeDescription,
 } from "./checkout-notice";
 
 describe("checkout notice dismissal", () => {
@@ -67,5 +69,78 @@ describe("checkout notice dismissal", () => {
       hasOpenCheckout: false,
       isActiveProviderSubscription: false,
     })).toBe(false);
+  });
+});
+
+describe("trial checkout notice", () => {
+  it("reads the remaining trial days from the trial banner", () => {
+    expect(
+      trialCheckoutDaysRemaining(
+        "Your free trial ends in 14 days. Choose a plan in Billing.",
+      ),
+    ).toBe(14);
+    expect(trialCheckoutDaysRemaining("Your free trial ends in 1 day.")).toBe(1);
+    expect(trialCheckoutDaysRemaining("Your free trial ends in 0 days.")).toBe(0);
+    expect(trialCheckoutDaysRemaining("Trial")).toBeNull();
+  });
+
+  it("explains the immediate trial end, seat drop, and checkout tax", () => {
+    expect(
+      trialCheckoutNoticeDescription({
+        trialDaysRemaining: 14,
+        trialSeats: 10,
+        selectedPlanSeats: 1,
+      }),
+    ).toBe(
+      "Paying now ends your free trial immediately, with 14 days remaining. Included seats will drop from 10 seats to 1 seat. Tax is calculated at checkout based on your location.",
+    );
+  });
+
+  it("uses singular day wording for a one-day trial", () => {
+    expect(
+      trialCheckoutNoticeDescription({
+        trialDaysRemaining: 1,
+        trialSeats: 10,
+        selectedPlanSeats: 1,
+      }),
+    ).toBe(
+      "Paying now ends your free trial immediately, with 1 day remaining. Included seats will drop from 10 seats to 1 seat. Tax is calculated at checkout based on your location.",
+    );
+  });
+
+  it("handles zero remaining trial days", () => {
+    expect(
+      trialCheckoutNoticeDescription({
+        trialDaysRemaining: 0,
+        trialSeats: 10,
+        selectedPlanSeats: 1,
+      }),
+    ).toBe(
+      "Paying now ends your free trial immediately, with 0 days remaining. Included seats will drop from 10 seats to 1 seat. Tax is calculated at checkout based on your location.",
+    );
+  });
+
+  it("omits the seat change when the selected plan has at least as many included seats", () => {
+    expect(
+      trialCheckoutNoticeDescription({
+        trialDaysRemaining: 14,
+        trialSeats: 10,
+        selectedPlanSeats: 10,
+      }),
+    ).toBe(
+      "Paying now ends your free trial immediately, with 14 days remaining. Tax is calculated at checkout based on your location.",
+    );
+  });
+
+  it("omits the seat change when the trial seat count is unavailable", () => {
+    expect(
+      trialCheckoutNoticeDescription({
+        trialDaysRemaining: 14,
+        trialSeats: null,
+        selectedPlanSeats: 1,
+      }),
+    ).toBe(
+      "Paying now ends your free trial immediately, with 14 days remaining. Tax is calculated at checkout based on your location.",
+    );
   });
 });

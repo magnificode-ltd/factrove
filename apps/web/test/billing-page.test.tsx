@@ -186,6 +186,27 @@ const offeredPlansWithoutDisplay: OfferedPlansResponse = {
   ],
 };
 
+const trialOfferedPlans: OfferedPlansResponse = {
+  plans: [
+    {
+      key: "standard",
+      interval: "month",
+      includedSeats: 1,
+      allowsExtraSeats: false,
+      price: { amount: 1000, currency: "USD" },
+      extraSeatPrice: null,
+    },
+    {
+      key: "team",
+      interval: "month",
+      includedSeats: 10,
+      allowsExtraSeats: true,
+      price: { amount: 2000, currency: "USD" },
+      extraSeatPrice: { amount: 300, currency: "USD" },
+    },
+  ],
+};
+
 const checkoutUrl = "https://checkout.example.com/pay?_ptxn=txn_01abc";
 const portalUrl = "https://portal.example.com/session";
 const openCheckoutTransactionId = "txn_0123456789abcdefghjkmnpqrs";
@@ -328,6 +349,16 @@ function buttonByText(label: string) {
   return button;
 }
 
+function dialogButtonByText(label: string) {
+  const button = [
+    ...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button'),
+  ].find(
+    (element) => element.textContent?.trim() === label,
+  );
+  expect(button).toBeTruthy();
+  return button;
+}
+
 function planButtonByText(label: string, planName: string) {
   const button = [...document.querySelectorAll("button")].find(
     (button) =>
@@ -395,7 +426,10 @@ it("loads suspended billing entitlements after the context suspension response",
 
 it("renders trial billing with offered plans, interval toggle, and checkout flow", async () => {
   mockEnabledBilling({
-    banner: { text: "Trial" },
+    banner: {
+      text: "Your free trial ends in 14 days. Choose a plan in Billing.",
+    },
+    memberLimit: 10,
     subscription: null,
   });
 
@@ -517,16 +551,25 @@ it("renders trial billing with offered plans, interval toggle, and checkout flow
   ).toBe(true);
 
   const monthlyPrice = [...container.querySelectorAll("p")].find(
-    (paragraph) => paragraph.textContent?.trim() === "€17.00 / month",
+    (paragraph) =>
+      paragraph.textContent?.trim() === "€17.00 / month + tax",
   );
   expect(monthlyPrice?.className).toContain("text-2xl");
   expect(monthlyPrice?.className).toContain("font-semibold");
   expect(monthlyPrice?.className).toContain("text-foreground");
   const monthlyPriceInterval = monthlyPrice?.querySelector("span");
-  expect(monthlyPriceInterval?.textContent?.trim()).toBe("/ month");
+  expect(monthlyPriceInterval?.textContent?.trim()).toBe("/ month + tax");
   expect(monthlyPriceInterval?.className).toContain("text-sm");
   expect(monthlyPriceInterval?.className).toContain("font-normal");
   expect(monthlyPriceInterval?.className).toContain("text-muted-foreground");
+
+  const extraSeatPrice = [...container.querySelectorAll("p")].find(
+    (paragraph) =>
+      paragraph.textContent?.trim() ===
+      "Base €63.00 + €9.00 per extra seat / month + tax",
+  );
+  expect(extraSeatPrice?.className).toContain("text-sm");
+  expect(extraSeatPrice?.className).toContain("text-muted-foreground");
 
   const amberHeading = [...container.querySelectorAll("h3")].find(
     (heading) => heading.textContent?.trim() === "Amber Guild",
@@ -546,15 +589,123 @@ it("renders trial billing with offered plans, interval toggle, and checkout flow
 
   await clickButton("Yearly");
 
-  expect(container.textContent).toContain("€170.00");
-  expect(container.textContent).toContain("€630.00");
+  expect(container.textContent).toContain("€170.00 / year + tax");
+  expect(container.textContent).toContain("€630.00 / year + tax");
+  expect(container.textContent).toContain(
+    "Base €630.00 + €90.00 per extra seat / year + tax",
+  );
   expect(buttonByText("Monthly")?.getAttribute("aria-pressed")).toBe("false");
   expect(buttonByText("Yearly")?.getAttribute("aria-pressed")).toBe("true");
 
   await clickButton("Subscribe");
 
+  expect(createCheckoutSession).not.toHaveBeenCalled();
+  expect(assignSpy).not.toHaveBeenCalled();
+  const dialog = document.querySelector('[role="dialog"]');
+  expect(dialog).not.toBeNull();
+  expect(dialog?.textContent).toContain(
+    "Paying now ends your free trial immediately, with 14 days remaining.",
+  );
+  expect(dialog?.textContent).toContain(
+    "Included seats will drop from 10 seats to 4 seats.",
+  );
+  expect(dialog?.textContent).toContain(
+    "Tax is calculated at checkout based on your location.",
+  );
+
+  await act(async () => {
+    dialogButtonByText("Continue to checkout")?.click();
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  await flush();
+
   expect(createCheckoutSession).toHaveBeenCalledTimes(1);
   expect(assignSpy).toHaveBeenCalledWith(checkoutUrl);
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
+});
+
+it("cancels trial checkout confirmation without opening checkout", async () => {
+  mockEnabledBilling({
+    banner: {
+      text: "Your free trial ends in 14 days. Choose a plan in Billing.",
+    },
+    memberLimit: 10,
+    subscription: null,
+    plans: trialOfferedPlans,
+  });
+  await renderBillingPage(billingProps("owner"));
+
+  const subscribeButton = buttonByText("Subscribe");
+  await clickButton("Subscribe");
+
+  expect(document.querySelector('[role="dialog"]')).not.toBeNull();
+  expect(createCheckoutSession).not.toHaveBeenCalled();
+
+  await act(async () => {
+    dialogButtonByText("Cancel")?.click();
+  });
+  await flush();
+
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
+  expect(createCheckoutSession).not.toHaveBeenCalled();
+  expect(assignSpy).not.toHaveBeenCalled();
+  expect(document.activeElement).toBe(subscribeButton);
+});
+
+it.each([
+  ["1 day", "with 1 day remaining"],
+  ["0 days", "with 0 days remaining"],
+])("shows %s remaining in the trial checkout notice", async (dayText, expected) => {
+  mockEnabledBilling({
+    banner: {
+      text: `Your free trial ends in ${dayText}. Choose a plan in Billing.`,
+    },
+    memberLimit: 10,
+    subscription: null,
+    plans: trialOfferedPlans,
+  });
+  await renderBillingPage(billingProps("owner"));
+
+  await clickButton("Subscribe");
+
+  const dialog = document.querySelector('[role="dialog"]');
+  expect(dialog?.textContent).toContain(
+    `Paying now ends your free trial immediately, ${expected}.`,
+  );
+  expect(dialog?.textContent).toContain(
+    "Included seats will drop from 10 seats to 1 seat.",
+  );
+  expect(dialog?.textContent).toContain(
+    "Tax is calculated at checkout based on your location.",
+  );
+  expect(createCheckoutSession).not.toHaveBeenCalled();
+});
+
+it("omits the seat drop when the selected Team plan has the trial's included seats", async () => {
+  mockEnabledBilling({
+    banner: {
+      text: "Your free trial ends in 14 days. Choose a plan in Billing.",
+    },
+    memberLimit: 10,
+    subscription: null,
+    plans: trialOfferedPlans,
+  });
+  await renderBillingPage(billingProps("owner"));
+
+  act(() => {
+    planButtonByText("Subscribe", "Team")?.click();
+  });
+  await flush();
+
+  const dialog = document.querySelector('[role="dialog"]');
+  expect(dialog?.textContent).toContain(
+    "Paying now ends your free trial immediately, with 14 days remaining.",
+  );
+  expect(dialog?.textContent).toContain(
+    "Tax is calculated at checkout based on your location.",
+  );
+  expect(dialog?.textContent).not.toContain("Included seats will drop");
 });
 
 it("updates Team plan totals live for monthly and yearly extra seats", async () => {
@@ -620,11 +771,13 @@ it("quotes a complimentary current plan using the same extra seats sent to check
   expect(container.textContent).toContain("€810.00 / year");
   act(() => { planButtonByText("Subscribe", "Amber Guild")?.click(); });
   await flush();
+  expect(document.querySelector('[role="dialog"]')).toBeNull();
   expect(createCheckoutSession).toHaveBeenCalledWith({
     plan: "amber_guild",
     interval: "year",
     extraSeats: 2,
   });
+  expect(assignSpy).toHaveBeenCalledWith(checkoutUrl);
 });
 
 it("defaults the plans interval to the active subscription interval", async () => {
