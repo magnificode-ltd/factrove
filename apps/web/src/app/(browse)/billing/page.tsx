@@ -22,6 +22,8 @@ import {
   checkoutPollDue,
   checkoutReturnConfirmed,
   focusAfterCheckoutNoticeDismissal,
+  trialCheckoutState,
+  trialCheckoutNoticeDescription,
 } from "@/components/billing/checkout-notice";
 import { displayedExtraSeats } from "@/components/billing/plan-card";
 import { getEntitlementsWithOrganization } from "@/components/billing/organization-entitlements";
@@ -33,6 +35,7 @@ import {
   formatSubscriptionStatus,
   isSafeHttpUrl,
 } from "@/components/billing/format";
+import { ConfirmDialog, focusEnabled } from "@/components/confirm-dialog";
 import { SecondaryPageShell, secondaryPageMainClassNoPadding } from "@/components/chrome";
 import { NotFoundNotice } from "@/components/not-found-notice";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -47,6 +50,12 @@ type ChangeDialogTarget = {
   initialPlan?: string;
   initialInterval?: BillingInterval;
   opener: HTMLElement | null;
+};
+
+type TrialCheckoutDialogTarget = {
+  plan: OfferedPlan;
+  extraSeats: number;
+  trialDaysRemaining: number | null;
 };
 
 const checkoutTransactionStorageKey = "factrove.checkout-return-transaction";
@@ -101,6 +110,12 @@ export default function BillingPage() {
   >({});
   const [changeDialog, setChangeDialog] =
     useState<ChangeDialogTarget | null>(null);
+  const [trialCheckoutDialog, setTrialCheckoutDialog] =
+    useState<TrialCheckoutDialogTarget | null>(null);
+  const [trialCheckoutPending, setTrialCheckoutPending] = useState(false);
+  const [trialCheckoutError, setTrialCheckoutError] = useState<string | null>(
+    null,
+  );
   const loadSeqRef = useRef(0);
   const mountedRef = useRef(true);
   const userSelectedIntervalRef = useRef(false);
@@ -115,6 +130,15 @@ export default function BillingPage() {
   const pollInFlightRef = useRef(false);
   const plansHeadingRef = useRef<HTMLHeadingElement>(null);
   const checkoutNoticeRef = useRef<HTMLDivElement>(null);
+  const trialSnapshotRef = useRef<{
+    entitlements: EntitlementsResponse;
+    loadedAt: number;
+  } | null>(null);
+  const trialCheckoutPendingRef = useRef(false);
+  const trialCheckoutReturnFocusRef = useRef<HTMLElement | null>(null);
+  const trialCheckoutDialogRef = useRef<HTMLDivElement>(null);
+  const trialCheckoutCancelRef = useRef<HTMLButtonElement>(null);
+  const trialCheckoutConfirmRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -167,7 +191,11 @@ export default function BillingPage() {
   const loadData = useCallback(async (options: { preserveDialog?: boolean; background?: boolean } = {}) => {
     const seq = ++loadSeqRef.current;
     if (!options.background) setOwnerOnly(false);
-    if (!options.preserveDialog) setChangeDialog(null);
+    if (!options.preserveDialog) {
+      setChangeDialog(null);
+      setTrialCheckoutDialog(null);
+      setTrialCheckoutError(null);
+    }
     if (initialLoadRef.current && !options.background) setIsLoading(true);
     if (!options.background) {
       setActionError(null);
@@ -177,6 +205,7 @@ export default function BillingPage() {
     const client = createWebClient();
 
     let entitlementsResponse: EntitlementsResponse;
+    let entitlementsRequestedAt: number;
     try {
       const organization = await getEntitlementsWithOrganization(client);
       if (!mountedRef.current || seq !== loadSeqRef.current) return;
@@ -187,6 +216,7 @@ export default function BillingPage() {
       }
       organizationIdRef.current = organization.organizationId;
       entitlementsResponse = organization.entitlements;
+      entitlementsRequestedAt = organization.entitlementsRequestedAt;
     } catch (caught) {
       organizationIdRef.current = null;
       if (!mountedRef.current || seq !== loadSeqRef.current) return;
@@ -204,7 +234,10 @@ export default function BillingPage() {
       setOfferedPlans([]);
       setOpenCheckout(false);
       setOpenCheckoutTransactionId(null);
-      if (!options.preserveDialog) setChangeDialog(null);
+      setChangeDialog(null);
+      setTrialCheckoutDialog(null);
+      setTrialCheckoutError(null);
+      trialSnapshotRef.current = null;
       setIsLoading(false);
       return;
     }
@@ -219,6 +252,9 @@ export default function BillingPage() {
       setOpenCheckout(false);
       setOpenCheckoutTransactionId(null);
       setActionError(null);
+      setTrialCheckoutDialog(null);
+      setTrialCheckoutError(null);
+      trialSnapshotRef.current = null;
       setIsLoading(false);
       return;
     }
@@ -242,6 +278,17 @@ export default function BillingPage() {
       setEntitlements(entitlementsResponse);
       setSubscription(subscriptionResponse);
       setOfferedPlans(offeredPlansResponse);
+      trialSnapshotRef.current = {
+        entitlements: entitlementsResponse,
+        loadedAt: entitlementsRequestedAt,
+      };
+      if (
+        subscriptionResponse !== null ||
+        entitlementsResponse.status !== "active"
+      ) {
+        setTrialCheckoutDialog(null);
+        setTrialCheckoutError(null);
+      }
       if (subscriptionResponse !== null && !userSelectedIntervalRef.current) {
         setSelectedInterval(subscriptionResponse.interval);
       }
@@ -379,9 +426,12 @@ export default function BillingPage() {
       }
       if (!options.background || (caught instanceof FactroveApiError && (caught.status === 401 || caught.status === 403))) {
         setChangeDialog(null);
+        setTrialCheckoutDialog(null);
+        setTrialCheckoutError(null);
         setSubscription(null);
         setOfferedPlans([]);
         setEntitlements(null);
+        trialSnapshotRef.current = null;
         setOpenCheckout(false);
         setOpenCheckoutTransactionId(null);
         setIsLoading(false);
@@ -403,28 +453,94 @@ export default function BillingPage() {
     [handleActionError, loadData],
   );
 
-  const subscribe = useCallback(
+  const startCheckout = useCallback(
     async (plan: OfferedPlan, extraSeats: number) => {
       const client = createWebClient();
       setActionError(null);
 
-      try {
-        const response = await client.createCheckoutSession({
-          plan: plan.key,
-          interval: plan.interval,
-          extraSeats,
-        });
+      const response = await client.createCheckoutSession({
+        plan: plan.key,
+        interval: plan.interval,
+        extraSeats,
+      });
 
-        if (organizationIdRef.current !== null) {
-          removeSessionStorage(checkoutRejectedStorageKey(organizationIdRef.current, "pending-return"));
-        }
-        redirectToSafeUrl(response.url);
+      if (organizationIdRef.current !== null) {
+        removeSessionStorage(checkoutRejectedStorageKey(organizationIdRef.current, "pending-return"));
+      }
+      redirectToSafeUrl(response.url);
+    },
+    [redirectToSafeUrl],
+  );
+
+  const subscribe = useCallback(
+    async (plan: OfferedPlan, extraSeats: number) => {
+      try {
+        await startCheckout(plan, extraSeats);
       } catch (caught) {
         await handleFailedAction(caught);
       }
     },
-    [handleFailedAction, redirectToSafeUrl],
+    [handleFailedAction, startCheckout],
   );
+
+  const restoreTrialCheckoutFocus = useCallback(() => {
+    const target = trialCheckoutReturnFocusRef.current;
+    trialCheckoutReturnFocusRef.current = null;
+    focusEnabled(target);
+  }, []);
+
+  const cancelTrialCheckout = useCallback(() => {
+    if (trialCheckoutPendingRef.current) {
+      return;
+    }
+
+    setTrialCheckoutDialog(null);
+    setTrialCheckoutError(null);
+  }, []);
+
+  const confirmTrialCheckout = useCallback(async () => {
+    const target = trialCheckoutDialog;
+    if (trialCheckoutPendingRef.current || target === null) {
+      return;
+    }
+
+    trialCheckoutPendingRef.current = true;
+    setTrialCheckoutPending(true);
+    setTrialCheckoutError(null);
+    trialCheckoutConfirmRef.current?.focus();
+
+    try {
+      await startCheckout(target.plan, target.extraSeats);
+      if (mountedRef.current) {
+        setTrialCheckoutDialog(null);
+      }
+    } catch (caught) {
+      if (!mountedRef.current) {
+        return;
+      }
+
+      if (caught instanceof FactroveApiError) {
+        if (caught.status === 401) {
+          window.location.assign(authPageHref("login", "/billing"));
+          return;
+        }
+
+        if (caught.status === 403 && caught.code === "FORBIDDEN") {
+          await loadData();
+          if (mountedRef.current) setActionError(caught.message);
+          return;
+        }
+
+        setTrialCheckoutError(caught.message);
+        return;
+      }
+
+      setTrialCheckoutError("Checkout could not be opened. Try again.");
+    } finally {
+      trialCheckoutPendingRef.current = false;
+      if (mountedRef.current) setTrialCheckoutPending(false);
+    }
+  }, [loadData, startCheckout, trialCheckoutDialog]);
 
   const openPortal = useCallback(async () => {
     const client = createWebClient();
@@ -558,6 +674,11 @@ export default function BillingPage() {
   }, [checkoutCanceled, isLoading]);
 
   const bannerText = entitlements?.banner?.text;
+  const trialPlanSeats =
+    offeredPlans.find((plan) => plan.key === "team")?.includedSeats ?? null;
+  const trialSeats = trialPlanSeats ?? entitlements?.limits.members ?? null;
+  const isTrialOrganization =
+    subscription === null && entitlements?.status === "active";
   const matchingPlan =
     subscription !== null
       ? offeredPlans.find(
@@ -969,7 +1090,7 @@ export default function BillingPage() {
                               plan.price.currency,
                             )}
                             <span className="text-sm font-normal text-muted-foreground">
-                              {` / ${plan.interval}`}
+                              {` / ${plan.interval} + tax`}
                             </span>
                           </p>
                           {plan.allowsExtraSeats && (
@@ -983,7 +1104,7 @@ export default function BillingPage() {
                                   (plan.extraSeatPrice?.amount ?? 0) * planExtraSeats,
                                 plan.price.currency,
                               )}{" / "}
-                              {plan.interval}. Total seats:{" "}
+                              {plan.interval} + tax. Total seats:{" "}
                               {plan.includedSeats + planExtraSeats}.
                             </span>
                           )}
@@ -995,7 +1116,7 @@ export default function BillingPage() {
                                 plan.extraSeatPrice.amount,
                                 plan.extraSeatPrice.currency,
                               )}{" "}
-                              per extra seat / {plan.interval}
+                              per extra seat / {plan.interval} + tax
                             </p>
                           )}
 
@@ -1069,7 +1190,37 @@ export default function BillingPage() {
                                   )}
 
                                   <Button
-                                    onClick={() => {
+                                    aria-haspopup={
+                                      isTrialOrganization ? "dialog" : undefined
+                                    }
+                                    onClick={(event) => {
+                                      if (isTrialOrganization) {
+                                        const clickedAt = Date.now();
+                                        const trialSnapshot = trialSnapshotRef.current;
+                                        const trialState = trialCheckoutState({
+                                          bannerText:
+                                            trialSnapshot?.entitlements.banner
+                                              ?.text ?? bannerText,
+                                          loadedAt:
+                                            trialSnapshot?.loadedAt ?? clickedAt,
+                                          now: clickedAt,
+                                        });
+                                        if (trialState.expired) {
+                                          void subscribe(plan, extraSeats);
+                                          return;
+                                        }
+                                        trialCheckoutReturnFocusRef.current =
+                                          event.currentTarget;
+                                        setTrialCheckoutError(null);
+                                        setTrialCheckoutDialog({
+                                          plan,
+                                          extraSeats,
+                                          trialDaysRemaining:
+                                            trialState.daysRemaining,
+                                        });
+                                        return;
+                                      }
+
                                       void subscribe(plan, extraSeats);
                                     }}
                                   >
@@ -1120,6 +1271,40 @@ export default function BillingPage() {
                       if (mountedRef.current) setActionError(message);
                     });
                   }}
+                />
+              )}
+
+              {trialCheckoutDialog !== null && isTrialOrganization && (
+                <ConfirmDialog
+                  id="trial-checkout-confirm"
+                  testId="trial-checkout-dialog"
+                  title={`Subscribe to ${formatPlanName(
+                    trialCheckoutDialog.plan.key,
+                  )} ${formatIntervalAdjective(
+                    trialCheckoutDialog.plan.interval,
+                  )}`}
+                  description={trialCheckoutNoticeDescription({
+                    trialDaysRemaining:
+                      trialCheckoutDialog.trialDaysRemaining,
+                    trialSeats,
+                    selectedPlanSeats:
+                      trialCheckoutDialog.plan.includedSeats,
+                  })}
+                  error={trialCheckoutError}
+                  confirmChildren={
+                    trialCheckoutPending
+                      ? "Opening checkout…"
+                      : "Continue to checkout"
+                  }
+                  pending={trialCheckoutPending}
+                  pendingBlocksCancel
+                  scrollable
+                  onCancel={cancelTrialCheckout}
+                  onConfirm={() => void confirmTrialCheckout()}
+                  onClosed={restoreTrialCheckoutFocus}
+                  dialogRef={trialCheckoutDialogRef}
+                  cancelRef={trialCheckoutCancelRef}
+                  confirmRef={trialCheckoutConfirmRef}
                 />
               )}
             </>

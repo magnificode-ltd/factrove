@@ -32,7 +32,11 @@ describe("getEntitlementsForOrganization", () => {
     await expect(getEntitlementsWithOrganization({
       getContext: vi.fn().mockResolvedValue({ organization: { id: "org-1" } }),
       getEntitlements,
-    })).resolves.toEqual({ organizationId: "org-1", entitlements });
+    })).resolves.toEqual({
+      organizationId: "org-1",
+      entitlements,
+      entitlementsRequestedAt: expect.any(Number),
+    });
     expect(getEntitlements).toHaveBeenCalledOnce();
   });
 });
