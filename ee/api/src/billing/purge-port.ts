@@ -66,9 +66,11 @@ export class CoreOrgPurge implements OrgPurge {
           claimOrganizationArtifacts: (id) =>
             this.prisma.$transaction(
               async (tx) => {
-                // Hold this transaction-scoped lock until commit, across every recheck, so another
-                // lifecycle run cannot proceed with the same purge while this one is deciding to commit.
+                // Hold the lifecycle lock until commit, across every recheck, so another lifecycle
+                // run cannot proceed with this purge while it is deciding whether to commit.
                 await lockOrganizationPurge(tx);
+                // Checkout and subscription writes take this organization lock before changing
+                // access, so once both locks are held they cannot commit until this purge ends.
                 await lockOrganization(tx, id);
                 if (!(await recheck(tx))) {
                   skipped = true;

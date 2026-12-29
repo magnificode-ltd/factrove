@@ -184,37 +184,41 @@ describe("organization invitations", () => {
   });
 
   it("does not return invitation emails when the session is revoked while the list waits", async () => {
-    const ada = await owner("revoked-invitations");
-    const invited = nextEmail("revoked-invitation");
-    const created = await postJson("/organization/invitations", ada.cookie, { email: invited });
-    expect(created.response.status).toBe(201);
-    const session = await prisma.session.findFirstOrThrow({ where: { userId: ada.userId } });
-    const revoked = await revokeSessionWhileWaitingOnUserLock(ada.userId, session.id, ada.cookie, "/organization/invitations");
-    expect(revoked.response.status).toBe(401);
-    expect(revoked.body.error?.code).toBe("UNAUTHENTICATED");
-    expect(revoked.body.invitations).toBeUndefined();
-    expect(JSON.stringify(revoked.body)).not.toContain(invited);
+    await withRepeatableReadDatabase(async () => {
+      const ada = await owner("revoked-invitations");
+      const invited = nextEmail("revoked-invitation");
+      const created = await postJson("/organization/invitations", ada.cookie, { email: invited });
+      expect(created.response.status).toBe(201);
+      const session = await prisma.session.findFirstOrThrow({ where: { userId: ada.userId } });
+      const revoked = await revokeSessionWhileWaitingOnUserLock(ada.userId, session.id, ada.cookie, "/organization/invitations");
+      expect(revoked.response.status).toBe(401);
+      expect(revoked.body.error?.code).toBe("UNAUTHENTICATED");
+      expect(revoked.body.invitations).toBeUndefined();
+      expect(JSON.stringify(revoked.body)).not.toContain(invited);
+    });
   });
 
   it("does not return member emails when the session is revoked while the list waits", async () => {
-    const ada = await owner("revoked-members");
-    const bea = await register({ email: nextEmail("revoked-member"), password: "password-123", name: "Bea Member" });
-    await prisma.member.create({
-      data: {
-        id: randomUUID(),
-        organizationId: ada.organizationId,
-        userId: bea.userId,
-        role: "member",
-        createdAt: new Date(),
-      },
+    await withRepeatableReadDatabase(async () => {
+      const ada = await owner("revoked-members");
+      const bea = await register({ email: nextEmail("revoked-member"), password: "password-123", name: "Bea Member" });
+      await prisma.member.create({
+        data: {
+          id: randomUUID(),
+          organizationId: ada.organizationId,
+          userId: bea.userId,
+          role: "member",
+          createdAt: new Date(),
+        },
+      });
+      const session = await prisma.session.findFirstOrThrow({ where: { userId: ada.userId } });
+      const revoked = await revokeSessionWhileWaitingOnUserLock(ada.userId, session.id, ada.cookie, "/organization/members");
+      expect(revoked.response.status).toBe(401);
+      expect(revoked.body.error?.code).toBe("UNAUTHENTICATED");
+      expect(revoked.body.members).toBeUndefined();
+      expect(JSON.stringify(revoked.body)).not.toContain(ada.email);
+      expect(JSON.stringify(revoked.body)).not.toContain(bea.email);
     });
-    const session = await prisma.session.findFirstOrThrow({ where: { userId: ada.userId } });
-    const revoked = await revokeSessionWhileWaitingOnUserLock(ada.userId, session.id, ada.cookie, "/organization/members");
-    expect(revoked.response.status).toBe(401);
-    expect(revoked.body.error?.code).toBe("UNAUTHENTICATED");
-    expect(revoked.body.members).toBeUndefined();
-    expect(JSON.stringify(revoked.body)).not.toContain(ada.email);
-    expect(JSON.stringify(revoked.body)).not.toContain(bea.email);
   });
 
   it("creates, lists, resends, and revokes without returning a secret", async () => {
@@ -989,6 +993,39 @@ describe("organization invitations", () => {
         }
       }
       await client.end();
+    }
+  }
+
+  async function withRepeatableReadDatabase(run: () => Promise<void>): Promise<void> {
+    if (!isolated) {
+      throw new Error("The isolated database is not available.");
+    }
+    const admin = new Client({ connectionString: isolated.adminUrl });
+    await admin.connect();
+    let settingChanged = false;
+    try {
+      await admin.query(`ALTER DATABASE "${isolated.databaseName}" SET default_transaction_isolation = 'repeatable read'`);
+      settingChanged = true;
+      const appPrisma = app.get(PrismaService);
+      await appPrisma.$disconnect();
+      await appPrisma.$connect();
+      await prisma.$disconnect();
+      await prisma.$connect();
+      const rows = await appPrisma.$queryRaw<Array<{ setting: string }>>`
+        SELECT current_setting('default_transaction_isolation') AS setting
+      `;
+      expect(rows[0]?.setting).toBe("repeatable read");
+      await run();
+    } finally {
+      if (settingChanged) {
+        await admin.query(`ALTER DATABASE "${isolated.databaseName}" RESET default_transaction_isolation`);
+      }
+      await admin.end();
+      const appPrisma = app.get(PrismaService);
+      await appPrisma.$disconnect();
+      await appPrisma.$connect();
+      await prisma.$disconnect();
+      await prisma.$connect();
     }
   }
 });

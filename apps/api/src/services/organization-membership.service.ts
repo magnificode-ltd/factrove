@@ -76,19 +76,22 @@ export class OrganizationMembershipService {
     const actor = await this.requireOwner(request);
     const limit = readLimit(query.limit);
     const cursor = readCursor(query.cursor);
-    const page = await this.prisma.$transaction(async (tx) => {
-      await this.lockOwner(tx, actor);
-      const page = await this.organizations.listInvitations(
-        tx,
-        actor.organization.id,
-        limit + 1,
-        cursor,
-      );
-      if (cursor !== null && !page.cursorValid) {
-        throw new ApiErrorException(400, "INVALID_REQUEST", CURSOR_MESSAGE);
-      }
-      return page;
-    });
+    const page = await this.prisma.$transaction(
+      async (tx) => {
+        await this.lockOwner(tx, actor);
+        const page = await this.organizations.listInvitations(
+          tx,
+          actor.organization.id,
+          limit + 1,
+          cursor,
+        );
+        if (cursor !== null && !page.cursorValid) {
+          throw new ApiErrorException(400, "INVALID_REQUEST", CURSOR_MESSAGE);
+        }
+        return page;
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+    );
     const visible = page.rows.slice(0, limit);
     const last = visible[visible.length - 1];
     return {
@@ -101,38 +104,41 @@ export class OrganizationMembershipService {
     const actor = await this.requireMember(request);
     const limit = readLimit(query.limit);
     const cursor = readCursor(query.cursor);
-    return this.prisma.$transaction(async (tx) => {
-      // Lock order: the acting user, then that membership. This read does not lock
-      // organization, invitation, or apikey rows.
-      const user = await this.organizations.lockUser(tx, actor.user.id);
-      if (!user || !(await this.organizations.sessionIsCurrent(tx, actor.sessionId, actor.user.id))) {
-        throw new ApiErrorException(401, "UNAUTHENTICATED", "Sign in to continue.");
-      }
-      const membership = await this.organizations.membershipShare(tx, actor.user.id, actor.organization.id);
-      if (!membership) {
-        throw new ApiErrorException(403, "ORGANIZATION_SETUP_REQUIRED", "Create an organization to continue.");
-      }
-      const page = await this.organizations.listMembers(
-        tx,
-        actor.organization.id,
-        limit + 1,
-        cursor,
-      );
-      if (cursor !== null && !page.cursorValid) {
-        throw new ApiErrorException(400, "INVALID_REQUEST", CURSOR_MESSAGE);
-      }
-      const visible = page.rows.slice(0, limit);
-      const last = visible[visible.length - 1];
-      const pending = membership.role === "owner"
-        ? await this.organizations.listPendingInvitations(tx, actor.organization.id, INVITATION_LIST_MAX_LIMIT)
-        : [];
-      return {
-        caller: { id: membership.id, role: memberRole(membership.role) },
-        members: visible.map(toMember),
-        invitations: pending.map(toInvitation),
-        nextCursor: page.rows.length > limit && last ? last.id : null,
-      };
-    });
+    return this.prisma.$transaction(
+      async (tx) => {
+        // Lock order: the acting user, then that membership. This read does not lock
+        // organization, invitation, or apikey rows.
+        const user = await this.organizations.lockUser(tx, actor.user.id);
+        if (!user || !(await this.organizations.sessionIsCurrent(tx, actor.sessionId, actor.user.id))) {
+          throw new ApiErrorException(401, "UNAUTHENTICATED", "Sign in to continue.");
+        }
+        const membership = await this.organizations.membershipShare(tx, actor.user.id, actor.organization.id);
+        if (!membership) {
+          throw new ApiErrorException(403, "ORGANIZATION_SETUP_REQUIRED", "Create an organization to continue.");
+        }
+        const page = await this.organizations.listMembers(
+          tx,
+          actor.organization.id,
+          limit + 1,
+          cursor,
+        );
+        if (cursor !== null && !page.cursorValid) {
+          throw new ApiErrorException(400, "INVALID_REQUEST", CURSOR_MESSAGE);
+        }
+        const visible = page.rows.slice(0, limit);
+        const last = visible[visible.length - 1];
+        const pending = membership.role === "owner"
+          ? await this.organizations.listPendingInvitations(tx, actor.organization.id, INVITATION_LIST_MAX_LIMIT)
+          : [];
+        return {
+          caller: { id: membership.id, role: memberRole(membership.role) },
+          members: visible.map(toMember),
+          invitations: pending.map(toInvitation),
+          nextCursor: page.rows.length > limit && last ? last.id : null,
+        };
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
+    );
   }
 
   async create(request: HeaderSource, body: unknown): Promise<InvitationEnvelope> {

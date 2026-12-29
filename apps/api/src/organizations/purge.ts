@@ -1,15 +1,16 @@
 import { Prisma } from "@prisma/client";
 
-// One transaction-scoped lock serializes every path that claims or purges
-// organization content. Take it first in the destructive transaction and hold
-// it through the final eligibility recheck and commit, so a concurrent purge
-// cannot enter while that transaction is deciding whether to commit.
-export const ORG_PURGE_LOCK_KEY = 4_217_003;
+// One transaction-scoped lock serializes lifecycle work and every path that
+// claims or purges organization content. Take it first in the destructive
+// transaction and hold it through the final eligibility recheck and commit, so
+// a concurrent purge or lifecycle step cannot enter while that transaction is
+// deciding whether to commit.
+export const LIFECYCLE_LOCK_KEY = 4_217_001;
 
 export async function lockOrganizationPurge(
   db: Pick<Prisma.TransactionClient, "$executeRaw">,
 ): Promise<void> {
-  await db.$executeRaw`SELECT pg_advisory_xact_lock(${ORG_PURGE_LOCK_KEY}::bigint)`;
+  await db.$executeRaw`SELECT pg_advisory_xact_lock(${LIFECYCLE_LOCK_KEY}::bigint)`;
 }
 
 export type PurgeOrganizationContentDeps = {
