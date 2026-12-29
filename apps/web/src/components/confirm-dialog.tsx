@@ -6,7 +6,8 @@ import { Button } from "@/components/ui/button";
 
 /**
  * A modal confirmation. The page behind it is inert, focus starts on Cancel and stays inside, and
- * Escape cancels. The confirm button stays focusable while the request is pending.
+ * Escape cancels unless cancellation is blocked while pending. The confirm button stays focusable
+ * while the request is pending.
  */
 export function ConfirmDialog({
   id,
@@ -16,6 +17,8 @@ export function ConfirmDialog({
   error,
   confirmChildren,
   pending,
+  pendingBlocksCancel = false,
+  scrollable = false,
   onCancel,
   onConfirm,
   onClosed,
@@ -30,6 +33,8 @@ export function ConfirmDialog({
   error: string | null;
   confirmChildren: ReactNode;
   pending: boolean;
+  pendingBlocksCancel?: boolean;
+  scrollable?: boolean;
   onCancel: () => void;
   onConfirm: () => void;
   /** Runs after the page is interactive again, including when the caller unmounts the dialog. */
@@ -39,8 +44,12 @@ export function ConfirmDialog({
   confirmRef: Ref<HTMLButtonElement> & RefObject<HTMLButtonElement | null>;
 }) {
   const overlayRef = useRef<HTMLDivElement>(null);
-  const handlers = useRef({ onCancel, onClosed });
-  handlers.current = { onCancel, onClosed };
+  const handlers = useRef({ onCancel, onClosed, cancelBlocked: false });
+  handlers.current = {
+    onCancel,
+    onClosed,
+    cancelBlocked: pendingBlocksCancel && pending,
+  };
   const titleId = useId();
   const descriptionId = useId();
 
@@ -61,6 +70,9 @@ export function ConfirmDialog({
         return;
       }
       event.preventDefault();
+      if (handlers.current.cancelBlocked) {
+        return;
+      }
       handlers.current.onCancel();
     };
     const onFocusIn = (event: FocusEvent) => {
@@ -83,7 +95,9 @@ export function ConfirmDialog({
       }
       document.removeEventListener("keydown", onKeyDown);
       document.removeEventListener("focusin", onFocusIn);
-      handlers.current.onClosed();
+      if (overlay !== null && !overlay.isConnected) {
+        handlers.current.onClosed();
+      }
     };
   }, [cancelRef, confirmRef, dialogRef]);
 
@@ -124,7 +138,7 @@ export function ConfirmDialog({
         aria-labelledby={titleId}
         aria-describedby={descriptionId}
         data-testid={testId}
-        className="w-full max-w-md overflow-hidden rounded-[14px] border border-border bg-white p-5 shadow-[0_24px_48px_-24px_color-mix(in_srgb,var(--peri-d)_60%,transparent)]"
+        className={`${scrollable ? "max-h-[min(40rem,calc(100dvh-2rem))] overflow-y-auto" : "overflow-hidden"} w-full max-w-md rounded-[14px] border border-border bg-white p-5 shadow-[0_24px_48px_-24px_color-mix(in_srgb,var(--peri-d)_60%,transparent)]`}
         onKeyDown={trapTab}
       >
         <h2 id={titleId} className="break-words text-lg font-extrabold tracking-tight text-ink">
@@ -139,7 +153,7 @@ export function ConfirmDialog({
           </p>
         ) : null}
         <div className="mt-5 flex flex-wrap justify-end gap-2">
-          <Button ref={cancelRef} type="button" variant="outline" className="h-10 max-w-full bg-white" onClick={onCancel}>
+          <Button ref={cancelRef} type="button" variant="outline" className="h-10 max-w-full bg-white" disabled={pendingBlocksCancel && pending} onClick={onCancel}>
             Cancel
           </Button>
           <Button
