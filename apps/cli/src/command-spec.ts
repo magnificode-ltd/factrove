@@ -89,11 +89,14 @@ id when a name is ambiguous. --project cannot be used with --artifactId.
 Inside a git repository with factrove.json at the repository root, a new upload
 attaches that project automatically and defaults --type to tech_spec when --type
 is omitted. --project overrides factrove.json. --no-project ignores factrove.json
-and uploads without a project; it cannot be combined with --project. When
-factrove.json is missing, the upload has no project and prints a hint to run
-\`factrove project init\`. If factrove.json names a project you cannot access,
-upload fails for lack of permissions and asks on a terminal whether to upload
-without a project; pass --no-project in scripts or with --json.
+and uploads without a project; it cannot be combined with --project or
+--artifactId. Replacing content keeps the artifact's project link; use
+\`factrove project unlink <artifact-id>\` to remove it. When factrove.json is
+missing, the upload has no project and prints a hint to run
+\`factrove project init\` to stderr, including with --json. If factrove.json
+names a project you cannot access, upload fails for lack of permissions and
+asks on a terminal whether to upload without a project; pass --no-project in
+scripts or with --json.
 Before upload, a Markdown file that starts like an HTML document, or an HTML file
 with no HTML tags, stops with an error. --force skips that check.
 
@@ -103,7 +106,7 @@ Options:
   --access <private|org_shared>  Who can see a new artifact (default: private).
   --type <tech_spec|general>     Artifact type (default: general; tech_spec with factrove.json). On replace, sets the type.
   --project <name|id>            Link a new artifact to this project (overrides factrove.json).
-  --no-project                   Ignore factrove.json and upload without a project.
+  --no-project                   Ignore factrove.json and upload without a project. Cannot combine with --project or --artifactId.
   --force                        Upload even when the content does not match the extension.
   --json                         Print one JSON line.
 `;
@@ -206,6 +209,7 @@ export const PROJECT_HELP = `Usage: factrove project <subcommand> [options]
 
 Manage projects in your organization and link artifacts to them.
 A project reference is a UUID or an exact project name (case-insensitive).
+A <name|id> value that is a UUID is treated as a project id.
 Use the project id when a name matches no project or more than one project.
 
 Subcommands:
@@ -215,7 +219,7 @@ Subcommands:
   rename <name|id> --name <new> [--json]                         Rename a project.
   set-repo <name|id> --repo-domain <domain> --repo-id <slug> [--json]  Set a project's repository.
   set-repo <name|id> --clear-repo [--json]                       Clear a project's repository.
-  delete <name|id> [--json]                                      Delete a project.
+  delete <name|id> [--yes] [--json]                              Delete a project.
   link <artifact-id> --project <name|id> [--json]                Link an artifact to a project.
   unlink <artifact-id> [--json]                                  Unlink an artifact from its project.
 
@@ -226,7 +230,7 @@ Options:
   --project <name|id>     Project for upload, list, or project link.
   --name <name>           Project name for rename or init.
   --force                 On init, overwrite an existing factrove.json.
-  --yes                   On init, skip prompts and use defaults.
+  --yes                   On delete, skip the confirmation prompt. On init, skip prompts and use defaults.
   --json                  Print one JSON line.
 `;
 
@@ -320,7 +324,7 @@ export const cliFlags: readonly CliFlagSpec[] = [
     kind: "boolean",
     store: "noProject",
     documented: true,
-    description: "On upload, ignore factrove.json and upload without a project. Cannot be combined with --project.",
+    description: "On upload, ignore factrove.json and upload without a project. Cannot be combined with --project or --artifactId; use factrove project unlink <artifact-id> to remove the project link.",
     appliesTo: ["upload"],
   },
   {
@@ -367,7 +371,7 @@ export const cliFlags: readonly CliFlagSpec[] = [
     kind: "boolean",
     store: "yes",
     documented: true,
-    description: "Delete without a confirmation prompt. On project init, skip prompts and use defaults.",
+    description: "On delete and project delete, skip the confirmation prompt. On project init, skip prompts and use defaults.",
     appliesTo: ["delete", "project"],
   },
   {
@@ -610,9 +614,9 @@ export const cliReferenceNotes: Record<string, string> = {
     "",
     "`--type tech_spec` or `--type general` sets the artifact type. A new artifact defaults to `general` when `--type` is omitted. `tech_spec` is for specs, design docs, and implementation plans a coding agent should retrieve as context. `general` is usually not that context, such as a document for a QA or marketing person. `--artifactId` replaces content and prints the same id. Pass `--type` with `--artifactId` to set the type in that replace. Omit `--type` and the current type stays. The API keeps the current access and any share token. `--access` with `--artifactId` is rejected before a request is sent. Only the owner can replace. Anyone else gets `404 ARTIFACT_NOT_FOUND`.",
     "",
-    "`--project <name|id>` links a new artifact to a project in the caller's active organization. A project reference is a UUID or an exact project name (case-insensitive). Use the project id when a name matches no project or more than one project. `--project` cannot be combined with `--artifactId`; use `factrove project link` to change an existing artifact's project. `--no-project` cannot be combined with `--project`.",
+    "`--project <name|id>` links a new artifact to a project in the caller's active organization. A project reference is a UUID or an exact project name (case-insensitive). Use the project id when a name matches no project or more than one project. `--project` cannot be combined with `--artifactId`; use `factrove project link` to change an existing artifact's project. `--no-project` cannot be combined with `--project` or `--artifactId`; use `factrove project unlink <artifact-id>` to remove an existing artifact's project link.",
     "",
-    "Inside a git repository with `factrove.json` at the repository root, a new upload attaches that project automatically and defaults `--type` to `tech_spec` when `--type` is omitted. The CLI finds the file from any subdirectory by resolving the git root; outside a git repository it skips `factrove.json` completely. `--project` overrides `factrove.json` and does not apply the `tech_spec` default. `--no-project` ignores `factrove.json` and uploads without a project. When `factrove.json` is missing inside a git repository, upload runs unlinked and prints a hint to run `factrove project init` to stderr. An invalid or unreadable `factrove.json` fails with `INVALID_INPUT` and its path. If `factrove.json` names a project the caller cannot access, upload fails for lack of permissions and asks on a terminal whether to upload without a project; with `--json` or non-terminal stdin it fails and points to `--no-project`. This auto-attach and `tech_spec` default are behavior changes for scripts run inside a linked repository; pass `--project` or `--no-project` explicitly.",
+    "Inside a git repository with `factrove.json` at the repository root, a new upload attaches that project automatically and defaults `--type` to `tech_spec` when `--type` is omitted. The CLI finds the file from any subdirectory by resolving the git root; outside a git repository it skips `factrove.json` completely. `--project` overrides `factrove.json` and does not apply the `tech_spec` default. `--no-project` ignores `factrove.json` and uploads without a project. When `factrove.json` is missing inside a git repository, upload runs unlinked and prints a hint to run `factrove project init` to stderr, including with `--json`; stdout stays a JSON line. An invalid or unreadable `factrove.json` fails with `INVALID_INPUT` and its path. If `factrove.json` names a project the caller cannot access, upload fails for lack of permissions and asks on a terminal whether to upload without a project; with `--json` or non-terminal stdin it fails and points to `--no-project`. This auto-attach and `tech_spec` default are behavior changes for scripts run inside a linked repository; pass `--project` or `--no-project` explicitly.",
     "",
     "The file must be non-empty UTF-8 `.html`, `.htm`, `.md`, or `.markdown` and at most 10,485,760 bytes. The extension chooses the stored format. Before the request, a Markdown file that looks like a full HTML document, or an HTML file with no HTML tags, is rejected. `--force` skips that check. The API does not. `--access org_shared` requires a current organization membership. Signup does not create one. Name it in the web app after you sign in. See [Concepts](/concepts#organization-membership).",
     "",
@@ -719,7 +723,7 @@ export const cliReferenceNotes: Record<string, string> = {
     "",
     "`factrove project create <name> [--repo-domain <domain> --repo-id <slug>]` creates a project and prints only its id. `--json` prints one `{ project }` line. `--repo-domain` and `--repo-id` must be supplied together; the domain is a hostname such as `github.com` and the repository id is a slash-separated path such as `acme/backend`. Linked repositories are unique per organization; a duplicate pair is `409 PROJECT_CONFLICT`.",
     "",
-    "`factrove project rename <name|id> --name <new>` prints `Renamed {id}.`. `factrove project set-repo <name|id> --repo-domain <domain> --repo-id <slug>` prints `Updated the repository for {id}.`; `--clear-repo` clears both fields and prints `Cleared the repository for {id}.`. `factrove project delete <name|id>` deletes the project and prints `Deleted {id}.`. JSON mode prints the returned `{ project }` envelope for create, rename, and set-repo, and `{\"deleted\":true,\"id\":\"…\"}` for delete.",
+    "`factrove project rename <name|id> --name <new>` prints `Renamed {id}.`. `factrove project set-repo <name|id> --repo-domain <domain> --repo-id <slug>` prints `Updated the repository for {id}.`; `--clear-repo` clears both fields and prints `Cleared the repository for {id}.`. `factrove project delete <name|id>` deletes the project and prints `Deleted {id}.`; its artifacts are kept but unlinked. A terminal asks `Delete project {name|id}?` and continues only for `y` or `yes`; anything else cancels. When stdin is not a terminal or `--json` is used, pass `--yes`. JSON mode prints the returned `{ project }` envelope for create, rename, and set-repo, and `{\"deleted\":true,\"id\":\"…\"}` for delete.",
     "",
     "`factrove project link <artifact-id> --project <name|id>` links an artifact to a project and prints `Linked {artifact-id} to {project-id}.` `factrove project unlink <artifact-id>` removes the link and prints `Unlinked {artifact-id}.`. Both print the updated `{ artifact }` envelope in JSON. A project reference is a UUID or an exact project name (case-insensitive); use the project id when a name matches no project or more than one project.",
     "",

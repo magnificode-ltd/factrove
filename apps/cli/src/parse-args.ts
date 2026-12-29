@@ -131,6 +131,7 @@ export type ProjectInvocation =
       kind: "project";
       subcommand: "delete";
       reference: string;
+      skipConfirm: boolean;
     })
   | (CommandOptions & {
       kind: "project";
@@ -461,6 +462,7 @@ export function parseCliArgs(argv: readonly string[], env: NodeJS.ProcessEnv = p
   const isProjectSetRepo = command === "project" && projectSubcommand === "set-repo";
   const isProjectLink = command === "project" && projectSubcommand === "link";
   const isProjectInit = command === "project" && projectSubcommand === "init";
+  const isProjectDelete = command === "project" && projectSubcommand === "delete";
   if (command !== "share" && (password !== undefined || removePassword !== undefined)) {
     throw new CliError("INVALID_INPUT", "Password options are only valid for the share command.");
   }
@@ -479,8 +481,8 @@ export function parseCliArgs(argv: readonly string[], env: NodeJS.ProcessEnv = p
   if (command !== "upload" && command !== "list" && command !== "update" && artifactType !== undefined) {
     throw new CliError("INVALID_INPUT", "--type is only valid for the upload, list, and update commands.");
   }
-  if (command !== "delete" && !isProjectInit && yes) {
-    throw new CliError("INVALID_INPUT", "--yes is only valid for the delete and project init commands.");
+  if (command !== "delete" && !isProjectInit && !isProjectDelete && yes) {
+    throw new CliError("INVALID_INPUT", "--yes is only valid for the delete, project delete, and project init commands.");
   }
   if (command !== "delete" && command !== "upload" && !isProjectInit && force) {
     throw new CliError(
@@ -567,6 +569,12 @@ export function parseCliArgs(argv: readonly string[], env: NodeJS.ProcessEnv = p
       throw new CliError(
         "INVALID_INPUT",
         "--project cannot be used with --artifactId. Use factrove project link to change an artifact's project.",
+      );
+    }
+    if (artifactId !== undefined && noProject) {
+      throw new CliError(
+        "INVALID_INPUT",
+        "--no-project cannot be used with --artifactId. Use factrove project unlink <artifact-id>.",
       );
     }
     if (artifactId !== undefined && !ARTIFACT_ID.test(artifactId)) {
@@ -877,7 +885,7 @@ export function parseCliArgs(argv: readonly string[], env: NodeJS.ProcessEnv = p
       if (subArgs.length > 1) {
         throw new CliError("INVALID_INPUT", "Unexpected extra arguments.");
       }
-      return { kind: "project", subcommand: "delete", reference, ...options };
+      return { kind: "project", subcommand: "delete", reference, skipConfirm: yes, ...options };
     }
     if (subcommand === "link") {
       const artifact = subArgs[0];

@@ -57,6 +57,13 @@ describe("git remote URL parsing", () => {
     });
   });
 
+  it("parses self-hosted http URLs and strips user info and port", () => {
+    expect(parseGitRemoteUrl("http://user:secret@git.example.com:8080/acme/acme-backend.git")).toEqual({
+      repositoryProviderDomain: "git.example.com",
+      repositoryId: "acme/acme-backend",
+    });
+  });
+
   it("strips user info and normalizes domain and repository slug", () => {
     expect(parseGitRemoteUrl("https://user:secret@GitHub.com/Acme/Acme-Backend.git")).toEqual({
       repositoryProviderDomain: "github.com",

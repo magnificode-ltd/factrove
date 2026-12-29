@@ -10,6 +10,7 @@ Usage: factrove project <subcommand> [options]
 
 Manage projects in your organization and link artifacts to them.
 A project reference is a UUID or an exact project name (case-insensitive).
+A <name|id> value that is a UUID is treated as a project id.
 Use the project id when a name matches no project or more than one project.
 
 Subcommands:
@@ -19,7 +20,7 @@ Subcommands:
   rename <name|id> --name <new> [--json]                         Rename a project.
   set-repo <name|id> --repo-domain <domain> --repo-id <slug> [--json]  Set a project's repository.
   set-repo <name|id> --clear-repo [--json]                       Clear a project's repository.
-  delete <name|id> [--json]                                      Delete a project.
+  delete <name|id> [--yes] [--json]                              Delete a project.
   link <artifact-id> --project <name|id> [--json]                Link an artifact to a project.
   unlink <artifact-id> [--json]                                  Unlink an artifact from its project.
 
@@ -30,7 +31,7 @@ Options:
   --project <name|id>     Project for upload, list, or project link.
   --name <name>           Project name for rename or init.
   --force                 On init, overwrite an existing factrove.json.
-  --yes                   On init, skip prompts and use defaults.
+  --yes                   On delete, skip the confirmation prompt. On init, skip prompts and use defaults.
   --json                  Print one JSON line.
 ```
 
@@ -43,7 +44,7 @@ The help text above is exact. These flags are also accepted, including ones that
 - `--repo-domain <domain>` — Git host domain, without a scheme or path, such as github.com. Use with --repo-id on project create and project set-repo.
 - `--repo-id <slug>` — Slash-separated repository path, such as acme/backend. Use with --repo-domain on project create and project set-repo.
 - `--clear-repo` — Clear both repository fields on project set-repo.
-- `--yes` — Delete without a confirmation prompt. On project init, skip prompts and use defaults.
+- `--yes` — On delete and project delete, skip the confirmation prompt. On project init, skip prompts and use defaults.
 - `--force` — On delete, skip the confirmation prompt. On upload, skip the content-versus-extension check. On project init, overwrite an existing factrove.json.
 - `--json` — Print one JSON line (alias: --output json).
 - `--output <json|text>` — Print one JSON line when the value is json. --output text is the plain output.
@@ -59,7 +60,7 @@ The help text above is exact. These flags are also accepted, including ones that
 
 `factrove project create <name> [--repo-domain <domain> --repo-id <slug>]` creates a project and prints only its id. `--json` prints one `{ project }` line. `--repo-domain` and `--repo-id` must be supplied together; the domain is a hostname such as `github.com` and the repository id is a slash-separated path such as `acme/backend`. Linked repositories are unique per organization; a duplicate pair is `409 PROJECT_CONFLICT`.
 
-`factrove project rename <name|id> --name <new>` prints `Renamed {id}.`. `factrove project set-repo <name|id> --repo-domain <domain> --repo-id <slug>` prints `Updated the repository for {id}.`; `--clear-repo` clears both fields and prints `Cleared the repository for {id}.`. `factrove project delete <name|id>` deletes the project and prints `Deleted {id}.`. JSON mode prints the returned `{ project }` envelope for create, rename, and set-repo, and `{"deleted":true,"id":"…"}` for delete.
+`factrove project rename <name|id> --name <new>` prints `Renamed {id}.`. `factrove project set-repo <name|id> --repo-domain <domain> --repo-id <slug>` prints `Updated the repository for {id}.`; `--clear-repo` clears both fields and prints `Cleared the repository for {id}.`. `factrove project delete <name|id>` deletes the project and prints `Deleted {id}.`; its artifacts are kept but unlinked. A terminal asks `Delete project {name|id}?` and continues only for `y` or `yes`; anything else cancels. When stdin is not a terminal or `--json` is used, pass `--yes`. JSON mode prints the returned `{ project }` envelope for create, rename, and set-repo, and `{"deleted":true,"id":"…"}` for delete.
 
 `factrove project link <artifact-id> --project <name|id>` links an artifact to a project and prints `Linked {artifact-id} to {project-id}.` `factrove project unlink <artifact-id>` removes the link and prints `Unlinked {artifact-id}.`. Both print the updated `{ artifact }` envelope in JSON. A project reference is a UUID or an exact project name (case-insensitive); use the project id when a name matches no project or more than one project.
 

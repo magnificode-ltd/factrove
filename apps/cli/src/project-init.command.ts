@@ -140,7 +140,7 @@ export function parseGitRemoteUrl(remoteUrl: string): ParsedGitRemote {
     } catch {
       throw invalidRemoteFormat();
     }
-    if (url.protocol !== "https:" && url.protocol !== "ssh:" && url.protocol !== "git:") {
+    if (url.protocol !== "https:" && url.protocol !== "http:" && url.protocol !== "ssh:" && url.protocol !== "git:") {
       throw new CliError(
         "INVALID_INPUT",
         `Unsupported git remote scheme "${url.protocol}". ${REMOTE_FORMAT_GUIDANCE}`,
@@ -179,7 +179,7 @@ export function parseGitRemoteUrl(remoteUrl: string): ParsedGitRemote {
 }
 
 const REMOTE_FORMAT_GUIDANCE =
-  "Use https://, ssh://, git://, or a scp-like git@host:owner/repo.git URL.";
+  "Use https://, http://, ssh://, git://, or a scp-like git@host:owner/repo.git URL.";
 
 function invalidRemoteFormat(): CliError {
   return new CliError("INVALID_INPUT", `Could not parse the git remote URL. ${REMOTE_FORMAT_GUIDANCE}`);

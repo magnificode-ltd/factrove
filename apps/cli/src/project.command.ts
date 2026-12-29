@@ -1,3 +1,4 @@
+import { createInterface } from "node:readline/promises";
 import { Inject, Injectable } from "@nestjs/common";
 import type { FactroveProjectsClient } from "@factrove/api-client";
 import type { ProjectDto } from "@factrove/contracts";
@@ -108,6 +109,9 @@ export class ProjectCommand {
       return;
     }
     if (invocation.subcommand === "delete") {
+      if (!invocation.skipConfirm) {
+        await confirmProjectDelete(invocation.reference, invocation.json);
+      }
       await callApi(invocation.apiUrl, () => this.client.deleteProject(projectId));
       if (invocation.json) {
         process.stdout.write(`${JSON.stringify({ deleted: true, id: projectId })}\n`);
@@ -126,4 +130,38 @@ function projectLine(project: ProjectDto): string {
     ? ""
     : `  ${project.repositoryProviderDomain}/${project.repositoryId}`;
   return `${project.id}  ${project.name}${repository}\n`;
+}
+
+async function confirmProjectDelete(reference: string, json: boolean): Promise<void> {
+  if (json || !process.stdin.isTTY) {
+    throw new CliError(
+      "INVALID_INPUT",
+      "Delete needs confirmation. Pass --yes when stdin is not a terminal or when --json is used.",
+    );
+  }
+  const reader = createInterface({ input: process.stdin, output: process.stderr });
+  const abort = new AbortController();
+  const cancel = (): void => {
+    abort.abort();
+  };
+  reader.on("close", cancel);
+  process.on("SIGINT", cancel);
+  try {
+    const answer = await reader.question(
+      `Delete project ${reference}? Its artifacts are kept but unlinked. [y/N] `,
+      { signal: abort.signal },
+    );
+    const normalized = answer.trim().toLowerCase();
+    if (normalized !== "y" && normalized !== "yes") {
+      throw new CliError("INVALID_INPUT", "Delete cancelled.");
+    }
+  } catch (error) {
+    if (error instanceof CliError) {
+      throw error;
+    }
+    throw new CliError("INVALID_INPUT", "Delete cancelled.");
+  } finally {
+    process.off("SIGINT", cancel);
+    reader.close();
+  }
 }

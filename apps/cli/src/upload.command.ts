@@ -55,7 +55,7 @@ export class UploadCommand {
           if (type === undefined) {
             type = "tech_spec";
           }
-        } else if (repo.kind === "missing" && !invocation.json) {
+        } else if (repo.kind === "missing") {
           process.stderr.write("Hint: run `factrove project init` to link this repository to a project.\n");
         }
       }

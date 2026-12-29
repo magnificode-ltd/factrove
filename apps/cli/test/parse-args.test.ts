@@ -456,7 +456,7 @@ describe("endpoint and output flags", () => {
     expect(failure(["rename", "not-a-uuid", "--name", "Notes"], {}).message).toBe("Artifact id must be a UUID.");
     expect(failure(["delete"], {}).message).toMatch(/Missing artifact id/);
     expect(failure(["get", artifactId, "--yes"], {}).message).toBe(
-      "--yes is only valid for the delete and project init commands.",
+      "--yes is only valid for the delete, project delete, and project init commands.",
     );
     expect(failure(["get", artifactId, "--force"], {}).message).toBe(
       "--force is only valid for the delete, upload, and project init commands.",
@@ -491,6 +491,9 @@ describe("endpoint and output flags", () => {
     expect(parseCliArgs(["list"], isolated)).toMatchObject({ kind: "list", project: null, all: false });
     expect(failure(["upload", file, "--project", "Acme", "--artifactId", artifactId], {}).message).toMatch(
       /cannot be used with --artifactId/,
+    );
+    expect(failure(["upload", file, "--no-project", "--artifactId", artifactId], {}).message).toBe(
+      "--no-project cannot be used with --artifactId. Use factrove project unlink <artifact-id>.",
     );
     expect(failure(["upload", file, "--project", "Acme", "--no-project"], {}).message).toBe(
       "--no-project cannot be used with --project.",
@@ -613,6 +616,13 @@ describe("factrove project arguments", () => {
       kind: "project",
       subcommand: "delete",
       reference: projectId,
+      skipConfirm: false,
+    });
+    expect(parseCliArgs(["project", "delete", projectId, "--yes"], isolated)).toMatchObject({
+      kind: "project",
+      subcommand: "delete",
+      reference: projectId,
+      skipConfirm: true,
     });
     expect(parseCliArgs(["project", "link", artifactId, "--project", "Acme backend"], isolated)).toMatchObject({
       kind: "project",
@@ -785,11 +795,14 @@ id when a name is ambiguous. --project cannot be used with --artifactId.
 Inside a git repository with factrove.json at the repository root, a new upload
 attaches that project automatically and defaults --type to tech_spec when --type
 is omitted. --project overrides factrove.json. --no-project ignores factrove.json
-and uploads without a project; it cannot be combined with --project. When
-factrove.json is missing, the upload has no project and prints a hint to run
-\`factrove project init\`. If factrove.json names a project you cannot access,
-upload fails for lack of permissions and asks on a terminal whether to upload
-without a project; pass --no-project in scripts or with --json.
+and uploads without a project; it cannot be combined with --project or
+--artifactId. Replacing content keeps the artifact's project link; use
+\`factrove project unlink <artifact-id>\` to remove it. When factrove.json is
+missing, the upload has no project and prints a hint to run
+\`factrove project init\` to stderr, including with --json. If factrove.json
+names a project you cannot access, upload fails for lack of permissions and
+asks on a terminal whether to upload without a project; pass --no-project in
+scripts or with --json.
 Before upload, a Markdown file that starts like an HTML document, or an HTML file
 with no HTML tags, stops with an error. --force skips that check.
 
@@ -799,7 +812,7 @@ Options:
   --access <private|org_shared>  Who can see a new artifact (default: private).
   --type <tech_spec|general>     Artifact type (default: general; tech_spec with factrove.json). On replace, sets the type.
   --project <name|id>            Link a new artifact to this project (overrides factrove.json).
-  --no-project                   Ignore factrove.json and upload without a project.
+  --no-project                   Ignore factrove.json and upload without a project. Cannot combine with --project or --artifactId.
   --force                        Upload even when the content does not match the extension.
   --json                         Print one JSON line.
 `,
@@ -883,6 +896,7 @@ Options:
 
 Manage projects in your organization and link artifacts to them.
 A project reference is a UUID or an exact project name (case-insensitive).
+A <name|id> value that is a UUID is treated as a project id.
 Use the project id when a name matches no project or more than one project.
 
 Subcommands:
@@ -892,7 +906,7 @@ Subcommands:
   rename <name|id> --name <new> [--json]                         Rename a project.
   set-repo <name|id> --repo-domain <domain> --repo-id <slug> [--json]  Set a project's repository.
   set-repo <name|id> --clear-repo [--json]                       Clear a project's repository.
-  delete <name|id> [--json]                                      Delete a project.
+  delete <name|id> [--yes] [--json]                              Delete a project.
   link <artifact-id> --project <name|id> [--json]                Link an artifact to a project.
   unlink <artifact-id> [--json]                                  Unlink an artifact from its project.
 
@@ -903,7 +917,7 @@ Options:
   --project <name|id>     Project for upload, list, or project link.
   --name <name>           Project name for rename or init.
   --force                 On init, overwrite an existing factrove.json.
-  --yes                   On init, skip prompts and use defaults.
+  --yes                   On delete, skip the confirmation prompt. On init, skip prompts and use defaults.
   --json                  Print one JSON line.
 `,
   configure: `Usage: factrove configure [--api-key <key>] [--api-url <origin>] [--profile <name>]

@@ -199,7 +199,7 @@ describe("factrove upload", () => {
     const result = await runCli(["upload", source, "--access", "org_shared", "--json", "--api-url", stub.url]);
 
     expect(result.code).toBe(0);
-    expect(result.stderr).toBe("");
+    expect(result.stderr).toBe(missingRepoHint);
     expect(result.stdout).toBe(`${JSON.stringify(body)}\n`);
     expect(JSON.parse(result.stdout)).toEqual(body);
     const request = stub.requests[0];
@@ -535,7 +535,7 @@ describe("factrove upload", () => {
     const json = await runCli(["upload", fixturePath, "--api-url", stub.url, "--json"]);
     expect(json.stdout).toBe("");
     expect(json.stderr).toBe(
-      `${JSON.stringify({ error: { code: "STORAGE_UNAVAILABLE", message: "Object storage is unavailable." } })}\n`,
+      `${missingRepoHint}${JSON.stringify({ error: { code: "STORAGE_UNAVAILABLE", message: "Object storage is unavailable." } })}\n`,
     );
     expect(calls).toBe(2);
   });
@@ -545,12 +545,14 @@ describe("factrove upload", () => {
     const result = await runCli(["upload", fixturePath, "--api-url", `http://127.0.0.1:${port}`, "--json"]);
     expect(result.code).toBe(1);
     expect(result.stdout).toBe("");
-    expect(JSON.parse(result.stderr)).toEqual({
-      error: {
-        code: "NETWORK_ERROR",
-        message: `Could not reach the Factrove API at http://127.0.0.1:${port}.`,
-      },
-    });
+    expect(result.stderr).toBe(
+      `${missingRepoHint}${JSON.stringify({
+        error: {
+          code: "NETWORK_ERROR",
+          message: `Could not reach the Factrove API at http://127.0.0.1:${port}.`,
+        },
+      })}\n`,
+    );
   });
 
   it("runs the launcher with the caller directory as the CLI working directory", async () => {
@@ -579,7 +581,9 @@ describe("factrove upload", () => {
     );
     expect(result.code).toBe(0);
     expect(result.stdout).toBe(`${JSON.stringify(created(1, "org_shared"))}\n`);
-    expect(result.stderr.split("\n").filter((line) => line.length > 0).every((line) => line.startsWith("$ "))).toBe(true);
+    const stderrLines = result.stderr.split("\n").filter((line) => line.length > 0);
+    expect(stderrLines.every((line) => line.startsWith("$ ") || line === missingRepoHint.trimEnd())).toBe(true);
+    expect(result.stderr).toContain(missingRepoHint);
     expect(result.stderr).not.toMatch(/\[Nest\]|ERROR|NETWORK_ERROR/);
     const parts = multipartParts(stub.requests[0]?.contentType ?? "", stub.requests[0]?.body ?? Buffer.alloc(0));
     expect(parts.find((part) => part.name === "accessType")?.data.toString("utf8")).toBe("org_shared");
@@ -1330,18 +1334,94 @@ describe("factrove project commands", () => {
     });
   });
 
-  it("deletes a project and reports the result", async () => {
+  it("deletes a project with --yes and reports the result", async () => {
     const stub = await startStub(() => ({ status: 204, body: {} }));
-    const plain = await runCli(["project", "delete", projectId, "--api-url", stub.url]);
+    const plain = await runCli(["project", "delete", projectId, "--yes", "--api-url", stub.url]);
     expect(plain.code).toBe(0);
     expect(plain.stdout).toBe(`Deleted ${projectId}.\n`);
     expect(stub.requests[0]?.method).toBe("DELETE");
     expect(stub.requests[0]?.url).toBe(`/api/v1/projects/${projectId}`);
 
-    const json = await runCli(["project", "delete", projectId, "--json", "--api-url", stub.url]);
+    const json = await runCli(["project", "delete", projectId, "--yes", "--json", "--api-url", stub.url]);
     expect(json.code).toBe(0);
     expect(json.stdout).toBe(`${JSON.stringify({ deleted: true, id: projectId })}\n`);
     expect(stub.requests).toHaveLength(2);
+  });
+
+  it("prompts before deleting a project on a terminal and keeps artifacts unlinked", async () => {
+    const yesStub = await startStub(() => ({ status: 204, body: {} }));
+    const yes = await runCliPromptPty(
+      ["project", "delete", projectId, "--api-url", yesStub.url],
+      "Delete project",
+      "y\n",
+    );
+    expect(yes.code).toBe(0);
+    expect(yes.text).toContain(`Delete project ${projectId}?`);
+    expect(yes.text).toContain("Its artifacts are kept but unlinked.");
+    expect(yes.text).toContain(`Deleted ${projectId}.`);
+    expect(yesStub.requests).toHaveLength(1);
+    expect(yesStub.requests[0]?.method).toBe("DELETE");
+    expect(yesStub.requests[0]?.url).toBe(`/api/v1/projects/${projectId}`);
+
+    const noStub = await startStub(() => ({ status: 204, body: {} }));
+    const no = await runCliPromptPty(
+      ["project", "delete", projectId, "--api-url", noStub.url],
+      "Delete project",
+      "n\n",
+    );
+    expect(no.code).toBe(1);
+    expect(no.text).toContain("INVALID_INPUT: Delete cancelled.");
+    expect(noStub.requests).toHaveLength(0);
+
+    const eofStub = await startStub(() => ({ status: 204, body: {} }));
+    const eof = await runCliPromptPty(
+      ["project", "delete", projectId, "--api-url", eofStub.url],
+      "Delete project",
+      "\x04",
+    );
+    expect(eof.code).toBe(1);
+    expect(eof.text).toContain("INVALID_INPUT: Delete cancelled.");
+    expect(eofStub.requests).toHaveLength(0);
+  });
+
+  it("refuses to delete a project without confirmation when stdin is not a terminal", async () => {
+    const message = "INVALID_INPUT: Delete needs confirmation. Pass --yes when stdin is not a terminal or when --json is used.\n";
+    const stub = await startStub(() => ({ status: 204, body: {} }));
+    const result = await runCli(["project", "delete", projectId, "--api-url", stub.url]);
+    expect(result.code).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toBe(message);
+    expect(stub.requests).toHaveLength(0);
+
+    const pipedStub = await startStub(() => ({ status: 204, body: {} }));
+    const piped = await runCliInput(["project", "delete", projectId, "--api-url", pipedStub.url], "y\n");
+    expect(piped.code).toBe(1);
+    expect(piped.stdout).toBe("");
+    expect(piped.stderr).toBe(message);
+    expect(pipedStub.requests).toHaveLength(0);
+  });
+
+  it("refuses to delete a project with --json without --yes", async () => {
+    const stub = await startStub(() => ({ status: 204, body: {} }));
+    const result = await runCli(["project", "delete", projectId, "--json", "--api-url", stub.url]);
+    expect(result.code).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(JSON.parse(result.stderr)).toEqual({
+      error: {
+        code: "INVALID_INPUT",
+        message: "Delete needs confirmation. Pass --yes when stdin is not a terminal or when --json is used.",
+      },
+    });
+    expect(stub.requests).toHaveLength(0);
+
+    const terminalJsonStub = await startStub(() => ({ status: 204, body: {} }));
+    const terminalJson = await runCliPty(
+      ["project", "delete", projectId, "--json", "--api-url", terminalJsonStub.url],
+      "eof",
+    );
+    expect(terminalJson.code).toBe(1);
+    expect(terminalJson.text).toContain("Pass --yes");
+    expect(terminalJsonStub.requests).toHaveLength(0);
   });
 
   it("links and unlinks an artifact to a project", async () => {
@@ -1970,6 +2050,19 @@ describe("factrove.json repo linking", () => {
     expect(skippedParts.find((part) => part.name === "type")).toBeUndefined();
   });
 
+  it("upload rejects --no-project with --artifactId", async () => {
+    const stub = await startStub(() => accepted(11));
+    const result = await runCli(
+      ["upload", fixturePath, "--artifactId", artifactId, "--no-project", "--api-url", stub.url],
+    );
+    expect(result.code).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toBe(
+      "INVALID_INPUT: --no-project cannot be used with --artifactId. Use factrove project unlink <artifact-id>.\n",
+    );
+    expect(stub.requests).toHaveLength(0);
+  });
+
   it("upload inside a git repo without factrove.json uploads unlinked and prints a hint", async () => {
     const root = await makeGitRepo();
     await writeFile(join(root, "spec.html"), "<h1>Spec</h1>");
@@ -1982,6 +2075,18 @@ describe("factrove.json repo linking", () => {
     const parts = multipartParts(stub.requests[0]?.contentType ?? "", stub.requests[0]?.body ?? Buffer.alloc(0));
     expect(parts.find((part) => part.name === "projectId")).toBeUndefined();
     expect(parts.find((part) => part.name === "type")).toBeUndefined();
+
+    const jsonStub = await startStub(() => accepted(11));
+    const json = await runCli(["upload", "spec.html", "--json", "--api-url", jsonStub.url], { cwd: root });
+    expect(json.code).toBe(0);
+    expect(json.stdout).toBe(`${JSON.stringify(created(11))}\n`);
+    expect(json.stderr).toBe(missingRepoHint);
+    const jsonParts = multipartParts(
+      jsonStub.requests[0]?.contentType ?? "",
+      jsonStub.requests[0]?.body ?? Buffer.alloc(0),
+    );
+    expect(jsonParts.find((part) => part.name === "projectId")).toBeUndefined();
+    expect(jsonParts.find((part) => part.name === "type")).toBeUndefined();
   });
 
   it("upload outside a git repo skips factrove.json even when one is in the directory", async () => {
