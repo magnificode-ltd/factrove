@@ -5,6 +5,7 @@ import {
   checkoutReturnConfirmed,
   focusAfterCheckoutNoticeDismissal,
   trialCheckoutDaysRemaining,
+  trialCheckoutState,
   trialCheckoutNoticeDescription,
 } from "./checkout-notice";
 
@@ -142,5 +143,59 @@ describe("trial checkout notice", () => {
     ).toBe(
       "Paying now ends your free trial immediately, with 14 days remaining. Tax is calculated at checkout based on your location.",
     );
+  });
+
+  it("skips the notice when the loaded trial end is in the past at click time", () => {
+    expect(
+      trialCheckoutState({
+        trialEndsAt: "2026-12-29T00:00:00.000Z",
+        bannerText: "Your free trial ends in 14 days. Choose a plan in Billing.",
+        loadedAt: Date.parse("2026-12-28T00:00:00.000Z"),
+        now: Date.parse("2026-12-30T00:00:00.000Z"),
+      }),
+    ).toEqual({ expired: true, daysRemaining: null });
+  });
+
+  it("computes remaining trial days from the loaded trial end at click time", () => {
+    expect(
+      trialCheckoutState({
+        trialEndsAt: "2027-01-12T00:00:00.000Z",
+        bannerText: "Your free trial ends in 14 days. Choose a plan in Billing.",
+        loadedAt: Date.parse("2026-12-29T00:00:00.000Z"),
+        now: Date.parse("2026-12-30T00:00:00.000Z"),
+      }),
+    ).toEqual({ expired: false, daysRemaining: 13 });
+  });
+
+  it("uses singular day wording when an active trial has one day left at click time", () => {
+    expect(
+      trialCheckoutNoticeDescription({
+        trialDaysRemaining: trialCheckoutState({
+          trialEndsAt: "2026-12-30T12:00:00.000Z",
+          loadedAt: Date.parse("2026-12-29T00:00:00.000Z"),
+          now: Date.parse("2026-12-30T00:00:00.000Z"),
+        }).daysRemaining,
+        trialSeats: 10,
+        selectedPlanSeats: 1,
+      }),
+    ).toContain("with 1 day remaining.");
+  });
+
+  it("computes trial days from the loaded banner at click time", () => {
+    const loadedAt = Date.parse("2026-12-29T00:00:00.000Z");
+    expect(
+      trialCheckoutState({
+        bannerText: "Your free trial ends in 14 days. Choose a plan in Billing.",
+        loadedAt,
+        now: loadedAt + 3 * 86_400_000,
+      }),
+    ).toEqual({ expired: false, daysRemaining: 11 });
+    expect(
+      trialCheckoutState({
+        bannerText: "Your free trial ends in 14 days. Choose a plan in Billing.",
+        loadedAt,
+        now: loadedAt + 15 * 86_400_000,
+      }),
+    ).toEqual({ expired: true, daysRemaining: null });
   });
 });
