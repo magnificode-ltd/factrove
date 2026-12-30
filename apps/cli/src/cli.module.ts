@@ -1,5 +1,5 @@
 import { Module } from "@nestjs/common";
-import { createFactroveClient, type FactroveClient } from "@factrove/api-client";
+import { createFactroveClient, type FactroveProjectsClient } from "@factrove/api-client";
 import { CliConfigService } from "./cli-config.service.js";
 import { CliError } from "./cli-error.js";
 import { ConfigureCommand } from "./configure.command.js";
@@ -7,6 +7,7 @@ import { DeleteCommand } from "./delete.command.js";
 import { FACTROVE_CLIENT } from "./factrove-client.token.js";
 import { GetCommand } from "./get.command.js";
 import { ListCommand } from "./list.command.js";
+import { ProjectCommand } from "./project.command.js";
 import { RenameCommand } from "./rename.command.js";
 import { ShareCommand } from "./share.command.js";
 import { UpdateCommand } from "./update.command.js";
@@ -25,18 +26,19 @@ import { UploadFileService } from "./upload-file.service.js";
     UpdateCommand,
     DeleteCommand,
     ConfigureCommand,
+    ProjectCommand,
     {
       provide: FACTROVE_CLIENT,
       inject: [CliConfigService],
-      useFactory: (config: CliConfigService): FactroveClient => lazyClient(config),
+      useFactory: (config: CliConfigService): FactroveProjectsClient => lazyClient(config),
     },
   ],
 })
 export class CliModule {}
 
-function lazyClient(config: CliConfigService): FactroveClient {
-  let client: FactroveClient | undefined;
-  const resolve = (): FactroveClient => {
+function lazyClient(config: CliConfigService): FactroveProjectsClient {
+  let client: FactroveProjectsClient | undefined;
+  const resolve = (): FactroveProjectsClient => {
     if (!client) {
       const baseUrl = config.apiUrl();
       const apiKey = config.requireApiKey();
@@ -78,6 +80,12 @@ function lazyClient(config: CliConfigService): FactroveClient {
     makeArtifactPrivate: (id) => resolve().makeArtifactPrivate(id),
     renameArtifact: (id, name) => resolve().renameArtifact(id, name),
     updateArtifactType: (id, type) => resolve().updateArtifactType(id, type),
+    createProject: (input) => resolve().createProject(input),
+    listProjects: () => resolve().listProjects(),
+    getProject: (id) => resolve().getProject(id),
+    updateProject: (id, input) => resolve().updateProject(id, input),
+    deleteProject: (id) => resolve().deleteProject(id),
+    updateArtifactProject: (id, projectId) => resolve().updateArtifactProject(id, projectId),
     deleteArtifact: (id) => resolve().deleteArtifact(id),
     listArtifacts: (input) => resolve().listArtifacts(input),
     getArtifact: (id) => resolve().getArtifact(id),

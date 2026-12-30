@@ -194,9 +194,23 @@ describe("MCP endpoint", () => {
       "factrove://help/cli",
       "factrove://help/configuration",
     ]);
-    const read = await rpc(baseUrl, owner.apiKey, {
+    const cliRead = await rpc(baseUrl, owner.apiKey, {
       jsonrpc: "2.0",
       id: 3,
+      method: "resources/read",
+      params: { uri: "factrove://help/cli" },
+    });
+    const cliText = JSON.stringify((cliRead.body as { result?: unknown }).result ?? {});
+    expect(cliText).toContain("factrove project init");
+    expect(cliText).toContain("factrove.json");
+    expect(cliText).toContain("has no secrets");
+    expect(cliText).toContain("open a PR");
+    expect(cliText).toContain("tech_spec");
+    expect(cliText).not.toContain(owner.apiKey);
+
+    const read = await rpc(baseUrl, owner.apiKey, {
+      jsonrpc: "2.0",
+      id: 4,
       method: "resources/read",
       params: { uri: "factrove://help/configuration" },
     });
@@ -204,7 +218,7 @@ describe("MCP endpoint", () => {
     expect(text).toContain("FACTROVE_MCP_ENABLED");
     expect(text).not.toContain(owner.apiKey);
 
-    const prompts = await rpc(baseUrl, owner.apiKey, { jsonrpc: "2.0", id: 4, method: "prompts/list" });
+    const prompts = await rpc(baseUrl, owner.apiKey, { jsonrpc: "2.0", id: 5, method: "prompts/list" });
     const promptList = (prompts.body as { result?: { prompts?: unknown[] } }).result?.prompts;
     expect(promptList ?? []).toEqual([]);
   });

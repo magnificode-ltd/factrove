@@ -3,7 +3,7 @@ title: CLI
 description: Commands, flags, config precedence, and how Factrove differs from aws s3.
 ---
 
-The commands are `upload`, `list`, `get`, `share`, `rename`, `update`, `delete`, and `configure`. Run `factrove --help` for the short list, and `factrove <command> --help` for that command's flags. `factrove --version` and `factrove -v` print the CLI version. The generated pages reprint those help texts word for word, then list flags the help text omits.
+The commands are `upload`, `list`, `get`, `share`, `rename`, `update`, `delete`, `project`, and `configure`. Run `factrove --help` for the short list, and `factrove <command> --help` for that command's flags. `factrove --version` and `factrove -v` print the CLI version. The generated pages reprint those help texts word for word, then list flags the help text omits.
 
 ## Install
 
@@ -30,6 +30,8 @@ Help text uses synopsis placeholders such as `<artifact-id>`. In a shell, `<` st
 Plain upload prints only the artifact id on stdout, so a substitution captures the id. Plain get prints the content bytes. Plain share prints the public URL and then a status line, so agents should use `--json` when they need one machine-readable line.
 
 A coding agent should fetch `tech_spec` artifacts as context. That type is for specs, design docs, and implementation plans. `general` is the default and usually should not be fetched for a coding task. A document for a QA or marketing person about a feature is `general`. List the specs with `factrove list --type tech_spec`, then `get` those artifacts. Upload a spec with `--type tech_spec`. Change an existing artifact with `factrove update <id> --type tech_spec`. `ftrv` accepts the same flags. `--type` and `factrove update` require factrove 0.1.1 or later.
+
+A coding agent setting up a repository should run `factrove project init` inside the git repository. It links the repository to an organization project and writes `factrove.json` at the repository root. `factrove.json` contains IDs only and has no secrets. After init writes it, offer to commit the file and open a PR so teammates and agents share the project link instead of leaving it untracked or pushing without asking. Inside a linked repository, new uploads attach the project automatically and default `--type` to `tech_spec`, and `factrove list` defaults to that repository's project. For stable automation, scripts and agents should pass explicit flags: `factrove list --project <name|id>` or `factrove list --all`, and `factrove upload --project <name|id>` or `factrove upload --no-project`. For non-interactive init, pass `--yes` to authorize creating a new project or `--link <name|id>` to select an existing unlinked project. See [Projects](#projects).
 
 ```bash
 artifact_id=$(factrove upload ./page.html --type tech_spec)
@@ -68,7 +70,9 @@ From a checkout of this repository, contributors run the same flags as `pnpm fac
 
 ## Commands
 
-`upload <file>` sends one HTML or Markdown file and creates a new artifact. `.html` and `.htm` store HTML. `.md` and `.markdown` store Markdown. Before the request, a Markdown file that looks like a full HTML document, or an HTML file with no HTML tags, is rejected. `--force` skips that check. The API does not. Plain success prints only the new id and a newline. `--json` prints the `{ artifact }` envelope on one line, including `type` and `storedFormat`. `--access private|org_shared` chooses who can see a new artifact. The default is `private`. `org_shared` requires a current organization membership. Signup does not create one. Name it in the web app after you sign in. See [Organization membership](/concepts#organization-membership). `--type tech_spec|general` sets the artifact type. A new artifact is `general` when `--type` is omitted. `tech_spec` is for specs, design docs, and implementation plans a coding agent should retrieve as context. `general` usually should not be fetched for that. A document for a QA or marketing person about a feature is `general`.
+`upload <file>` sends one HTML or Markdown file and creates a new artifact. `.html` and `.htm` store HTML. `.md` and `.markdown` store Markdown. Before the request, a Markdown file that looks like a full HTML document, or an HTML file with no HTML tags, is rejected. `--force` skips that check. The API does not. Plain success prints only the new id and a newline. `--json` prints the `{ artifact }` envelope on one line, including `type` and `storedFormat`. `--access private|org_shared` chooses who can see a new artifact. The default is `private`. `org_shared` requires a current organization membership. Signup does not create one. Name it in the web app after you sign in. See [Organization membership](/concepts#organization-membership). `--type tech_spec|general` sets the artifact type. A new artifact is `general` when `--type` is omitted outside a linked repository. `tech_spec` is for specs, design docs, and implementation plans a coding agent should retrieve as context. `general` usually should not be fetched for that. A document for a QA or marketing person about a feature is `general`.
+
+`--project <name|id>` links a new artifact to a project in the caller's current organization. A project reference is a UUID or an exact project name (case-insensitive); use the project id when a name matches no project or more than one. `--project` cannot be combined with `--artifactId`; use `factrove project link` to change an existing artifact's project. `--no-project` ignores `factrove.json` and uploads unlinked; it cannot be combined with `--project` or `--artifactId`. Replacing content keeps the artifact's project link; use `factrove project unlink <artifact-id>` to remove it. Inside a git repository with `factrove.json` at the repository root, a new upload attaches that project automatically and defaults `--type` to `tech_spec` when `--type` is omitted. `--project` overrides `factrove.json` and does not apply the `tech_spec` default. The CLI finds the file from any subdirectory by resolving the git root; outside a git repository it skips `factrove.json` completely. When `factrove.json` is missing inside a git repository, upload runs unlinked and prints a hint to run `factrove project init` to stderr, including with `--json`; stdout stays clean. An invalid or unreadable `factrove.json` fails with `INVALID_INPUT` and its path. If `factrove.json` names a project the caller cannot access, upload fails for lack of permissions and asks on a terminal whether to upload without a project; with `--json` or non-terminal stdin it fails and points to `--no-project`. See [Projects](#projects).
 
 `--name <name>` sets the name shown in the library, the viewer, and a public share. The name is one line of 1 to 120 characters. Omit `--name` and the stored name is the file name without `.html` or `.htm`. A stem that is empty, longer than 120 characters, or not one line stores null, and the upload still succeeds. Those screens then show `{artifactId}.html`. There is no flag to clear a name.
 
@@ -77,6 +81,10 @@ From a checkout of this repository, contributors run the same flags as `pnpm fac
 `get <id>` prints the artifact's stored bytes when `--format` is omitted: HTML for an HTML artifact, Markdown for a Markdown artifact. `--format markdown` on an HTML artifact asks the API to convert the stored HTML on the way out. That Markdown is not saved. The conversion does not run JavaScript and drops scripts, styles, SVG, and MathML. `--format html` on a Markdown artifact asks the API to render sanitized HTML. Limits and errors are in [Markdown conversion](/concepts#markdown-conversion) and [Stored markdown](/concepts#stored-markdown). `--json` prints `{ format, mediaType, content }` on one line.
 
 `list` prints the caller's artifacts, one per line: the id, the type (`tech_spec` or `general`), the stored format (`html` or `markdown`), `private` or `org_shared`, then the library name. factrove 0.1.1 printed the id, type, access, and name, without the stored format. A null name uses `{id}.html` or `{id}.md`. An empty list prints nothing. `--view org` lists organization-shared artifacts in the caller's current organization, and is an empty list when the caller has no current organization. `--type tech_spec` or `--type general` keeps only that type. Omit `--type` to list every type. A coding agent that needs context should run `list --type tech_spec` and leave `general` artifacts out. `--json` prints the `{ items }` envelope on one line. Each item includes `type`.
+
+`--project <name|id>` limits the list to artifacts linked to that project and works together with `--view` and `--type`. Inside a git repository with `factrove.json` at the repository root, `list` defaults to that repository's project, filters out artifacts not linked to it, and prints `Project: NAME (from factrove.json); use --all to search across projects` and `Non-project artifacts were filtered out.` to stderr, even when the list is empty. `--json` keeps stdout clean and uses the same selection rules without the stderr notice. `--project` overrides `factrove.json`. `--all` ignores `factrove.json` and lists across all projects without changing access; it cannot be combined with `--project`. Outside a git repository, `list` stays unscoped. If the project named by `factrove.json` is inaccessible, `list` fails with `PROJECT_NOT_FOUND` or `FORBIDDEN` and suggests `--all`. `--all` removes only the project restriction and never expands access. See [Projects](#projects).
+
+These defaults are a behavior change for scripts run inside a linked repository: `factrove upload` now attaches the repository's project and defaults `--type` to `tech_spec`, and `factrove list` now selects that project. For automation and agents, pass explicit flags: `--project` or `--all` on `list`, and `--project` or `--no-project` on `upload`.
 
 `share <id>` creates a public link, or prints the existing one. `--password` prompts twice on a terminal. `--password-stdin` reads a pipe and removes one trailing newline. `--remove-password` keeps the link and clears its password. `--revoke` removes the link and its password. A Factrove link is the public base origin plus `/share/{id}/{token}` and lasts until revoke. It can also carry a password.
 
@@ -90,6 +98,81 @@ From a checkout of this repository, contributors run the same flags as `pnpm fac
 
 The success line prints the API origin only: the scheme, host, and port. It does not print a path, query, username, or password. On a terminal, the URL prompt shows that same origin in brackets, so a username, password, path, or query in the suggested URL is not printed. A URL with a username, a password, or a query parameter that carries a token, password, or API key is rejected and is not saved. The saved `api_url` can still include a path.
 
+## Projects
+
+Projects group artifacts in an organization. A project reference is a UUID or an exact project name (case-insensitive); use the project id when a name matches no project or more than one project. A `<name|id>` value that is a UUID is treated as a project id.
+
+Create a project with or without repository fields (these are alternatives):
+
+```bash
+factrove project create "Acme backend"
+factrove project create "Acme backend" --repo-domain github.com --repo-id acme/backend
+```
+
+Capture the project id and reuse it in later commands:
+
+```bash
+factrove project list
+project_id=$(factrove project create "Acme CLI walkthrough")
+factrove project rename "$project_id" --name "Acme platform"
+factrove project set-repo "$project_id" --repo-domain github.com --repo-id acme/cli-walkthrough
+factrove project set-repo "$project_id" --clear-repo
+artifact_id=$(factrove upload ./page.html --type tech_spec --no-project)
+factrove project link "$artifact_id" --project "$project_id"
+factrove project unlink "$artifact_id"
+factrove project delete "$project_id" --yes
+factrove project init
+```
+
+`project list` prints `{id}  {name}` and appends `  {repositoryProviderDomain}/{repositoryId}` when the project has a repository. `--json` prints `{ items }`. `project create <name>` prints only the id; `--json` prints `{ project }`. `--repo-domain` and `--repo-id` must be supplied together, and a repository pair already linked to another project in the organization is `409 PROJECT_CONFLICT`. `project rename <name|id> --name <new>` prints `Renamed {id}.`. `project set-repo` prints `Updated the repository for {id}.`, or with `--clear-repo` prints `Cleared the repository for {id}.`. `project delete <name|id>` prints `Deleted {id}.` (`--json` prints `{"deleted":true,"id":"…"}`). The project's artifacts are kept but unlinked. On a terminal, delete asks `Delete project {name|id}?` and continues only for `y` or `yes`; anything else cancels. `--yes` skips the prompt and is required when stdin is not a terminal or with `--json`. `project link <artifact-id> --project <name|id>` prints `Linked {artifact-id} to {project-id}.`, and `project unlink <artifact-id>` prints `Unlinked {artifact-id}.`. JSON mode for rename, set-repo, link, and unlink prints the returned envelope (`{ project }` or `{ artifact }`).
+
+### factrove project init
+
+`factrove project init` links the current git repository to a project and writes `factrove.json` at the repository root. It refuses to run outside a git repository. It reads the `origin` remote, or the only remote when there is no origin, and infers `repositoryProviderDomain` from the git host, such as `github.com`, `gitlab.com`, or a self-hosted domain, and `repositoryId` from the repository path, such as `acme/acme-backend`. A repository with no remote, or multiple remotes without `origin`, is `INVALID_INPUT`.
+
+Resolution order:
+
+1. If a project in the organization already matches the inferred `(repositoryProviderDomain, repositoryId)`, init links directly to that project, even if someone else created it.
+2. Otherwise, init considers only unlinked projects created by the caller, because only a project's creator can set its repository fields. On a terminal init lists those projects and offers to link one of them to the current repository, or to create a new project. If the caller identity lookup fails on a terminal, init offers only creation and creates only after the user chooses it. Selecting an existing project updates its repository fields and writes `factrove.json`.
+3. Creating a new project uses the repository's last path segment as the default name, such as `acme-backend`, and lets the user accept or change it. `--name <name>` sets that default. If there are no eligible unlinked projects, init creates the project without prompting.
+4. In non-interactive mode (piped stdin, `--json`, or `--yes`), pass `--link <name|id>` to link one of the eligible unlinked projects. `--link` refuses a project that already has repository fields or was not created by the caller; UUID references are matched case-insensitively. Without `--link`, when eligible unlinked projects exist, init creates nothing and exits non-zero with an error listing their names and ids and pointing to `--link <name|id>` or `--yes`. With `--json`, that error is a JSON line on stdout with `error` and a `projects` array of `{id, name}` candidates. `--yes` explicitly authorizes creating a new project with the default or `--name` name even when eligible unlinked projects exist. If the caller identity lookup fails when eligibility matters (non-interactive mode without `--yes` or `--link`, or with `--link`), init exits non-zero without creating or updating anything; text mode prints the error on stderr and `--json` prints a JSON error object on stdout. With `--yes`, init can create a new project without a successful lookup. `--force` overwrites an existing `factrove.json`; without it, init reports the existing path and exits.
+
+After writing `factrove.json`, init prints:
+
+```text
+Wrote factrove.json (IDs only, no secrets). Commit it and open a PR so teammates and agents share this project link.
+```
+
+`--json` returns `projectId`, `repositoryProviderDomain`, `repositoryId`, and the same guidance in `nextStep`. If `git check-ignore factrove.json` reports that the file is ignored, init warns on stderr and tells the user to update `.gitignore`.
+
+### factrove.json
+
+`factrove.json` is committed at the repository root. It contains IDs only and no secrets:
+
+```json
+{
+  "projectId": "8f3c2b1a-4d5e-4f6a-9b8c-1d2e3f4a5b6c",
+  "repositoryProviderDomain": "github.com",
+  "repositoryId": "acme/acme-backend"
+}
+```
+
+The CLI resolves the repository root with `git rev-parse --show-toplevel` and reads `<git-root>/factrove.json`, so running from any subdirectory works. Outside a git repository, the CLI skips `factrove.json` completely and never walks up past a repository root; a file in a non-git directory is ignored.
+
+Inside a linked repository:
+
+- A new `upload` attaches the project from `factrove.json` and defaults `--type` to `tech_spec` when `--type` is omitted. `--project <name|id>` overrides the file and does not apply the `tech_spec` default. `--no-project` ignores the file and uploads unlinked. `--no-project` cannot be combined with `--project` or `--artifactId`, and `--project` cannot be combined with `--artifactId`. Use `factrove project unlink <artifact-id>` to remove a project link.
+- `list` defaults to the linked project and prints `Project: NAME (from factrove.json); use --all to search across projects` and `Non-project artifacts were filtered out.` to stderr, even when there are no results. `--json` keeps stdout clean and applies the same selection rules without the stderr notice. `--project <name|id>` overrides the file; `--all` ignores it and lists across all projects without changing access. `--all` cannot be combined with `--project`. The project filter intersects with `--view` and `--type`; `--all` removes only the project restriction and never expands access.
+- When `factrove.json` is missing inside a git repository, upload runs unlinked and prints a hint to run `factrove project init` to stderr, including with `--json` (stdout stays clean); list stays unscoped. An invalid or unreadable `factrove.json` fails with `INVALID_INPUT` and its path. If the file names a project the caller cannot access, upload fails for lack of permissions and asks on a terminal whether to upload without a project (`y` uploads unlinked); with `--json` or non-terminal stdin it fails and points to `--no-project`. `list` fails with `PROJECT_NOT_FOUND` or `FORBIDDEN` and suggests `--all`.
+
+Outside a linked repository, `upload` and `list` behave as before: upload has no project and defaults to `general`, and `list` lists across all projects.
+
+### Scripts and agents
+
+These defaults change behavior for scripts run inside a linked repository: `upload` auto-attaches the project and defaults to `tech_spec`, and `list` scopes to the project. For automation and agents, pass explicit flags so repository state cannot change selection: `--project <name|id>` or `--all` for `list`, and `--project <name|id>` or `--no-project` for `upload`.
+
+When an agent sets up a repository, run `factrove project init`, note that `factrove.json` has no secrets, and offer to commit it and open a PR rather than leaving it untracked or pushing without asking.
+
 ## Flags
 
 `--api-url <origin>` and `--endpoint-url <origin>` set the API origin for one command. They must be the same value when both are present. `configure` stores that origin as `api_url`.
@@ -98,7 +181,7 @@ The success line prints the API origin only: the scheme, host, and port. It does
 
 `--profile <name>` is accepted on every command. Help lists it on `configure`. An explicit `--profile` uses that profile's key and ignores `FACTROVE_API_KEY`.
 
-`--quiet` is accepted on `upload`, `get`, `share`, `list`, `rename`, `update`, and `delete`. Help does not list it, and it does not hide their output. `configure` rejects it.
+`--quiet` is accepted on `upload`, `get`, `share`, `list`, `rename`, `update`, `delete`, and `project`. Help does not list it, and it does not hide their output. `configure` rejects it.
 
 `-v` and `--version` print the version from this CLI package and exit 0. They do not read a profile or an API key, and they do not call the API.
 

@@ -34,6 +34,12 @@ factrove_get {"id":"<artifact-id>"}
 
 If you self-host, enable MCP by setting FACTROVE_MCP_ENABLED=true on your API server and restarting it.
 
+## Link a repository
+
+Inside a git repository, run `factrove project init` once. It links the repository to a project in your active organization and writes `factrove.json` at the repository root. `factrove.json` holds IDs only and has no secrets. Commit it and open a PR so teammates and agents share the project link; an agent running this setup should offer to commit the file and open a PR rather than leaving it untracked or pushing without asking.
+
+Inside a linked repository, uploads attach that project automatically and default `--type` to `tech_spec`, and `factrove list` defaults to the repository's project. For stable automation, scripts and agents should pass explicit `--project` or `--all` flags on `list` (and `--project` or `--no-project` on `upload`). See the [CLI guide](https://docs.factrove.app/guides/cli#projects).
+
 ## Quickstart
 
 ### Factrove Cloud
@@ -76,7 +82,7 @@ factrove upload ./notes.md
 
 ## How it works
 
-- An upload stores one HTML or Markdown file and returns an artifact id. The type is `general` unless the upload sets `tech_spec`. `tech_spec` is for specs, design docs, and plans a coding agent should read. `general` is usually not that context.
+- An upload stores one HTML or Markdown file and returns an artifact id. The type is `general` unless the upload sets `tech_spec` or runs inside a linked repository, where it defaults to `tech_spec`. `tech_spec` is for specs, design docs, and plans a coding agent should read. `general` is usually not that context.
 - The web app lists artifacts and opens HTML, or rendered Markdown, in a viewer. The library, the viewer header, and a ready public share show an HTML or Markdown badge.
 - `factrove share` prints a public link. Anyone with the link can open it without an account.
 - A later agent can `factrove get` the artifact, including as Markdown, and reuse that context.

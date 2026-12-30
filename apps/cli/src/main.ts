@@ -10,6 +10,7 @@ import { DeleteCommand } from "./delete.command.js";
 import { GetCommand } from "./get.command.js";
 import { ListCommand } from "./list.command.js";
 import { cliWantsJson, helpText } from "./parse-args.js";
+import { ProjectCommand } from "./project.command.js";
 import { RenameCommand } from "./rename.command.js";
 import { ShareCommand } from "./share.command.js";
 import { UpdateCommand } from "./update.command.js";
@@ -45,6 +46,8 @@ async function run(): Promise<void> {
       await app.get(UpdateCommand).execute();
     } else if (invocation.kind === "delete") {
       await app.get(DeleteCommand).execute();
+    } else if (invocation.kind === "project") {
+      await app.get(ProjectCommand).execute();
     } else if (invocation.kind === "upload") {
       await app.get(UploadCommand).execute();
     } else {

@@ -86,6 +86,7 @@
               "cli-reference/rename",
               "cli-reference/update",
               "cli-reference/delete",
+              "cli-reference/project",
               "cli-reference/configure"
             ]
           }

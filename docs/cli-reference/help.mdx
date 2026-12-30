@@ -17,6 +17,7 @@ Commands:
   rename <id> --name <name>        Change the name shown in the library.
   update <id> --type <type>        Change an artifact's type.
   delete <id>                      Delete an artifact. --yes skips the confirmation.
+  project                          Manage projects and link artifacts. Run `factrove project --help`.
   configure                        Save your API key and API URL.
 
 Global options:
@@ -31,13 +32,18 @@ Examples:
   factrove upload ./hey.html --name "X launch calendar"
   factrove upload ./hey.html --type tech_spec
   factrove upload ./hey.html --artifactId <artifact-id>
+  factrove upload ./hey.html --project "Acme backend"
+  factrove upload ./hey.html --no-project
   factrove list --json
   factrove list --type tech_spec
+  factrove list --project "Acme backend"
+  factrove list --all
   factrove get <artifact-id> --format markdown
   factrove share <artifact-id> --password
   factrove rename <artifact-id> --name "X launch calendar"
   factrove update <artifact-id> --type tech_spec
   factrove delete <artifact-id> --yes
+  factrove project list
   factrove configure
 ```
 

@@ -3,7 +3,11 @@ import {
   ARTIFACT_TYPE_MESSAGE,
   artifactNameHasForbiddenCharacter,
   artifactTypeSchema,
+  CREATE_PROJECT_REQUEST_MESSAGE,
   normalizeArtifactName,
+  UPDATE_PROJECT_REQUEST_MESSAGE,
+  createProjectRequestSchema,
+  updateProjectRequestSchema,
   type ArtifactType,
 } from "@factrove/contracts";
 import { CliError } from "./cli-error.js";
@@ -33,6 +37,8 @@ export type UploadInvocation = CommandOptions & {
   artifactId: string | null;
   name: string | null;
   type: ArtifactType | null;
+  project: string | null;
+  noProject: boolean;
   force: boolean;
 };
 
@@ -66,6 +72,8 @@ export type ListInvocation = CommandOptions & {
   kind: "list";
   view: ArtifactListView;
   type: ArtifactType | null;
+  project: string | null;
+  all: boolean;
 };
 
 export type RenameInvocation = CommandOptions & {
@@ -86,6 +94,58 @@ export type DeleteInvocation = CommandOptions & {
   skipConfirm: boolean;
 };
 
+export type ProjectInvocation =
+  | (CommandOptions & {
+      kind: "project";
+      subcommand: "list";
+    })
+  | (CommandOptions & {
+      kind: "project";
+      subcommand: "init";
+      force: boolean;
+      yes: boolean;
+      name: string | null;
+      link: string | null;
+    })
+  | (CommandOptions & {
+      kind: "project";
+      subcommand: "create";
+      name: string;
+      repositoryProviderDomain: string | null;
+      repositoryId: string | null;
+    })
+  | (CommandOptions & {
+      kind: "project";
+      subcommand: "rename";
+      reference: string;
+      name: string;
+    })
+  | (CommandOptions & {
+      kind: "project";
+      subcommand: "set-repo";
+      reference: string;
+      repositoryProviderDomain: string | null;
+      repositoryId: string | null;
+      clearRepository: boolean;
+    })
+  | (CommandOptions & {
+      kind: "project";
+      subcommand: "delete";
+      reference: string;
+      skipConfirm: boolean;
+    })
+  | (CommandOptions & {
+      kind: "project";
+      subcommand: "link";
+      artifactId: string;
+      project: string;
+    })
+  | (CommandOptions & {
+      kind: "project";
+      subcommand: "unlink";
+      artifactId: string;
+    });
+
 export type HelpInvocation = {
   kind: "help";
   command: HelpCommand | null;
@@ -103,6 +163,7 @@ export type CliInvocation =
   | RenameInvocation
   | UpdateInvocation
   | DeleteInvocation
+  | ProjectInvocation
   | ConfigureInvocation
   | HelpInvocation
   | VersionInvocation;
@@ -113,7 +174,11 @@ const OPTIONS_WITH_VALUES = new Set([
   "--api-key",
   "--artifactId",
   "--endpoint-url",
+  "--link",
   "--name",
+  "--project",
+  "--repo-domain",
+  "--repo-id",
   "--type",
   "--format",
   "--output",
@@ -151,8 +216,15 @@ export function parseCliArgs(argv: readonly string[], env: NodeJS.ProcessEnv = p
   let name: string | undefined;
   let artifactType: ArtifactType | undefined;
   let view: ArtifactListView | undefined;
+  let project: string | undefined;
+  let noProject = false;
+  let all = false;
+  let repoDomain: string | undefined;
+  let repoId: string | undefined;
+  let clearRepository = false;
   let yes = false;
   let force = false;
+  let link: string | undefined;
 
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
@@ -210,6 +282,27 @@ export function parseCliArgs(argv: readonly string[], env: NodeJS.ProcessEnv = p
         throw new CliError("INVALID_INPUT", "--force was provided more than once.");
       }
       force = true;
+      continue;
+    }
+    if (arg === "--no-project") {
+      if (noProject) {
+        throw new CliError("INVALID_INPUT", "--no-project was provided more than once.");
+      }
+      noProject = true;
+      continue;
+    }
+    if (arg === "--all") {
+      if (all) {
+        throw new CliError("INVALID_INPUT", "--all was provided more than once.");
+      }
+      all = true;
+      continue;
+    }
+    if (arg === "--clear-repo") {
+      if (clearRepository) {
+        throw new CliError("INVALID_INPUT", "--clear-repo was provided more than once.");
+      }
+      clearRepository = true;
       continue;
     }
     if (arg === "--type" || arg.startsWith("--type=")) {
@@ -321,6 +414,42 @@ export function parseCliArgs(argv: readonly string[], env: NodeJS.ProcessEnv = p
       artifactId = assignOnce(artifactId, value, "--artifactId");
       continue;
     }
+    if (arg === "--project" || arg.startsWith("--project=")) {
+      const inline = arg.startsWith("--project=");
+      const value = readOption(argv, arg, "--project", index);
+      if (!inline) {
+        index += 1;
+      }
+      project = assignOnce(project, value, "--project");
+      continue;
+    }
+    if (arg === "--link" || arg.startsWith("--link=")) {
+      const inline = arg.startsWith("--link=");
+      const value = readOption(argv, arg, "--link", index);
+      if (!inline) {
+        index += 1;
+      }
+      link = assignOnce(link, value, "--link");
+      continue;
+    }
+    if (arg === "--repo-domain" || arg.startsWith("--repo-domain=")) {
+      const inline = arg.startsWith("--repo-domain=");
+      const value = readOption(argv, arg, "--repo-domain", index);
+      if (!inline) {
+        index += 1;
+      }
+      repoDomain = assignOnce(repoDomain, value, "--repo-domain");
+      continue;
+    }
+    if (arg === "--repo-id" || arg.startsWith("--repo-id=")) {
+      const inline = arg.startsWith("--repo-id=");
+      const value = readOption(argv, arg, "--repo-id", index);
+      if (!inline) {
+        index += 1;
+      }
+      repoId = assignOnce(repoId, value, "--repo-id");
+      continue;
+    }
     if (arg.startsWith("-")) {
       throw new CliError("INVALID_INPUT", `Unknown option '${arg}'. Run: factrove --help`);
     }
@@ -339,14 +468,24 @@ export function parseCliArgs(argv: readonly string[], env: NodeJS.ProcessEnv = p
   if (command === undefined) {
     throw new CliError("INVALID_INPUT", "Missing command. Run: factrove --help");
   }
+  const projectSubcommand = command === "project" ? args[0] : undefined;
+  const isProjectCreate = command === "project" && projectSubcommand === "create";
+  const isProjectRename = command === "project" && projectSubcommand === "rename";
+  const isProjectSetRepo = command === "project" && projectSubcommand === "set-repo";
+  const isProjectLink = command === "project" && projectSubcommand === "link";
+  const isProjectInit = command === "project" && projectSubcommand === "init";
+  const isProjectDelete = command === "project" && projectSubcommand === "delete";
   if (command !== "share" && (password !== undefined || removePassword !== undefined)) {
     throw new CliError("INVALID_INPUT", "Password options are only valid for the share command.");
   }
   if (command !== "upload" && artifactId !== undefined) {
     throw new CliError("INVALID_INPUT", "--artifactId is only valid for the upload command.");
   }
-  if (command !== "upload" && command !== "rename" && name !== undefined) {
-    throw new CliError("INVALID_INPUT", "--name is only valid for the upload and rename commands.");
+  if (command !== "upload" && command !== "rename" && !isProjectRename && !isProjectInit && name !== undefined) {
+    throw new CliError(
+      "INVALID_INPUT",
+      "--name is only valid for the upload, rename, project rename, and project init commands.",
+    );
   }
   if (command !== "list" && view !== undefined) {
     throw new CliError("INVALID_INPUT", "--view is only valid for the list command.");
@@ -354,11 +493,41 @@ export function parseCliArgs(argv: readonly string[], env: NodeJS.ProcessEnv = p
   if (command !== "upload" && command !== "list" && command !== "update" && artifactType !== undefined) {
     throw new CliError("INVALID_INPUT", "--type is only valid for the upload, list, and update commands.");
   }
-  if (command !== "delete" && yes) {
-    throw new CliError("INVALID_INPUT", "--yes is only valid for the delete command.");
+  if (command !== "delete" && !isProjectInit && !isProjectDelete && yes) {
+    throw new CliError("INVALID_INPUT", "--yes is only valid for the delete, project delete, and project init commands.");
   }
-  if (command !== "delete" && command !== "upload" && force) {
-    throw new CliError("INVALID_INPUT", "--force is only valid for the delete and upload commands.");
+  if (command !== "delete" && command !== "upload" && !isProjectInit && force) {
+    throw new CliError(
+      "INVALID_INPUT",
+      "--force is only valid for the delete, upload, and project init commands.",
+    );
+  }
+  if (project !== undefined && command !== "upload" && command !== "list" && !isProjectLink) {
+    throw new CliError("INVALID_INPUT", "--project is only valid for the upload, list, and project link commands.");
+  }
+  if (link !== undefined && !isProjectInit) {
+    throw new CliError("INVALID_INPUT", "--link is only valid for the project init command.");
+  }
+  if (isProjectInit && link !== undefined && yes) {
+    throw new CliError("INVALID_INPUT", "--link cannot be used with --yes.");
+  }
+  if (noProject && command !== "upload") {
+    throw new CliError("INVALID_INPUT", "--no-project is only valid for the upload command.");
+  }
+  if (all && command !== "list") {
+    throw new CliError("INVALID_INPUT", "--all is only valid for the list command.");
+  }
+  if (noProject && project !== undefined) {
+    throw new CliError("INVALID_INPUT", "--no-project cannot be used with --project.");
+  }
+  if (all && project !== undefined) {
+    throw new CliError("INVALID_INPUT", "--all cannot be used with --project.");
+  }
+  if ((repoDomain !== undefined || repoId !== undefined) && !isProjectCreate && !isProjectSetRepo) {
+    throw new CliError("INVALID_INPUT", "--repo-domain and --repo-id are only valid for project create and set-repo.");
+  }
+  if (clearRepository && !isProjectSetRepo) {
+    throw new CliError("INVALID_INPUT", "--clear-repo is only valid for project set-repo.");
   }
   const profile = selectedProfile(profileFlag, env);
   const stored = readStoredProfileSync(profile, env);
@@ -414,6 +583,18 @@ export function parseCliArgs(argv: readonly string[], env: NodeJS.ProcessEnv = p
         "--access cannot be used with --artifactId. Replacing content keeps the current access.",
       );
     }
+    if (artifactId !== undefined && project !== undefined) {
+      throw new CliError(
+        "INVALID_INPUT",
+        "--project cannot be used with --artifactId. Use factrove project link to change an artifact's project.",
+      );
+    }
+    if (artifactId !== undefined && noProject) {
+      throw new CliError(
+        "INVALID_INPUT",
+        "--no-project cannot be used with --artifactId. Use factrove project unlink <artifact-id>.",
+      );
+    }
     if (artifactId !== undefined && !ARTIFACT_ID.test(artifactId)) {
       throw new CliError("INVALID_INPUT", "Artifact id must be a UUID.");
     }
@@ -431,6 +612,8 @@ export function parseCliArgs(argv: readonly string[], env: NodeJS.ProcessEnv = p
       artifactId: artifactId ?? null,
       name: name ?? null,
       type: artifactType ?? null,
+      project: project ?? null,
+      noProject,
       force,
       ...options,
     };
@@ -467,7 +650,14 @@ export function parseCliArgs(argv: readonly string[], env: NodeJS.ProcessEnv = p
     if (args.length > 0) {
       throw new CliError("INVALID_INPUT", "Unexpected extra arguments.");
     }
-    return { kind: "list", view: view ?? "mine", type: artifactType ?? null, ...options };
+    return {
+      kind: "list",
+      view: view ?? "mine",
+      type: artifactType ?? null,
+      project: project ?? null,
+      all,
+      ...options,
+    };
   }
   if (command === "rename") {
     if (access !== undefined) {
@@ -578,6 +768,183 @@ export function parseCliArgs(argv: readonly string[], env: NodeJS.ProcessEnv = p
       removePassword: removePassword ?? false,
       ...options,
     };
+  }
+  if (command === "project") {
+    if (access !== undefined) {
+      throw new CliError("INVALID_INPUT", "--access is only valid for the upload command.");
+    }
+    if (format !== undefined) {
+      throw new CliError("INVALID_INPUT", "--format is only valid for the get command.");
+    }
+    if (revoke !== undefined) {
+      throw new CliError("INVALID_INPUT", "--revoke is only valid for the share command.");
+    }
+    const subcommand = args[0];
+    const subArgs = args.slice(1);
+    if (subcommand === undefined) {
+      throw new CliError("INVALID_INPUT", "Missing project subcommand. Run: factrove project --help");
+    }
+    if (subcommand === "list") {
+      if (subArgs.length > 0) {
+        throw new CliError("INVALID_INPUT", "Unexpected extra arguments.");
+      }
+      return { kind: "project", subcommand: "list", ...options };
+    }
+    if (subcommand === "init") {
+      if (subArgs.length > 0) {
+        throw new CliError("INVALID_INPUT", "Unexpected extra arguments.");
+      }
+      return {
+        kind: "project",
+        subcommand: "init",
+        force,
+        yes,
+        name: name ?? null,
+        link: link ?? null,
+        ...options,
+      };
+    }
+    if (subcommand === "create") {
+      const rawName = subArgs[0];
+      if (rawName === undefined) {
+        throw new CliError("INVALID_INPUT", "Missing project name. Run: factrove project create <name>");
+      }
+      if (subArgs.length > 1) {
+        throw new CliError("INVALID_INPUT", "Unexpected extra arguments.");
+      }
+      const input = parseCreateProject(rawName, repoDomain, repoId);
+      return {
+        kind: "project",
+        subcommand: "create",
+        name: input.name,
+        repositoryProviderDomain: input.repositoryProviderDomain,
+        repositoryId: input.repositoryId,
+        ...options,
+      };
+    }
+    if (subcommand === "rename") {
+      const reference = subArgs[0];
+      if (reference === undefined) {
+        throw new CliError(
+          "INVALID_INPUT",
+          "Missing project name or id. Run: factrove project rename <name|id> --name <new>",
+        );
+      }
+      if (subArgs.length > 1) {
+        throw new CliError("INVALID_INPUT", "Unexpected extra arguments.");
+      }
+      if (name === undefined) {
+        throw new CliError(
+          "INVALID_INPUT",
+          "Missing --name. Run: factrove project rename <name|id> --name <new>",
+        );
+      }
+      return { kind: "project", subcommand: "rename", reference, name, ...options };
+    }
+    if (subcommand === "set-repo") {
+      const reference = subArgs[0];
+      if (reference === undefined) {
+        throw new CliError(
+          "INVALID_INPUT",
+          "Missing project name or id. Run: factrove project set-repo <name|id> --repo-domain <domain> --repo-id <slug>",
+        );
+      }
+      if (subArgs.length > 1) {
+        throw new CliError("INVALID_INPUT", "Unexpected extra arguments.");
+      }
+      if (clearRepository) {
+        if (repoDomain !== undefined || repoId !== undefined) {
+          throw new CliError("INVALID_INPUT", "--clear-repo cannot be used with --repo-domain or --repo-id.");
+        }
+        const repo = parseProjectRepoUpdate(null, null);
+        return {
+          kind: "project",
+          subcommand: "set-repo",
+          reference,
+          repositoryProviderDomain: repo.repositoryProviderDomain,
+          repositoryId: repo.repositoryId,
+          clearRepository: true,
+          ...options,
+        };
+      }
+      if (repoDomain === undefined && repoId === undefined) {
+        throw new CliError(
+          "INVALID_INPUT",
+          "Missing --repo-domain and --repo-id. Run: factrove project set-repo <name|id> --repo-domain <domain> --repo-id <slug>, or --clear-repo.",
+        );
+      }
+      if (repoDomain === undefined) {
+        throw new CliError(
+          "INVALID_INPUT",
+          "Missing --repo-domain. Run: factrove project set-repo <name|id> --repo-domain <domain> --repo-id <slug>",
+        );
+      }
+      if (repoId === undefined) {
+        throw new CliError(
+          "INVALID_INPUT",
+          "Missing --repo-id. Run: factrove project set-repo <name|id> --repo-domain <domain> --repo-id <slug>",
+        );
+      }
+      const repo = parseProjectRepoUpdate(repoDomain, repoId);
+      return {
+        kind: "project",
+        subcommand: "set-repo",
+        reference,
+        repositoryProviderDomain: repo.repositoryProviderDomain,
+        repositoryId: repo.repositoryId,
+        clearRepository: false,
+        ...options,
+      };
+    }
+    if (subcommand === "delete") {
+      const reference = subArgs[0];
+      if (reference === undefined) {
+        throw new CliError("INVALID_INPUT", "Missing project name or id. Run: factrove project delete <name|id>");
+      }
+      if (subArgs.length > 1) {
+        throw new CliError("INVALID_INPUT", "Unexpected extra arguments.");
+      }
+      return { kind: "project", subcommand: "delete", reference, skipConfirm: yes, ...options };
+    }
+    if (subcommand === "link") {
+      const artifact = subArgs[0];
+      if (artifact === undefined) {
+        throw new CliError(
+          "INVALID_INPUT",
+          "Missing artifact id. Run: factrove project link <artifact-id> --project <name|id>",
+        );
+      }
+      if (subArgs.length > 1) {
+        throw new CliError("INVALID_INPUT", "Unexpected extra arguments.");
+      }
+      if (!ARTIFACT_ID.test(artifact)) {
+        throw new CliError("INVALID_INPUT", "Artifact id must be a UUID.");
+      }
+      if (project === undefined) {
+        throw new CliError(
+          "INVALID_INPUT",
+          "Missing --project. Run: factrove project link <artifact-id> --project <name|id>",
+        );
+      }
+      return { kind: "project", subcommand: "link", artifactId: artifact, project, ...options };
+    }
+    if (subcommand === "unlink") {
+      const artifact = subArgs[0];
+      if (artifact === undefined) {
+        throw new CliError(
+          "INVALID_INPUT",
+          "Missing artifact id. Run: factrove project unlink <artifact-id>",
+        );
+      }
+      if (subArgs.length > 1) {
+        throw new CliError("INVALID_INPUT", "Unexpected extra arguments.");
+      }
+      if (!ARTIFACT_ID.test(artifact)) {
+        throw new CliError("INVALID_INPUT", "Artifact id must be a UUID.");
+      }
+      return { kind: "project", subcommand: "unlink", artifactId: artifact, ...options };
+    }
+    throw new CliError("INVALID_INPUT", `Unknown project subcommand '${subcommand}'. Run: factrove project --help`);
   }
   throw new CliError("INVALID_INPUT", `Unknown command '${command}'. Run: factrove --help`);
 }
@@ -705,6 +1072,7 @@ function requestedHelp(argv: readonly string[]): HelpInvocation | undefined {
     || command === "rename"
     || command === "update"
     || command === "delete"
+    || command === "project"
     || command === "configure"
   ) {
     return { kind: "help", command };
@@ -763,6 +1131,45 @@ function parseOutput(value: string): OutputFormat {
     return value;
   }
   throw new CliError("INVALID_INPUT", "output must be json or text.");
+}
+
+function parseCreateProject(
+  rawName: string,
+  repositoryProviderDomain: string | undefined,
+  repositoryId: string | undefined,
+): { name: string; repositoryProviderDomain: string | null; repositoryId: string | null } {
+  const parsed = createProjectRequestSchema.safeParse({
+    name: rawName,
+    ...(repositoryProviderDomain === undefined ? {} : { repositoryProviderDomain }),
+    ...(repositoryId === undefined ? {} : { repositoryId }),
+  });
+  if (!parsed.success) {
+    throw new CliError(
+      "INVALID_INPUT",
+      parsed.error.issues[0]?.message ?? CREATE_PROJECT_REQUEST_MESSAGE,
+    );
+  }
+  return parsed.data;
+}
+
+function parseProjectRepoUpdate(
+  repositoryProviderDomain: string | null,
+  repositoryId: string | null,
+): { repositoryProviderDomain: string | null; repositoryId: string | null } {
+  const parsed = updateProjectRequestSchema.safeParse({
+    repositoryProviderDomain,
+    repositoryId,
+  });
+  if (!parsed.success) {
+    throw new CliError(
+      "INVALID_INPUT",
+      parsed.error.issues[0]?.message ?? UPDATE_PROJECT_REQUEST_MESSAGE,
+    );
+  }
+  return {
+    repositoryProviderDomain: parsed.data.repositoryProviderDomain ?? null,
+    repositoryId: parsed.data.repositoryId ?? null,
+  };
 }
 
 function assignOnce<T>(current: T | undefined, next: T, name: string): T {

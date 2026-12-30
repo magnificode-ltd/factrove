@@ -1,6 +1,6 @@
 export const CLI_HELP = `# Factrove CLI
 
-The commands are upload, list, get, share, rename, update, delete, and configure. \`ftrv\` is the same program.
+The commands are upload, list, get, share, rename, update, delete, project, and configure. \`ftrv\` is the same program.
 
 \`\`\`
 npm i -g factrove
@@ -10,7 +10,9 @@ factrove upload ./file.html
 
 Point the CLI at this instance with \`factrove configure --api-url <api-origin>\` or \`FACTROVE_API_URL\`. Create an API key in the web app under Account, API keys. The secret is shown once and belongs to one organization.
 
-Upload stores one HTML or Markdown file. \`.html\` and \`.htm\` are HTML. \`.md\` and \`.markdown\` are Markdown. The type defaults to \`general\`. Use \`tech_spec\` for specs, design docs, and plans. Access defaults to \`private\`. \`org_shared\` is visible to members of the organization.
+Upload stores one HTML or Markdown file. \`.html\` and \`.htm\` are HTML. \`.md\` and \`.markdown\` are Markdown. Upload defaults the type to \`general\`, or to \`tech_spec\` inside a linked repository. Use \`tech_spec\` for specs, design docs, and plans. Access defaults to \`private\`. \`org_shared\` is visible to members of the organization.
+
+In a git repository, \`factrove project init\` links it to a project and writes \`factrove.json\` at the repository root. \`factrove.json\` has no secrets; offer to commit it and open a PR so teammates and agents share the project link.
 
 \`\`\`
 factrove upload ./page.html --type tech_spec --name "Launch plan"

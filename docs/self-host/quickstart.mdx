@@ -119,6 +119,8 @@ factrove configure --profile self-host --api-url http://localhost:3001
 factrove --profile self-host upload ./fixtures/hello.html
 ```
 
+Pass the profile on later commands too, for example `factrove --profile self-host project init`.
+
 From a checkout of this repository, `pnpm factrove` runs the built CLI. `apps/cli/.env` can set `FACTROVE_API_URL` for that command only. The published `factrove` and `ftrv` commands do not read that file. [Deploy the server](/self-host/deploy#point-the-cli-at-this-install) includes the checkout command.
 
 ## Upload a file
@@ -137,5 +139,17 @@ http://localhost:3000/artifacts/{id}
 ```
 
 `--json` prints one line that includes `viewerUrl`. The library is `http://localhost:3000`. Use **My artifacts**, then Refresh if the new row is not listed yet.
+
+## Link a repository
+
+Run this once inside a git repository that has an `origin` remote:
+
+```bash
+factrove project init
+```
+
+It links the repository to a project in your active organization and writes `factrove.json` at the repository root. `factrove.json` contains IDs only and has no secrets. Commit it and open a PR so teammates and agents share the project link. An agent running this setup should offer to commit `factrove.json` and open a PR instead of leaving it untracked or pushing without asking.
+
+Inside a linked repository, a new upload attaches that project automatically and defaults `--type` to `tech_spec` when `--type` is omitted. `factrove list` defaults to that repository's project and prints a notice to stderr; `--project` overrides it and `--all` lists across all projects without changing access. Scripts and agents should pass explicit `--project` or `--all` flags for stable selection (and `--project` or `--no-project` on upload). With npx, put `npx factrove` in front of each command.
 
 Commands, flags, and precedence are in [CLI](/guides/cli). Ports, secrets, and a wrong API origin are in [Troubleshooting](/guides/troubleshooting).
