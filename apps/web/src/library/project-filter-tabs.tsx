@@ -17,8 +17,11 @@ import type { LibraryView } from "@/library/load-library";
 import type { LibraryProjectFilter } from "@/library/project-filter";
 import { libraryHref, useSharedSwitch } from "@/library/shared-switch";
 
-const optionClass =
-  "min-w-0 max-w-full h-auto whitespace-normal break-words wrap-anywhere *:[span]:last:min-w-0 *:[span]:last:max-w-full *:[span]:last:h-auto *:[span]:last:whitespace-normal *:[span]:last:break-words *:[span]:last:wrap-anywhere data-[highlighted]:outline-2 data-[highlighted]:outline-solid data-[highlighted]:outline-offset-2 data-[highlighted]:outline-peri-d";
+const wrapClass =
+  "min-w-0 max-w-full h-auto whitespace-normal break-words wrap-anywhere";
+// Only keyboard use gets an outline. Radix focuses rows on hover too, so :focus-visible cannot tell them apart.
+// It sits inside the row because the popover clips anything drawn outside it.
+const optionClass = `${wrapClass} *:[span]:last:min-w-0 *:[span]:last:max-w-full *:[span]:last:h-auto *:[span]:last:whitespace-normal *:[span]:last:break-words *:[span]:last:wrap-anywhere in-data-keyboard:focus:outline-2 in-data-keyboard:focus:outline-solid in-data-keyboard:focus:-outline-offset-2 in-data-keyboard:focus:outline-peri-d`;
 
 /** Filter the library by one project, keep everything visible, or show only unlinked artifacts. */
 export function ProjectFilterTabs({
@@ -34,6 +37,7 @@ export function ProjectFilterTabs({
   const labelId = useId();
   const triggerId = useId();
   const [selectOpen, setSelectOpen] = useState(false);
+  const [usingKeyboard, setUsingKeyboard] = useState(false);
   const projectFilter = filter === "all" || filter === "unlinked" ? null : filter;
   const selectedProject = projectFilter === null
     ? null
@@ -62,6 +66,8 @@ export function ProjectFilterTabs({
           id={triggerId}
           aria-labelledby={labelId}
           data-testid="library-project-filter"
+          onKeyDown={() => setUsingKeyboard(true)}
+          onPointerDown={() => setUsingKeyboard(false)}
           className="w-full min-w-0 max-w-full truncate *:data-[slot=select-value]:min-w-0 *:data-[slot=select-value]:max-w-full *:data-[slot=select-value]:truncate"
         >
           <SelectValue className="min-w-0 max-w-full truncate" placeholder="All projects">
@@ -71,13 +77,19 @@ export function ProjectFilterTabs({
         <SelectContent
           position="popper"
           sideOffset={4}
+          data-keyboard={usingKeyboard ? "" : undefined}
+          onKeyDown={() => setUsingKeyboard(true)}
+          onPointerMove={() => setUsingKeyboard(false)}
           className="min-w-[var(--radix-select-trigger-width)] max-w-[min(28rem,calc(100vw-2rem))] max-h-[min(var(--radix-select-content-available-height),calc(100dvh-2rem))]! overflow-y-auto"
         >
-          <SelectItem value="all" className={optionClass}>All projects</SelectItem>
-          <SelectItem value="unlinked" className={optionClass}>Unlinked</SelectItem>
-          <SelectSeparator />
+          {/* Radix points every group at a label id; this group has no visible label. */}
+          <SelectGroup aria-labelledby={undefined} aria-label="Library scope">
+            <SelectItem value="all" className={optionClass}>All projects</SelectItem>
+            <SelectItem value="unlinked" className={optionClass}>Unlinked</SelectItem>
+          </SelectGroup>
+          <SelectSeparator className="mx-0" />
           <SelectGroup className="min-w-0 max-w-full">
-            <SelectLabel className={optionClass}>Projects</SelectLabel>
+            <SelectLabel className={wrapClass}>Projects</SelectLabel>
             {projects.map((project) => (
               <SelectItem key={project.id} value={project.id} className={optionClass}>
                 {project.name}
