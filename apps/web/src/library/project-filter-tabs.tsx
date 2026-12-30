@@ -71,7 +71,7 @@ export function ProjectFilterTabs({
         <SelectContent
           position="popper"
           sideOffset={4}
-          className="min-w-[var(--radix-select-trigger-width)] max-w-[min(28rem,calc(100vw-2rem))] max-h-[calc(100dvh-2rem)]! overflow-y-auto"
+          className="min-w-[var(--radix-select-trigger-width)] max-w-[min(28rem,calc(100vw-2rem))] max-h-[min(var(--radix-select-content-available-height),calc(100dvh-2rem))]! overflow-y-auto"
         >
           <SelectItem value="all" className={optionClass}>All projects</SelectItem>
           <SelectItem value="unlinked" className={optionClass}>Unlinked</SelectItem>
