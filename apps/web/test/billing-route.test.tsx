@@ -11,18 +11,19 @@ const notFound = vi.hoisted(() => vi.fn(() => {
 const api = vi.hoisted(() => ({
   listOrganizationMembers: vi.fn(),
 }));
+const billingApi = vi.hoisted(() => ({
+  getContext: vi.fn(),
+  getEntitlements: vi.fn(),
+  getBillingSubscription: vi.fn(),
+  listOfferedPlans: vi.fn(),
+}));
 
 vi.mock("next/navigation", () => ({ notFound }));
 vi.mock("@/api/server-client", () => ({
   createRequestClient: async () => api,
 }));
 vi.mock("@/api/client", () => ({
-  createWebClient: () => ({
-    getContext: vi.fn(),
-    getEntitlements: vi.fn(),
-    getBillingSubscription: vi.fn(),
-    listOfferedPlans: vi.fn(),
-  }),
+  createWebClient: () => billingApi,
 }));
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 
@@ -52,7 +53,7 @@ describe("billing route", () => {
     expect(html).toContain("Back to library");
   });
 
-  it("keeps rendering billing when member lookup is suspended-gated", async () => {
+  it("returns not-found without billing calls when member lookup is suspended-gated", async () => {
     api.listOrganizationMembers.mockRejectedValueOnce(
       new FactroveApiError("Access to this organization is suspended.", {
         status: 403,
@@ -60,8 +61,23 @@ describe("billing route", () => {
       }),
     );
 
-    const html = renderToStaticMarkup(await BillingPage());
-    expect(notFound).not.toHaveBeenCalled();
-    expect(html).toContain("Back to library");
+    await expect(BillingPage()).rejects.toThrow("NOT_FOUND");
+    expect(notFound).toHaveBeenCalledOnce();
+    expect(billingApi.getBillingSubscription).not.toHaveBeenCalled();
+    expect(billingApi.listOfferedPlans).not.toHaveBeenCalled();
+  });
+
+  it("returns not-found without billing calls when member lookup fails with 503", async () => {
+    api.listOrganizationMembers.mockRejectedValueOnce(
+      new FactroveApiError("Organization access could not be checked. Try again.", {
+        status: 503,
+        code: "ACCESS_CHECK_UNAVAILABLE",
+      }),
+    );
+
+    await expect(BillingPage()).rejects.toThrow("NOT_FOUND");
+    expect(notFound).toHaveBeenCalledOnce();
+    expect(billingApi.getBillingSubscription).not.toHaveBeenCalled();
+    expect(billingApi.listOfferedPlans).not.toHaveBeenCalled();
   });
 });

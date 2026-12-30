@@ -5,20 +5,26 @@ import BillingPageClient from "./billing-client";
 
 export const dynamic = "force-dynamic";
 
-async function callerRole(): Promise<string | null> {
+type CallerAccess = "owner" | "pass-through" | "denied";
+
+async function callerAccess(): Promise<CallerAccess> {
   try {
     const { caller } = await (await createRequestClient()).listOrganizationMembers({ limit: 1 });
-    return caller.role;
+    return caller.role === "owner" ? "owner" : "denied";
   } catch (error) {
-    if (error instanceof FactroveApiError) return null;
-    throw error;
+    if (
+      error instanceof FactroveApiError &&
+      (error.status === 401 ||
+        (error.status === 403 && error.code === "ORGANIZATION_SETUP_REQUIRED"))
+    ) {
+      return "pass-through";
+    }
+    return "denied";
   }
 }
 
 export default async function BillingPage() {
-  const role = await callerRole();
-  if (role !== null && role !== "owner") {
-    notFound();
-  }
-  return <BillingPageClient caller={role === null ? undefined : { role }} />;
+  const access = await callerAccess();
+  if (access === "denied") notFound();
+  return <BillingPageClient caller={access === "owner" ? { role: "owner" } : undefined} />;
 }
