@@ -437,8 +437,10 @@ describe("library project filtering", () => {
     expect(listbox).not.toBeNull();
     expect(listbox?.className).toContain("overflow-x-hidden");
     expect(listbox?.className).toContain("overflow-y-auto");
-    expect(listbox?.className).toContain("max-w-[calc(100vw-2rem)]");
-    expect(listbox?.className).toContain("max-h-[calc(100dvh-2rem)]!");
+    expect(listbox?.getAttribute("data-align-trigger")).toBe("false");
+    expect(listbox?.className).toContain("min-w-[var(--radix-select-trigger-width)]");
+    expect(listbox?.className).toContain("max-w-[min(28rem,calc(100vw-2rem))]");
+    expect(listbox?.className).toContain("max-h-[min(var(--radix-select-content-available-height),calc(100dvh-2rem))]!");
     expect(listbox?.querySelector('[data-slot="select-separator"]')).not.toBeNull();
 
     const group = listbox?.querySelector<HTMLElement>('[role="group"]');
