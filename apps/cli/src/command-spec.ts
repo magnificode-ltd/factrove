@@ -1,7 +1,7 @@
 export const ARTIFACT_ID =
   /^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$/;
 
-export type HelpCommand = "upload" | "get" | "share" | "list" | "rename" | "update" | "delete" | "configure";
+export type HelpCommand = "upload" | "get" | "export" | "share" | "list" | "rename" | "update" | "delete" | "configure";
 
 export type CliFlagKind = "boolean" | "string" | "enum";
 
@@ -39,6 +39,7 @@ Commands:
   upload <file> --artifactId <id>  Replace the content of an existing artifact.
   list                             List your artifacts. --view org lists organization-shared ones.
   get <id>                         Print an artifact's stored content (or --format html|markdown).
+  artifact export <id> --pdf [-o <file>]  Export an artifact as a PDF.
   share <id>                       Create a public link. Add --password, --remove-password or --revoke.
   rename <id> --name <name>        Change the name shown in the library.
   update <id> --type <type>        Change an artifact's type.
@@ -60,6 +61,7 @@ Examples:
   factrove list --json
   factrove list --type tech_spec
   factrove get <artifact-id> --format markdown
+  factrove artifact export <artifact-id> --pdf
   factrove share <artifact-id> --password
   factrove rename <artifact-id> --name "X launch calendar"
   factrove update <artifact-id> --type tech_spec
@@ -99,6 +101,20 @@ HTML for an HTML artifact, Markdown for a Markdown artifact.
 Options:
   --format <html|markdown>  Content to print. Omit it for the stored bytes.
   --json                    Print one JSON line.
+`;
+
+export const EXPORT_HELP = `Usage: factrove artifact export <id> --pdf [-o <file> | --output-file <file>] [--json]
+
+Downloads an artifact rendered as a PDF. --pdf is required.
+Without -o or --output-file, writes the PDF in the current directory using the
+filename from Content-Disposition when it is a safe .pdf name, or <id>.pdf otherwise.
+-o - writes the PDF bytes to stdout. Plain success prints Saved <file> (<n> bytes).
+--json prints one {"id":...,"file":...,"bytes":...} line.
+
+Options:
+  --pdf                      Export the artifact as PDF. Required.
+  -o, --output-file <file>   Write the PDF to this file. Use - for stdout.
+  --json                     Print one JSON line.
 `;
 
 export const SHARE_HELP = `Usage: factrove share <id> [--password | --password-stdin | --remove-password | --revoke] [--json]
@@ -177,6 +193,7 @@ export const APPROVED_HELP = {
   top: TOP_LEVEL_HELP,
   upload: UPLOAD_HELP,
   get: GET_HELP,
+  export: EXPORT_HELP,
   share: SHARE_HELP,
   list: LIST_HELP,
   rename: RENAME_HELP,
@@ -234,6 +251,24 @@ export const cliFlags: readonly CliFlagSpec[] = [
     documented: true,
     description: "Content to print. Omit it for the stored bytes.",
     appliesTo: ["get"],
+  },
+  {
+    id: "pdf",
+    names: ["--pdf"],
+    kind: "boolean",
+    store: "pdf",
+    documented: true,
+    description: "Export the artifact as PDF. Required.",
+    appliesTo: ["export"],
+  },
+  {
+    id: "outputFile",
+    names: ["-o", "--output-file"],
+    kind: "string",
+    store: "outputFile",
+    documented: true,
+    description: "Write the PDF to this file. Use - for stdout.",
+    appliesTo: ["export"],
   },
   {
     id: "view",
@@ -306,7 +341,7 @@ export const cliFlags: readonly CliFlagSpec[] = [
     store: "json",
     documented: true,
     description: "Print one JSON line (alias: --output json).",
-    appliesTo: ["upload", "get", "share", "list", "rename", "update", "delete"],
+    appliesTo: ["upload", "get", "export", "share", "list", "rename", "update", "delete"],
   },
   {
     id: "output",
@@ -316,7 +351,7 @@ export const cliFlags: readonly CliFlagSpec[] = [
     store: "output",
     documented: true,
     description: "Print one JSON line when the value is json. --output text is the plain output.",
-    appliesTo: ["upload", "get", "share", "list", "rename", "update", "delete"],
+    appliesTo: ["upload", "get", "export", "share", "list", "rename", "update", "delete"],
   },
   {
     id: "apiUrl",
@@ -394,6 +429,16 @@ export const cliCommands: readonly CliCommandSpec[] = [
     flags: ["format", "json", "output", "apiUrl", "profile"],
     helpText: GET_HELP,
     docsSlug: "get",
+  },
+  {
+    name: "export",
+    summary: "Export an artifact as a PDF.",
+    description:
+      "Downloads an artifact rendered as a PDF. --pdf is required. Without -o or --output-file, writes the Content-Disposition filename in the current directory when it is safe, or {id}.pdf.",
+    positionals: [{ name: "id", required: true, description: "Artifact UUID." }],
+    flags: ["pdf", "outputFile", "json", "output", "apiUrl", "profile"],
+    helpText: EXPORT_HELP,
+    docsSlug: "export",
   },
   {
     name: "share",
@@ -507,6 +552,20 @@ export const cliReferenceNotes: Record<string, string> = {
     "- [CLI](/guides/cli)",
     "- [Download artifact content](/api-reference/artifacts/download-artifact-content)",
   ].join("\n"),
+  export: [
+    "## Behavior",
+    "",
+    "Plain success prints `Saved {file} ({n} bytes)`. `--json` prints one line with `id`, `file`, and `bytes`. `-o -` writes the PDF bytes to stdout and prints no success line; `--json` cannot be combined with it.",
+    "",
+    "Without `-o` or `--output-file`, `artifact export` writes in the current directory. It uses the `Content-Disposition` filename only when it matches `^[A-Za-z0-9][A-Za-z0-9._-]{0,200}\\.pdf$`; otherwise it uses `{id}.pdf`. An existing file is overwritten, and a directory target is refused.",
+    "",
+    "The endpoint authorizes like reading the artifact. Errors use the normal API JSON: `404 ARTIFACT_NOT_FOUND`, `413 CONTENT_TOO_LARGE`, `415 UNSUPPORTED_FILE_TYPE`, `422 CONTENT_TOO_COMPLEX`, and `503 RENDER_UNAVAILABLE`.",
+    "",
+    "## Related",
+    "",
+    "- [CLI](/guides/cli)",
+    "- [Export an artifact as PDF](/api-reference/artifacts/export-artifact-as-pdf)",
+  ].join("\n"),
   share: [
     "## Behavior",
     "",
@@ -609,7 +668,7 @@ export function flagLabel(flag: CliFlagSpec): string {
     return `${names} <${flag.values.join("|")}>`;
   }
   if (flag.kind === "string") {
-    return `${names} <${flag.store === "apiUrl" ? "origin" : flag.store === "apiKey" ? "key" : flag.store === "artifactId" ? "id" : "name"}>`;
+    return `${names} <${flag.store === "apiUrl" ? "origin" : flag.store === "apiKey" ? "key" : flag.store === "artifactId" ? "id" : flag.store === "outputFile" ? "file" : "name"}>`;
   }
   return names || flag.id;
 }

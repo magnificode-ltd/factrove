@@ -756,6 +756,147 @@ describe("factrove get", () => {
   });
 });
 
+describe("factrove artifact export", () => {
+  const pdf = Buffer.from("%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n");
+
+  it("downloads a PDF and writes the safe Content-Disposition filename by default", async () => {
+    const directory = await makeTemp();
+    const stub = await startStub((request) => {
+      expect(request.method).toBe("GET");
+      expect(request.url).toBe(`/api/v1/artifacts/${artifactId}/export.pdf`);
+      expect(request.authorization).toBe("Bearer ftrv_test_key");
+      return {
+        status: 200,
+        contentType: "application/pdf",
+        headers: { "content-disposition": 'attachment; filename="Report_Q1.pdf"' },
+        body: pdf,
+      };
+    });
+    const result = await runCli(["artifact", "export", artifactId, "--pdf", "--api-url", stub.url], {
+      cwd: directory,
+    });
+    expect(result.code).toBe(0);
+    expect(result.stderr).toBe("");
+    expect(result.stdout).toBe(`Saved Report_Q1.pdf (${pdf.byteLength} bytes)\n`);
+    const saved = await readFile(join(directory, "Report_Q1.pdf"));
+    expect(saved.subarray(0, 4).toString("ascii")).toBe("%PDF");
+    expect(saved.equals(pdf)).toBe(true);
+  });
+
+  it("respects -o and prints one JSON line with --json", async () => {
+    const directory = await makeTemp();
+    const target = join(directory, "custom.pdf");
+    const stub = await startStub(() => ({
+      status: 200,
+      contentType: "application/pdf",
+      headers: { "content-disposition": 'attachment; filename="ignored.pdf"' },
+      body: pdf,
+    }));
+    const plain = await runCli(
+      ["artifact", "export", artifactId, "--pdf", "-o", target, "--api-url", stub.url],
+      { cwd: directory },
+    );
+    expect(plain.code).toBe(0);
+    expect(plain.stderr).toBe("");
+    expect(plain.stdout).toBe(`Saved ${target} (${pdf.byteLength} bytes)\n`);
+    expect((await readFile(target)).equals(pdf)).toBe(true);
+
+    const json = await runCli(
+      ["artifact", "export", artifactId, "--pdf", "--output-file", target, "--json", "--api-url", stub.url],
+      { cwd: directory },
+    );
+    expect(json.code).toBe(0);
+    expect(json.stderr).toBe("");
+    expect(JSON.parse(json.stdout)).toEqual({ id: artifactId, file: target, bytes: pdf.byteLength });
+    expect(stub.requests).toHaveLength(2);
+  });
+
+  it("falls back to the artifact id when Content-Disposition is absent or unsafe", async () => {
+    const directory = await makeTemp();
+    const stub = await startStub(() => ({
+      status: 200,
+      contentType: "application/pdf",
+      headers: { "content-disposition": 'attachment; filename="../bad name.pdf"' },
+      body: pdf,
+    }));
+    const result = await runCli(["artifact", "export", artifactId, "--pdf", "--api-url", stub.url], {
+      cwd: directory,
+    });
+    expect(result.code).toBe(0);
+    expect(result.stdout).toBe(`Saved ${artifactId}.pdf (${pdf.byteLength} bytes)\n`);
+    expect((await readFile(join(directory, `${artifactId}.pdf`))).equals(pdf)).toBe(true);
+  });
+
+  it("writes raw PDF bytes to stdout when -o is -", async () => {
+    const stub = await startStub(() => ({
+      status: 200,
+      contentType: "application/pdf",
+      headers: { "content-disposition": 'attachment; filename="artifact.pdf"' },
+      body: pdf,
+    }));
+    const bytes = await runCliBytes([
+      "artifact",
+      "export",
+      artifactId,
+      "--pdf",
+      "-o",
+      "-",
+      "--api-url",
+      stub.url,
+    ]);
+    expect(bytes.equals(pdf)).toBe(true);
+  });
+
+  it("refuses a directory target", async () => {
+    const directory = await makeTemp();
+    const stub = await startStub(() => ({
+      status: 200,
+      contentType: "application/pdf",
+      headers: { "content-disposition": 'attachment; filename="artifact.pdf"' },
+      body: pdf,
+    }));
+    const result = await runCli(
+      ["artifact", "export", artifactId, "--pdf", "-o", directory, "--api-url", stub.url],
+      { cwd: directory },
+    );
+    expect(result.code).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toBe(`INVALID_INPUT: Output path is a directory: ${directory}\n`);
+  });
+
+  it("passes API errors through with the same style as get", async () => {
+    const directory = await makeTemp();
+    let calls = 0;
+    const stub = await startStub(() => {
+      calls += 1;
+      return {
+        status: 404,
+        body: { error: { code: "ARTIFACT_NOT_FOUND", message: "Artifact was not found." } },
+      };
+    });
+    const missing = await runCli(
+      ["artifact", "export", artifactId, "--pdf", "--api-url", stub.url],
+      { cwd: directory },
+    );
+    expect(missing.code).toBe(1);
+    expect(missing.stdout).toBe("");
+    expect(missing.stderr).toBe("ARTIFACT_NOT_FOUND: Artifact was not found.\n");
+    expect(calls).toBe(1);
+
+    const json = await runCli(
+      ["artifact", "export", artifactId, "--pdf", "--json", "--api-url", stub.url],
+      { cwd: directory },
+    );
+    expect(json.code).toBe(1);
+    expect(json.stdout).toBe("");
+    expect(JSON.parse(json.stderr)).toEqual({
+      error: { code: "ARTIFACT_NOT_FOUND", message: "Artifact was not found." },
+    });
+    expect(calls).toBe(2);
+    expect(await readdir(directory)).toEqual([]);
+  });
+});
+
 describe("factrove share", () => {
   const token = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
   const shareUrl = `https://library.example.com/share/${artifactId}/${token}`;
@@ -1296,6 +1437,7 @@ type StubResult = {
   status: number;
   body: unknown;
   contentType?: string;
+  headers?: Record<string, string>;
 };
 
 async function startStub(
@@ -1308,8 +1450,12 @@ async function startStub(
       try {
         const result = await respond(request);
         const contentType = result.contentType ?? "application/json";
-        const payload = contentType.startsWith("application/json") ? JSON.stringify(result.body) : String(result.body);
-        response.writeHead(result.status, { "content-type": contentType });
+        const payload = contentType.startsWith("application/json")
+          ? JSON.stringify(result.body)
+          : Buffer.isBuffer(result.body) || result.body instanceof Uint8Array
+            ? Buffer.from(result.body)
+            : String(result.body);
+        response.writeHead(result.status, { "content-type": contentType, ...(result.headers ?? {}) });
         response.end(payload);
       } catch (error) {
         response.writeHead(500, { "content-type": "application/json" });

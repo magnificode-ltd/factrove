@@ -14,9 +14,9 @@ const artifactId = "123e4567-e89b-42d3-a456-426614174000";
 const isolated = { FACTROVE_CONFIG_DIR: "/tmp/factrove-parse-missing-7044" };
 
 describe("CLI argument parsing", () => {
-  it("is factrove 0.1.2", () => {
+  it("is factrove 0.1.3", () => {
     const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string };
-    expect(pkg.version).toBe("0.1.2");
+    expect(pkg.version).toBe("0.1.3");
   });
 
   it("defaults access to private and the API origin to the hosted Factrove API", () => {
@@ -112,6 +112,9 @@ describe("CLI argument parsing", () => {
     expect(parseCliArgs(["--help"], {})).toEqual({ kind: "help", command: null });
     expect(parseCliArgs(["upload", "-h", file], {})).toEqual({ kind: "help", command: "upload" });
     expect(parseCliArgs(["get", "--help"], {})).toEqual({ kind: "help", command: "get" });
+    expect(parseCliArgs(["artifact", "export", "--help"], {})).toEqual({ kind: "help", command: "export" });
+    expect(parseCliArgs(["help", "artifact", "export"], {})).toEqual({ kind: "help", command: "export" });
+    expect(parseCliArgs(["artifact", "--help"], {})).toEqual({ kind: "help", command: "export" });
     expect(parseCliArgs(["share", "--help"], {})).toEqual({ kind: "help", command: "share" });
     expect(parseCliArgs(["configure", "-h"], {})).toEqual({ kind: "help", command: "configure" });
     expect(parseCliArgs(["help"], {})).toEqual({ kind: "help", command: null });
@@ -206,6 +209,62 @@ describe("factrove get arguments", () => {
     expect(failure(["get", artifactId, "--access", "private"], {}).message).toMatch(/only valid for the upload command/);
     expect(failure(["upload", file, "--format", "markdown"], {}).message).toMatch(/only valid for the get command/);
     expect(failure(["--format", "help"], {}).message).toMatch(/html or markdown/);
+  });
+});
+
+describe("factrove artifact export arguments", () => {
+  it("parses artifact export with the required --pdf flag", () => {
+    expect(parseCliArgs(["artifact", "export", artifactId, "--pdf"], isolated)).toEqual({
+      kind: "export",
+      id: artifactId,
+      pdf: true,
+      outputFile: null,
+      json: false,
+      ...plainCommand(),
+    });
+    expect(parseCliArgs(["artifact", "export", artifactId, "--pdf", "--json"], isolated)).toMatchObject({
+      kind: "export",
+      id: artifactId,
+      pdf: true,
+      outputFile: null,
+      json: true,
+      output: "json",
+    });
+  });
+
+  it("accepts -o and --output-file, including stdout and inline forms", () => {
+    expect(parseCliArgs(["artifact", "export", artifactId, "--pdf", "-o", "report.pdf"], isolated)).toMatchObject({
+      outputFile: "report.pdf",
+    });
+    expect(parseCliArgs(["artifact", "export", artifactId, "--pdf", "-o=report.pdf"], isolated)).toMatchObject({
+      outputFile: "report.pdf",
+    });
+    expect(parseCliArgs(["artifact", "export", artifactId, "--pdf", "--output-file", "report.pdf"], isolated)).toMatchObject({
+      outputFile: "report.pdf",
+    });
+    expect(parseCliArgs(["artifact", "export", artifactId, "--pdf", "--output-file=report.pdf"], isolated)).toMatchObject({
+      outputFile: "report.pdf",
+    });
+    expect(parseCliArgs(["artifact", "export", artifactId, "--pdf", "-o", "-"], isolated)).toMatchObject({
+      outputFile: "-",
+    });
+  });
+
+  it("rejects missing --pdf, bad ids, extra arguments, and output-file options on other commands", () => {
+    expect(failure(["artifact", "export"], {}).message).toMatch(/Missing artifact id/);
+    expect(failure(["artifact", "export", artifactId], {}).message).toMatch(/Missing --pdf/);
+    expect(failure(["artifact", "export", artifactId], {}).message).toContain("factrove artifact export <id> --pdf");
+    expect(failure(["artifact", "export", "not-a-uuid", "--pdf"], {}).message).toMatch(/UUID/);
+    expect(failure(["artifact", "export", artifactId, "--pdf", "extra"], {}).message).toMatch(/extra arguments/);
+    expect(failure(["artifact", "export", artifactId, "--pdf", "-o"], {}).message).toMatch(/Missing value for -o/);
+    expect(failure(["artifact", "export", artifactId, "--pdf", "-o", "a.pdf", "--output-file", "b.pdf"], {}).message)
+      .toMatch(/more than once/);
+    expect(failure(["get", artifactId, "-o", "report.pdf"], {}).message)
+      .toMatch(/only valid for the artifact export command/);
+    expect(failure(["upload", file, "--output-file=report.pdf"], {}).message)
+      .toMatch(/only valid for the artifact export command/);
+    expect(failure(["get", artifactId, "--pdf"], {}).message).toMatch(/--pdf is only valid/);
+    expect(failure(["artifact", "rename", artifactId], {}).message).toMatch(/Unknown artifact command/);
   });
 });
 
@@ -478,6 +537,7 @@ describe("approved help text", () => {
     expect(helpText()).toBe(TOM_APPROVED_HELP.top);
     expect(helpText("upload")).toBe(TOM_APPROVED_HELP.upload);
     expect(helpText("get")).toBe(TOM_APPROVED_HELP.get);
+    expect(helpText("export")).toBe(TOM_APPROVED_HELP.export);
     expect(helpText("share")).toBe(TOM_APPROVED_HELP.share);
     expect(helpText("list")).toBe(TOM_APPROVED_HELP.list);
     expect(helpText("rename")).toBe(TOM_APPROVED_HELP.rename);
@@ -492,6 +552,7 @@ describe("approved help text", () => {
     expect(helpFence(pages.help)).toBe(TOM_APPROVED_HELP.top);
     expect(helpFence(pages.upload)).toBe(TOM_APPROVED_HELP.upload);
     expect(helpFence(pages.get)).toBe(TOM_APPROVED_HELP.get);
+    expect(helpFence(pages.export)).toBe(TOM_APPROVED_HELP.export);
     expect(helpFence(pages.share)).toBe(TOM_APPROVED_HELP.share);
     expect(helpFence(pages.list)).toBe(TOM_APPROVED_HELP.list);
     expect(helpFence(pages.rename)).toBe(TOM_APPROVED_HELP.rename);
@@ -512,6 +573,7 @@ Commands:
   upload <file> --artifactId <id>  Replace the content of an existing artifact.
   list                             List your artifacts. --view org lists organization-shared ones.
   get <id>                         Print an artifact's stored content (or --format html|markdown).
+  artifact export <id> --pdf [-o <file>]  Export an artifact as a PDF.
   share <id>                       Create a public link. Add --password, --remove-password or --revoke.
   rename <id> --name <name>        Change the name shown in the library.
   update <id> --type <type>        Change an artifact's type.
@@ -533,6 +595,7 @@ Examples:
   factrove list --json
   factrove list --type tech_spec
   factrove get <artifact-id> --format markdown
+  factrove artifact export <artifact-id> --pdf
   factrove share <artifact-id> --password
   factrove rename <artifact-id> --name "X launch calendar"
   factrove update <artifact-id> --type tech_spec
@@ -570,6 +633,19 @@ HTML for an HTML artifact, Markdown for a Markdown artifact.
 Options:
   --format <html|markdown>  Content to print. Omit it for the stored bytes.
   --json                    Print one JSON line.
+`,
+  export: `Usage: factrove artifact export <id> --pdf [-o <file> | --output-file <file>] [--json]
+
+Downloads an artifact rendered as a PDF. --pdf is required.
+Without -o or --output-file, writes the PDF in the current directory using the
+filename from Content-Disposition when it is a safe .pdf name, or <id>.pdf otherwise.
+-o - writes the PDF bytes to stdout. Plain success prints Saved <file> (<n> bytes).
+--json prints one {"id":...,"file":...,"bytes":...} line.
+
+Options:
+  --pdf                      Export the artifact as PDF. Required.
+  -o, --output-file <file>   Write the PDF to this file. Use - for stdout.
+  --json                     Print one JSON line.
 `,
   share: `Usage: factrove share <id> [--password | --password-stdin | --remove-password | --revoke] [--json]
 

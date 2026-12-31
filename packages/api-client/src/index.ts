@@ -165,6 +165,7 @@ export interface FactroveClient {
   listArtifacts(input?: { view?: "mine" | "org"; type?: ArtifactType; state?: "deletion_pending"; projectId?: string }): Promise<ArtifactListEnvelope>;
   getArtifact(id: string): Promise<ArtifactEnvelope>;
   getArtifactContent(id: string, input?: { format?: ContentFormat }): Promise<ArtifactContent>;
+  exportArtifactPdf(id: string): Promise<{ pdf: Uint8Array; filename: string | null }>;
   getArtifactShare(id: string): Promise<ShareEnvelope>;
   /** password sets or replaces the link password. Omit it to keep the current one. */
   createArtifactShare(id: string, input?: { password?: string }): Promise<ShareEnvelope>;
@@ -232,6 +233,14 @@ function readRetryAfterSeconds(headers?: Headers): number | undefined {
   }
   const seconds = Number.parseInt(raw, 10);
   return Number.isFinite(seconds) && seconds >= 0 ? seconds : undefined;
+}
+
+function parseContentDispositionFilename(header: string | null): string | null {
+  if (header === null) {
+    return null;
+  }
+  const match = /(?:^|;)\s*filename="([^"]*)"/i.exec(header);
+  return match?.[1] ?? null;
 }
 
 export function createFactroveClient(options: FactroveClientOptions): FactroveProjectsClient {
@@ -633,6 +642,38 @@ export function createFactroveClient(options: FactroveClientOptions): FactrovePr
         mediaType: body.mediaType,
         content: body.content
       }));
+    },
+    exportArtifactPdf: async (id) => {
+      const response = await send(`/artifacts/${encodeURIComponent(id)}/export.pdf`, { method: "GET" });
+      if (!response.ok) {
+        let payload: unknown = null;
+        try {
+          payload = await response.json();
+        } catch {
+          payload = null;
+        }
+        throw parseErrorPayload(payload, response.status, response.headers);
+      }
+      const received = response.headers.get("content-type")?.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+      if (received !== "application/pdf") {
+        throw new FactroveApiError("The API returned an unexpected content type", {
+          status: response.status,
+          code: "INVALID_RESPONSE"
+        });
+      }
+      let pdf: Uint8Array;
+      try {
+        pdf = new Uint8Array(await response.arrayBuffer());
+      } catch {
+        throw new FactroveApiError("The API returned an invalid content response", {
+          status: response.status,
+          code: "INVALID_RESPONSE"
+        });
+      }
+      return {
+        pdf,
+        filename: parseContentDispositionFilename(response.headers.get("content-disposition"))
+      };
     }
   };
 }

@@ -4,6 +4,7 @@ import { CliConfigService } from "./cli-config.service.js";
 import { CliError } from "./cli-error.js";
 import { ConfigureCommand } from "./configure.command.js";
 import { DeleteCommand } from "./delete.command.js";
+import { ExportCommand } from "./export.command.js";
 import { FACTROVE_CLIENT } from "./factrove-client.token.js";
 import { GetCommand } from "./get.command.js";
 import { ListCommand } from "./list.command.js";
@@ -19,6 +20,7 @@ import { UploadFileService } from "./upload-file.service.js";
     UploadFileService,
     UploadCommand,
     GetCommand,
+    ExportCommand,
     ShareCommand,
     ListCommand,
     RenameCommand,
@@ -82,6 +84,7 @@ function lazyClient(config: CliConfigService): FactroveClient {
     listArtifacts: (input) => resolve().listArtifacts(input),
     getArtifact: (id) => resolve().getArtifact(id),
     getArtifactContent: (id, input) => resolve().getArtifactContent(id, input),
+    exportArtifactPdf: (id) => resolve().exportArtifactPdf(id),
     getArtifactShare: (id) => resolve().getArtifactShare(id),
     createArtifactShare: (id, input) => resolve().createArtifactShare(id, input),
     revokeArtifactShare: (id) => resolve().revokeArtifactShare(id),
