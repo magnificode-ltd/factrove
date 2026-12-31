@@ -8,8 +8,9 @@ export const dynamic = "force-dynamic";
 type CallerAccess = "owner" | "pass-through" | "denied";
 
 async function callerAccess(): Promise<CallerAccess> {
+  const client = await createRequestClient();
   try {
-    const { caller } = await (await createRequestClient()).listOrganizationMembers({ limit: 1 });
+    const { caller } = await client.listOrganizationMembers({ limit: 1 });
     return caller.role === "owner" ? "owner" : "denied";
   } catch (error) {
     if (
@@ -18,6 +19,18 @@ async function callerAccess(): Promise<CallerAccess> {
         (error.status === 403 && error.code === "ORGANIZATION_SETUP_REQUIRED"))
     ) {
       return "pass-through";
+    }
+    if (
+      error instanceof FactroveApiError &&
+      error.status === 403 &&
+      error.code === "ACCESS_SUSPENDED"
+    ) {
+      try {
+        const { canManage } = await client.getBillingSubscription();
+        return canManage === true ? "owner" : "denied";
+      } catch {
+        return "denied";
+      }
     }
     return "denied";
   }

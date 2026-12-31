@@ -10,6 +10,7 @@ const notFound = vi.hoisted(() => vi.fn(() => {
 }));
 const api = vi.hoisted(() => ({
   listOrganizationMembers: vi.fn(),
+  getBillingSubscription: vi.fn(),
 }));
 const billingApi = vi.hoisted(() => ({
   getContext: vi.fn(),
@@ -53,18 +54,44 @@ describe("billing route", () => {
     expect(html).toContain("Back to library");
   });
 
-  it("returns not-found without billing calls when member lookup is suspended-gated", async () => {
+  it("returns not-found without mounting billing when member lookup is suspended-gated for a member", async () => {
     api.listOrganizationMembers.mockRejectedValueOnce(
       new FactroveApiError("Access to this organization is suspended.", {
         status: 403,
         code: "ACCESS_SUSPENDED",
       }),
     );
+    api.getBillingSubscription.mockRejectedValueOnce(
+      new FactroveApiError("Only an organization owner can view billing.", {
+        status: 403,
+        code: "FORBIDDEN",
+      }),
+    );
 
     await expect(BillingPage()).rejects.toThrow("NOT_FOUND");
     expect(notFound).toHaveBeenCalledOnce();
+    expect(billingApi.getContext).not.toHaveBeenCalled();
+    expect(billingApi.getEntitlements).not.toHaveBeenCalled();
     expect(billingApi.getBillingSubscription).not.toHaveBeenCalled();
     expect(billingApi.listOfferedPlans).not.toHaveBeenCalled();
+  });
+
+  it("renders billing when member lookup is suspended-gated for an owner", async () => {
+    api.listOrganizationMembers.mockRejectedValueOnce(
+      new FactroveApiError("Access to this organization is suspended.", {
+        status: 403,
+        code: "ACCESS_SUSPENDED",
+      }),
+    );
+    api.getBillingSubscription.mockResolvedValueOnce({
+      subscription: null,
+      canManage: true,
+    });
+
+    const html = renderToStaticMarkup(await BillingPage());
+    expect(notFound).not.toHaveBeenCalled();
+    expect(html).toContain("Back to library");
+    expect(api.getBillingSubscription).toHaveBeenCalledOnce();
   });
 
   it("returns not-found without billing calls when member lookup fails with 503", async () => {
