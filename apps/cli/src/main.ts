@@ -7,6 +7,7 @@ import { CliError, formatFailure } from "./cli-error.js";
 import { cliPackageVersion } from "./cli-version.js";
 import { ConfigureCommand } from "./configure.command.js";
 import { DeleteCommand } from "./delete.command.js";
+import { ExportCommand } from "./export.command.js";
 import { GetCommand } from "./get.command.js";
 import { ListCommand } from "./list.command.js";
 import { cliWantsJson, helpText } from "./parse-args.js";
@@ -35,6 +36,8 @@ async function run(): Promise<void> {
       await app.get(ConfigureCommand).execute();
     } else if (invocation.kind === "get") {
       await app.get(GetCommand).execute();
+    } else if (invocation.kind === "export") {
+      await app.get(ExportCommand).execute();
     } else if (invocation.kind === "share") {
       await app.get(ShareCommand).execute();
     } else if (invocation.kind === "list") {
