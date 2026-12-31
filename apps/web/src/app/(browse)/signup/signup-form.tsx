@@ -6,8 +6,9 @@ import { AuthField } from "@/components/auth-field";
 import { AuthScreen } from "@/components/auth-screen";
 import { TurnstileWidget } from "@/components/turnstile-widget";
 import { Button } from "@/components/ui/button";
-import { invitationEmailSchema } from "@factrove/contracts";
+import { AUTH_PASSWORD_MAX_LENGTH, AUTH_PASSWORD_MIN_LENGTH, invitationEmailSchema } from "@factrove/contracts";
 import { authClient } from "@/auth/client";
+import { parseAuthError, type AuthError, type AuthFieldErrors, type ParsedAuthError } from "@/auth/form-errors";
 import { invitationReturnPath, forgetInvitationReturn, rememberInvitationReturn, authPageHref, safeNextPath } from "@/auth/return-path";
 
 const CAPTCHA_FAILED_MESSAGE = "Complete the check and try again.";
@@ -20,6 +21,7 @@ export function SignupForm({ siteKey }: { siteKey?: string }) {
   const invited = invitationEmailSchema.safeParse(params.get("email") ?? "");
   const emailDefault = invited.success ? invited.data : "";
   const [error, setError] = useState<string | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<AuthFieldErrors>({});
   const [pending, setPending] = useState(false);
   const [token, setToken] = useState<string | null>(null);
   const [resetKey, setResetKey] = useState(0);
@@ -38,22 +40,48 @@ export function SignupForm({ siteKey }: { siteKey?: string }) {
     const name = String(form.get("name") ?? "").trim();
     const email = String(form.get("email") ?? "").trim();
     const password = String(form.get("password") ?? "");
+    const clientErrors: AuthFieldErrors = {};
+    if (name.length === 0) {
+      clientErrors.name = "Enter a name.";
+    }
+    if (!email.includes("@") || email.startsWith("@") || email.endsWith("@") || /\s/.test(email)) {
+      clientErrors.email = "Enter a valid email address.";
+    }
+    if (password.length < AUTH_PASSWORD_MIN_LENGTH) {
+      clientErrors.password = `Use at least ${AUTH_PASSWORD_MIN_LENGTH} characters.`;
+    } else if (password.length > AUTH_PASSWORD_MAX_LENGTH) {
+      clientErrors.password = `Use at most ${AUTH_PASSWORD_MAX_LENGTH} characters.`;
+    }
+    setError(null);
+    setFieldErrors(clientErrors);
+    if (Object.keys(clientErrors).length > 0) {
+      return;
+    }
     if (siteKey && !token) {
       setError(CAPTCHA_FAILED_MESSAGE);
       return;
     }
     setPending(true);
-    setError(null);
     const result = await authClient.signUp.email({
       name,
       email,
       password,
       ...(inviteNext ? { callbackURL: inviteNext } : {}),
       ...(siteKey && token ? { turnstileToken: token } : {}),
-    });
+    }).catch(() => null);
+    if (result === null) {
+      setPending(false);
+      setError("Could not create the account. Try again.");
+      if (siteKey) {
+        setResetKey((value) => value + 1);
+      }
+      return;
+    }
     if (result.error) {
       setPending(false);
-      setError(signupFailureMessage(result.error));
+      const failure = signupFailure(result.error);
+      setFieldErrors(failure.fields);
+      setError(failure.form);
       if (siteKey) {
         setResetKey((value) => value + 1);
       }
@@ -75,8 +103,8 @@ export function SignupForm({ siteKey }: { siteKey?: string }) {
         </>
       }
     >
-      <form className="grid gap-5" onSubmit={onSubmit}>
-        <AuthField id="name" name="name" label="Name" autoComplete="name" required />
+      <form className="grid gap-5" onSubmit={onSubmit} noValidate>
+        <AuthField id="name" name="name" label="Name" autoComplete="name" required error={fieldErrors.name} />
         <AuthField
           id="email"
           name="email"
@@ -85,6 +113,7 @@ export function SignupForm({ siteKey }: { siteKey?: string }) {
           autoComplete="email"
           required
           defaultValue={emailDefault}
+          error={fieldErrors.email}
         />
         <AuthField
           id="password"
@@ -94,6 +123,7 @@ export function SignupForm({ siteKey }: { siteKey?: string }) {
           autoComplete="new-password"
           minLength={8}
           required
+          error={fieldErrors.password}
         />
         {siteKey ? (
           <TurnstileWidget
@@ -116,13 +146,16 @@ export function SignupForm({ siteKey }: { siteKey?: string }) {
   );
 }
 
-function signupFailureMessage(error: { message?: string; code?: string }): string {
+function signupFailure(error: AuthError): ParsedAuthError {
   if (error.code === "CAPTCHA_FAILED") {
-    return CAPTCHA_FAILED_MESSAGE;
+    return { fields: {}, form: CAPTCHA_FAILED_MESSAGE };
   }
   if (error.code === "CAPTCHA_UNAVAILABLE") {
-    return CAPTCHA_UNAVAILABLE_MESSAGE;
+    return { fields: {}, form: CAPTCHA_UNAVAILABLE_MESSAGE };
   }
-  const message = error.message?.trim() ?? "";
-  return message.length > 0 ? message : "Could not create the account.";
+  const parsed = parseAuthError(error, { fields: ["name", "email", "password"] });
+  if (Object.keys(parsed.fields).length === 0 && parsed.form === null) {
+    return { fields: {}, form: "Could not create the account." };
+  }
+  return parsed;
 }

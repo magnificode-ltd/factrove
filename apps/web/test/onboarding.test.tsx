@@ -103,7 +103,11 @@ describe("create organization page", () => {
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, "Ada Lab");
       input.dispatchEvent(new Event("input", { bubbles: true }));
-      input.form?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await act(async () => {
+      const button = container.querySelector<HTMLButtonElement>('button[type="submit"]');
+      if (!button) throw new Error("submit button missing");
+      button.click();
     });
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
@@ -111,6 +115,61 @@ describe("create organization page", () => {
     expect(createOrganization).toHaveBeenCalledWith("Ada Lab");
     expect(assigned).toHaveBeenCalledWith("/");
     assigned.mockRestore();
+  });
+
+  it("renders organization name validation inline and server failures on the form", async () => {
+    const container = await render(<CreateOrganizationForm />);
+    const found = container.querySelector<HTMLInputElement>('input[name="name"]');
+    if (!found) throw new Error("name field missing");
+    const input = found;
+    async function submitName(value: string) {
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, value);
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await act(async () => {
+        const button = container.querySelector<HTMLButtonElement>('button[type="submit"]');
+        if (!button) throw new Error("submit button missing");
+        button.click();
+      });
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+    }
+
+    await submitName(" ");
+    expect(createOrganization).not.toHaveBeenCalled();
+    expect(input.getAttribute("aria-invalid")).toBe("true");
+    expect(input.getAttribute("aria-describedby")).toBe("organization-name-error");
+    expect(container.querySelector("#organization-name-error")?.textContent).toBe(
+      "name must be one line of 1 to 80 characters.",
+    );
+    expect(container.querySelectorAll('[role="alert"]')).toHaveLength(1);
+    expect(container.textContent).not.toContain("[body.");
+
+    createOrganization.mockRejectedValueOnce(new FactroveApiError(
+      "[body.name] name must be one line of 1 to 80 characters.",
+      { status: 400, code: "INVALID_REQUEST" },
+    ));
+    await submitName("Ada\nLab");
+    expect(input.getAttribute("aria-invalid")).toBe("true");
+    expect(input.getAttribute("aria-describedby")).toBe("organization-name-error");
+    expect(container.querySelector("#organization-name-error")?.textContent).toBe(
+      "name must be one line of 1 to 80 characters.",
+    );
+    expect(container.querySelectorAll('[role="alert"]')).toHaveLength(1);
+    expect(container.textContent).not.toContain("[body.");
+
+    createOrganization.mockRejectedValueOnce(new FactroveApiError(
+      "The organization could not be created.",
+      { status: 500, code: "INTERNAL_ERROR" },
+    ));
+    await submitName("Ada Lab");
+    expect(input.getAttribute("aria-invalid")).toBeNull();
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe(
+      "The organization could not be created.",
+    );
+    expect(container.querySelectorAll('[role="alert"]')).toHaveLength(1);
   });
 
   it("shows the library to a member and the name page to a user with no organization", async () => {

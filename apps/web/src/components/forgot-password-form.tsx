@@ -5,6 +5,7 @@ import { AuthField } from "@/components/auth-field";
 import { AuthScreen } from "@/components/auth-screen";
 import { Button } from "@/components/ui/button";
 import { authClient } from "@/auth/client";
+import { parseAuthError, type AuthFieldErrors } from "@/auth/form-errors";
 import { authPageHref } from "@/auth/return-path";
 
 const textLinkClass =
@@ -12,6 +13,7 @@ const textLinkClass =
 
 export function ForgotPasswordForm({ next }: { next: string }) {
   const [error, setError] = useState<string | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<AuthFieldErrors>({});
   const [pending, setPending] = useState(false);
   const [sent, setSent] = useState(false);
   const statusRef = useRef<HTMLParagraphElement>(null);
@@ -25,16 +27,22 @@ export function ForgotPasswordForm({ next }: { next: string }) {
   async function onSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const email = String(new FormData(event.currentTarget).get("email") ?? "").trim();
+    setError(null);
+    setFieldErrors({});
     if (!email.includes("@") || email.startsWith("@") || email.endsWith("@") || /\s/.test(email)) {
-      setError("Enter a valid email address.");
+      setFieldErrors({ email: "Enter a valid email address." });
       return;
     }
     setPending(true);
-    setError(null);
     try {
       const result = await authClient.requestPasswordReset({ email });
       if (result.error && !sameConfirmation(result.error)) {
         setPending(false);
+        const parsed = parseAuthError(result.error, { fields: ["email"] });
+        if (parsed.fields.email) {
+          setFieldErrors({ email: parsed.fields.email });
+          return;
+        }
         setError(failureMessage(result.error.status));
         return;
       }
@@ -79,8 +87,7 @@ export function ForgotPasswordForm({ next }: { next: string }) {
             autoComplete="email"
             inputMode="email"
             required
-            aria-invalid={error ? true : undefined}
-            aria-describedby={error ? "forgot-password-error" : undefined}
+            error={fieldErrors.email}
           />
           {error ? (
             <p id="forgot-password-error" role="alert" className="text-sm font-medium text-destructive">

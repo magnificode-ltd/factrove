@@ -6,14 +6,18 @@ import { PasswordInput } from "@/components/password-input";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { authClient } from "@/auth/client";
+import { parseAuthError, type AuthFieldErrors } from "@/auth/form-errors";
 import { ACCOUNT_PASSWORD_HINT, accountPasswordError } from "@/auth/password-rules";
 import { authPageHref } from "@/auth/return-path";
 
 const textLinkClass =
   "font-semibold text-foreground underline-offset-4 hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-peri-d";
 
+const RESET_PASSWORD_ALIASES = { newPassword: "password" };
+
 export function ResetPasswordForm({ token, next }: { token: string | null; next: string }) {
   const [error, setError] = useState<string | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<AuthFieldErrors>({});
   const [pending, setPending] = useState(false);
   const [done, setDone] = useState(false);
   const [expired, setExpired] = useState(token === null || token.length === 0);
@@ -34,17 +38,18 @@ export function ResetPasswordForm({ token, next }: { token: string | null; next:
     const form = new FormData(event.currentTarget);
     const password = String(form.get("password") ?? "");
     const confirm = String(form.get("confirm") ?? "");
+    setError(null);
+    setFieldErrors({});
     const rule = accountPasswordError(password);
     if (rule) {
-      setError(rule);
+      setFieldErrors({ password: rule });
       return;
     }
     if (password !== confirm) {
-      setError("Enter the same password again.");
+      setFieldErrors({ confirm: "Enter the same password again." });
       return;
     }
     setPending(true);
-    setError(null);
     try {
       const result = await authClient.resetPassword({ newPassword: password, token });
       setPending(false);
@@ -53,9 +58,16 @@ export function ResetPasswordForm({ token, next }: { token: string | null; next:
           setExpired(true);
           return;
         }
-        setError(result.error.status === 429
-          ? "Too many attempts. Please try again in a minute."
-          : result.error.message ?? "Could not update the password.");
+        if (result.error.status === 429) {
+          setError("Too many attempts. Please try again in a minute.");
+          return;
+        }
+        const parsed = parseAuthError(result.error, { aliases: RESET_PASSWORD_ALIASES, fields: ["password", "confirm"] });
+        if (Object.keys(parsed.fields).length > 0) {
+          setFieldErrors(parsed.fields);
+          return;
+        }
+        setError(parsed.form ?? "Could not update the password.");
         return;
       }
       setDone(true);
@@ -141,16 +153,33 @@ export function ResetPasswordForm({ token, next }: { token: string | null; next:
             name="password"
             autoComplete="new-password"
             required
-            aria-invalid={error ? true : undefined}
-            aria-describedby={error ? "password-hint reset-password-error" : "password-hint"}
+            aria-invalid={fieldErrors.password ? true : undefined}
+            aria-describedby={fieldErrors.password ? "password-hint password-error" : "password-hint"}
           />
+          {fieldErrors.password ? (
+            <p id="password-error" role="alert" className="text-sm font-medium text-destructive">
+              {fieldErrors.password}
+            </p>
+          ) : null}
           <p id="password-hint" className="text-sm leading-relaxed text-muted-foreground">
             {ACCOUNT_PASSWORD_HINT}
           </p>
         </div>
         <div className="grid gap-2">
           <Label htmlFor="confirm">Confirm password</Label>
-          <PasswordInput id="confirm" name="confirm" autoComplete="new-password" required />
+          <PasswordInput
+            id="confirm"
+            name="confirm"
+            autoComplete="new-password"
+            required
+            aria-invalid={fieldErrors.confirm ? true : undefined}
+            aria-describedby={fieldErrors.confirm ? "confirm-error" : undefined}
+          />
+          {fieldErrors.confirm ? (
+            <p id="confirm-error" role="alert" className="text-sm font-medium text-destructive">
+              {fieldErrors.confirm}
+            </p>
+          ) : null}
         </div>
         {error ? (
           <p id="reset-password-error" role="alert" className="text-sm font-medium text-destructive">
@@ -169,6 +198,7 @@ function isInvalidToken(error: { status?: number; message?: string; code?: strin
   if (error.code === "INVALID_TOKEN" || error.code === "TOKEN_EXPIRED") {
     return true;
   }
-  const message = (error.message ?? "").toLowerCase();
+  const parsed = parseAuthError(error);
+  const message = (parsed.fields.token ?? parsed.form ?? "").toLowerCase();
   return message === "invalid token" || message === "token expired";
 }
