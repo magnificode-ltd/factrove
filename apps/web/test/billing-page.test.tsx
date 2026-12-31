@@ -46,7 +46,7 @@ vi.mock("@/api/client", () => ({
 
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 
-import BillingPage from "../src/app/(browse)/billing/page";
+import BillingPage from "../src/app/(browse)/billing/billing-client";
 
 const originalLocation = window.location;
 let assignSpy: ReturnType<typeof vi.fn>;
@@ -2081,7 +2081,7 @@ it("renders suspended organization billing with a Subscribe button", async () =>
   expect(buttonByText("Subscribe")).toBeTruthy();
 });
 
-it("shows members an owner-only notice instead of the billing page", async () => {
+it("shows members the standard not-found page without billing calls", async () => {
   mockEnabledBilling({
     callerRole: "member",
     canManage: false,
@@ -2090,11 +2090,14 @@ it("shows members an owner-only notice instead of the billing page", async () =>
 
   await renderBillingPage(billingProps("member"));
 
-  expect(container.textContent).toContain(
-    "Only an organization owner can view billing.",
-  );
+  expect(container.textContent).toContain("This page wandered off.");
+  expect(container.textContent).not.toContain("Billing is for owners");
+  expect(container.textContent).not.toContain("Only an organization owner");
+  expect(container.textContent).not.toContain("owners only");
   expect(container.textContent).not.toContain("Current plan");
   expect(container.textContent).not.toContain("Plans");
+  expect(getBillingSubscription).not.toHaveBeenCalled();
+  expect(listOfferedPlans).not.toHaveBeenCalled();
   const labels = buttonLabels();
   expect(labels).not.toContain("Subscribe");
   expect(labels).not.toContain("Manage Subscription");
@@ -2229,7 +2232,7 @@ it("renders Page not found for an initial entitlements 401 when billing is disab
   expect(listOfferedPlans).not.toHaveBeenCalled();
 });
 
-it("tells suspended members to ask an owner, without billing details", async () => {
+it("shows suspended members the standard not-found page without billing calls", async () => {
   mockEnabledBilling({
     status: "suspended",
     banner: { text: "Organization suspended" },
@@ -2241,9 +2244,12 @@ it("tells suspended members to ask an owner, without billing details", async () 
 
   await renderBillingPage(billingProps("member", "suspended"));
 
-  expect(container.textContent).toContain(
-    "Access to this organization is suspended. Ask an organization owner",
-  );
+  expect(container.textContent).toContain("This page wandered off.");
+  expect(container.textContent).not.toContain("Billing is for owners");
+  expect(container.textContent).not.toContain("Only an organization owner");
+  expect(container.textContent).not.toContain("owners only");
+  expect(getBillingSubscription).not.toHaveBeenCalled();
+  expect(listOfferedPlans).not.toHaveBeenCalled();
 
   const labels = buttonLabels();
   expect(labels).not.toContain("Subscribe");
@@ -2251,7 +2257,7 @@ it("tells suspended members to ask an owner, without billing details", async () 
   expect(labels).not.toContain("Change plan or seats");
 });
 
-it("replaces the billing page with the owner-only notice when previewing a plan change is forbidden", async () => {
+it("replaces the billing page with the standard not-found page when previewing a plan change is forbidden", async () => {
   mockEnabledBilling({
     subscription: activeProviderSubscription,
     canManage: true,
@@ -2296,9 +2302,10 @@ it("replaces the billing page with the owner-only notice when previewing a plan 
   expect(labels).not.toContain("Change plan or seats");
   expect(labels).not.toContain("Change to this plan");
   expect(labels).not.toContain("Adjust seats");
-  expect(container.textContent).toContain(
-    "Only an organization owner can view billing.",
-  );
+  expect(container.textContent).toContain("This page wandered off.");
+  expect(container.textContent).not.toContain("Billing is for owners");
+  expect(container.textContent).not.toContain("Only an organization owner");
+  expect(container.textContent).not.toContain("owners only");
 });
 
 it("keeps an owner's page and shows the reason when an action is refused", async () => {
@@ -2761,7 +2768,7 @@ it("does not offer to cancel right after a completed checkout", async () => {
   expect(hasButton("Cancel checkout")).toBe(false);
 });
 
-it("shows the owner-only notice when the server refuses billing data", async () => {
+it("shows the standard not-found page for members without calling billing data", async () => {
   mockEnabledBilling({ callerRole: "member" });
   vi.mocked(getBillingSubscription).mockRejectedValue(
     forbiddenError("Only an owner can manage billing."),
@@ -2769,9 +2776,12 @@ it("shows the owner-only notice when the server refuses billing data", async () 
 
   await renderBillingPage(billingProps("member"));
 
-  expect(container.textContent).toContain(
-    "Only an organization owner can view billing.",
-  );
+  expect(container.textContent).toContain("This page wandered off.");
+  expect(container.textContent).not.toContain("Billing is for owners");
+  expect(container.textContent).not.toContain("Only an organization owner");
+  expect(container.textContent).not.toContain("owners only");
   expect(container.textContent).not.toContain("Plans");
+  expect(getBillingSubscription).not.toHaveBeenCalled();
+  expect(listOfferedPlans).not.toHaveBeenCalled();
   expect(buttonLabels()).not.toContain("Retry");
 });
