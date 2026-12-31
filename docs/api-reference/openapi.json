@@ -2997,6 +2997,174 @@
         }
       }
     },
+    "/api/v1/artifacts/{id}/export.pdf": {
+      "get": {
+        "operationId": "exportArtifactPdf",
+        "tags": [
+          "Artifacts"
+        ],
+        "summary": "Export artifact as PDF",
+        "description": "Session cookie or API key only. Authorization matches `GET /api/v1/artifacts/{id}/content` without a content grant: missing, unreadable, or unauthenticated callers get the same `404 ARTIFACT_NOT_FOUND`. Stored Markdown is rendered directly. Stored HTML is converted to Markdown first and then rendered. The PDF draws the artifact name as a title and the text line by line, with headings bold and fenced code blocks in Courier. Images become alt text or `[image]`; the API never fetches remote URLs or reads local files from artifact content. The response is `application/pdf` with an attachment filename derived from the artifact name (characters outside `[A-Za-z0-9._-]` become underscores, fallback `artifact.pdf`) and `Cache-Control: private, no-store`. Stored content larger than the Markdown input limit is `413 CONTENT_TOO_LARGE`. A stored format other than `text/html` or `text/markdown` is `415 UNSUPPORTED_FILE_TYPE`. HTML conversion or PDF page, output-size, render-time, or complexity limits are `422 CONTENT_TOO_COMPLEX`.",
+        "security": [
+          {
+            "bearerAuth": []
+          },
+          {
+            "sessionCookie": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "description": "Artifact UUID.",
+            "schema": {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|ffffffff-ffff-ffff-ffff-ffffffffffff)$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "PDF bytes rendered from the artifact.",
+            "headers": {
+              "Content-Disposition": {
+                "description": "`attachment` with a filename derived from the artifact name. Characters outside `[A-Za-z0-9._-]` are replaced with underscores and the fallback is `artifact.pdf`.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Cache-Control": {
+                "description": "`private, no-store`.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "content": {
+              "application/pdf": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Stored content is not valid UTF-8. Code `INVALID_REQUEST`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                },
+                "example": {
+                  "error": {
+                    "code": "INVALID_REQUEST",
+                    "message": "The file is not valid UTF-8."
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown or unreadable artifact, including missing or invalid credentials. Code `ARTIFACT_NOT_FOUND`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                },
+                "example": {
+                  "error": {
+                    "code": "ARTIFACT_NOT_FOUND",
+                    "message": "Artifact was not found."
+                  }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Stored content exceeds the Markdown input limit. Code `CONTENT_TOO_LARGE`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                },
+                "example": {
+                  "error": {
+                    "code": "CONTENT_TOO_LARGE",
+                    "message": "HTML exceeds the Markdown conversion limit."
+                  }
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "The stored artifact format is not `text/html` or `text/markdown`. Code `UNSUPPORTED_FILE_TYPE`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                },
+                "example": {
+                  "error": {
+                    "code": "UNSUPPORTED_FILE_TYPE",
+                    "message": "Only .html, .htm, .md, and .markdown files are supported."
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "HTML conversion or PDF export exceeded its time, page, output-size, or complexity limit. Code `CONTENT_TOO_COMPLEX`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                },
+                "example": {
+                  "error": {
+                    "code": "CONTENT_TOO_COMPLEX",
+                    "message": "HTML took too long to convert to Markdown."
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Object storage failed (`STORAGE_UNAVAILABLE`) or HTML-to-Markdown conversion is busy (`CONVERSION_UNAVAILABLE`). None of these set Retry-After.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                },
+                "examples": {
+                  "STORAGE_UNAVAILABLE": {
+                    "summary": "STORAGE_UNAVAILABLE",
+                    "value": {
+                      "error": {
+                        "code": "STORAGE_UNAVAILABLE",
+                        "message": "Object storage is unavailable."
+                      }
+                    }
+                  },
+                  "CONVERSION_UNAVAILABLE": {
+                    "summary": "CONVERSION_UNAVAILABLE",
+                    "value": {
+                      "error": {
+                        "code": "CONVERSION_UNAVAILABLE",
+                        "message": "Markdown conversion is busy. Try again."
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/artifacts/{id}/share": {
       "get": {
         "operationId": "getArtifactShare",

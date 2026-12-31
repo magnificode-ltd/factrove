@@ -46,6 +46,7 @@ import {
   type ArtifactRecord,
 } from "../database/index.js";
 import { ENTITLEMENTS, type Entitlements } from "../entitlements/entitlements.js";
+import { ArtifactPdfError, renderArtifactPdf } from "../rendering/artifact-pdf.js";
 import { convertHtmlToMarkdown } from "../rendering/convert-html-to-markdown.js";
 import { HtmlConversionError, readBoundedHtml } from "../rendering/html-to-markdown.js";
 import { ActorService, type Actor, type ActorWithOrganization, type HeaderSource } from "../auth/actor.service.js";
@@ -878,6 +879,40 @@ export class ArtifactsService {
     return this.loadContent(record, format);
   }
 
+  async exportPdf(request: HeaderSource, id: string): Promise<ExportedArtifactPdf> {
+    const record = await this.requireReadable(request, id, undefined, undefined);
+    if (record.mimeType !== "text/html" && record.mimeType !== "text/markdown") {
+      throw new ApiErrorException(415, "UNSUPPORTED_FILE_TYPE", "Only HTML and Markdown artifacts can be exported as PDF.");
+    }
+    const pointer = this.contentPointer(record);
+    try {
+      const stored = await this.blobs.get(pointer.objectKey);
+      const bytes = await readBoundedHtml(stored.body);
+      const source = decodeUtf8(bytes);
+      const markdown = record.mimeType === "text/html" ? await convertHtmlToMarkdown(source) : source;
+      const pdf = await renderArtifactPdf(record.name ?? "", markdown);
+      return { pdf, filename: pdfDownloadFilename(record.name) };
+    } catch (error) {
+      if (error instanceof BlobNotFoundError) {
+        throw artifactNotFound();
+      }
+      if (error instanceof BlobStoreUnavailableError || error instanceof ApiErrorException) {
+        throw error;
+      }
+      const conversion = markdownConversionError(error);
+      if (conversion) {
+        throw conversion;
+      }
+      const pdfError = artifactPdfError(error);
+      if (pdfError) {
+        throw pdfError;
+      }
+      this.logger.error("Could not export artifact as PDF");
+      this.logger.error(error instanceof Error ? error.message : "Unknown export error");
+      throw new ApiErrorException(500, "INTERNAL_ERROR", "An unexpected error occurred.");
+    }
+  }
+
   private async loadContent(record: ArtifactRecord, format: ContentFormat | undefined): Promise<OpenedArtifactContent> {
     const mimeType = requiredStoredMimeType(record.mimeType);
     const native = storedFormatOf(mimeType);
@@ -1358,6 +1393,8 @@ export type OpenedArtifactContent =
   | { delivery: "stored-markdown"; sizeBytes: number; body: AsyncIterable<Uint8Array> }
   | { delivery: "converted-markdown"; body: Buffer };
 
+export type ExportedArtifactPdf = { pdf: Buffer; filename: string };
+
 function grantCoversFormat(mimeType: string, format: ContentFormat | undefined): boolean {
   if (mimeType === "text/html") {
     return format === undefined || format === "html";
@@ -1520,6 +1557,26 @@ function decodeUtf8(bytes: Uint8Array): string {
   } catch {
     throw new ApiErrorException(400, "INVALID_REQUEST", "Artifact HTML is not valid UTF-8.");
   }
+}
+
+function artifactPdfError(error: unknown): ApiErrorException | undefined {
+  if (!(error instanceof ArtifactPdfError) || error.limit === undefined) {
+    return undefined;
+  }
+  if (error.limit === "input") {
+    return new ApiErrorException(413, "CONTENT_TOO_LARGE", error.message);
+  }
+  if (error.limit === "time" || error.limit === "output" || error.limit === "pages") {
+    return new ApiErrorException(422, "CONTENT_TOO_COMPLEX", error.message);
+  }
+  return undefined;
+}
+
+function pdfDownloadFilename(name: string | null): string {
+  const stem = (name ?? "")
+    .replace(/[^A-Za-z0-9._-]+/gu, "_")
+    .replace(/^[._-]+|[._-]+$/g, "");
+  return `${stem.length === 0 ? "artifact" : stem}.pdf`;
 }
 
 function markdownConversionError(error: unknown): ApiErrorException | undefined {
