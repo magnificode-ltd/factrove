@@ -6,6 +6,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { isSameOriginPath, type EntitlementsResponse } from "@factrove/contracts";
 import { createWebClient } from "@/api/client";
+import { billingPageBannerText } from "@/components/billing/checkout-notice";
 import { getEntitlementsForOrganization } from "@/components/billing/organization-entitlements";
 
 type Banner = NonNullable<EntitlementsResponse["banner"]>;
@@ -59,11 +60,15 @@ export function OrganizationBanner() {
   }
 
   const href = banner.href && isSameOriginPath(banner.href) ? banner.href : null;
+  const text = pathname === "/billing" ? billingPageBannerText(banner.text) : banner.text;
+  if (!text) {
+    return null;
+  }
 
   return (
     <div role="region" aria-label="Organization notice" className="border-b border-border bg-white">
       <div className="mx-auto flex w-full max-w-6xl flex-wrap items-center gap-x-4 gap-y-2 px-5 py-3 sm:px-8">
-        <p className="min-w-0 flex-1 text-sm leading-relaxed text-ink">{banner.text}</p>
+        <p className="min-w-0 flex-1 text-sm leading-relaxed text-ink">{text}</p>
         {href && href !== pathname ? (
           <Link
             href={href}
