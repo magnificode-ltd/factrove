@@ -37,6 +37,7 @@ export interface SubscriptionSnapshot {
 
 export interface PlanChangePreview {
   amountDueNow: number; // minor units, tax included
+  nextRecurringTotal?: number; // minor units, tax included
   creditToBalance: number; // minor units credited to the customer balance
   creditKind?: "balance" | "proration";
   prorationCredit?: number;

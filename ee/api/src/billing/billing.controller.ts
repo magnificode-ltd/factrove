@@ -1144,6 +1144,7 @@ export class BillingController {
           nextBilledAt: preview.nextBilledAt === null ? null : preview.nextBilledAt.toISOString(),
           ...(extensions === "v2"
             ? {
+                ...(preview.nextRecurringTotal === undefined ? {} : { nextRecurringTotal: preview.nextRecurringTotal }),
                 creditToBalance: preview.creditToBalance,
                 creditKind: preview.creditKind,
                 ...(preview.prorationCredit === undefined ? {} : { prorationCredit: preview.prorationCredit }),

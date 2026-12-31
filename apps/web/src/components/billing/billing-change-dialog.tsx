@@ -421,6 +421,16 @@ export function BillingChangeDialog({
             </Alert>
           )}
 
+          {previewLoading && (
+            <p
+              role="status"
+              aria-busy="true"
+              className="mt-4 text-base text-muted-foreground"
+            >
+              Loading preview…
+            </p>
+          )}
+
           {submitError && (
             <Alert className="mt-4">
               <AlertDescription>{submitError}</AlertDescription>
@@ -432,6 +442,23 @@ export function BillingChangeDialog({
               <p>
                 Amount due now: {formatMoney(preview.amountDueNow, preview.currency)}
               </p>
+              {preview.nextRecurringTotal != null && (
+                <p>
+                  Next recurring total including tax:{" "}
+                  {formatMoney(preview.nextRecurringTotal, preview.currency)} / {interval}
+                </p>
+              )}
+              {preview.nextRecurringTotal == null && selectedPlan && (
+                <p>
+                  Recurring total before tax:{" "}
+                  {formatMoney(
+                    selectedPlan.price.amount +
+                      (selectedPlan.extraSeatPrice?.amount ?? 0) * extraSeats,
+                    selectedPlan.price.currency,
+                  )}{" / "}
+                  {interval}
+                </p>
+              )}
               {((preview.prorationCredit ?? 0) > 0 ||
                 ((preview.creditToBalance ?? 0) > 0 &&
                   preview.creditKind === "proration")) && (

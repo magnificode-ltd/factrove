@@ -47,6 +47,7 @@ export const billingRedirectResponseSchema = z
 export const planChangePreviewResponseSchema = z
   .object({
     amountDueNow: z.number().int(),
+    nextRecurringTotal: z.number().int().optional(),
     creditToBalance: z.number().int().optional(),
     creditKind: z.enum(["balance", "proration"]).optional(),
     prorationCredit: z.number().int().optional(),
