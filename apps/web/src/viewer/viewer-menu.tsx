@@ -15,6 +15,7 @@ import { Button } from "@/components/ui/button";
 import { artifactStoredFormat, isEmbeddableContentUrl } from "@/format";
 import { cn } from "@/lib/utils";
 import { projectNameFor } from "@/projects/format";
+import { exportArtifactPdf } from "@/viewer/pdf-export-action";
 import { downloadStoredFile, viewStoredSource } from "@/viewer/stored-content-actions";
 
 const menuItemClass =
@@ -158,6 +159,13 @@ export function ViewerMenu({
                   onSelect={() => downloadStoredFile(contentUrl, storedKind, filename ?? "", artifactId)}
                 >
                   Download
+                </DropdownMenu.Item>
+                <DropdownMenu.Item
+                  className={menuItemClass}
+                  data-testid="viewer-export-pdf"
+                  onSelect={() => exportArtifactPdf(artifactId, filename ?? name)}
+                >
+                  Export PDF
                 </DropdownMenu.Item>
               </>
             ) : null}
