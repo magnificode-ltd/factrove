@@ -135,6 +135,41 @@ describe("parseAuthError", () => {
 });
 
 describe("sign-up field errors", () => {
+  it("shows inline errors for invalid email, blank name, and short password without calling the API", async () => {
+    const container = await render(<SignupPage />);
+
+    await submitSignup(container, "tom");
+    expect(signUpEmail).not.toHaveBeenCalled();
+    const email = input(container, "email");
+    expect(email.getAttribute("aria-invalid")).toBe("true");
+    expect(email.getAttribute("aria-describedby")).toBe("email-error");
+    expect(container.querySelector("#email-error")?.textContent).toBe("Enter a valid email address.");
+    expect(input(container, "name").getAttribute("aria-invalid")).toBeNull();
+    expect(input(container, "password").getAttribute("aria-invalid")).toBeNull();
+
+    await type(input(container, "name"), "   ");
+    await type(input(container, "email"), "ada@example.com");
+    await type(input(container, "password"), "password-123");
+    await submit(container);
+    expect(signUpEmail).not.toHaveBeenCalled();
+    const name = input(container, "name");
+    expect(name.getAttribute("aria-invalid")).toBe("true");
+    expect(name.getAttribute("aria-describedby")).toBe("name-error");
+    expect(container.querySelector("#name-error")?.textContent).toBe("Enter a name.");
+    expect(input(container, "email").getAttribute("aria-invalid")).toBeNull();
+
+    await type(input(container, "name"), "Ada");
+    await type(input(container, "password"), "short");
+    await submit(container);
+    expect(signUpEmail).not.toHaveBeenCalled();
+    const password = input(container, "password");
+    expect(password.getAttribute("aria-invalid")).toBe("true");
+    expect(password.getAttribute("aria-describedby")).toBe("password-error");
+    expect(container.querySelector("#password-error")?.textContent).toBe("Use at least 8 characters.");
+    expect(input(container, "name").getAttribute("aria-invalid")).toBeNull();
+    expect(container.querySelectorAll('[role="alert"]')).toHaveLength(1);
+  });
+
   it("renders an invalid email response inline on the email input", async () => {
     signUpEmail.mockResolvedValue({
       error: { status: 400, code: "VALIDATION_ERROR", message: "[body.email] Invalid email address" },
@@ -178,6 +213,29 @@ describe("sign-up field errors", () => {
 });
 
 describe("sign-in field errors", () => {
+  it("shows inline errors for invalid email and empty password without calling the API", async () => {
+    const container = await render(<LoginPage />);
+
+    await submitLogin(container, "tom");
+    expect(signInEmail).not.toHaveBeenCalled();
+    const email = input(container, "email");
+    expect(email.getAttribute("aria-invalid")).toBe("true");
+    expect(email.getAttribute("aria-describedby")).toBe("email-error");
+    expect(container.querySelector("#email-error")?.textContent).toBe("Enter a valid email address.");
+    expect(input(container, "password").getAttribute("aria-invalid")).toBeNull();
+
+    await type(input(container, "email"), "ada@example.com");
+    await type(input(container, "password"), "");
+    await submit(container);
+    expect(signInEmail).not.toHaveBeenCalled();
+    const password = input(container, "password");
+    expect(password.getAttribute("aria-invalid")).toBe("true");
+    expect(password.getAttribute("aria-describedby")).toBe("password-error");
+    expect(container.querySelector("#password-error")?.textContent).toBe("Enter a password.");
+    expect(input(container, "email").getAttribute("aria-invalid")).toBeNull();
+    expect(container.querySelectorAll('[role="alert"]')).toHaveLength(1);
+  });
+
   it("renders a prefixed email validation error inline", async () => {
     signInEmail.mockResolvedValue({
       error: { status: 400, code: "VALIDATION_ERROR", message: "[body.email] Invalid email address" },
@@ -328,10 +386,10 @@ async function submitPasswords(container: HTMLElement, password: string, confirm
 }
 
 async function submit(container: HTMLElement) {
-  const form = container.querySelector("form");
-  if (!form) throw new Error("form missing");
+  const button = container.querySelector<HTMLButtonElement>('button[type="submit"]');
+  if (!button) throw new Error("submit button missing");
   await act(async () => {
-    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    button.click();
   });
   await flush();
 }

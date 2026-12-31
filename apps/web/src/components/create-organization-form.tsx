@@ -17,9 +17,13 @@ export function CreateOrganizationForm() {
   async function onSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const name = String(new FormData(event.currentTarget).get("name") ?? "");
-    setPending(true);
     setError(null);
     setFieldErrors({});
+    if (name.trim().length === 0) {
+      setFieldErrors({ name: ORGANIZATION_NAME_MESSAGE });
+      return;
+    }
+    setPending(true);
     try {
       await createWebClient().createOrganization(name);
       window.location.assign("/");
@@ -32,7 +36,7 @@ export function CreateOrganizationForm() {
   }
 
   return (
-    <form className="grid gap-5" onSubmit={onSubmit}>
+    <form className="grid gap-5" onSubmit={onSubmit} noValidate>
       <AuthField
         id="organization-name"
         name="name"

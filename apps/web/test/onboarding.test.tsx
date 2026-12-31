@@ -103,7 +103,11 @@ describe("create organization page", () => {
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, "Ada Lab");
       input.dispatchEvent(new Event("input", { bubbles: true }));
-      input.form?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await act(async () => {
+      const button = container.querySelector<HTMLButtonElement>('button[type="submit"]');
+      if (!button) throw new Error("submit button missing");
+      button.click();
     });
     await act(async () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
@@ -122,18 +126,19 @@ describe("create organization page", () => {
       await act(async () => {
         Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(input, value);
         input.dispatchEvent(new Event("input", { bubbles: true }));
-        input.form?.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+      });
+      await act(async () => {
+        const button = container.querySelector<HTMLButtonElement>('button[type="submit"]');
+        if (!button) throw new Error("submit button missing");
+        button.click();
       });
       await act(async () => {
         await new Promise((resolve) => setTimeout(resolve, 0));
       });
     }
 
-    createOrganization.mockRejectedValueOnce(new FactroveApiError(
-      "name must be one line of 1 to 80 characters.",
-      { status: 400, code: "INVALID_REQUEST" },
-    ));
     await submitName(" ");
+    expect(createOrganization).not.toHaveBeenCalled();
     expect(input.getAttribute("aria-invalid")).toBe("true");
     expect(input.getAttribute("aria-describedby")).toBe("organization-name-error");
     expect(container.querySelector("#organization-name-error")?.textContent).toBe(

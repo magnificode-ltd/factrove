@@ -28,9 +28,19 @@ function LoginForm() {
     const form = new FormData(event.currentTarget);
     const email = String(form.get("email") ?? "").trim();
     const password = String(form.get("password") ?? "");
-    setPending(true);
+    const clientErrors: AuthFieldErrors = {};
+    if (!email.includes("@") || email.startsWith("@") || email.endsWith("@") || /\s/.test(email)) {
+      clientErrors.email = "Enter a valid email address.";
+    }
+    if (password.length === 0) {
+      clientErrors.password = "Enter a password.";
+    }
     setError(null);
-    setFieldErrors({});
+    setFieldErrors(clientErrors);
+    if (Object.keys(clientErrors).length > 0) {
+      return;
+    }
+    setPending(true);
     const result = await authClient.signIn.email({ email, password }).catch(() => null);
     if (result === null) {
       setPending(false);
@@ -63,7 +73,7 @@ function LoginForm() {
         </>
       }
     >
-      <form className="grid gap-5" onSubmit={onSubmit}>
+      <form className="grid gap-5" onSubmit={onSubmit} noValidate>
         <AuthField id="email" name="email" label="Email" type="email" autoComplete="email" required error={fieldErrors.email} />
         <AuthField
           id="password"

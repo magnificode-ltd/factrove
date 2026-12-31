@@ -6,7 +6,7 @@ import { AuthField } from "@/components/auth-field";
 import { AuthScreen } from "@/components/auth-screen";
 import { TurnstileWidget } from "@/components/turnstile-widget";
 import { Button } from "@/components/ui/button";
-import { invitationEmailSchema } from "@factrove/contracts";
+import { AUTH_PASSWORD_MAX_LENGTH, AUTH_PASSWORD_MIN_LENGTH, invitationEmailSchema } from "@factrove/contracts";
 import { authClient } from "@/auth/client";
 import { parseAuthError, type AuthError, type AuthFieldErrors, type ParsedAuthError } from "@/auth/form-errors";
 import { invitationReturnPath, forgetInvitationReturn, rememberInvitationReturn, authPageHref, safeNextPath } from "@/auth/return-path";
@@ -40,14 +40,28 @@ export function SignupForm({ siteKey }: { siteKey?: string }) {
     const name = String(form.get("name") ?? "").trim();
     const email = String(form.get("email") ?? "").trim();
     const password = String(form.get("password") ?? "");
+    const clientErrors: AuthFieldErrors = {};
+    if (name.length === 0) {
+      clientErrors.name = "Enter a name.";
+    }
+    if (!email.includes("@") || email.startsWith("@") || email.endsWith("@") || /\s/.test(email)) {
+      clientErrors.email = "Enter a valid email address.";
+    }
+    if (password.length < AUTH_PASSWORD_MIN_LENGTH) {
+      clientErrors.password = `Use at least ${AUTH_PASSWORD_MIN_LENGTH} characters.`;
+    } else if (password.length > AUTH_PASSWORD_MAX_LENGTH) {
+      clientErrors.password = `Use at most ${AUTH_PASSWORD_MAX_LENGTH} characters.`;
+    }
+    setError(null);
+    setFieldErrors(clientErrors);
+    if (Object.keys(clientErrors).length > 0) {
+      return;
+    }
     if (siteKey && !token) {
-      setFieldErrors({});
       setError(CAPTCHA_FAILED_MESSAGE);
       return;
     }
     setPending(true);
-    setError(null);
-    setFieldErrors({});
     const result = await authClient.signUp.email({
       name,
       email,
@@ -89,7 +103,7 @@ export function SignupForm({ siteKey }: { siteKey?: string }) {
         </>
       }
     >
-      <form className="grid gap-5" onSubmit={onSubmit}>
+      <form className="grid gap-5" onSubmit={onSubmit} noValidate>
         <AuthField id="name" name="name" label="Name" autoComplete="name" required error={fieldErrors.name} />
         <AuthField
           id="email"
