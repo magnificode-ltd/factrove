@@ -194,7 +194,9 @@ function operationToPathItem(operation: HttpOperation): Record<string, unknown> 
                     ? zodToJsonSchema(response.schema)
                     : contentType === "text/html" || contentType === "text/markdown"
                       ? { type: "string" }
-                      : { type: "object" },
+                      : contentType === "application/pdf"
+                        ? { type: "string", format: "binary" }
+                        : { type: "object" },
                 ...exampleFields(contentType, responseExampleFor(operation.operationId, status, response.schemaName, response.description))
               }
             ])

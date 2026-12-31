@@ -146,7 +146,7 @@ export const apiErrorCatalog = [
   {
     status: 503,
     code: "RENDER_UNAVAILABLE",
-    description: "The stored-Markdown render worker pool is full. This response does not include Retry-After."
+    description: "The Markdown render or PDF export worker pool is full. This response does not include Retry-After."
   },
   {
     status: 503,
