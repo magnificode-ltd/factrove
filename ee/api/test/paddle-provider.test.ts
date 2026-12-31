@@ -1289,6 +1289,54 @@ describe("previewPlanChange", () => {
     });
   });
 
+  it("maps the tax-inclusive recurring total despite a one-time credit on the next transaction", async () => {
+    const { fetchImpl } = makeFetch([
+      pricesRoute(),
+      (call) =>
+        call.method === "PATCH" && call.url.endsWith("/preview")
+          ? {
+              status: 200,
+              body: {
+                data: {
+                  immediate_transaction: {
+                    details: { totals: { grand_total: "1088", currency_code: "USD" } },
+                  },
+                  next_transaction: {
+                    billing_period: { starts_at: "2027-02-01T00:00:00Z" },
+                    details: { totals: { grand_total: "1178", credit: "1000", currency_code: "USD" } },
+                  },
+                  recurring_transaction_details: {
+                    totals: {
+                      subtotal: "2000",
+                      tax: "178",
+                      total: "2178",
+                      currency_code: "USD",
+                    },
+                  },
+                  update_summary: {
+                    credit: { amount: "1089", currency_code: "USD" },
+                    result: { action: "credit", amount: "1089", currency_code: "USD" },
+                  },
+                },
+              },
+            }
+          : undefined,
+    ]);
+    const provider = new PaddleProvider(CONFIG, fetchImpl);
+
+    await expect(provider.previewPlanChange({
+      providerSubscriptionId: "sub_1",
+      plan: "team",
+      interval: "month",
+      extraSeats: 0,
+    })).resolves.toMatchObject({
+      amountDueNow: 1088,
+      nextRecurringTotal: 2178,
+      prorationCredit: 1089,
+      currency: "USD",
+    });
+  });
+
   it("reports zero due now when immediate_transaction is null", async () => {
     const { fetchImpl } = makeFetch([
       pricesRoute(),

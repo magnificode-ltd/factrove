@@ -762,8 +762,8 @@ describe("Factrove API client", () => {
     const fetchStub = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       calls.push({ url: String(input), init });
       const url = String(input);
-      if (url.includes("/billing/plan-change-previews?extensions=v2")) {
-        return jsonResponse({ amountDueNow: 1200, creditToBalance: 0, currency: "USD", nextBilledAt: "2027-01-16T00:00:00.000Z" });
+      if (url.includes("/billing/plan-change-previews?extensions=v3")) {
+        return jsonResponse({ amountDueNow: 1200, nextRecurringTotal: 2178, creditToBalance: 0, currency: "USD", nextBilledAt: "2027-01-16T00:00:00.000Z" });
       }
       if (url.includes("/billing/subscription")) {
         return jsonResponse({ status: "pending" }, 202);
@@ -776,6 +776,7 @@ describe("Factrove API client", () => {
     await expect(client.createCheckoutSession(body)).resolves.toEqual({ url: "https://checkout.example.com/session/1" });
     await expect(client.previewPlanChange(body)).resolves.toEqual({
       amountDueNow: 1200,
+      nextRecurringTotal: 2178,
       creditToBalance: 0,
       currency: "USD",
       nextBilledAt: "2027-01-16T00:00:00.000Z"
@@ -784,7 +785,7 @@ describe("Factrove API client", () => {
 
     expect(calls.map((call) => `${call.init?.method} ${call.url}`)).toEqual([
       "POST http://localhost:3001/api/v1/billing/checkout-sessions",
-      "POST http://localhost:3001/api/v1/billing/plan-change-previews?extensions=v2",
+      "POST http://localhost:3001/api/v1/billing/plan-change-previews?extensions=v3",
       "PUT http://localhost:3001/api/v1/billing/subscription"
     ]);
     for (const call of calls) {

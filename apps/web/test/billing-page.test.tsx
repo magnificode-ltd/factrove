@@ -2102,6 +2102,86 @@ it("shows applied proration credit separately from balance credit in the change 
   expect(dialog?.textContent).toContain("Credit to balance: $2.02");
 });
 
+it("shows a loading indicator while the change preview loads", async () => {
+  mockEnabledBilling({ subscription: activeProviderSubscription });
+  const preview = deferred<{
+    amountDueNow: number;
+    creditToBalance?: number;
+    creditKind?: "balance" | "proration";
+    prorationCredit?: number;
+    nextRecurringTotal?: number;
+    currency: string;
+    nextBilledAt: string | null;
+  }>();
+  vi.mocked(previewPlanChange).mockImplementationOnce(() => preview.promise);
+
+  await renderBillingPage(billingProps("owner"));
+  planButtonByText("Change to this plan", "Amber Guild")?.click();
+  await flush();
+
+  const dialog = document.querySelector('[role="dialog"]');
+  expect(dialog?.textContent).toContain("Loading preview…");
+  expect(dialog?.querySelector('[role="status"][aria-busy="true"]')?.textContent).toBe(
+    "Loading preview…",
+  );
+  expect(dialogButtonByText("Preview change")?.hasAttribute("disabled")).toBe(true);
+  expect(dialogButtonByText("Confirm change")?.hasAttribute("disabled")).toBe(true);
+
+  preview.resolve({
+    amountDueNow: 1088,
+    creditKind: "proration",
+    prorationCredit: 1089,
+    currency: "USD",
+    nextBilledAt: null,
+  });
+  await flush();
+
+  expect(dialog?.textContent).not.toContain("Loading preview…");
+  expect(dialog?.textContent).toContain("Amount due now: $10.88");
+});
+
+it("shows the tax-inclusive next recurring total from the preview", async () => {
+  mockEnabledBilling({ subscription: activeProviderSubscription });
+  vi.mocked(previewPlanChange).mockResolvedValueOnce({
+    amountDueNow: 1088,
+    creditKind: "proration",
+    prorationCredit: 1089,
+    nextRecurringTotal: 2178,
+    currency: "USD",
+    nextBilledAt: "2027-02-01T00:00:00.000Z",
+  });
+
+  await renderBillingPage(billingProps("owner"));
+  planButtonByText("Change to this plan", "Amber Guild")?.click();
+  await flush();
+
+  const dialog = document.querySelector('[role="dialog"]');
+  expect(dialog?.textContent).toContain("Amount due now: $10.88");
+  expect(dialog?.textContent).toContain("Proration credit: $10.89");
+  expect(dialog?.textContent).toContain(
+    "Next recurring total including tax: $21.78 / month",
+  );
+});
+
+it("labels the plan recurring total before tax when the preview omits it", async () => {
+  mockEnabledBilling({ subscription: activeProviderSubscription });
+  vi.mocked(previewPlanChange).mockResolvedValueOnce({
+    amountDueNow: 1500,
+    creditToBalance: 0,
+    currency: "EUR",
+    nextBilledAt: null,
+  });
+
+  await renderBillingPage(billingProps("owner"));
+  planButtonByText("Change to this plan", "Amber Guild")?.click();
+  await flush();
+
+  const dialog = document.querySelector('[role="dialog"]');
+  expect(dialog?.textContent).toContain(
+    "Recurring total before tax: €63.00 / month",
+  );
+});
+
 it("renders complimentary grant billing with a Subscribe button", async () => {
   mockEnabledBilling({
     subscription: {
