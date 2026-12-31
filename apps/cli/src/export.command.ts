@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { open, rename, stat, unlink, type FileHandle } from "node:fs/promises";
+import { lstat, open, rename, unlink, type FileHandle } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { Inject, Injectable } from "@nestjs/common";
 import type { FactroveClient } from "@factrove/api-client";
@@ -36,9 +36,12 @@ export class ExportCommand {
     }
 
     try {
-      const targetInfo = await stat(target);
+      const targetInfo = await lstat(target);
       if (targetInfo.isDirectory()) {
         throw new CliError("INVALID_INPUT", `Output path is a directory: ${target}`);
+      }
+      if (!targetInfo.isFile() && !targetInfo.isSymbolicLink()) {
+        throw new CliError("INVALID_INPUT", `Output path is not a regular file: ${target}`);
       }
     } catch (error) {
       if (!isEnoent(error)) {

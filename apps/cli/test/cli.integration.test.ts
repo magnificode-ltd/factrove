@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import { chmod, lstat, mkdtemp, readFile, readdir, rename, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -863,6 +863,27 @@ describe("factrove artifact export", () => {
     expect(result.code).toBe(1);
     expect(result.stdout).toBe("");
     expect(result.stderr).toBe(`INVALID_INPUT: Output path is a directory: ${directory}\n`);
+  });
+
+  it("refuses a FIFO target without replacing it", async () => {
+    const directory = await makeTemp();
+    const target = join(directory, "pipe.pdf");
+    execFileSync("mkfifo", [target]);
+    const stub = await startStub(() => ({
+      status: 200,
+      contentType: "application/pdf",
+      headers: { "content-disposition": 'attachment; filename="artifact.pdf"' },
+      body: pdf,
+    }));
+    const result = await runCli(
+      ["artifact", "export", artifactId, "--pdf", "-o", target, "--api-url", stub.url],
+      { cwd: directory },
+    );
+    expect(result.code).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toBe(`INVALID_INPUT: Output path is not a regular file: ${target}\n`);
+    expect((await lstat(target)).isFIFO()).toBe(true);
+    expect((await readdir(directory)).filter((name) => name.includes(".tmp"))).toEqual([]);
   });
 
   it("preserves an existing destination when an atomic write fails", async () => {
