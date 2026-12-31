@@ -6,6 +6,7 @@ import { AuthField } from "@/components/auth-field";
 import { AuthScreen } from "@/components/auth-screen";
 import { Button } from "@/components/ui/button";
 import { authClient } from "@/auth/client";
+import { parseAuthError, type AuthFieldErrors } from "@/auth/form-errors";
 import { authPageHref, safeNextPath } from "@/auth/return-path";
 
 export default function LoginPage() {
@@ -19,6 +20,7 @@ export default function LoginPage() {
 function LoginForm() {
   const next = safeNextPath(useSearchParams().get("next"));
   const [error, setError] = useState<string | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<AuthFieldErrors>({});
   const [pending, setPending] = useState(false);
 
   async function onSubmit(event: FormEvent<HTMLFormElement>) {
@@ -28,10 +30,21 @@ function LoginForm() {
     const password = String(form.get("password") ?? "");
     setPending(true);
     setError(null);
-    const result = await authClient.signIn.email({ email, password });
+    setFieldErrors({});
+    const result = await authClient.signIn.email({ email, password }).catch(() => null);
+    if (result === null) {
+      setPending(false);
+      setError("Could not sign in. Try again.");
+      return;
+    }
     if (result.error) {
       setPending(false);
-      setError(result.error.message ?? "Could not sign in.");
+      const parsed = parseAuthError(result.error, { fields: ["email", "password"] });
+      if (Object.keys(parsed.fields).length > 0) {
+        setFieldErrors(parsed.fields);
+        return;
+      }
+      setError(parsed.form ?? "Could not sign in.");
       return;
     }
     window.location.assign(next);
@@ -51,7 +64,7 @@ function LoginForm() {
       }
     >
       <form className="grid gap-5" onSubmit={onSubmit}>
-        <AuthField id="email" name="email" label="Email" type="email" autoComplete="email" required />
+        <AuthField id="email" name="email" label="Email" type="email" autoComplete="email" required error={fieldErrors.email} />
         <AuthField
           id="password"
           name="password"
@@ -59,6 +72,7 @@ function LoginForm() {
           type="password"
           autoComplete="current-password"
           required
+          error={fieldErrors.password}
         />
         <p className="text-right text-sm">
           <a
