@@ -1566,7 +1566,10 @@ function artifactPdfError(error: unknown): ApiErrorException | undefined {
   if (error.limit === "input") {
     return new ApiErrorException(413, "CONTENT_TOO_LARGE", error.message);
   }
-  if (error.limit === "time" || error.limit === "output" || error.limit === "pages") {
+  if (error.limit === "busy") {
+    return new ApiErrorException(503, "RENDER_UNAVAILABLE", error.message);
+  }
+  if (error.limit === "time" || error.limit === "memory" || error.limit === "output" || error.limit === "pages") {
     return new ApiErrorException(422, "CONTENT_TOO_COMPLEX", error.message);
   }
   return undefined;

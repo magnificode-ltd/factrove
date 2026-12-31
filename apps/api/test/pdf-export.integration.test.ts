@@ -70,6 +70,15 @@ class MemoryBlobStore implements BlobStore {
   }
 }
 
+function largeStatusReportMarkdown(): string {
+  const entries = Array.from({ length: 2800 }, (_, index) => {
+    const prefix = `${index + 1}. Status entry ${index + 1}: `;
+    const body = "progress noted and validated against the latest deployment check ".repeat(10);
+    return prefix + body.slice(0, Math.max(0, 140 - prefix.length));
+  });
+  return `# Status report\n\n${entries.join("\n")}`;
+}
+
 describe("PDF export", () => {
   const store = new MemoryBlobStore();
   const previousDatabaseUrl = process.env.DATABASE_URL;
@@ -230,6 +239,59 @@ describe("PDF export", () => {
     });
     expect(fallback.status).toBe(200);
     expect(fallback.headers.get("content-disposition")).toBe("attachment; filename=\"artifact.pdf\"");
+  });
+
+  it("keeps the event loop responsive while rendering a large Markdown report", async () => {
+    const artifact = await upload("large-report.md", new TextEncoder().encode(largeStatusReportMarkdown()), {
+      name: "Large report",
+    });
+    let ticks = 0;
+    let previousTick = Date.now();
+    let maxDelay = 0;
+    const timer = setInterval(() => {
+      const now = Date.now();
+      maxDelay = Math.max(maxDelay, now - previousTick);
+      previousTick = now;
+      ticks += 1;
+    }, 10);
+
+    try {
+      const response = await globalThis.fetch(`${baseUrl}/api/v1/artifacts/${artifact.id}/export.pdf`, {
+        headers: { authorization: `Bearer ${owner.apiKey}` },
+      });
+      expect(response.status).toBe(200);
+      const body = Buffer.from(await response.arrayBuffer());
+      expect(body.subarray(0, 4).toString("ascii")).toBe("%PDF");
+    } finally {
+      clearInterval(timer);
+    }
+
+    expect(ticks).toBeGreaterThan(3);
+    expect(maxDelay).toBeLessThan(200);
+  });
+
+  it("maps a PDF render deadline expiry to 422 CONTENT_TOO_COMPLEX", async () => {
+    const artifact = await upload("deadline-report.md", new TextEncoder().encode(largeStatusReportMarkdown()), {
+      name: "Deadline report",
+    });
+    const previousTimeout = process.env.PDF_RENDER_TIMEOUT_MS;
+    process.env.PDF_RENDER_TIMEOUT_MS = "250";
+    try {
+      const response = await globalThis.fetch(`${baseUrl}/api/v1/artifacts/${artifact.id}/export.pdf`, {
+        headers: { authorization: `Bearer ${owner.apiKey}` },
+      });
+      expect(response.status).toBe(422);
+      expect(await errorOf(response)).toEqual({
+        code: "CONTENT_TOO_COMPLEX",
+        message: "PDF export took too long.",
+      });
+    } finally {
+      if (previousTimeout === undefined) {
+        delete process.env.PDF_RENDER_TIMEOUT_MS;
+      } else {
+        process.env.PDF_RENDER_TIMEOUT_MS = previousTimeout;
+      }
+    }
   });
 
   it("returns 413 CONTENT_TOO_LARGE when stored bytes exceed the input limit", async () => {

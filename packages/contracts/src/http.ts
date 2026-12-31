@@ -1181,7 +1181,7 @@ export const httpOperations: HttpOperation[] = [
     tags: ["Artifacts"],
     summary: "Export artifact as PDF",
     description:
-      "Session cookie or API key only. Authorization matches `GET /api/v1/artifacts/{id}/content` without a content grant: missing, unreadable, or unauthenticated callers get the same `404 ARTIFACT_NOT_FOUND`. Stored Markdown is rendered directly. Stored HTML is converted to Markdown first and then rendered. The PDF draws the artifact name as a title and the text line by line, with headings bold and fenced code blocks in Courier. Images become alt text or `[image]`; the API never fetches remote URLs or reads local files from artifact content. The response is `application/pdf` with an attachment filename derived from the artifact name (characters outside `[A-Za-z0-9._-]` become underscores, fallback `artifact.pdf`) and `Cache-Control: private, no-store`. Stored content larger than the Markdown input limit is `413 CONTENT_TOO_LARGE`. A stored format other than `text/html` or `text/markdown` is `415 UNSUPPORTED_FILE_TYPE`. HTML conversion or PDF page, output-size, render-time, or complexity limits are `422 CONTENT_TOO_COMPLEX`.",
+      "Session cookie or API key only. Authorization matches `GET /api/v1/artifacts/{id}/content` without a content grant: missing, unreadable, or unauthenticated callers get the same `404 ARTIFACT_NOT_FOUND`. Stored Markdown is rendered directly. Stored HTML is converted to Markdown first and then rendered. The PDF draws the artifact name as a title and the text line by line, with headings bold and fenced code blocks in Courier. Images become alt text or `[image]`; the API never fetches remote URLs or reads local files from artifact content. The response is `application/pdf` with an attachment filename derived from the artifact name (characters outside `[A-Za-z0-9._-]` become underscores, fallback `artifact.pdf`) and `Cache-Control: private, no-store`. Stored content larger than the Markdown input limit is `413 CONTENT_TOO_LARGE`. A stored format other than `text/html` or `text/markdown` is `415 UNSUPPORTED_FILE_TYPE`. HTML conversion or PDF page, output-size, render-time, memory, or complexity limits are `422 CONTENT_TOO_COMPLEX`. A full PDF render pool is `503 RENDER_UNAVAILABLE`.",
     security: "sessionOrApiKey",
     pathParameters: [artifactIdParam],
     responses: {
@@ -1213,11 +1213,11 @@ export const httpOperations: HttpOperation[] = [
         schemaName: "ApiError"
       },
       "422": {
-        description: "HTML conversion or PDF export exceeded its time, page, output-size, or complexity limit. Code `CONTENT_TOO_COMPLEX`.",
+        description: "HTML conversion or PDF export exceeded its time, memory, page, output-size, or complexity limit. Code `CONTENT_TOO_COMPLEX`.",
         schemaName: "ApiError"
       },
       "503": {
-        description: "Object storage failed (`STORAGE_UNAVAILABLE`) or HTML-to-Markdown conversion is busy (`CONVERSION_UNAVAILABLE`). None of these set Retry-After.",
+        description: "Object storage failed (`STORAGE_UNAVAILABLE`), HTML-to-Markdown conversion is busy (`CONVERSION_UNAVAILABLE`), or PDF rendering is busy (`RENDER_UNAVAILABLE`). None of these set Retry-After.",
         schemaName: "ApiError"
       }
     }
