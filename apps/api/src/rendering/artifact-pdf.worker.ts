@@ -1,5 +1,6 @@
 import { parentPort, workerData } from "node:worker_threads";
 import PDFDocument from "pdfkit";
+import { renderMarkdownToPdf } from "./artifact-pdf-markdown.js";
 
 type WorkerRequest = {
   title: string;
@@ -24,11 +25,7 @@ class PdfRenderLimitError extends Error {
   }
 }
 
-const IMAGE_PATTERN = /!\[([^\]]*)\]\((?:[^()\n]|\([^)\n]*\))*\)/g;
-const REFERENCE_IMAGE_PATTERN = /!\[([^\]]*)\]\[[^\]]*\]/g;
 const CONTROL_CHARACTERS = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F-\u009F]/g;
-const HEADING_PATTERN = /^(#{1,6})\s+(.*?)\s*$/;
-const FENCE_PATTERN = /^\s{0,3}(?:```|~~~)/;
 
 const request = workerData as WorkerRequest;
 
@@ -57,7 +54,6 @@ function renderPdf(
 ): Promise<Uint8Array> {
   const cleanTitle = cleanTitleText(title);
   const cleanMarkdown = cleanText(markdown);
-  const lines = cleanMarkdown.split("\n");
 
   return new Promise<Uint8Array>((resolve, reject) => {
     let settled = false;
@@ -110,32 +106,7 @@ function renderPdf(
       doc.font("Helvetica-Bold").fontSize(20).text(cleanTitle);
       doc.moveDown(1);
 
-      let inCode = false;
-      for (const line of lines) {
-        if (FENCE_PATTERN.test(line)) {
-          inCode = !inCode;
-          continue;
-        }
-        if (inCode) {
-          doc.font("Courier").fontSize(9).text(line.length === 0 ? " " : line);
-        } else {
-          const heading = HEADING_PATTERN.exec(line);
-          if (heading) {
-            const [, marks = "", headingText = ""] = heading;
-            const level = marks.length;
-            const size = Math.max(12, 20 - (level - 1) * 2);
-            doc.font("Helvetica-Bold").fontSize(size).text(renderImageText(headingText));
-            doc.moveDown(0.4);
-          } else {
-            const text = renderImageText(line);
-            if (text.trim().length === 0) {
-              doc.moveDown(0.5);
-            } else {
-              doc.font("Helvetica").fontSize(10).text(text);
-            }
-          }
-        }
-      }
+      renderMarkdownToPdf(doc, cleanMarkdown, cleanTitle);
 
       doc.end();
     } catch (error) {
@@ -160,13 +131,3 @@ function cleanText(text: string): string {
     .replace(CONTROL_CHARACTERS, "");
 }
 
-function renderImageText(line: string): string {
-  const withAlt = line.replace(IMAGE_PATTERN, (_match, alt: string) => {
-    const altText = cleanText(alt).trim();
-    return altText.length === 0 ? "[image]" : altText;
-  });
-  return withAlt.replace(REFERENCE_IMAGE_PATTERN, (_match, alt: string) => {
-    const altText = cleanText(alt).trim();
-    return altText.length === 0 ? "[image]" : altText;
-  });
-}
