@@ -6,6 +6,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { cliPackageVersion } from "../src/cli-version.js";
+import { writeFileAtomically } from "../src/export.command.js";
 import { helpText } from "../src/parse-args.js";
 
 const cliPath = fileURLToPath(new URL("../dist/main.js", import.meta.url));
@@ -862,6 +863,68 @@ describe("factrove artifact export", () => {
     expect(result.code).toBe(1);
     expect(result.stdout).toBe("");
     expect(result.stderr).toBe(`INVALID_INPUT: Output path is a directory: ${directory}\n`);
+  });
+
+  it("preserves an existing destination when an atomic write fails", async () => {
+    const directory = await makeTemp();
+    const target = join(directory, "report.pdf");
+    const original = Buffer.from("original PDF bytes");
+    await writeFile(target, original);
+    await expect(
+      writeFileAtomically(target, pdf, async (handle, bytes) => {
+        await handle.write(bytes.subarray(0, 4));
+        throw new Error("simulated disk full");
+      }),
+    ).rejects.toThrow("simulated disk full");
+    expect((await readFile(target)).equals(original)).toBe(true);
+    expect((await readdir(directory)).filter((name) => name.includes(".tmp"))).toEqual([]);
+  });
+
+  it("atomically overwrites an existing destination and leaves no temporary files", async () => {
+    const directory = await makeTemp();
+    const target = join(directory, "custom.pdf");
+    await writeFile(target, Buffer.from("old PDF bytes"));
+    const stub = await startStub(() => ({
+      status: 200,
+      contentType: "application/pdf",
+      headers: { "content-disposition": 'attachment; filename="ignored.pdf"' },
+      body: pdf,
+    }));
+    const result = await runCli(
+      ["artifact", "export", artifactId, "--pdf", "-o", target, "--api-url", stub.url],
+      { cwd: directory },
+    );
+    expect(result.code).toBe(0);
+    expect(result.stderr).toBe("");
+    expect(result.stdout).toBe(`Saved ${target} (${pdf.byteLength} bytes)\n`);
+    expect((await readFile(target)).equals(pdf)).toBe(true);
+    expect((await readdir(directory)).filter((name) => name.includes(".tmp"))).toEqual([]);
+  });
+
+  it("replaces a default destination symlink without changing its target", async () => {
+    const directory = await makeTemp();
+    const targetDirectory = await makeTemp();
+    const symlinkTarget = join(targetDirectory, "outside.pdf");
+    const original = Buffer.from("original outside PDF bytes");
+    await writeFile(symlinkTarget, original);
+    const link = join(directory, "report.pdf");
+    await symlink(symlinkTarget, link);
+    const stub = await startStub(() => ({
+      status: 200,
+      contentType: "application/pdf",
+      headers: { "content-disposition": 'attachment; filename="report.pdf"' },
+      body: pdf,
+    }));
+    const result = await runCli(["artifact", "export", artifactId, "--pdf", "--api-url", stub.url], {
+      cwd: directory,
+    });
+    expect(result.code).toBe(0);
+    expect(result.stderr).toBe("");
+    expect(result.stdout).toBe(`Saved report.pdf (${pdf.byteLength} bytes)\n`);
+    expect((await lstat(link)).isSymbolicLink()).toBe(false);
+    expect((await readFile(link)).equals(pdf)).toBe(true);
+    expect((await readFile(symlinkTarget)).equals(original)).toBe(true);
+    expect((await readdir(directory)).filter((name) => name.includes(".tmp"))).toEqual([]);
   });
 
   it("passes API errors through with the same style as get", async () => {

@@ -1,5 +1,7 @@
+import { randomBytes } from "node:crypto";
+import { open, rename, stat, unlink, type FileHandle } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { Inject, Injectable } from "@nestjs/common";
-import { stat, writeFile } from "node:fs/promises";
 import type { FactroveClient } from "@factrove/api-client";
 import { callApi } from "./api-call.js";
 import { CliConfigService } from "./cli-config.service.js";
@@ -39,12 +41,12 @@ export class ExportCommand {
         throw new CliError("INVALID_INPUT", `Output path is a directory: ${target}`);
       }
     } catch (error) {
-      if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) {
+      if (!isEnoent(error)) {
         throw error;
       }
     }
 
-    await writeFile(target, exported.pdf);
+    await writeFileAtomically(target, exported.pdf);
     if (invocation.json) {
       process.stdout.write(`${JSON.stringify({ id: invocation.id, file: target, bytes: exported.pdf.byteLength })}\n`);
       return;
@@ -53,6 +55,38 @@ export class ExportCommand {
   }
 }
 
+export async function writeFileAtomically(
+  destination: string,
+  contents: Uint8Array,
+  write: (handle: FileHandle, bytes: Uint8Array) => Promise<void> = (handle, bytes) => handle.writeFile(bytes),
+): Promise<void> {
+  const temporary = join(dirname(destination), `.${basename(destination)}.${randomBytes(8).toString("hex")}.tmp`);
+  let handle: FileHandle | undefined;
+  try {
+    handle = await open(temporary, "wx", 0o600);
+    await write(handle, contents);
+    await handle.close();
+    handle = undefined;
+    await rename(temporary, destination);
+  } catch (error) {
+    if (handle !== undefined) {
+      await handle.close().catch(() => undefined);
+    }
+    try {
+      await unlink(temporary);
+    } catch (cleanupError) {
+      if (!isEnoent(cleanupError)) {
+        throw cleanupError;
+      }
+    }
+    throw error;
+  }
+}
+
 function defaultFilename(id: string, filename: string | null): string {
   return filename !== null && SAFE_PDF_FILENAME.test(filename) ? filename : `${id}.pdf`;
+}
+
+function isEnoent(error: unknown): boolean {
+  return error instanceof Error && "code" in error && error.code === "ENOENT";
 }
