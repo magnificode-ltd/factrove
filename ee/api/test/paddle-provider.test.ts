@@ -1289,7 +1289,7 @@ describe("previewPlanChange", () => {
     });
   });
 
-  it("maps the tax-inclusive next_transaction grand_total to nextRecurringTotal", async () => {
+  it("maps the tax-inclusive recurring total despite a one-time credit on the next transaction", async () => {
     const { fetchImpl } = makeFetch([
       pricesRoute(),
       (call) =>
@@ -1303,7 +1303,15 @@ describe("previewPlanChange", () => {
                   },
                   next_transaction: {
                     billing_period: { starts_at: "2027-02-01T00:00:00Z" },
-                    details: { totals: { grand_total: "2178", currency_code: "USD" } },
+                    details: { totals: { grand_total: "1178", credit: "1000", currency_code: "USD" } },
+                  },
+                  recurring_transaction_details: {
+                    totals: {
+                      subtotal: "2000",
+                      tax: "178",
+                      total: "2178",
+                      currency_code: "USD",
+                    },
                   },
                   update_summary: {
                     credit: { amount: "1089", currency_code: "USD" },

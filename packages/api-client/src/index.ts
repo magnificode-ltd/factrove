@@ -383,7 +383,7 @@ export function createFactroveClient(options: FactroveClientOptions): FactrovePr
       request("/billing/portal-sessions", { method: "POST" }, billingRedirectResponseSchema),
     previewPlanChange: (body) =>
       request(
-        "/billing/plan-change-previews?extensions=v2",
+        "/billing/plan-change-previews?extensions=v3",
         {
           method: "POST",
           headers: { "content-type": "application/json" },

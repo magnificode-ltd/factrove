@@ -1100,7 +1100,7 @@ describe("billing HTTP", () => {
     expect(provider.previewRequests).toEqual([]);
   });
 
-  it("preserves an applied proration credit in the preview response", async () => {
+  it("keeps nextRecurringTotal behind the v3 preview opt-in", async () => {
     const owner = await createOwnerOrganization(baseUrl, "preview-credit");
     await seedSubscription(owner.organizationId, {
       plan: "team",
@@ -1147,6 +1147,24 @@ describe("billing HTTP", () => {
 
     expect(response.status).toBe(200);
     await expect(response.json()).resolves.toEqual({
+      amountDueNow: 0,
+      creditToBalance: 0,
+      creditKind: "proration",
+      prorationCredit: 22537,
+      currency: "USD",
+      nextBilledAt: "2027-01-01T00:00:00.000Z",
+    });
+
+    const optedInResponse = await request(
+      baseUrl,
+      `${PREVIEW_ROUTE}?extensions=v3`,
+      owner.cookie,
+      undefined,
+      JSON.stringify({ plan: "team", interval: "month", extraSeats: 1 }),
+    );
+
+    expect(optedInResponse.status).toBe(200);
+    await expect(optedInResponse.json()).resolves.toEqual({
       amountDueNow: 0,
       nextRecurringTotal: 2178,
       creditToBalance: 0,

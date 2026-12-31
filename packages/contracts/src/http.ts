@@ -1909,7 +1909,7 @@ export const httpOperations: HttpOperation[] = [
     tags: ["Billing"],
     summary: "Preview a subscription plan change",
     description:
-      "Session cookie only. An API key is rejected. Only an owner of the current organization can call it. The body is `{ \"plan\", \"interval\", \"extraSeats\" }` and nothing else. Returns `amountDueNow` in minor units, `currency`, and `nextBilledAt`, which is null when there is no next billing date. With `extensions=v2`, also returns credits and `nextRecurringTotal` in minor units, tax included, when the provider preview includes a next transaction. This route does not write. Cookie writes require an allowed Origin. This route is unpublished and is not part of the public OpenAPI reference.",
+      "Session cookie only. An API key is rejected. Only an owner of the current organization can call it. The body is `{ \"plan\", \"interval\", \"extraSeats\" }` and nothing else. Returns `amountDueNow` in minor units, `currency`, and `nextBilledAt`, which is null when there is no next billing date. With `extensions=v2`, also returns credits. With `extensions=v3`, also returns credits and `nextRecurringTotal` in minor units, tax included, when the provider preview includes a recurring total. This route does not write. Cookie writes require an allowed Origin. This route is unpublished and is not part of the public OpenAPI reference.",
     security: "session",
     published: false,
     requestBody: {
