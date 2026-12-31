@@ -19,6 +19,7 @@ import {
 } from "@/components/billing/browser-storage";
 import { BillingChangeDialog } from "@/components/billing/billing-change-dialog";
 import {
+  billingPageBannerText,
   checkoutPollDue,
   checkoutReturnConfirmed,
   focusAfterCheckoutNoticeDismissal,
@@ -330,14 +331,10 @@ export default function BillingPage(props: Record<string, unknown> = {}) {
         );
       rejectedCheckoutTransactionRef.current = checkoutReturned &&
         (rejectedCurrentReturn || rejectedFromStorage);
-      let transactionConfirmed = true;
-      let transactionSettled = false;
       let confirmedSubscriptionResponse = subscriptionResponse;
       if (checkoutReturned && returnedTransactionId !== null && !rejectedCheckoutTransactionRef.current) {
         try {
           const result = await client.getCheckoutConfirmation(returnedTransactionId);
-          transactionConfirmed = result.confirmed === true;
-          transactionSettled = result.settled === true || (result.confirmed === true && result.settled === undefined && subscriptionResponse?.source === "provider");
           rejectedCheckoutTransactionRef.current = false;
           if (organizationId !== null) {
             removeSessionStorage(checkoutRejectedStorageKey(organizationId, returnedTransactionId));
@@ -353,7 +350,6 @@ export default function BillingPage(props: Record<string, unknown> = {}) {
             }
           }
         } catch (error) {
-          transactionConfirmed = false;
           if (error instanceof FactroveApiError && (error.status === 400 || error.status === 404)) {
             rejectedCheckoutTransactionRef.current = true;
             const rejectionPersisted = persistCheckoutRejection(
@@ -381,8 +377,8 @@ export default function BillingPage(props: Record<string, unknown> = {}) {
         }
       }
       if (!mountedRef.current || seq !== loadSeqRef.current) return;
-      const confirmedCheckout = checkoutReturned && transactionConfirmed && !rejectedCheckoutTransactionRef.current && checkoutReturnConfirmed({
-        hasConfirmedReturnTransaction: returnedTransactionId !== null && transactionSettled,
+      const confirmedCheckout = checkoutReturned && !rejectedCheckoutTransactionRef.current && checkoutReturnConfirmed({
+        hasReturnTransaction: returnedTransactionId !== null,
         hasOpenCheckout: openCheckoutResponse === true,
         isActiveProviderSubscription:
           confirmedSubscriptionResponse?.source === "provider" &&
@@ -689,7 +685,7 @@ export default function BillingPage(props: Record<string, unknown> = {}) {
     return <NotFound />;
   }
 
-  const bannerText = entitlements?.banner?.text;
+  const bannerText = billingPageBannerText(entitlements?.banner?.text);
   const trialPlanSeats =
     offeredPlans.find((plan) => plan.key === "team")?.includedSeats ?? null;
   const trialSeats = trialPlanSeats ?? entitlements?.limits.members ?? null;
@@ -747,37 +743,39 @@ export default function BillingPage(props: Record<string, unknown> = {}) {
             entitlements !== null &&
             entitlements.billing?.enabled === true && (
             <Alert ref={checkoutNoticeRef} className="mb-4">
-              <AlertDescription>
-                Checkout completed. Your subscription will update shortly.
-              </AlertDescription>
-              <Button
-                variant="ghost"
-                size="icon-sm"
-                aria-label="Dismiss checkout notice"
-                onClick={() => {
-                  setCheckoutNoticeDismissed(true);
-                  if (!returnTracksOpenCheckout) {
-                    setCheckoutCompleted(false);
-                  }
-                  focusAfterCheckoutNoticeDismissal(plansHeadingRef.current);
-                  const url = new URL(window.location.href);
-                  url.searchParams.delete("checkout");
-                  window.history.replaceState(
-                    window.history.state,
-                    "",
-                    `${url.pathname}${url.search}${url.hash}`,
-                  );
-                }}
-              >
-                <X aria-hidden="true" className="size-4" />
-              </Button>
-              <Button
-                onClick={() => {
-                  void loadData();
-                }}
-              >
-                Refresh
-              </Button>
+              <div className="col-span-full flex flex-wrap items-center gap-x-3 gap-y-2">
+                <AlertDescription className="min-w-0 flex-1">
+                  Checkout completed. Your subscription will update shortly.
+                </AlertDescription>
+                <Button
+                  onClick={() => {
+                    void loadData();
+                  }}
+                >
+                  Refresh
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  aria-label="Dismiss checkout notice"
+                  onClick={() => {
+                    setCheckoutNoticeDismissed(true);
+                    if (!returnTracksOpenCheckout) {
+                      setCheckoutCompleted(false);
+                    }
+                    focusAfterCheckoutNoticeDismissal(plansHeadingRef.current);
+                    const url = new URL(window.location.href);
+                    url.searchParams.delete("checkout");
+                    window.history.replaceState(
+                      window.history.state,
+                      "",
+                      `${url.pathname}${url.search}${url.hash}`,
+                    );
+                  }}
+                >
+                  <X aria-hidden="true" className="size-4" />
+                </Button>
+              </div>
             </Alert>
           )}
 
@@ -807,7 +805,7 @@ export default function BillingPage(props: Record<string, unknown> = {}) {
             </Alert>
           )}
 
-          {isLoading ? (
+          {isLoading || entitlements === null ? (
             <div className="space-y-6">
               <Card>
                 <CardContent className="space-y-3">
@@ -830,7 +828,7 @@ export default function BillingPage(props: Record<string, unknown> = {}) {
                 </CardContent>
               </Card>
             </div>
-          ) : entitlements === null ? null : (
+          ) : (
             <>
               {entitlements.status === "suspended" && (
                 <Alert variant="destructive" className="mb-4">

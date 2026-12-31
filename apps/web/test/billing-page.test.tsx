@@ -458,6 +458,8 @@ it("renders trial billing with offered plans, interval toggle, and checkout flow
   await renderBillingPage(billingProps("owner"));
 
   expect(container.textContent).toContain("Trial");
+  expect(container.textContent).toContain("Your free trial ends in 14 days.");
+  expect(container.textContent).not.toContain("Choose a plan in Billing.");
   expect(container.textContent).toContain("Cobalt Starter");
   expect(container.textContent).toContain("€17.00");
   expect(container.textContent).toContain("Amber Guild");
@@ -1189,13 +1191,65 @@ it("keeps a manually selected plans interval during an in-page refresh", async (
   expect(container.textContent).not.toContain("Checkout completed");
 });
 
-it("clears the checkout banner after the refreshed subscription is active", async () => {
+it("clears the checkout banner as soon as the subscription is active", async () => {
   setCheckoutCompleted();
+  getCheckoutConfirmation.mockResolvedValue({ kind: "purchase", confirmed: false });
   mockEnabledBilling({ subscription: activeProviderSubscription });
+  const replaceState = vi.spyOn(window.history, "replaceState");
 
   await renderBillingPage(billingProps("owner"));
 
   expect(container.textContent).not.toContain("Checkout completed");
+  expect(container.textContent).toContain("Active");
+  expect(container.textContent).toContain("Cobalt Starter Monthly");
+  expect(
+    replaceState.mock.calls.some(
+      ([, , url]) =>
+        typeof url === "string" &&
+        !url.includes("checkout") &&
+        !url.includes("_ptxn"),
+    ),
+  ).toBe(true);
+});
+
+it("shows the loading state instead of a blank page while checkout loading fails", async () => {
+  setCheckoutCompleted();
+  mockEnabledBilling({ subscription: null });
+  vi.mocked(getBillingSubscription).mockRejectedValueOnce(new Error("network"));
+
+  await renderBillingPage(billingProps("owner"));
+
+  expect(container.textContent).toContain("Action failed. Try again.");
+  const skeletonCards = [
+    ...container.querySelectorAll('[data-slot="card"]'),
+  ].filter((card) => card.querySelector('[data-slot="skeleton"]') !== null);
+  expect(skeletonCards).toHaveLength(3);
+});
+
+it("lays out the checkout notice message and controls in one aligned row", async () => {
+  setCheckoutCompleted();
+  getCheckoutConfirmation.mockResolvedValue({ kind: "purchase", confirmed: false });
+  mockEnabledBilling({ subscription: null });
+
+  await renderBillingPage(billingProps("owner"));
+
+  const notice = container.querySelector('[role="alert"]');
+  expect(notice).toBeTruthy();
+  const description = notice?.querySelector('[data-slot="alert-description"]');
+  const row = description?.parentElement;
+  expect(row?.className).toContain("col-span-full");
+  expect(row?.className).toContain("flex");
+  expect(row?.className).toContain("flex-wrap");
+  expect(row?.className).toContain("items-center");
+  expect(row?.className).toContain("gap-x-3");
+  expect(row?.className).toContain("gap-y-2");
+  expect(description?.className).toContain("min-w-0");
+  expect(description?.className).toContain("flex-1");
+  expect(row?.children[0]).toBe(description);
+  expect(row?.children[1]?.textContent?.trim()).toBe("Refresh");
+  expect(row?.children[2]?.getAttribute("aria-label")).toBe(
+    "Dismiss checkout notice",
+  );
 });
 
 it("does not confirm an ID-less checkout return from a tab-wide stored transaction id", async () => {

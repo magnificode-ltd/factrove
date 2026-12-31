@@ -12,11 +12,14 @@ const getEntitlements = vi.fn();
 const getContext = vi.fn<
   () => Promise<{ organization: { id: string; name: string } | null }>
 >(() => Promise.resolve({ organization: { id: "org-1", name: "Example" } }));
+const navigationState = vi.hoisted(() => ({ pathname: "/billing" }));
 
 vi.mock("@/api/client", () => ({
   createWebClient: () => ({ getEntitlements, getContext }),
 }));
-vi.mock("next/navigation", () => ({ usePathname: () => "/billing" }));
+vi.mock("next/navigation", () => ({
+  usePathname: () => navigationState.pathname,
+}));
 
 import { OrganizationBanner } from "./organization-banner";
 
@@ -28,6 +31,7 @@ afterEach(() => {
   });
   root = undefined;
   document.body.innerHTML = "";
+  navigationState.pathname = "/billing";
   getEntitlements.mockReset();
   getContext.mockReset();
   getContext.mockResolvedValue({ organization: { id: "org-1", name: "Example" } });
@@ -56,6 +60,29 @@ describe("organization banner", () => {
     const container = await render(<OrganizationBanner />);
     expect(container.textContent).toContain("Your free trial ends soon.");
     expect(container.querySelector("a")).toBeNull();
+  });
+
+  it("drops the trial call to action on the billing page and keeps it elsewhere", async () => {
+    getEntitlements.mockResolvedValue({
+      banner: {
+        text: "Your free trial ends in 14 days. Choose a plan in Billing.",
+        href: "/billing",
+      },
+    });
+    navigationState.pathname = "/billing";
+    const billingContainer = await render(<OrganizationBanner />);
+    expect(billingContainer.textContent).toContain(
+      "Your free trial ends in 14 days.",
+    );
+    expect(billingContainer.textContent).not.toContain(
+      "Choose a plan in Billing.",
+    );
+
+    navigationState.pathname = "/";
+    const libraryContainer = await render(<OrganizationBanner />);
+    expect(libraryContainer.textContent).toContain(
+      "Your free trial ends in 14 days. Choose a plan in Billing.",
+    );
   });
 
   it("renders no link for an external href", async () => {
