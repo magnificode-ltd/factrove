@@ -196,6 +196,55 @@ export const API_KEY_EXPIRES_IN_CHOICES = [
 ] as const;
 export const API_KEY_DEFAULT_EXPIRES_IN_SECONDS = API_KEY_EXPIRES_IN_90_DAYS;
 
+// An organization can cap the lifetime of its keys. null is no limit.
+export const apiKeyMaxExpiresInChoiceSchema = z.union([
+  z.literal(API_KEY_EXPIRES_IN_30_DAYS),
+  z.literal(API_KEY_EXPIRES_IN_90_DAYS),
+  z.literal(API_KEY_EXPIRES_IN_365_DAYS)
+]);
+export const apiKeyMaxExpiresInSchema = apiKeyMaxExpiresInChoiceSchema.nullable();
+export type ApiKeyMaxExpiresIn = z.infer<typeof apiKeyMaxExpiresInSchema>;
+
+// The lifetime a create request gets when it omits expiresIn.
+export function apiKeyDefaultExpiresIn(maxExpiresIn: number | null): number {
+  return maxExpiresIn === null
+    ? API_KEY_DEFAULT_EXPIRES_IN_SECONDS
+    : Math.min(API_KEY_DEFAULT_EXPIRES_IN_SECONDS, maxExpiresIn);
+}
+
+export const ORGANIZATION_SETTINGS_REQUEST_MESSAGE =
+  `Send at least one known setting. apiKeyMaxExpiresIn is ${API_KEY_EXPIRES_IN_30_DAYS} (30 days), ${API_KEY_EXPIRES_IN_90_DAYS} (90 days), ${API_KEY_EXPIRES_IN_365_DAYS} (365 days), or null.`;
+
+export const organizationSettingsSchema = z.object({
+  apiKeyMaxExpiresIn: apiKeyMaxExpiresInSchema
+});
+
+// A partial update. An omitted setting is unchanged.
+export const updateOrganizationSettingsRequestSchema = z.object({
+  apiKeyMaxExpiresIn: apiKeyMaxExpiresInSchema.optional()
+}).strict().refine((value) => Object.values(value).some((setting) => setting !== undefined));
+
+export const updateOrganizationSettingsResponseSchema = z.object({
+  settings: organizationSettingsSchema,
+  shortenedApiKeys: z.number().int().nonnegative()
+});
+
+export const organizationSettingsPreviewSchema = z.object({
+  apiKeyMaxExpiresIn: apiKeyMaxExpiresInChoiceSchema,
+  count: z.number().int().nonnegative(),
+  expiresAt: z.string(),
+  apiKeys: z.array(z.object({
+    id: z.string(),
+    name: z.string(),
+    creatorName: z.string()
+  }))
+});
+
+export type OrganizationSettings = z.infer<typeof organizationSettingsSchema>;
+export type UpdateOrganizationSettingsRequest = z.infer<typeof updateOrganizationSettingsRequestSchema>;
+export type UpdateOrganizationSettingsResponse = z.infer<typeof updateOrganizationSettingsResponseSchema>;
+export type OrganizationSettingsPreview = z.infer<typeof organizationSettingsPreviewSchema>;
+
 export const SHARE_PASSWORD_MIN_LENGTH = 10;
 export const SHARE_PASSWORD_MAX_LENGTH = 128;
 export const SHARE_PASSWORD_MIN_UNIQUE = 4;

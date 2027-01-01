@@ -567,6 +567,33 @@ describe("Factrove API client", () => {
     expect(JSON.parse(String(captured?.init?.body))).toEqual({ artifacts: "delete", version: "a".repeat(64) });
   });
 
+  it("reads, previews, and changes organization settings", async () => {
+    const calls: Array<{ url: string; method?: string; body?: unknown }> = [];
+    const client = createFactroveClient({
+      baseUrl: "http://localhost:3001",
+      cookie: "session=1",
+      fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        calls.push({ url, method: init?.method, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+        if (url.includes("/preview")) {
+          return jsonResponse({ apiKeyMaxExpiresIn: 2592000, count: 0, expiresAt: "2027-01-31T00:00:00.000Z", apiKeys: [] });
+        }
+        if (init?.method === "PATCH") {
+          return jsonResponse({ settings: { apiKeyMaxExpiresIn: null }, shortenedApiKeys: 0 });
+        }
+        return jsonResponse({ apiKeyMaxExpiresIn: 7776000 });
+      }) as typeof fetch
+    });
+    await expect(client.getOrganizationSettings()).resolves.toEqual({ apiKeyMaxExpiresIn: 7776000 });
+    await expect(client.previewOrganizationSettings({ apiKeyMaxExpiresIn: 2592000 })).resolves.toMatchObject({ count: 0 });
+    await expect(client.updateOrganizationSettings({ apiKeyMaxExpiresIn: null })).resolves.toMatchObject({ shortenedApiKeys: 0 });
+    expect(calls).toEqual([
+      { url: "http://localhost:3001/api/v1/organization/settings", method: "GET", body: undefined },
+      { url: "http://localhost:3001/api/v1/organization/settings/preview?apiKeyMaxExpiresIn=2592000", method: "GET", body: undefined },
+      { url: "http://localhost:3001/api/v1/organization/settings", method: "PATCH", body: { apiKeyMaxExpiresIn: null } }
+    ]);
+  });
+
   it("cancels the open checkout with an empty success response", async () => {
     let captured: { url: string; method?: string } | undefined;
     const client = createFactroveClient({

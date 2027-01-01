@@ -158,9 +158,19 @@ The current organization for a browser session is the session's active organizat
 
 ## Identity
 
-Product routes accept a session cookie or `Authorization: Bearer <api-key>`. They do not accept `x-api-key` as a credential. Create keys in the web app, or with the [session recipe](/api-reference/overview#create-an-api-key-from-a-session). The key belongs to the active organization. Any member of that organization can create, see, and revoke its keys. The secret is shown once. The plugin stores a hash, and it records the creating user. A new key expires in 90 days unless you choose 30 days, 365 days, or no expiry. A key that already exists keeps its expiry. Requests that send a key are limited per key, 600 per minute on each API process unless `API_KEY_RATE_LIMIT_PER_MINUTE` says otherwise. A browser session is not counted. An upgrade that gives keys to the organization deletes every key created before that change. Create them again at `/account/api-keys`.
+Product routes accept a session cookie or `Authorization: Bearer <api-key>`. They do not accept `x-api-key` as a credential. Create keys in the web app, or with the [session recipe](/api-reference/overview#create-an-api-key-from-a-session). The key belongs to the active organization. Any member of that organization can create, see, and revoke its keys. The secret is shown once. The plugin stores a hash, and it records the creating user. A new key expires in 90 days unless you choose 30 days, 365 days, or no expiry. An owner can [limit key lifetime](#api-key-lifetime-limit) for the organization. A key that already exists keeps its expiry unless an owner sets a shorter limit. Requests that send a key are limited per key, 600 per minute on each API process unless `API_KEY_RATE_LIMIT_PER_MINUTE` says otherwise. A browser session is not counted. An upgrade that gives keys to the organization deletes every key created before that change. Create them again at `/account/api-keys`.
 
 The CLI sends the bearer key. That key means the organization it was created for. Managing keys requires a browser session and rejects `Authorization`.
+
+### API key lifetime limit
+
+An owner can set the longest lifetime of the organization's API keys to 30, 90, or 365 days, or leave it unlimited, which is the default. The control is on `/account/api-keys`, and the API is [`PATCH /api/v1/organization/settings`](/api-reference/overview#limit-api-key-lifetime).
+
+While a limit is set, a new key cannot last longer than it, and cannot be created without an expiry. A create request that omits `expiresIn` gets 90 days, or the limit when that is shorter.
+
+Setting a limit also applies to keys that already exist. Each enabled key that never expires, or expires later than now plus the limit, is shortened to now plus the limit. Before saving, the owner sees those keys, their creators, and the new date. Shortening is permanent: raising or removing the limit does not restore the old dates. Saving the same limit again moves no date. Disabled and expired keys, and keys that expire sooner, are unchanged.
+
+No email is sent when keys are shortened, or before a key expires.
 
 ## Links
 

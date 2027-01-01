@@ -438,7 +438,7 @@
           "Auth"
         ],
         "summary": "Create an API key",
-        "description": "Requires a browser session that already belongs to an organization. The new key belongs to that session's active organization. Any member of the organization can create one. An organization id or creating user in the body is ignored. Do not send `Authorization`. A request that also sends it is 401 with message `API key management requires a browser session.` A session with no organization is 403 `ORGANIZATION_SETUP_REQUIRED`. Several memberships and no active organization is 409 `ORGANIZATION_SELECTION_REQUIRED`. Cookie writes need `Origin` or `Referer` to be `WEB_ORIGIN` or `PUBLIC_BASE_URL`. A missing or different origin is 403 `FORBIDDEN` before Better Auth runs. The secret is returned once in `key`. The plugin stores only a hash. Keys use the `ftrv_` prefix. `expiresIn` is optional and is a lifetime in seconds: omit it for 90 days, or send 2592000, 7776000, 31536000, or null. null does not expire. Any other value is rejected. A key that already exists keeps its stored expiry. The plugin's own per-key rate limit is off. Factrove limits requests that authenticate with a key. A suspended organization is 403 `ACCESS_SUSPENDED`; when access cannot be checked it is 503 `ACCESS_CHECK_UNAVAILABLE`.",
+        "description": "Requires a browser session that already belongs to an organization. The new key belongs to that session's active organization. Any member of the organization can create one. An organization id or creating user in the body is ignored. Do not send `Authorization`. A request that also sends it is 401 with message `API key management requires a browser session.` A session with no organization is 403 `ORGANIZATION_SETUP_REQUIRED`. Several memberships and no active organization is 409 `ORGANIZATION_SELECTION_REQUIRED`. Cookie writes need `Origin` or `Referer` to be `WEB_ORIGIN` or `PUBLIC_BASE_URL`. A missing or different origin is 403 `FORBIDDEN` before Better Auth runs. The secret is returned once in `key`. The plugin stores only a hash. Keys use the `ftrv_` prefix. `expiresIn` is optional and is a lifetime in seconds: omit it for 90 days, or send 2592000, 7776000, 31536000, or null. null does not expire. Any other value is rejected. An organization can limit key lifetime with `apiKeyMaxExpiresIn`. A longer expiresIn, or null, is then 400 `API_KEY_LIFETIME_OVER_LIMIT`, and an omitted expiresIn is the shorter of 90 days and the limit. A key that already exists keeps its stored expiry unless an owner sets a shorter limit. The plugin's own per-key rate limit is off. Factrove limits requests that authenticate with a key. A suspended organization is 403 `ACCESS_SUSPENDED`; when access cannot be checked it is 503 `ACCESS_CHECK_UNAVAILABLE`.",
         "security": [
           {
             "sessionCookie": []
@@ -489,7 +489,7 @@
             }
           },
           "400": {
-            "description": "Empty or missing name is Better Auth `NAME_REQUIRED` (`API Key name is required.`). A name longer than 32 characters is `INVALID_NAME_LENGTH`. expiresIn other than 2592000, 7776000, 31536000, or null is rejected."
+            "description": "Empty or missing name is Better Auth `NAME_REQUIRED` (`API Key name is required.`). A name longer than 32 characters is `INVALID_NAME_LENGTH`. expiresIn other than 2592000, 7776000, 31536000, or null is rejected. A value over the organization limit, including null, is `API_KEY_LIFETIME_OVER_LIMIT`."
           },
           "401": {
             "description": "No browser session, or Authorization was also sent."
@@ -4212,6 +4212,259 @@
         }
       }
     },
+    "/api/v1/organization/settings": {
+      "get": {
+        "operationId": "getOrganizationSettings",
+        "tags": [
+          "Organization"
+        ],
+        "summary": "Read organization settings",
+        "description": "Session cookie only. An API key is rejected. Any member of the current organization can call it. The organization is the caller's current membership, never a client-supplied id. `apiKeyMaxExpiresIn` is the longest lifetime in seconds for an API key, or null for no limit.",
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The current settings.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrganizationSettings"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No session, or the caller sent an API key. Code `UNAUTHENTICATED`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                },
+                "example": {
+                  "error": {
+                    "code": "UNAUTHENTICATED",
+                    "message": "Sign in to continue."
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller has no organization, or access is suspended. Codes `ORGANIZATION_SETUP_REQUIRED` and `ACCESS_SUSPENDED`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Several memberships and no active organization. Code `ORGANIZATION_SELECTION_REQUIRED`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "operationId": "updateOrganizationSettings",
+        "tags": [
+          "Organization"
+        ],
+        "summary": "Change organization settings",
+        "description": "Session cookie only. An API key is rejected. Only an owner of the current organization can call it. This is a partial update: an omitted setting is unchanged. An empty body and unknown fields are `400 INVALID_REQUEST`. `apiKeyMaxExpiresIn` is 2592000 (30 days), 7776000 (90 days), 31536000 (365 days), or null to clear the limit. Setting a first limit or lowering it shortens, in the same transaction, each of the organization's enabled API keys that never expires or expires later than now plus the limit, to now plus the limit on the database clock. That is permanent. Raising, clearing, or saving the same value changes no key. `shortenedApiKeys` is the number of keys shortened. Cookie writes require an allowed Origin.",
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "Send at least one known setting. apiKeyMaxExpiresIn is 2592000 (30 days), 7776000 (90 days), 31536000 (365 days), or null.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateOrganizationSettingsRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The settings after the change, and the number of API keys shortened.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UpdateOrganizationSettingsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Empty body, unknown field, or a value that is not allowed. Code `INVALID_REQUEST`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                },
+                "example": {
+                  "error": {
+                    "code": "INVALID_REQUEST",
+                    "message": "Send exactly one file."
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No session, or the caller sent an API key. Code `UNAUTHENTICATED`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                },
+                "example": {
+                  "error": {
+                    "code": "UNAUTHENTICATED",
+                    "message": "Sign in to continue."
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller is not an owner, has no organization, or the cookie origin is not allowed. Codes `FORBIDDEN` and `ORGANIZATION_SETUP_REQUIRED`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                },
+                "example": {
+                  "error": {
+                    "code": "FORBIDDEN",
+                    "message": "This request origin is not allowed."
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Several memberships and no active organization. Code `ORGANIZATION_SELECTION_REQUIRED`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/organization/settings/preview": {
+      "get": {
+        "operationId": "previewOrganizationSettings",
+        "tags": [
+          "Organization"
+        ],
+        "summary": "Preview a change to organization settings",
+        "description": "Session cookie only. An API key is rejected. Only an owner of the current organization can call it. It writes nothing. It lists the API keys that saving the proposed `apiKeyMaxExpiresIn` would shorten, by the same rule as the update, with each creator's name and the expiry they would get if saved now.",
+        "security": [
+          {
+            "sessionCookie": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "apiKeyMaxExpiresIn",
+            "in": "query",
+            "required": true,
+            "description": "Proposed limit in seconds: 2592000, 7776000, or 31536000.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The keys that would be shortened.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OrganizationSettingsPreview"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The proposed limit is not allowed. Code `INVALID_REQUEST`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                },
+                "example": {
+                  "error": {
+                    "code": "INVALID_REQUEST",
+                    "message": "Send exactly one file."
+                  }
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No session, or the caller sent an API key. Code `UNAUTHENTICATED`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                },
+                "example": {
+                  "error": {
+                    "code": "UNAUTHENTICATED",
+                    "message": "Sign in to continue."
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The caller is not an owner, or has no organization. Codes `FORBIDDEN` and `ORGANIZATION_SETUP_REQUIRED`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                },
+                "example": {
+                  "error": {
+                    "code": "FORBIDDEN",
+                    "message": "This request origin is not allowed."
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Several memberships and no active organization. Code `ORGANIZATION_SELECTION_REQUIRED`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/organization/members": {
       "get": {
         "operationId": "listOrganizationMembers",
@@ -5281,7 +5534,7 @@
                   "MEMBER_NOT_FOUND",
                   "MEMBER_CHANGED"
                 ],
-                "description": "400/404 INVALID_REQUEST: The request is missing a required field, has the wrong shape, or failed validation. Typical causes are a missing file, an invalid access type, view, format, or artifact id, or invalid UTF-8. Unmatched non-public product routes also return 404 INVALID_REQUEST with message Not found. 400 ORGANIZATION_REQUIRED: The caller asked to share with an organization but has no current organization membership. Upload with accessType org_shared and PATCH /api/v1/artifacts/{id} for a private artifact both use this code. 403 ORGANIZATION_SETUP_REQUIRED: The caller is authenticated and has no organization membership. Product routes and API key create, list, and delete return this until POST /api/v1/onboarding/organization creates the first organization. POST /api/v1/invitations/accept is the authenticated exception: a session with no membership can accept an invitation. Health, public shares, get-session, and sign-out do not return this code. 409 ORGANIZATION_SELECTION_REQUIRED: The caller is authenticated, has more than one organization membership, and the session has no active organization that matches one of them. An API key has no active organization and uses the same rule. 409 ORGANIZATION_EXISTS: The signed-in user already has a membership. POST /api/v1/onboarding/organization creates no second organization. POST /api/v1/invitations/accept leaves the invitation pending and does not remove the existing membership. 409 ORGANIZATION_CHANGED: PATCH /api/v1/artifacts/{id} for a private artifact named an organizationId that is not the caller's current membership when the conditional UPDATE reads, or a deadlock, serialization failure, or lock timeout persisted after one retry. The artifact is not written. That UPDATE is the linearization point: an authorization change that commits after its snapshot can land before commit and does not cancel the share. About 16 seconds is the budget for the two attempts, not an endpoint deadline. An artifact that is already org_shared returns 200 instead. 401 UNAUTHENTICATED: The product route needs a session cookie or Authorization: Bearer API key, and neither was accepted. PATCH /api/v1/artifacts/{id} also returns this when the session was revoked or expired before the conditional update read it, and does not write. A revocation that commits after that snapshot does not cancel the share. 401 PASSWORD_REQUIRED: The public share is password protected and the request did not present a valid unlock grant or content ticket. 401 PASSWORD_INCORRECT: The password sent to the public unlock route did not match. 403 FORBIDDEN: A cookie-authenticated write used an Origin or Referer that is not WEB_ORIGIN or PUBLIC_BASE_URL, the caller is not an owner of the current organization for an invitation or member-removal route, the caller tried to remove themselves, or the target member is an owner. 403 ACCESS_SUSPENDED: Access to this organization is suspended. The message is Access to this organization is suspended. 403 LIMIT_REACHED: The organization reached a limit. The message names that limit. The members limit is named members. 404 ARTIFACT_NOT_FOUND: The artifact id is unknown, the caller cannot read it, or the public share token is not active. Rename and delete also use this body when the caller is not the creator, including an organization admin or another member who can read an org_shared artifact. Those cases share this body. 404 PROJECT_NOT_FOUND: No project with that id belongs to the caller's active organization. A project from another organization uses the same response. Uploading or linking an artifact to a project from another organization also uses this response. 409 PROJECT_CONFLICT: A linked repository already belongs to a different project in this organization. Non-git projects are not limited. 409 CONTENT_CONFLICT: Another replace of the same artifact revision finished first. Upload again to replace the current content. Delete returns this code when concurrent replaces prevent deletion after eight attempts. Retry DELETE. 413 FILE_TOO_LARGE: The upload is larger than the 10 MiB limit. A JSON body larger than 102,400 bytes uses the same code with message The request is too large. A raw body larger than 1,048,576 bytes uses that same message. 413 CONTENT_TOO_LARGE: Stored content is larger than the HTML-to-Markdown conversion limit or the Markdown render limit. 415 UNSUPPORTED_FILE_TYPE: The upload is not a .html, .htm, .md, or .markdown file. A path that keeps the raw body also uses this code when Content-Encoding is not identity. 422 CONTENT_TOO_COMPLEX: HTML-to-Markdown conversion or stored-Markdown rendering exceeded its time, memory, or output limit. 429 RATE_LIMITED: Too many public views from one client address, too many password attempts, too many invitation sends, previews, or accepts, or too many requests for one API key. Password-attempt, invitation, and API-key 429 responses include Retry-After. Public-view 429 responses do not. Invitation send and resend limits are 10 per minute for the owner, 10 per minute for the organization, and 3 per hour for one organization and email, plus a 60 second cooldown stored on the invitation. Preview is 30 per minute per client address. Accept is 10 per minute per client address and session. An API key allows API_KEY_RATE_LIMIT_PER_MINUTE calls per minute, 600 when that variable is unset, on each API process. /mcp counts one call when the key is accepted and one more for each further JSON-RPC message. Those extra messages are not charged when the bucket cannot cover them, and that response is 429 with Retry-After. A batch with more messages than the per-minute limit is 400 INVALID_REQUEST and has no Retry-After. Browser sessions are not counted. Those counters live in each API process. 500 INTERNAL_ERROR: An unexpected persistence or service failure. 503 ACCESS_CHECK_UNAVAILABLE: Organization access could not be checked. Try again. 503 STORAGE_UNAVAILABLE: Object storage failed. A failed upload leaves no artifact row. A failed artifact delete keeps the row. The object may already be gone, so retry DELETE. 503 CONVERSION_UNAVAILABLE: The Markdown conversion worker pool is full. This response does not include Retry-After. 503 RENDER_UNAVAILABLE: The Markdown render or PDF export worker pool is full. This response does not include Retry-After. 503 UNLOCK_UNAVAILABLE: Password verification is busy because the process-wide Argon2 gate is saturated or every remaining share check slot is in flight. Includes Retry-After. 404 INVITATION_NOT_FOUND: No invitation with that id belongs to the caller's organization. An id from another organization uses the same response. 404 INVITATION_INVALID: The invitation token is unknown, expired, revoked, or already used. Those cases share one response. The token is not included. 403 INVITATION_EMAIL_MISMATCH: The signed-in account's email does not match the invitation. The invitation stays pending. 403 EMAIL_VERIFICATION_REQUIRED: The signed-in account has not confirmed its email. The invitation stays pending. 409 ALREADY_MEMBER: That email already belongs to a member of this organization. The response does not say whether the address has an account or a membership in any other organization. 409 INVITATION_PENDING: A pending invitation for this email already exists in the organization. Resend that invitation instead of creating another. 409 INVITATION_CLOSED: The invitation was accepted or canceled. Send a new invitation. 503 EMAIL_UNAVAILABLE: The invitation was stored, and the email could not be queued. Resend to try again. Retry-After is set. The provider error is not included. 404 MEMBER_NOT_FOUND: No member with that id belongs to the caller's organization. An id from another organization uses the same response. The response does not say whether the id exists elsewhere. 409 MEMBER_CHANGED: The member or the chosen recipient changed before the removal could commit. A second removal of the same member, or a recipient who was already removed from this organization, uses this code. Refresh and try again."
+                "description": "400/404 INVALID_REQUEST: The request is missing a required field, has the wrong shape, or failed validation. Typical causes are a missing file, an invalid access type, view, format, or artifact id, or invalid UTF-8. Unmatched non-public product routes also return 404 INVALID_REQUEST with message Not found. 400 ORGANIZATION_REQUIRED: The caller asked to share with an organization but has no current organization membership. Upload with accessType org_shared and PATCH /api/v1/artifacts/{id} for a private artifact both use this code. 403 ORGANIZATION_SETUP_REQUIRED: The caller is authenticated and has no organization membership. Product routes and API key create, list, and delete return this until POST /api/v1/onboarding/organization creates the first organization. POST /api/v1/invitations/accept is the authenticated exception: a session with no membership can accept an invitation. Health, public shares, get-session, and sign-out do not return this code. 409 ORGANIZATION_SELECTION_REQUIRED: The caller is authenticated, has more than one organization membership, and the session has no active organization that matches one of them. An API key has no active organization and uses the same rule. 409 ORGANIZATION_EXISTS: The signed-in user already has a membership. POST /api/v1/onboarding/organization creates no second organization. POST /api/v1/invitations/accept leaves the invitation pending and does not remove the existing membership. 409 ORGANIZATION_CHANGED: PATCH /api/v1/artifacts/{id} for a private artifact named an organizationId that is not the caller's current membership when the conditional UPDATE reads, or a deadlock, serialization failure, or lock timeout persisted after one retry. The artifact is not written. That UPDATE is the linearization point: an authorization change that commits after its snapshot can land before commit and does not cancel the share. About 16 seconds is the budget for the two attempts, not an endpoint deadline. An artifact that is already org_shared returns 200 instead. 401 UNAUTHENTICATED: The product route needs a session cookie or Authorization: Bearer API key, and neither was accepted. PATCH /api/v1/artifacts/{id} also returns this when the session was revoked or expired before the conditional update read it, and does not write. A revocation that commits after that snapshot does not cancel the share. 401 PASSWORD_REQUIRED: The public share is password protected and the request did not present a valid unlock grant or content ticket. 401 PASSWORD_INCORRECT: The password sent to the public unlock route did not match. 403 FORBIDDEN: A cookie-authenticated write used an Origin or Referer that is not WEB_ORIGIN or PUBLIC_BASE_URL, the caller is not an owner of the current organization for an invitation, member-removal, or organization settings route, the caller tried to remove themselves, or the target member is an owner. 403 ACCESS_SUSPENDED: Access to this organization is suspended. The message is Access to this organization is suspended. 403 LIMIT_REACHED: The organization reached a limit. The message names that limit. The members limit is named members. 404 ARTIFACT_NOT_FOUND: The artifact id is unknown, the caller cannot read it, or the public share token is not active. Rename and delete also use this body when the caller is not the creator, including an organization admin or another member who can read an org_shared artifact. Those cases share this body. 404 PROJECT_NOT_FOUND: No project with that id belongs to the caller's active organization. A project from another organization uses the same response. Uploading or linking an artifact to a project from another organization also uses this response. 409 PROJECT_CONFLICT: A linked repository already belongs to a different project in this organization. Non-git projects are not limited. 409 CONTENT_CONFLICT: Another replace of the same artifact revision finished first. Upload again to replace the current content. Delete returns this code when concurrent replaces prevent deletion after eight attempts. Retry DELETE. 413 FILE_TOO_LARGE: The upload is larger than the 10 MiB limit. A JSON body larger than 102,400 bytes uses the same code with message The request is too large. A raw body larger than 1,048,576 bytes uses that same message. 413 CONTENT_TOO_LARGE: Stored content is larger than the HTML-to-Markdown conversion limit or the Markdown render limit. 415 UNSUPPORTED_FILE_TYPE: The upload is not a .html, .htm, .md, or .markdown file. A path that keeps the raw body also uses this code when Content-Encoding is not identity. 422 CONTENT_TOO_COMPLEX: HTML-to-Markdown conversion or stored-Markdown rendering exceeded its time, memory, or output limit. 429 RATE_LIMITED: Too many public views from one client address, too many password attempts, too many invitation sends, previews, or accepts, or too many requests for one API key. Password-attempt, invitation, and API-key 429 responses include Retry-After. Public-view 429 responses do not. Invitation send and resend limits are 10 per minute for the owner, 10 per minute for the organization, and 3 per hour for one organization and email, plus a 60 second cooldown stored on the invitation. Preview is 30 per minute per client address. Accept is 10 per minute per client address and session. An API key allows API_KEY_RATE_LIMIT_PER_MINUTE calls per minute, 600 when that variable is unset, on each API process. /mcp counts one call when the key is accepted and one more for each further JSON-RPC message. Those extra messages are not charged when the bucket cannot cover them, and that response is 429 with Retry-After. A batch with more messages than the per-minute limit is 400 INVALID_REQUEST and has no Retry-After. Browser sessions are not counted. Those counters live in each API process. 500 INTERNAL_ERROR: An unexpected persistence or service failure. 503 ACCESS_CHECK_UNAVAILABLE: Organization access could not be checked. Try again. 503 STORAGE_UNAVAILABLE: Object storage failed. A failed upload leaves no artifact row. A failed artifact delete keeps the row. The object may already be gone, so retry DELETE. 503 CONVERSION_UNAVAILABLE: The Markdown conversion worker pool is full. This response does not include Retry-After. 503 RENDER_UNAVAILABLE: The Markdown render or PDF export worker pool is full. This response does not include Retry-After. 503 UNLOCK_UNAVAILABLE: Password verification is busy because the process-wide Argon2 gate is saturated or every remaining share check slot is in flight. Includes Retry-After. 404 INVITATION_NOT_FOUND: No invitation with that id belongs to the caller's organization. An id from another organization uses the same response. 404 INVITATION_INVALID: The invitation token is unknown, expired, revoked, or already used. Those cases share one response. The token is not included. 403 INVITATION_EMAIL_MISMATCH: The signed-in account's email does not match the invitation. The invitation stays pending. 403 EMAIL_VERIFICATION_REQUIRED: The signed-in account has not confirmed its email. The invitation stays pending. 409 ALREADY_MEMBER: That email already belongs to a member of this organization. The response does not say whether the address has an account or a membership in any other organization. 409 INVITATION_PENDING: A pending invitation for this email already exists in the organization. Resend that invitation instead of creating another. 409 INVITATION_CLOSED: The invitation was accepted or canceled. Send a new invitation. 503 EMAIL_UNAVAILABLE: The invitation was stored, and the email could not be queued. Resend to try again. Retry-After is set. The provider error is not included. 404 MEMBER_NOT_FOUND: No member with that id belongs to the caller's organization. An id from another organization uses the same response. The response does not say whether the id exists elsewhere. 409 MEMBER_CHANGED: The member or the chosen recipient changed before the removal could commit. A second removal of the same member, or a recipient who was already removed from this organization, uses this code. Refresh and try again."
               },
               "message": {
                 "type": "string"
@@ -7062,6 +7315,173 @@
         "required": [
           "status",
           "limits"
+        ],
+        "additionalProperties": false
+      },
+      "OrganizationSettings": {
+        "type": "object",
+        "properties": {
+          "apiKeyMaxExpiresIn": {
+            "anyOf": [
+              {
+                "anyOf": [
+                  {
+                    "type": "number",
+                    "const": 2592000
+                  },
+                  {
+                    "type": "number",
+                    "const": 7776000
+                  },
+                  {
+                    "type": "number",
+                    "const": 31536000
+                  }
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "apiKeyMaxExpiresIn"
+        ],
+        "additionalProperties": false
+      },
+      "UpdateOrganizationSettingsRequest": {
+        "type": "object",
+        "properties": {
+          "apiKeyMaxExpiresIn": {
+            "anyOf": [
+              {
+                "anyOf": [
+                  {
+                    "type": "number",
+                    "const": 2592000
+                  },
+                  {
+                    "type": "number",
+                    "const": 7776000
+                  },
+                  {
+                    "type": "number",
+                    "const": 31536000
+                  }
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "UpdateOrganizationSettingsResponse": {
+        "type": "object",
+        "properties": {
+          "settings": {
+            "type": "object",
+            "properties": {
+              "apiKeyMaxExpiresIn": {
+                "anyOf": [
+                  {
+                    "anyOf": [
+                      {
+                        "type": "number",
+                        "const": 2592000
+                      },
+                      {
+                        "type": "number",
+                        "const": 7776000
+                      },
+                      {
+                        "type": "number",
+                        "const": 31536000
+                      }
+                    ]
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            },
+            "required": [
+              "apiKeyMaxExpiresIn"
+            ],
+            "additionalProperties": false
+          },
+          "shortenedApiKeys": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "settings",
+          "shortenedApiKeys"
+        ],
+        "additionalProperties": false
+      },
+      "OrganizationSettingsPreview": {
+        "type": "object",
+        "properties": {
+          "apiKeyMaxExpiresIn": {
+            "anyOf": [
+              {
+                "type": "number",
+                "const": 2592000
+              },
+              {
+                "type": "number",
+                "const": 7776000
+              },
+              {
+                "type": "number",
+                "const": 31536000
+              }
+            ]
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          },
+          "expiresAt": {
+            "type": "string"
+          },
+          "apiKeys": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "creatorName": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "id",
+                "name",
+                "creatorName"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "apiKeyMaxExpiresIn",
+          "count",
+          "expiresAt",
+          "apiKeys"
         ],
         "additionalProperties": false
       }

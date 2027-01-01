@@ -1,7 +1,7 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { Logger } from "@nestjs/common";
 import { AUTH_PASSWORD_MAX_LENGTH, AUTH_PASSWORD_MIN_LENGTH, isCommonSharePassword } from "@factrove/contracts";
 import { betterAuth, type BetterAuthOptions } from "better-auth";
-import { prismaAdapter } from "better-auth/adapters/prisma";
 import { APIError, createAuthMiddleware } from "better-auth/api";
 import type { PrismaClient } from "@prisma/client";
 import {
@@ -18,6 +18,7 @@ import {
   passwordResetUrl,
 } from "../mail/password-reset-link.js";
 import { logWithoutThrowing } from "../mail/safe-log.js";
+import { apiKeyLifetimeAdapter } from "./api-key-lifetime.js";
 import { factroveApiKey } from "./api-key-plugin.js";
 import { logAuthEvent } from "./auth-log.js";
 import { scopeOrganizationApiKeyRequest } from "./api-key-scope.js";
@@ -84,6 +85,8 @@ export type FactroveAuth = {
 
 export function createAuth(input: CreateAuthInput): FactroveAuth {
   const gate: { api?: FactroveAuth["api"] } = {};
+  // Carries, from the request hook to the insert, whether expiresIn was omitted.
+  const keyRequest = new AsyncLocalStorage<{ lifetimeDefaulted: boolean }>();
   const auth = betterAuth({
     baseURL: input.baseURL,
     secret: input.secret,
@@ -91,9 +94,10 @@ export function createAuth(input: CreateAuthInput): FactroveAuth {
     logger: {
       log: logAuthEvent,
     },
-    database: input.database ?? prismaAdapter(input.prisma, {
-      provider: "postgresql",
-    }),
+    database: input.database ?? apiKeyLifetimeAdapter(
+      input.prisma,
+      () => keyRequest.getStore()?.lifetimeDefaulted === true,
+    ),
     // The organization plugin owns session.activeOrganizationId (input: false).
     // Membership is checked when the session is read; a stored id the user does not belong to is ignored.
     emailAndPassword: {
@@ -348,6 +352,12 @@ export function createAuth(input: CreateAuthInput): FactroveAuth {
           prisma: input.prisma,
           userId: session.user.id,
           organizationId: resolved.organization.id,
+          onDefaultLifetime: () => {
+            const store = keyRequest.getStore();
+            if (store) {
+              store.lifetimeDefaulted = true;
+            }
+          },
         });
         if (scoped) {
           return { context: scoped };
@@ -356,7 +366,10 @@ export function createAuth(input: CreateAuthInput): FactroveAuth {
     },
   }) as unknown as FactroveAuth;
   gate.api = auth.api;
-  return auth;
+  return {
+    handler: (request) => keyRequest.run({ lifetimeDefaulted: false }, () => auth.handler(request)),
+    api: auth.api,
+  };
 }
 
 const PROVIDER_TOKEN_FIELDS = [

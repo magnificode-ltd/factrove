@@ -6,6 +6,7 @@ import { ContextController } from "./context.controller.js";
 import { EntitlementsController } from "./entitlements.controller.js";
 import { OnboardingController } from "./onboarding.controller.js";
 import { OrganizationController } from "./organization.controller.js";
+import { OrganizationSettingsController } from "./organization-settings.controller.js";
 import { ProjectsController } from "./projects.controller.js";
 import { PublicArtifactsController } from "./public-artifacts.controller.js";
 
@@ -17,6 +18,7 @@ import { PublicArtifactsController } from "./public-artifacts.controller.js";
     ArtifactsController,
     OnboardingController,
     OrganizationController,
+    OrganizationSettingsController,
     ProjectsController,
     PublicArtifactsController,
   ],

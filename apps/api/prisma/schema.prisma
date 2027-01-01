@@ -83,6 +83,9 @@ model Organization {
   logo                      String?
   createdAt                 DateTime
   metadata                  String?
+  // Longest lifetime, in seconds, for this organization's API keys. Null is no limit.
+  // Only PATCH /api/v1/organization/settings writes it.
+  apiKeyMaxExpiresIn        Int?
   members                   Member[]
   invitations               Invitation[]
   artifacts                 Artifact[]
