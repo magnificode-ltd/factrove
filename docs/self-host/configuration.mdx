@@ -196,12 +196,14 @@ Use the address in lower case in all five places. An organization membership tha
 
 ### One organization
 
-A server keeps one organization by default. The first person to name it owns it, so sign up yourself right after you start the server. Everyone else needs an invitation, or joins automatically as described below. To let people create their own organizations, set `SINGLE_ORGANIZATION=false` and restart the API.
+A server keeps one organization by default. The first person to name it owns it, so sign up yourself right after you start the server. Everyone else needs an invitation, or joins automatically as described below. To let people create their own organizations, set `SINGLE_ORGANIZATION=false` and restart the API. On Compose, run `up -d` again after you edit `.env.docker`, because a plain restart keeps the old value.
 
 If someone else named the organization first, limit who can reach the server, then choose one:
 
-- On a new server that holds nothing you need, [remove the install with its volumes](/self-host/deploy#removing-an-install) and start again. That deletes all of its data.
-- Otherwise set `SINGLE_ORGANIZATION=false`, restart the API, and create your own organization. You can then set it back. The other organization still exists, so nobody joins automatically and you invite people instead.
+1. On a new server that holds nothing you need, [remove the install with its volumes](/self-host/deploy#removing-an-install) and start again. That deletes all of its data.
+2. Otherwise set `SINGLE_ORGANIZATION=false`, apply it as above, and create your own organization. If your account already joined the other one, its owner has to remove you first, or use a different account. You can then set it back. The other organization still exists, so nobody joins automatically and you invite people instead.
+
+These rules apply while the server keeps one organization:
 
 - Organizations that already exist stay. If there is any, nobody can create another. The `local-org` fixture from `pnpm db:seed` does not count.
 - People join automatically only when `SINGLE_ORGANIZATION` is on, `GOOGLE_ALLOWED_DOMAINS` is set, and exactly one organization exists. With more than one, nobody joins and owners send invitations.
