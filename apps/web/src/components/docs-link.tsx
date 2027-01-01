@@ -9,11 +9,11 @@ export function DocsUrlProvider({ url, children }: { url: string; children: Reac
   return <DocsUrlContext.Provider value={url}>{children}</DocsUrlContext.Provider>;
 }
 
-export function DocsLink({ className, ...props }: ComponentProps<"a">) {
+export function DocsLink({ className, path = "", children = "Docs", ...props }: ComponentProps<"a"> & { path?: `/${string}` | "" }) {
   const url = useContext(DocsUrlContext);
   return (
-    <a {...props} href={url} className={className} target="_blank" rel="noopener noreferrer">
-      Docs
+    <a {...props} href={`${url}${path}`} className={className} target="_blank" rel="noopener noreferrer">
+      {children}
     </a>
   );
 }

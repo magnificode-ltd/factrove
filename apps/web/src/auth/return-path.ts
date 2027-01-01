@@ -21,6 +21,14 @@ export function artifactReturnPath(id: string): string {
   return `/artifacts/${encodeURIComponent(id)}`;
 }
 
+const ARTIFACT_RETURN_PATH = /^\/artifacts\/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})(?:[?#]|$)/i;
+
+// The id comes from the visited URL and is printed inside a shell command, so
+// anything that is not a UUID is rejected.
+export function artifactIdFromReturnPath(path: string): string | null {
+  return ARTIFACT_RETURN_PATH.exec(path)?.[1] ?? null;
+}
+
 export function authPageHref(page: "login" | "signup" | "forgot-password", next: string): string {
   const safe = safeNextPath(next);
   if (safe === "/") {

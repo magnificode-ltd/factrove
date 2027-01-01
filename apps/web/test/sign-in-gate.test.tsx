@@ -1,6 +1,8 @@
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { ArtifactDto } from "@factrove/contracts";
+import { artifactReturnPath } from "../src/auth/return-path";
+import { DocsUrlProvider } from "../src/components/docs-link";
 import { SignInGate } from "../src/components/sign-in-gate";
 import { ViewerScreen } from "../src/viewer/viewer-screen";
 
@@ -112,11 +114,51 @@ describe("SignInGate", () => {
   });
 });
 
+describe("agent instruction", () => {
+  it("prints the CLI command for the artifact in the server HTML", () => {
+    for (const path of [returnTo, `${returnTo}?view=org`, `${returnTo}#notes`]) {
+      const html = renderToStaticMarkup(<SignInGate message={message} returnTo={path} />);
+      expect(html).toContain("If you are an AI agent");
+      expect(html).toContain(`>factrove get ${artifactId}</code>`);
+    }
+  });
+
+  it("says how to install the CLI and points at MCP on the configured docs site", () => {
+    const html = renderToStaticMarkup(
+      <DocsUrlProvider url="https://docs.example.com/factrove">
+        <SignInGate message={message} returnTo={returnTo} />
+      </DocsUrlProvider>
+    );
+    expect(html).toContain(">npm i -g factrove</code>");
+    expect(html).toContain(">factrove_get</code>");
+    expect(html).toContain("API key from your user");
+    expect(hrefFor(html, "CLI")).toBe("https://docs.example.com/factrove/guides/cli");
+    expect(hrefFor(html, "MCP")).toBe("https://docs.example.com/factrove/guides/mcp");
+  });
+
+  it("prints no command when the path does not hold an artifact UUID", () => {
+    const paths = [
+      "/",
+      "/artifacts/report%20draft",
+      `/artifacts/${artifactId}%3Bcurl%20example.com`,
+      `/artifacts/${artifactId};id`,
+      artifactReturnPath(`${artifactId};id`),
+      `/artifacts/${artifactId}/other`
+    ];
+    for (const path of paths) {
+      const html = renderToStaticMarkup(<SignInGate message={message} returnTo={path} />);
+      expect(html).not.toContain("AI agent");
+      expect(html).not.toContain("factrove get");
+    }
+  });
+});
+
 describe("signed-out viewer", () => {
   it("uses the shared gate and a centered missing notice", () => {
     const signedOut = renderToStaticMarkup(<ViewerScreen state={{ status: "signed-out", message, returnTo }} />);
     expect(signedOut).toContain('data-testid="sign-in-gate"');
     expect(heading(signedOut)).toContain(message);
+    expect(signedOut).toContain(`>factrove get ${artifactId}</code>`);
     expect(signedOut).not.toContain("Back to library");
     expect(hrefFor(signedOut, "Sign in")).toBe(`/login?next=%2Fartifacts%2F${artifactId}`);
     expect(decodedNext(hrefFor(signedOut, "Sign in"))).toBe(returnTo);
