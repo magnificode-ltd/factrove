@@ -39,9 +39,11 @@ function LoginForm() {
     </>
   ) : !passwordSignIn && (invited || options?.organizationCreation || options?.automaticJoin) ? (
     "New here? Continuing with Google creates your account."
-  ) : options?.automaticJoin && options.google ? null : (
-    // Automatic joining makes a Google account usable, so nothing above says an invitation is needed.
-    "New here? Ask an owner to invite you."
+  ) : options?.automaticJoin && options.google ? (
+    "New here? Continue with Google using your organization's account."
+  ) : (
+    // An invited person can get here without the invitation in `next`.
+    "New here? Open your invitation link, or ask an owner to invite you."
   );
 
   async function onSubmit(event: FormEvent<HTMLFormElement>) {

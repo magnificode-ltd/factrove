@@ -8,6 +8,7 @@ const api = vi.hoisted(() => ({
   getContext: vi.fn(),
   listArtifacts: vi.fn(),
   getArtifact: vi.fn(),
+  getArtifactShare: vi.fn(),
 }));
 
 vi.mock("next/navigation", async (importOriginal) => ({
@@ -29,7 +30,8 @@ const open: SignInOptions = { google: true, password: true, automaticJoin: false
 const closed: SignInOptions = { ...open, organizationCreation: false };
 const googleOnly: SignInOptions = { ...open, password: false };
 const invitation = "/invites/accept?token=abc";
-const askOwner = "Ask an owner to invite you.";
+const askOwner = "New here? Open your invitation link, or ask an owner to invite you.";
+const useOrganizationAccount = "New here? Continue with Google using your organization&#x27;s account.";
 const googleCreates = "Continuing with Google creates your account.";
 
 afterEach(() => {
@@ -87,6 +89,17 @@ describe("signed-in library", () => {
   });
 });
 
+describe("signed-in artifact page", () => {
+  it("does not ask for the sign-in options", async () => {
+    api.getContext.mockResolvedValue({ user: { id: "u", name: "A" }, organization: { id: "o", name: "Company" } });
+    api.getArtifact.mockResolvedValue({ artifact: { id: "a", creatorUserId: "someone-else" } });
+    const fetch = answerOptions(open);
+    const page = await ArtifactPage({ params: Promise.resolve({ id: "a" }) });
+    expect(page.props.state.status).toBe("ready");
+    expect(fetch).not.toHaveBeenCalled();
+  });
+});
+
 describe("login footer", () => {
   function login(options: SignInOptions | null, next = "") {
     query.value = next ? `next=${encodeURIComponent(next)}` : "";
@@ -108,10 +121,10 @@ describe("login footer", () => {
     expect(html).toContain(askOwner);
   });
 
-  it("says nothing about new accounts when Google sign-in can join", () => {
+  it("points at the organization's Google account when Google sign-in can join", () => {
     const html = login({ ...closed, automaticJoin: true });
     expect(html).not.toContain("/signup");
-    expect(html).not.toContain("New here?");
+    expect(html).toContain(useOrganizationAccount);
   });
 
   it("still asks for an invitation when automatic joining is set without Google", () => {

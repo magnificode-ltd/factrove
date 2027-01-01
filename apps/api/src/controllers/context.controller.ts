@@ -12,6 +12,8 @@ import { ActorService } from "../auth/actor.service.js";
 import { CreateFirstOrganizationService } from "../auth/create-first-organization.js";
 import { API_CONFIG, automaticJoinEnabled, type ApiConfig } from "../services/api-config.js";
 
+const CREATION_LOOKUP_TIMEOUT_MS = 1_000;
+
 type HeaderRequest = {
   headers: IncomingHttpHeaders;
 };
@@ -36,9 +38,24 @@ export class ContextController {
       google: this.config.google !== null,
       password: this.config.passwordSignIn !== false,
       automaticJoin: automaticJoinEnabled(this.config),
-      // The methods come from configuration, so they are still answered when the database is not.
-      organizationCreation: await this.organizations.creationOpen().catch(() => true),
+      organizationCreation: await this.organizationCreation(),
     });
+  }
+
+  // The methods come from configuration, so they are still answered when the database fails or
+  // hangs. Creation then counts as open.
+  private async organizationCreation(): Promise<boolean> {
+    let timer: NodeJS.Timeout | undefined;
+    const timedOut = new Promise<boolean>((resolve) => {
+      timer = setTimeout(() => resolve(true), CREATION_LOOKUP_TIMEOUT_MS);
+    });
+    // The catch stays on the lookup, so a failure after the timeout is handled too.
+    const lookup = this.organizations.creationOpen().catch(() => true);
+    try {
+      return await Promise.race([lookup, timedOut]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   @Get("context")
