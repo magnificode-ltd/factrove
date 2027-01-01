@@ -1,13 +1,16 @@
 "use client";
 
 import { useEffect, useState, type FormEvent } from "react";
+import { FactroveApiError } from "@factrove/api-client";
 import {
-  API_KEY_DEFAULT_EXPIRES_IN_SECONDS,
   API_KEY_EXPIRES_IN_30_DAYS,
   API_KEY_EXPIRES_IN_365_DAYS,
   API_KEY_EXPIRES_IN_90_DAYS,
+  apiKeyDefaultExpiresIn,
+  type ApiKeyMaxExpiresIn,
 } from "@factrove/contracts";
 import { toast } from "sonner";
+import { ApiKeyLimitControl } from "@/components/api-key-limit";
 import { SecondaryPageShell, secondaryPageMainClassWide } from "@/components/chrome";
 import { AuthField } from "@/components/auth-field";
 import { CopyButton } from "@/components/copy-button";
@@ -45,11 +48,28 @@ type ListedKey = {
 };
 
 const expiryChoices = [
-  { value: String(API_KEY_EXPIRES_IN_30_DAYS), label: "30 days" },
-  { value: String(API_KEY_EXPIRES_IN_90_DAYS), label: "90 days" },
-  { value: String(API_KEY_EXPIRES_IN_365_DAYS), label: "365 days" },
-  { value: "none", label: "No expiry" },
+  { seconds: API_KEY_EXPIRES_IN_30_DAYS, value: String(API_KEY_EXPIRES_IN_30_DAYS), label: "30 days" },
+  { seconds: API_KEY_EXPIRES_IN_90_DAYS, value: String(API_KEY_EXPIRES_IN_90_DAYS), label: "90 days" },
+  { seconds: API_KEY_EXPIRES_IN_365_DAYS, value: String(API_KEY_EXPIRES_IN_365_DAYS), label: "365 days" },
+  { seconds: null, value: "none", label: "No expiry" },
 ] as const;
+
+function choicesWithin(limit: ApiKeyMaxExpiresIn) {
+  return expiryChoices.filter((choice) => limit === null || (choice.seconds !== null && choice.seconds <= limit));
+}
+
+function lifetimeText(limit: ApiKeyMaxExpiresIn): string {
+  if (limit === null) {
+    return "A new key expires in 90 days unless you choose 30 days, 365 days, or no expiry.";
+  }
+  const days = limit / 86_400;
+  const start = `This organization limits API keys to ${days} days.`;
+  if (limit === API_KEY_EXPIRES_IN_30_DAYS) {
+    return `${start} A new key expires in 30 days.`;
+  }
+  const others = limit === API_KEY_EXPIRES_IN_365_DAYS ? "30 days or 365 days" : "30 days";
+  return `${start} A new key expires in 90 days unless you choose ${others}.`;
+}
 
 function expiryText(value: string | null | undefined): string {
   if (!value) {
@@ -73,6 +93,31 @@ export default function ApiKeysPage() {
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
   const [loaded, setLoaded] = useState(false);
+  // undefined until the setting has been read.
+  const [limit, setLimit] = useState<ApiKeyMaxExpiresIn | undefined>(undefined);
+  const [limitSettled, setLimitSettled] = useState(false);
+  const [owner, setOwner] = useState(false);
+  const shownLimit = limit ?? null;
+
+  // The server enforces the limit. This only shapes the form.
+  async function refreshLimit() {
+    try {
+      const client = createWebClient();
+      const settings = await client.getOrganizationSettings();
+      setLimit(settings.apiKeyMaxExpiresIn);
+      const members = await client.listOrganizationMembers({ limit: 1 });
+      setOwner(members.caller.role === "owner");
+    } catch (caught) {
+      // The key list handles sign-in and setup. A suspended organization can still revoke keys.
+      const expected = caught instanceof FactroveApiError
+        && (caught.status === 401 || caught.status === 403 || caught.status === 409);
+      if (!expected) {
+        setError("The API key limit could not be loaded.");
+      }
+    } finally {
+      setLimitSettled(true);
+    }
+  }
 
   async function refresh() {
     const result = await authClient.apiKey.list();
@@ -100,7 +145,7 @@ export default function ApiKeysPage() {
   }
 
   useEffect(() => {
-    void refresh();
+    void refresh().then(refreshLimit);
   }, []);
 
   async function onCreate(event: FormEvent<HTMLFormElement>) {
@@ -108,7 +153,7 @@ export default function ApiKeysPage() {
     const form = event.currentTarget;
     const formData = new FormData(form);
     const name = String(formData.get("name") ?? "").trim();
-    const expiry = String(formData.get("expiresIn") ?? String(API_KEY_DEFAULT_EXPIRES_IN_SECONDS));
+    const expiry = String(formData.get("expiresIn") ?? String(apiKeyDefaultExpiresIn(shownLimit)));
     const expiresIn = expiry === "none" ? null : Number(expiry);
     setPending(true);
     setError(null);
@@ -128,6 +173,8 @@ export default function ApiKeysPage() {
         window.location.assign(suspended);
         return;
       }
+      // An owner may have changed the limit since the page loaded.
+      await refreshLimit();
       setError(result.error?.message ?? "The API key could not be created.");
       return;
     }
@@ -172,34 +219,47 @@ export default function ApiKeysPage() {
       <p className="mt-3 max-w-2xl text-base leading-relaxed text-muted-foreground">
         API keys belong to this organization. Any member can create, see, and revoke them.
         A new key is shown once. Factrove stores only a hash of the key.
-        A new key expires in 90 days unless you choose 30 days, 365 days, or no expiry.
-        A key created before that choice keeps the expiry it already has.
+        {" "}{lifetimeText(shownLimit)}
+        {" "}A key that already exists keeps its expiry unless an owner sets a shorter limit.
         This upgrade removed keys created before they belonged to an organization. Create them again here.
       </p>
       <div className="mt-8 grid items-start gap-6 lg:grid-cols-[minmax(0,22rem)_minmax(0,1fr)]">
-        <Card className="bg-white">
-          <CardContent>
-            <form className="grid gap-5" onSubmit={onCreate}>
-              <AuthField id="key-name" name="name" label="Key name" autoComplete="off" required maxLength={32} />
-              <div className="grid gap-2">
-                <Label htmlFor="key-expiry">Expires</Label>
-                <select
-                  id="key-expiry"
-                  name="expiresIn"
-                  defaultValue={String(API_KEY_DEFAULT_EXPIRES_IN_SECONDS)}
-                  className="h-11 rounded-lg border border-input bg-white px-3 text-base focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-peri-d"
-                >
-                  {expiryChoices.map((choice) => (
-                    <option key={choice.value} value={choice.value}>{choice.label}</option>
-                  ))}
-                </select>
-              </div>
-              <Button className="h-11" type="submit" disabled={pending}>
-                Create API key
-              </Button>
-            </form>
-          </CardContent>
-        </Card>
+        <div className="grid gap-4">
+          <Card className="bg-white">
+            <CardContent>
+              <form className="grid gap-5" onSubmit={onCreate}>
+                <AuthField id="key-name" name="name" label="Key name" autoComplete="off" required maxLength={32} />
+                <div className="grid gap-2">
+                  <Label htmlFor="key-expiry">Expires</Label>
+                  <select
+                    // A new limit starts the field at a default that it allows.
+                    key={shownLimit ?? "none"}
+                    id="key-expiry"
+                    name="expiresIn"
+                    defaultValue={String(apiKeyDefaultExpiresIn(shownLimit))}
+                    className="h-11 rounded-lg border border-input bg-white px-3 text-base focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-peri-d"
+                  >
+                    {choicesWithin(shownLimit).map((choice) => (
+                      <option key={choice.value} value={choice.value}>{choice.label}</option>
+                    ))}
+                  </select>
+                </div>
+                <Button className="h-11" type="submit" disabled={pending || !limitSettled}>
+                  Create API key
+                </Button>
+              </form>
+            </CardContent>
+          </Card>
+          {owner && limit !== undefined ? (
+            <ApiKeyLimitControl
+              limit={limit}
+              onSaved={async (saved) => {
+                setLimit(saved);
+                await refresh();
+              }}
+            />
+          ) : null}
+        </div>
         <div className="grid gap-4">
           {secret ? (
             <div role="status" className="rounded-[14px] border border-line bg-lilac p-5">

@@ -168,6 +168,7 @@ describe("PostgreSQL artifact persistence", () => {
       "20261227000000_add_projects",
       "20261228120000_add_customer_ownership",
       "20261228130000_subscription_pending_recovery_transaction",
+      "20270101000000_organization_api_key_max_expires_in",
     ]);
   });
 

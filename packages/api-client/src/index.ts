@@ -18,6 +18,9 @@ import {
   memberRemovalResultSchema,
   offeredPlansResponseSchema,
   organizationMemberListSchema,
+  organizationSettingsPreviewSchema,
+  organizationSettingsSchema,
+  updateOrganizationSettingsResponseSchema,
   planChangePreviewResponseSchema,
   projectEnvelopeSchema,
   projectListEnvelopeSchema,
@@ -48,6 +51,10 @@ import {
   type MemberRemovalResult,
   type OfferedPlansResponse,
   type OrganizationMemberList,
+  type OrganizationSettings,
+  type OrganizationSettingsPreview,
+  type UpdateOrganizationSettingsRequest,
+  type UpdateOrganizationSettingsResponse,
   type PlanChangePreviewResponse,
   type ProjectEnvelope,
   type ProjectListEnvelope,
@@ -131,6 +138,12 @@ export interface FactroveClient {
   changeSubscription(body: BillingChangeRequest): Promise<ChangeSubscriptionResponse>;
   /** Creates the signed-in user's first organization. Session cookie only. */
   createOrganization(name: string): Promise<CreateOrganizationResponse>;
+  /** The current organization's settings. Session only. */
+  getOrganizationSettings(): Promise<OrganizationSettings>;
+  /** Changes the named settings. Session owner only. */
+  updateOrganizationSettings(body: UpdateOrganizationSettingsRequest): Promise<UpdateOrganizationSettingsResponse>;
+  /** Lists the API keys a proposed limit would shorten. Session owner only. Writes nothing. */
+  previewOrganizationSettings(proposed: { apiKeyMaxExpiresIn: number }): Promise<OrganizationSettingsPreview>;
   /** Lists members. Owners also receive pending invitations. Session only. */
   listOrganizationMembers(input?: { limit?: number; cursor?: string }): Promise<OrganizationMemberList>;
   /** Reads artifact counts before an owner removes a member. Session only. Writes nothing. */
@@ -427,6 +440,23 @@ export function createFactroveClient(options: FactroveClientOptions): FactrovePr
       const query = params.size > 0 ? `?${params.toString()}` : "";
       return request(`/organization/members${query}`, { method: "GET" }, organizationMemberListSchema);
     },
+    getOrganizationSettings: () =>
+      request("/organization/settings", { method: "GET" }, organizationSettingsSchema),
+
+    updateOrganizationSettings: (body) =>
+      request(
+        "/organization/settings",
+        { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(body) },
+        updateOrganizationSettingsResponseSchema
+      ),
+
+    previewOrganizationSettings: (proposed) =>
+      request(
+        `/organization/settings/preview?apiKeyMaxExpiresIn=${encodeURIComponent(String(proposed.apiKeyMaxExpiresIn))}`,
+        { method: "GET" },
+        organizationSettingsPreviewSchema
+      ),
+
     previewMemberRemoval: (memberId) =>
       request(
         `/organization/members/${encodeURIComponent(memberId)}/removal-preview`,

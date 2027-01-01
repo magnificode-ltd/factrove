@@ -1,9 +1,9 @@
 import {
-  API_KEY_DEFAULT_EXPIRES_IN_SECONDS,
   API_KEY_EXPIRES_IN_30_DAYS,
   API_KEY_EXPIRES_IN_365_DAYS,
   API_KEY_EXPIRES_IN_90_DAYS,
   API_KEY_EXPIRES_IN_CHOICES,
+  apiKeyDefaultExpiresIn,
 } from "@factrove/contracts";
 import type { PrismaClient } from "@prisma/client";
 import { APIError } from "better-auth/api";
@@ -11,6 +11,7 @@ import { APIError } from "better-auth/api";
 export const API_KEY_NOT_FOUND_MESSAGE = "API Key not found";
 export const API_KEY_EXPIRES_IN_MESSAGE =
   `expiresIn must be ${API_KEY_EXPIRES_IN_30_DAYS} (30 days), ${API_KEY_EXPIRES_IN_90_DAYS} (90 days), ${API_KEY_EXPIRES_IN_365_DAYS} (365 days), or null.`;
+export const API_KEY_LIFETIME_OVER_LIMIT_CODE = "API_KEY_LIFETIME_OVER_LIMIT";
 const API_KEY_MEMBERSHIP_MESSAGE = "API key management requires one membership in this organization.";
 
 type JsonRecord = Record<string, unknown>;
@@ -31,12 +32,22 @@ export type ScopedApiKeyRequest = {
 // organization are the same 404 as a missing key.
 export async function scopeOrganizationApiKeyRequest(
   ctx: ApiKeyRequestContext,
-  input: { prisma: PrismaClient; userId: string; organizationId: string },
+  input: {
+    prisma: PrismaClient;
+    userId: string;
+    organizationId: string;
+    // Called when a create request omitted expiresIn.
+    onDefaultLifetime?: () => void;
+  },
 ): Promise<ScopedApiKeyRequest | undefined> {
   const action = apiKeyAction(ctx.path);
   if (action === "create") {
     const memberId = await membershipIdForApiKey(input.prisma, input.userId, input.organizationId);
-    return { body: scopedCreateBody(ctx.body, input.userId, memberId, input.organizationId) };
+    const maxExpiresIn = await organizationMaxExpiresIn(input.prisma, input.organizationId);
+    if (!hasExpiresIn(ctx.body)) {
+      input.onDefaultLifetime?.();
+    }
+    return { body: scopedCreateBody(ctx.body, input.userId, memberId, input.organizationId, maxExpiresIn) };
   }
   if (action === "list") {
     return { query: scopedListQuery(ctx.query, input.organizationId) };
@@ -69,33 +80,51 @@ function metadataString(metadata: unknown, key: "createdByUserId" | "createdByMe
 
 // Metadata is server-owned. A client createdByUserId or createdByMemberId is
 // replaced with the session user and that user's current membership row.
-function scopedCreateBody(body: unknown, userId: string, memberId: string, organizationId: string): JsonRecord {
+function scopedCreateBody(
+  body: unknown,
+  userId: string,
+  memberId: string,
+  organizationId: string,
+  maxExpiresIn: number | null,
+): JsonRecord {
   const next = isRecord(body) ? body : {};
   delete next.userId;
   next.organizationId = organizationId;
   next.metadata = { createdByUserId: userId, createdByMemberId: memberId };
-  const expiresIn = apiKeyExpiresIn(next);
+  const expiresIn = apiKeyExpiresIn(next, maxExpiresIn);
   next.expiresIn = expiresIn;
   return next;
 }
 
-// Omitted means 90 days. null means no expiry. Other values are rejected
-// before the plugin stores a key.
-export function apiKeyExpiresIn(body: unknown): number | null {
-  const record = isRecord(body) ? body : {};
-  if (!Object.prototype.hasOwnProperty.call(record, "expiresIn")) {
-    return API_KEY_DEFAULT_EXPIRES_IN_SECONDS;
+// Omitted means 90 days, or the organization limit when that is shorter. null
+// means no expiry. Other values, and values over the limit, are rejected before
+// the plugin stores a key. The insert checks the limit again under a lock.
+export function apiKeyExpiresIn(body: unknown, maxExpiresIn: number | null = null): number | null {
+  if (!hasExpiresIn(body)) {
+    return apiKeyDefaultExpiresIn(maxExpiresIn);
   }
-  const value = record.expiresIn;
-  if (value === null) {
-    return null;
+  const value = (body as JsonRecord).expiresIn;
+  if (value !== null && !(typeof value === "number" && isExpiresInChoice(value))) {
+    throw new APIError("BAD_REQUEST", {
+      message: API_KEY_EXPIRES_IN_MESSAGE,
+    });
   }
-  if (typeof value === "number" && isExpiresInChoice(value)) {
-    return value;
+  if (maxExpiresIn !== null && (value === null || value > maxExpiresIn)) {
+    throw apiKeyLifetimeOverLimit(maxExpiresIn);
   }
-  throw new APIError("BAD_REQUEST", {
-    message: API_KEY_EXPIRES_IN_MESSAGE,
+  return value;
+}
+
+export function apiKeyLifetimeOverLimit(maxExpiresIn: number): APIError {
+  const days = maxExpiresIn / (24 * 60 * 60);
+  return new APIError("BAD_REQUEST", {
+    message: `This organization limits API keys to ${days} days. Send expiresIn ${maxExpiresIn} or less. null (no expiry) is not allowed.`,
+    code: API_KEY_LIFETIME_OVER_LIMIT_CODE,
   });
+}
+
+function hasExpiresIn(body: unknown): boolean {
+  return isRecord(body) && body.expiresIn !== undefined;
 }
 
 function isExpiresInChoice(value: number): value is (typeof API_KEY_EXPIRES_IN_CHOICES)[number] {
@@ -119,6 +148,14 @@ async function membershipIdForApiKey(
     });
   }
   return memberId;
+}
+
+async function organizationMaxExpiresIn(prisma: PrismaClient, organizationId: string): Promise<number | null> {
+  const row = await prisma.organization.findUnique({
+    where: { id: organizationId },
+    select: { apiKeyMaxExpiresIn: true },
+  });
+  return row?.apiKeyMaxExpiresIn ?? null;
 }
 
 function scopedListQuery(query: unknown, organizationId: string): JsonRecord {

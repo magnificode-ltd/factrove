@@ -28,6 +28,20 @@ describe("API key expiry choices", () => {
   });
 });
 
+describe("API key lifetime limit", () => {
+  it("defaults to the shorter of 90 days and the limit", () => {
+    expect(apiKeyExpiresIn({}, API_KEY_EXPIRES_IN_30_DAYS)).toBe(API_KEY_EXPIRES_IN_30_DAYS);
+    expect(apiKeyExpiresIn({}, API_KEY_EXPIRES_IN_365_DAYS)).toBe(API_KEY_EXPIRES_IN_90_DAYS);
+  });
+
+  it("rejects null and any choice over the limit", () => {
+    const over = /limits API keys to 90 days/;
+    expect(() => apiKeyExpiresIn({ expiresIn: null }, API_KEY_EXPIRES_IN_90_DAYS)).toThrow(over);
+    expect(() => apiKeyExpiresIn({ expiresIn: API_KEY_EXPIRES_IN_365_DAYS }, API_KEY_EXPIRES_IN_90_DAYS)).toThrow(over);
+    expect(apiKeyExpiresIn({ expiresIn: API_KEY_EXPIRES_IN_90_DAYS }, API_KEY_EXPIRES_IN_90_DAYS)).toBe(API_KEY_EXPIRES_IN_90_DAYS);
+  });
+});
+
 describe("API key token bucket", () => {
   it("allows the configured burst and then reports how long to wait", () => {
     let now = 1_000;

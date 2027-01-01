@@ -73,7 +73,12 @@ import {
   REMOVE_MEMBER_REQUEST_MESSAGE,
   memberRemovalPreviewSchema,
   memberRemovalResultSchema,
-  removeMemberRequestSchema
+  removeMemberRequestSchema,
+  ORGANIZATION_SETTINGS_REQUEST_MESSAGE,
+  organizationSettingsPreviewSchema,
+  organizationSettingsSchema,
+  updateOrganizationSettingsRequestSchema,
+  updateOrganizationSettingsResponseSchema
 } from "./index.js";
 
 export const createApiKeyRequestSchema = z.object({
@@ -327,7 +332,11 @@ export const namedSchemas: Record<string, z.ZodType> = {
   MemberRemovalPreview: memberRemovalPreviewSchema,
   RemoveMemberRequest: removeMemberRequestSchema,
   MemberRemovalResult: memberRemovalResultSchema,
-  Entitlements: entitlementsSchema
+  Entitlements: entitlementsSchema,
+  OrganizationSettings: organizationSettingsSchema,
+  UpdateOrganizationSettingsRequest: updateOrganizationSettingsRequestSchema,
+  UpdateOrganizationSettingsResponse: updateOrganizationSettingsResponseSchema,
+  OrganizationSettingsPreview: organizationSettingsPreviewSchema
 };
 
 export const httpOperations: HttpOperation[] = [
@@ -508,7 +517,7 @@ export const httpOperations: HttpOperation[] = [
     tags: ["Auth"],
     summary: "Create an API key",
     description:
-      "Requires a browser session that already belongs to an organization. The new key belongs to that session's active organization. Any member of the organization can create one. An organization id or creating user in the body is ignored. Do not send `Authorization`. A request that also sends it is 401 with message `API key management requires a browser session.` A session with no organization is 403 `ORGANIZATION_SETUP_REQUIRED`. Several memberships and no active organization is 409 `ORGANIZATION_SELECTION_REQUIRED`. Cookie writes need `Origin` or `Referer` to be `WEB_ORIGIN` or `PUBLIC_BASE_URL`. A missing or different origin is 403 `FORBIDDEN` before Better Auth runs. The secret is returned once in `key`. The plugin stores only a hash. Keys use the `ftrv_` prefix. `expiresIn` is optional and is a lifetime in seconds: omit it for 90 days, or send 2592000, 7776000, 31536000, or null. null does not expire. Any other value is rejected. A key that already exists keeps its stored expiry. The plugin's own per-key rate limit is off. Factrove limits requests that authenticate with a key. A suspended organization is 403 `ACCESS_SUSPENDED`; when access cannot be checked it is 503 `ACCESS_CHECK_UNAVAILABLE`.",
+      "Requires a browser session that already belongs to an organization. The new key belongs to that session's active organization. Any member of the organization can create one. An organization id or creating user in the body is ignored. Do not send `Authorization`. A request that also sends it is 401 with message `API key management requires a browser session.` A session with no organization is 403 `ORGANIZATION_SETUP_REQUIRED`. Several memberships and no active organization is 409 `ORGANIZATION_SELECTION_REQUIRED`. Cookie writes need `Origin` or `Referer` to be `WEB_ORIGIN` or `PUBLIC_BASE_URL`. A missing or different origin is 403 `FORBIDDEN` before Better Auth runs. The secret is returned once in `key`. The plugin stores only a hash. Keys use the `ftrv_` prefix. `expiresIn` is optional and is a lifetime in seconds: omit it for 90 days, or send 2592000, 7776000, 31536000, or null. null does not expire. Any other value is rejected. An organization can limit key lifetime with `apiKeyMaxExpiresIn`. A longer expiresIn, or null, is then 400 `API_KEY_LIFETIME_OVER_LIMIT`, and an omitted expiresIn is the shorter of 90 days and the limit. A key that already exists keeps its stored expiry unless an owner sets a shorter limit. The plugin's own per-key rate limit is off. Factrove limits requests that authenticate with a key. A suspended organization is 403 `ACCESS_SUSPENDED`; when access cannot be checked it is 503 `ACCESS_CHECK_UNAVAILABLE`.",
     security: "session",
     requestBody: {
       contentType: "application/json",
@@ -525,7 +534,7 @@ export const httpOperations: HttpOperation[] = [
       },
       "400": {
         description:
-          "Empty or missing name is Better Auth `NAME_REQUIRED` (`API Key name is required.`). A name longer than 32 characters is `INVALID_NAME_LENGTH`. expiresIn other than 2592000, 7776000, 31536000, or null is rejected."
+          "Empty or missing name is Better Auth `NAME_REQUIRED` (`API Key name is required.`). A name longer than 32 characters is `INVALID_NAME_LENGTH`. expiresIn other than 2592000, 7776000, 31536000, or null is rejected. A value over the organization limit, including null, is `API_KEY_LIFETIME_OVER_LIMIT`."
       },
       "401": { description: "No browser session, or Authorization was also sent." },
       "403": {
@@ -1453,6 +1462,79 @@ export const httpOperations: HttpOperation[] = [
         description: "Object storage failed (`STORAGE_UNAVAILABLE`), the Markdown render pool is full (`RENDER_UNAVAILABLE`), or the viewer HTML rewrite pool is full (`RENDER_UNAVAILABLE`). None of these set Retry-After.",
         schemaName: "ApiError"
       }
+    }
+  },
+  {
+    operationId: "getOrganizationSettings",
+    method: "get",
+    path: "/api/v1/organization/settings",
+    tags: ["Organization"],
+    summary: "Read organization settings",
+    description:
+      "Session cookie only. An API key is rejected. Any member of the current organization can call it. The organization is the caller's current membership, never a client-supplied id. `apiKeyMaxExpiresIn` is the longest lifetime in seconds for an API key, or null for no limit.",
+    security: "session",
+    responses: {
+      "200": { description: "The current settings.", schema: organizationSettingsSchema, schemaName: "OrganizationSettings" },
+      "401": { description: "No session, or the caller sent an API key. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
+      "403": { description: "The caller has no organization, or access is suspended. Codes `ORGANIZATION_SETUP_REQUIRED` and `ACCESS_SUSPENDED`.", schemaName: "ApiError" },
+      "409": { description: "Several memberships and no active organization. Code `ORGANIZATION_SELECTION_REQUIRED`.", schemaName: "ApiError" }
+    }
+  },
+  {
+    operationId: "updateOrganizationSettings",
+    method: "patch",
+    path: "/api/v1/organization/settings",
+    tags: ["Organization"],
+    summary: "Change organization settings",
+    description:
+      "Session cookie only. An API key is rejected. Only an owner of the current organization can call it. This is a partial update: an omitted setting is unchanged. An empty body and unknown fields are `400 INVALID_REQUEST`. `apiKeyMaxExpiresIn` is 2592000 (30 days), 7776000 (90 days), 31536000 (365 days), or null to clear the limit. Setting a first limit or lowering it shortens, in the same transaction, each of the organization's enabled API keys that never expires or expires later than now plus the limit, to now plus the limit on the database clock. That is permanent. Raising, clearing, or saving the same value changes no key. `shortenedApiKeys` is the number of keys shortened. Cookie writes require an allowed Origin.",
+    security: "session",
+    requestBody: {
+      contentType: "application/json",
+      required: true,
+      description: ORGANIZATION_SETTINGS_REQUEST_MESSAGE,
+      schema: updateOrganizationSettingsRequestSchema,
+      schemaName: "UpdateOrganizationSettingsRequest"
+    },
+    responses: {
+      "200": {
+        description: "The settings after the change, and the number of API keys shortened.",
+        schema: updateOrganizationSettingsResponseSchema,
+        schemaName: "UpdateOrganizationSettingsResponse"
+      },
+      "400": { description: "Empty body, unknown field, or a value that is not allowed. Code `INVALID_REQUEST`.", schemaName: "ApiError" },
+      "401": { description: "No session, or the caller sent an API key. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
+      "403": { description: "The caller is not an owner, has no organization, or the cookie origin is not allowed. Codes `FORBIDDEN` and `ORGANIZATION_SETUP_REQUIRED`.", schemaName: "ApiError" },
+      "409": { description: "Several memberships and no active organization. Code `ORGANIZATION_SELECTION_REQUIRED`.", schemaName: "ApiError" }
+    }
+  },
+  {
+    operationId: "previewOrganizationSettings",
+    method: "get",
+    path: "/api/v1/organization/settings/preview",
+    tags: ["Organization"],
+    summary: "Preview a change to organization settings",
+    description:
+      "Session cookie only. An API key is rejected. Only an owner of the current organization can call it. It writes nothing. It lists the API keys that saving the proposed `apiKeyMaxExpiresIn` would shorten, by the same rule as the update, with each creator's name and the expiry they would get if saved now.",
+    security: "session",
+    queryParameters: [
+      {
+        name: "apiKeyMaxExpiresIn",
+        required: true,
+        description: "Proposed limit in seconds: 2592000, 7776000, or 31536000.",
+        schema: z.string()
+      }
+    ],
+    responses: {
+      "200": {
+        description: "The keys that would be shortened.",
+        schema: organizationSettingsPreviewSchema,
+        schemaName: "OrganizationSettingsPreview"
+      },
+      "400": { description: "The proposed limit is not allowed. Code `INVALID_REQUEST`.", schemaName: "ApiError" },
+      "401": { description: "No session, or the caller sent an API key. Code `UNAUTHENTICATED`.", schemaName: "ApiError" },
+      "403": { description: "The caller is not an owner, or has no organization. Codes `FORBIDDEN` and `ORGANIZATION_SETUP_REQUIRED`.", schemaName: "ApiError" },
+      "409": { description: "Several memberships and no active organization. Code `ORGANIZATION_SELECTION_REQUIRED`.", schemaName: "ApiError" }
     }
   },
   {

@@ -74,6 +74,14 @@ export type MemberArtifactCounts = {
   deleting: number;
 };
 
+export type ShortenableApiKey = {
+  id: string;
+  name: string | null;
+  metadata: string | null;
+  // The expiry the key gets under the limit, from the database clock.
+  expiresAt: Date;
+};
+
 export type MemberRemovalAuditInput = {
   id: string;
   organizationId: string;
@@ -90,6 +98,66 @@ export type MemberRemovalAuditInput = {
 
 @Injectable()
 export class OrganizationsRepository {
+  async apiKeyMaxExpiresIn(db: InvitationDb, organizationId: string): Promise<number | null> {
+    const rows = await db.$queryRaw<Array<{ maxExpiresIn: number | null }>>`
+      SELECT "apiKeyMaxExpiresIn" AS "maxExpiresIn"
+      FROM organization
+      WHERE id = ${organizationId}
+    `;
+    return rows[0]?.maxExpiresIn ?? null;
+  }
+
+  async setApiKeyMaxExpiresIn(db: InvitationDb, organizationId: string, maxExpiresIn: number | null): Promise<void> {
+    await db.$executeRaw`
+      UPDATE organization
+      SET "apiKeyMaxExpiresIn" = ${maxExpiresIn}::integer
+      WHERE id = ${organizationId}
+    `;
+  }
+
+  async lifetimeEnd(db: InvitationDb, maxExpiresIn: number): Promise<Date> {
+    const rows = await db.$queryRaw<Array<{ expiresAt: Date }>>`
+      SELECT ${lifetimeEndSql(maxExpiresIn)} AS "expiresAt"
+    `;
+    const expiresAt = rows[0]?.expiresAt;
+    if (!expiresAt) {
+      throw new Error("The database clock did not return a time.");
+    }
+    return expiresAt;
+  }
+
+  // The keys a limit would shorten. shortenApiKeys uses the same condition.
+  async apiKeysOverLifetime(db: InvitationDb, organizationId: string, maxExpiresIn: number): Promise<ShortenableApiKey[]> {
+    return db.$queryRaw<ShortenableApiKey[]>`
+      SELECT id, name, metadata, ${lifetimeEndSql(maxExpiresIn)} AS "expiresAt"
+      FROM apikey
+      WHERE ${overLifetimeSql(organizationId, maxExpiresIn)}
+      ORDER BY "createdAt", id
+    `;
+  }
+
+  // Returns the number of keys shortened.
+  async shortenApiKeys(db: InvitationDb, organizationId: string, maxExpiresIn: number): Promise<number> {
+    return db.$executeRaw`
+      UPDATE apikey
+      SET "expiresAt" = ${lifetimeEndSql(maxExpiresIn)},
+          "updatedAt" = date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
+      WHERE ${overLifetimeSql(organizationId, maxExpiresIn)}
+    `;
+  }
+
+  async userNames(db: InvitationDb, userIds: readonly string[]): Promise<Map<string, string>> {
+    if (userIds.length === 0) {
+      return new Map();
+    }
+    const rows = await db.$queryRaw<Array<{ id: string; name: string }>>`
+      SELECT id, name
+      FROM "user"
+      WHERE id IN (${Prisma.join([...userIds])})
+    `;
+    return new Map(rows.map((row) => [row.id, row.name]));
+  }
+
   async lockUser(db: InvitationDb, userId: string): Promise<LockedUser | null> {
     const rows = await db.$queryRaw<LockedUser[]>`
       SELECT id, email, "emailVerified"
@@ -845,6 +913,18 @@ export class OrganizationsRepository {
       WHERE id = ${id}::uuid
     `;
   }
+}
+
+function lifetimeEndSql(maxExpiresIn: number): Prisma.Sql {
+  return Prisma.sql`(date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC') + make_interval(secs => ${maxExpiresIn}::double precision))`;
+}
+
+// A disabled key, including an invalidated one, is left alone. An expired key
+// is before the new end, so it is left alone too. Nothing gets longer.
+function overLifetimeSql(organizationId: string, maxExpiresIn: number): Prisma.Sql {
+  return Prisma.sql`"referenceId" = ${organizationId}
+    AND enabled IS DISTINCT FROM FALSE
+    AND ("expiresAt" IS NULL OR "expiresAt" > ${lifetimeEndSql(maxExpiresIn)})`;
 }
 
 function textArray(values: readonly string[]): Prisma.Sql {
