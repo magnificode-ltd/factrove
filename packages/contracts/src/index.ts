@@ -423,12 +423,14 @@ export const contextEnvelopeSchema = z.object({
 });
 export const healthEnvelopeSchema = z.object({ status: z.literal("ok") });
 
-// The sign-in methods this instance offers. automaticJoin means a Google sign-in can add a person
+// The sign-in methods this instance offers. organizationCreation is false once no one else can create
+// an organization, so the web app stops offering new accounts. automaticJoin means a Google sign-in can add a person
 // to the instance's organization, so an invitation link may already be used up.
 export const signInOptionsSchema = z.object({
   google: z.boolean(),
   password: z.boolean(),
-  automaticJoin: z.boolean()
+  automaticJoin: z.boolean(),
+  organizationCreation: z.boolean()
 });
 export type SignInOptions = z.infer<typeof signInOptionsSchema>;
 

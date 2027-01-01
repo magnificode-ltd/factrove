@@ -12,14 +12,20 @@ export async function fetchSignInOptions(baseUrl: string, signal?: AbortSignal):
     if (!response.ok) {
       return null;
     }
-    // An API from before these fields existed, during a rolling deploy, offers passwords
-    // and joins nobody.
+    // An API from before these fields existed, during a rolling deploy, offers passwords,
+    // joins nobody, and leaves organization creation open.
     const body: unknown = await response.json();
     const options = signInOptionsSchema.safeParse(
-      typeof body === "object" && body !== null ? { password: true, automaticJoin: false, ...body } : body,
+      typeof body === "object" && body !== null ? { password: true, automaticJoin: false, organizationCreation: true, ...body } : body,
     );
     return options.success ? options.data : null;
   } catch {
     return null;
   }
+}
+
+// Whether to offer a new account to anyone who asks. An unknown answer offers it, so the first
+// person on a new server is never stranded.
+export function offersSignUp(options: SignInOptions | null): boolean {
+  return options === null || (options.password && options.organizationCreation);
 }

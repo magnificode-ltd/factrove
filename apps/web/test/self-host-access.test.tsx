@@ -45,7 +45,7 @@ import { CreateOrganizationForm } from "../src/components/create-organization-fo
 import { JoinOrganization } from "../src/components/join-organization";
 import { VerifyEmailNotice } from "../src/components/verify-email-notice";
 
-const googleOnly = { google: true, password: false, automaticJoin: true };
+const googleOnly = { google: true, password: false, automaticJoin: true, organizationCreation: true };
 
 let root: Root | undefined;
 
@@ -172,7 +172,7 @@ describe("closed onboarding", () => {
 
   it("reads the sign-in options of an older API", async () => {
     vi.stubGlobal("fetch", vi.fn().mockImplementation(async () => Response.json({ google: true })));
-    await expect(fetchSignInOptions("http://localhost:3001")).resolves.toEqual({ google: true, password: true, automaticJoin: false });
+    await expect(fetchSignInOptions("http://localhost:3001")).resolves.toEqual({ google: true, password: true, automaticJoin: false, organizationCreation: true });
   });
 
   it("does not tell a member to switch accounts", async () => {

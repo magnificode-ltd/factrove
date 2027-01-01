@@ -1,6 +1,8 @@
 import { redirect } from "next/navigation";
 import { createRequestClient } from "@/api/server-client";
 import { pendingInvitationPath } from "@/auth/pending-invitation";
+import { offersSignUp } from "@/auth/sign-in-options";
+import { serverSignInOptions } from "@/auth/sign-in-options-layout";
 import { libraryViewFromParam, loadLibrary, showSharedFromParam } from "@/library/load-library";
 import { libraryProjectFilterFromParam } from "@/library/project-filter";
 import { LibraryScreen } from "@/library/library-screen";
@@ -30,5 +32,7 @@ export default async function HomePage({
   ) {
     redirect((await pendingInvitationPath()) ?? "/onboarding");
   }
-  return <LibraryScreen state={state} showShared={showSharedFromParam(params.shared)} />;
+  // Only a signed-out header has the link, so signed-in page loads do not wait for this.
+  const signUpOffered = state.status !== "signed-out" || offersSignUp(await serverSignInOptions());
+  return <LibraryScreen state={state} showShared={showSharedFromParam(params.shared)} signUpOffered={signUpOffered} />;
 }

@@ -13,8 +13,9 @@ const getSession = vi.fn();
 const sendVerificationEmail = vi.fn();
 const verifyEmail = vi.fn();
 
-vi.mock("@/auth/sign-in-options", () => ({
-  fetchSignInOptions: () => Promise.resolve({ google: false, password: true, automaticJoin: false }),
+vi.mock("@/auth/sign-in-options", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/auth/sign-in-options")>()),
+  fetchSignInOptions: () => Promise.resolve({ google: false, password: true, automaticJoin: false, organizationCreation: true }),
 }));
 
 vi.mock("@/auth/client", () => ({

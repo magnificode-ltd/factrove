@@ -41,7 +41,7 @@ export class CreateFirstOrganizationService {
 
   async status(request: HeaderSource): Promise<OnboardingStatus> {
     const { userId, sessionId } = await this.requireSession(request);
-    if (!this.config.singleOrganization || (await this.organizations.realOrganizationIds(this.prisma, 1)).length === 0) {
+    if (await this.creationOpen()) {
       return { creation: "open", join: null, signInAgain: false };
     }
     const offer = await this.joins.offer(this.prisma, { userId, sessionId });
@@ -50,6 +50,11 @@ export class CreateFirstOrganizationService {
       join: offer?.fresh ? { organization: { name: offer.organization.name } } : null,
       signInAgain: offer !== null && !offer.fresh,
     };
+  }
+
+  // False once SINGLE_ORGANIZATION is on and the organization exists.
+  async creationOpen(db: Prisma.TransactionClient = this.prisma): Promise<boolean> {
+    return !this.config.singleOrganization || (await this.organizations.realOrganizationIds(db, 1)).length === 0;
   }
 
   async join(request: HeaderSource, now = Date.now()): Promise<CreateOrganizationResponse> {
@@ -76,7 +81,7 @@ export class CreateFirstOrganizationService {
         await this.organizations.lockSingleOrganization(tx);
       }
       await this.lockUserWithoutMembership(tx, userId);
-      if (this.config.singleOrganization && (await this.organizations.realOrganizationIds(tx, 1)).length > 0) {
+      if (!(await this.creationOpen(tx))) {
         // Someone else created it first. An eligible person still ends up in it.
         const joined = await this.joins.joinWithUserLocked(tx, { userId, sessionId });
         if (joined) {

@@ -20,7 +20,15 @@ const footerLinkClass =
 
 const cardSpacing = { "--card-spacing": "2rem" } as CSSProperties;
 
-export function SignInGate({ message, returnTo }: { message: string; returnTo: string }) {
+export function SignInGate({
+  message,
+  returnTo,
+  signUpOffered = true,
+}: {
+  message: string;
+  returnTo: string;
+  signUpOffered?: boolean;
+}) {
   const artifactId = artifactIdFromReturnPath(returnTo);
   return (
     <div className="ft-canvas min-h-dvh">
@@ -42,12 +50,14 @@ export function SignInGate({ message, returnTo }: { message: string; returnTo: s
               <Button asChild className="mt-8 h-12 w-full text-base">
                 <a href={authPageHref("login", returnTo)}>Sign in</a>
               </Button>
-              <p className="mt-5 text-sm text-muted-foreground">
-                New here?{" "}
-                <a className={textLinkClass} href={authPageHref("signup", returnTo)}>
-                  Create an account
-                </a>
-              </p>
+              {signUpOffered ? (
+                <p className="mt-5 text-sm text-muted-foreground">
+                  New here?{" "}
+                  <a className={textLinkClass} href={authPageHref("signup", returnTo)}>
+                    Create an account
+                  </a>
+                </p>
+              ) : null}
             </CardContent>
           </Card>
         </main>

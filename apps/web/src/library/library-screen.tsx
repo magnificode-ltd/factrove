@@ -31,7 +31,15 @@ function accountContext(state: LibraryModel): ContextEnvelope | null {
 const textControlClass =
   "inline-flex h-8 shrink-0 items-center rounded-lg px-3 text-sm font-medium no-underline focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-peri-d";
 
-export function LibraryScreen({ state, showShared = false }: { state: LibraryModel; showShared?: boolean }) {
+export function LibraryScreen({
+  state,
+  showShared = false,
+  signUpOffered = true,
+}: {
+  state: LibraryModel;
+  showShared?: boolean;
+  signUpOffered?: boolean;
+}) {
   const title = state.view === "mine" ? "My artifacts" : "Organization artifacts";
   const now = Date.now();
   const account = accountContext(state);
@@ -76,9 +84,11 @@ export function LibraryScreen({ state, showShared = false }: { state: LibraryMod
                     <a href="/login" className={cn(textControlClass, "bg-primary text-primary-foreground hover:bg-peri-press")}>
                       Sign in
                     </a>
-                    <a href="/signup" className={cn(textControlClass, "border border-control-line bg-white text-ink hover:border-peri-d hover:bg-lilac")}>
-                      Create account
-                    </a>
+                    {signUpOffered ? (
+                      <a href="/signup" className={cn(textControlClass, "border border-control-line bg-white text-ink hover:border-peri-d hover:bg-lilac")}>
+                        Create account
+                      </a>
+                    ) : null}
                   </>
                 ) : null}
                 {account ? (
