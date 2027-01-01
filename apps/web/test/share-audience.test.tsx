@@ -684,9 +684,19 @@ describe("who can open an artifact", () => {
     expect(document.querySelector('[role="tooltip"]')).toBeNull();
   });
 
+  it("does not show a tooltip by itself when a pressed organization badge becomes private", async () => {
+    shareApi(closed, "org_shared");
+    card(artifact({ accessType: "org_shared" }));
+    await click(badge());
+    await click(trigger());
+    await click(radio(0));
+    expect(badge().textContent).toBe("Private");
+    expect(document.querySelector('[role="tooltip"]')).toBeNull();
+  });
+
   it("keeps naming the organization when its link has a password", () => {
     card(artifact({ accessType: "org_shared", shared: true, passwordProtected: true }), false);
-    expect(badge().textContent).toBe("Organization + public password protected link");
+    expect(badge().textContent).toBe("Organization + password link");
   });
 
   it("keeps the viewer badge and Share button together", async () => {

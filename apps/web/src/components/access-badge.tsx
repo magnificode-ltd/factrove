@@ -30,6 +30,8 @@ export function AccessBadge({
 }) {
   const [open, setOpen] = useState(false);
   const help = accessType === "private" ? privateHelp(shared, passwordProtected) : null;
+  // With nothing to say, a hover or focus must not stay pending and show up once the artifact is private.
+  if (open && help === null) setOpen(false);
   // Above the row link, so the pointer reaches the badge. The dotted underline says there is help to read.
   const classes = cn(className, help && "pointer-events-auto relative z-10 cursor-help underline decoration-dotted decoration-1 underline-offset-[3px]");
   const element = (
@@ -41,7 +43,7 @@ export function AccessBadge({
       data-public={shared ? "true" : "false"}
       aria-live="polite"
       className={variant ? undefined : classes}
-      // Focus moved here after an access change should not open the tooltip. Keyboard focus should.
+      // Keyboard focus opens the tooltip. Focus moved here after a mouse-made access change does not.
       onFocus={(event) => {
         if (!event.currentTarget.matches(":focus-visible")) event.preventDefault();
       }}
@@ -58,7 +60,7 @@ export function AccessBadge({
   // The wrapper stays when there is no help, so a change never remounts the badge and drops its focus.
   return (
     <Tooltip.Provider delayDuration={150}>
-      <Tooltip.Root open={open && help !== null} onOpenChange={setOpen}>
+      <Tooltip.Root open={open} onOpenChange={setOpen}>
         <Tooltip.Trigger asChild>
           {variant ? (
             <Badge asChild variant={variant} className={classes}>
@@ -91,5 +93,5 @@ function privateHelp(shared: boolean, passwordProtected: boolean): string {
 /** An organization-shared artifact keeps naming the organization, because its members can open it too. */
 function publicLinkLabel(accessType: AccessType, passwordProtected: boolean): string {
   if (accessType === "private") return passwordProtected ? "Public password protected link" : "Public link";
-  return passwordProtected ? "Organization + public password protected link" : "Organization + public link";
+  return passwordProtected ? "Organization + password link" : "Organization + public link";
 }
