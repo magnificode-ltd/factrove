@@ -55,7 +55,7 @@ export const apiErrorCatalog = [
     status: 403,
     code: "FORBIDDEN",
     description:
-      "A cookie-authenticated write used an Origin or Referer that is not WEB_ORIGIN or PUBLIC_BASE_URL, the caller is not an owner of the current organization for an invitation or member-removal route, the caller tried to remove themselves, or the target member is an owner."
+      "A cookie-authenticated write used an Origin or Referer that is not WEB_ORIGIN or PUBLIC_BASE_URL, the caller is not an owner of the current organization for an invitation, member-removal, or organization settings route, the caller tried to remove themselves, or the target member is an owner."
   },
   {
     status: 403,

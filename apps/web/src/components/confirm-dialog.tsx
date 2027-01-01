@@ -14,6 +14,7 @@ export function ConfirmDialog({
   testId,
   title,
   description,
+  children,
   error,
   confirmChildren,
   pending,
@@ -30,6 +31,8 @@ export function ConfirmDialog({
   testId: string;
   title: ReactNode;
   description: ReactNode;
+  /** Block content, such as a list, under the description. */
+  children?: ReactNode;
   error: string | null;
   confirmChildren: ReactNode;
   pending: boolean;
@@ -147,6 +150,7 @@ export function ConfirmDialog({
         <p id={descriptionId} className="mt-2 break-words text-sm leading-relaxed text-muted-foreground">
           {description}
         </p>
+        {children}
         {error ? (
           <p role="alert" className="mt-3 break-words text-sm text-destructive">
             {error}

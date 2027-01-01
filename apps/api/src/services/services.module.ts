@@ -8,6 +8,7 @@ import { StorageModule } from "../storage/index.js";
 import { ArtifactsService } from "./artifacts.service.js";
 import { MemberRemovalService } from "./member-removal.service.js";
 import { OrganizationMembershipService } from "./organization-membership.service.js";
+import { OrganizationSettingsService } from "./organization-settings.service.js";
 import { ProjectsService } from "./projects.service.js";
 
 @Module({
@@ -29,7 +30,8 @@ import { ProjectsService } from "./projects.service.js";
     ProjectsService,
     OrganizationMembershipService,
     MemberRemovalService,
+    OrganizationSettingsService,
   ],
-  exports: [ArtifactsService, ProjectsService, OrganizationMembershipService, MemberRemovalService, PublicViewLimiter, PasswordAttemptLimiter, ShareTicketLedger],
+  exports: [ArtifactsService, ProjectsService, OrganizationMembershipService, MemberRemovalService, OrganizationSettingsService, PublicViewLimiter, PasswordAttemptLimiter, ShareTicketLedger],
 })
 export class ServicesModule {}

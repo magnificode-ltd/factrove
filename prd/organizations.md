@@ -18,6 +18,8 @@ The current organization for a session is the active organization when the user 
 
 Every `/api/auth/organization/*` route returns 403 with `This organization action is not available.` and does not change the stored session. That includes create, update, delete, invite, cancel, accept, reject, remove member, update role, leave, `set-active`, list, check-slug, member reads, and invitation reads. The web app and the CLI do not call those paths. `allowUserToCreateOrganization` is false. `disableOrganizationDeletion` is true. `organizationLimit` is not set, so the schema can hold another membership later.
 
+Organization settings are typed columns on `organization`, read by any member and changed by an owner through `/api/v1/organization/settings`. The one setting is the API key lifetime limit. See [api-keys.md](api-keys.md).
+
 `artifact.organization_id` is required and uses `ON DELETE RESTRICT`. New uploads write the caller's current organization, including private artifacts. The organization list still shows `org_shared` rows only. Creator-only actions stay creator-only. An organization role does not grant rename, delete, replace, or share management.
 
 `pnpm db:seed` upserts `local-user` (no password, no membership) and `local-org` (slug `local`). `pnpm db:claim-local-artifacts -- --email …` moves artifacts whose creator is `local-user` onto an account that can already sign in. That account must have a password and exactly one organization. Artifact ids stay the same. Their organization becomes that membership's organization. The command adds no membership, refuses `local-user`, and does nothing on a second run.
