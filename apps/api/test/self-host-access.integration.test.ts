@@ -131,8 +131,9 @@ describe("self-host access", () => {
   let isolated: IsolatedDatabase | undefined;
   let prisma: PrismaClient;
   const apps: INestApplication[] = [];
-  // open: nothing set. company: the full recipe. second: another API process with the recipe.
+  // defaults: nothing set. open: several organizations allowed. company: the full recipe. second: another API process with the recipe.
   // mixed: single organization and domains, with passwords still on.
+  let defaults: Server;
   let open: Server;
   let company: Server;
   let second: Server;
@@ -177,6 +178,7 @@ describe("self-host access", () => {
       return realFetch(input, init);
     });
 
+    defaults = await start(readApiConfig(googleEnv));
     open = await start(readApiConfig({ ...googleEnv, SINGLE_ORGANIZATION: "false" }));
     const recipe = readApiConfig({
       ...googleEnv,
@@ -326,6 +328,20 @@ describe("self-host access", () => {
   }
 
   describe("with nothing set", () => {
+    it("lets the first person create the organization and nobody after", async () => {
+      expect(await (await get(defaults, "/api/v1/sign-in-options")).json()).toEqual({ google: true, password: true, automaticJoin: false });
+      const first = await passwordSignUp(defaults, "first@example.com");
+      const second = await passwordSignUp(defaults, "second@example.com");
+      expect((await createOrganization(defaults, first)).status).toBe(201);
+      const refused = await createOrganization(defaults, second, "Second");
+      expect(refused.status).toBe(403);
+      expect(await errorCode(refused)).toBe("ORGANIZATION_CREATION_CLOSED");
+      expect(await onboarding(defaults, second)).toEqual({ creation: "closed", join: null, signInAgain: false });
+      expect(await memberships("second@example.com")).toEqual([]);
+    });
+  });
+
+  describe("with several organizations allowed", () => {
     it("offers both methods and does not close creation or join anyone", async () => {
       expect(await (await get(open, "/api/v1/sign-in-options")).json()).toEqual({ google: true, password: true, automaticJoin: false });
       const first = await passwordSignUp(open, "first@example.com");

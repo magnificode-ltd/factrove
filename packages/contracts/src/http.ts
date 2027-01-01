@@ -442,7 +442,7 @@ export const httpOperations: HttpOperation[] = [
     tags: ["Auth"],
     summary: "Return what a signed-in user with no organization can do",
     description:
-      "Session cookie only. An API key is rejected. `creation` is `closed` when SINGLE_ORGANIZATION is true and an organization exists. The seeded `local` organization does not count. `join` names that organization when this session can join it: it was created by a Google sign-in with an allowed hosted domain, the user has no membership and was not removed from it, and exactly one organization exists. The Google sign-in has to be less than 24 hours old; `signInAgain` is true when only its age stands in the way.",
+      "Session cookie only. An API key is rejected. `creation` is `closed` when SINGLE_ORGANIZATION is true, the default, and an organization exists. The seeded `local` organization does not count. `join` names that organization when this session can join it: it was created by a Google sign-in with an allowed hosted domain, the user has no membership and was not removed from it, and exactly one organization exists. The Google sign-in has to be less than 24 hours old; `signInAgain` is true when only its age stands in the way.",
     security: "session",
     responses: {
       "200": {

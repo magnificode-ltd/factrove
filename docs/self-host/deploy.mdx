@@ -457,19 +457,26 @@ Upload failures are in [Troubleshooting](/guides/troubleshooting). A wrong API o
 
 ## Upgrade
 
-From the repository root, with the same `.env.docker`. For the published images, pull the tag you run, migrate, then start:
+From the repository root, with the same `.env.docker`. For the published images, update the Compose files, pull the tag you run, migrate, then start:
 
 ```bash
+git pull
 docker compose --env-file .env.docker -f docker-compose.yml -f docker-compose.published.yml pull
 docker compose --env-file .env.docker -f docker-compose.yml -f docker-compose.published.yml run --rm migrate
 docker compose --env-file .env.docker -f docker-compose.yml -f docker-compose.published.yml up -d
 ```
 
-`pull` refreshes the API and web images at `FACTROVE_IMAGE_TAG` (default `latest`), and the pinned PostgreSQL and Garage images. To move to a different publish, set `FACTROVE_IMAGE_TAG` to that tag and run the same three commands. `run --rm migrate` applies the migrations in that API image before the new API serves. `up -d` recreates the API and the web app and starts `migrate` again, which runs the same deploy. Both runs are safe to repeat. Keep `BETTER_AUTH_SECRET` and any `SHARE_TOKEN_KEY` stable across the upgrade, or existing sessions and share links stop resolving.
+`git pull` updates `docker-compose.yml`, which passes new settings from `.env.docker` to the API. An older file ignores a setting it does not know. `docker compose pull` refreshes the API and web images at `FACTROVE_IMAGE_TAG` (default `latest`), and the pinned PostgreSQL and Garage images. To move to a different publish, set `FACTROVE_IMAGE_TAG` to that tag and run the same commands. `run --rm migrate` applies the migrations in that API image before the new API serves. `up -d` recreates the API and the web app and starts `migrate` again, which runs the same deploy. Both runs are safe to repeat. Keep `BETTER_AUTH_SECRET` and any `SHARE_TOKEN_KEY` stable across the upgrade, or existing sessions and share links stop resolving.
 
 That same `docker compose --env-file .env.docker -f docker-compose.yml -f docker-compose.published.yml run --rm migrate` applies `20261115200000_org_owned_api_keys` when the database still has the older keys. The migration deletes every API key. Create new keys at `/account/api-keys` after it. A first Compose start already applied every migration, before anyone signed up, so there are no keys to delete and the first-run steps do not run a migrate command. A checkout that runs the API with pnpm applies the same SQL with `pnpm db:migrate`.
 
-A server now keeps one organization by default. Organizations that already exist keep working, but after the upgrade nobody can create another, and a new person needs an invitation or [automatic joining](/self-host/configuration#one-organization). To keep the earlier behavior, set `SINGLE_ORGANIZATION=false` in `.env.docker` before `up -d`, or in the API's environment if you run it another way.
+A server now keeps one organization by default. Organizations that already exist keep working, but after the upgrade nobody can create another, and a new person needs an invitation or [automatic joining](/self-host/configuration#one-organization). To keep the earlier behavior, set `SINGLE_ORGANIZATION=false` in `.env.docker` before `up -d`, or in the API's environment if you run it another way. On Compose this needs the updated `docker-compose.yml`. Check that it reaches the API:
+
+```bash
+docker compose --env-file .env.docker -f docker-compose.yml config | grep SINGLE_ORGANIZATION
+```
+
+If the server has accounts but no organization yet, any of those people can name it. Name it yourself right after the upgrade.
 
 A stack built from this checkout upgrades by pulling this repository and rebuilding:
 

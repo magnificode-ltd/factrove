@@ -130,7 +130,7 @@ The redirect URI uses the API origin, not the web app origin. Google rejects a U
 
 ### Accounts
 
-- A new person who uses Google gets an account with a verified email and no password. They name an organization next, or join the one that invited them. [Sign-in and organization limits](#sign-in-and-organization-limits) can change that. No sign-up email is sent.
+- A new person who uses Google gets an account with a verified email and no password. The first person names the organization. Others join by invitation or [automatically](#one-organization). [Sign-in and organization limits](#sign-in-and-organization-limits) can change that. No sign-up email is sent.
 - Google must report the email as verified. Otherwise sign-in is refused and no account is created.
 - Someone who already has a password account with that email is linked to Google only when Google reports the email as verified and the Factrove account's email is already confirmed. Otherwise the app asks them to sign in with their password and confirm the address first.
 - A person without a password can set one with **Forgot password**, unless passwords are off. `db:claim-local-artifacts` needs an account with a password or a Google sign-in.
@@ -197,6 +197,11 @@ Use the address in lower case in all five places. An organization membership tha
 ### One organization
 
 A server keeps one organization by default. The first person to name it owns it, so sign up yourself right after you start the server. Everyone else needs an invitation, or joins automatically as described below. To let people create their own organizations, set `SINGLE_ORGANIZATION=false` and restart the API.
+
+If someone else named the organization first, limit who can reach the server, then choose one:
+
+- On a new server that holds nothing you need, [remove the install with its volumes](/self-host/deploy#removing-an-install) and start again. That deletes all of its data.
+- Otherwise set `SINGLE_ORGANIZATION=false`, restart the API, and create your own organization. You can then set it back. The other organization still exists, so nobody joins automatically and you invite people instead.
 
 - Organizations that already exist stay. If there is any, nobody can create another. The `local-org` fixture from `pnpm db:seed` does not count.
 - People join automatically only when `SINGLE_ORGANIZATION` is on, `GOOGLE_ALLOWED_DOMAINS` is set, and exactly one organization exists. With more than one, nobody joins and owners send invitations.
