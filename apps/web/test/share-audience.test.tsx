@@ -202,7 +202,7 @@ describe("who can open an artifact", () => {
     expect(api.methods).toEqual(["POST"]);
     expect(linkOn()).toBe(true);
     expect(checked()).toEqual(["true", "false"]);
-    expect(badge().textContent).toBe("Private + public link");
+    expect(badge().textContent).toBe("Public link");
     expect(badge().getAttribute("data-access")).toBe("private");
     expect(badge().getAttribute("data-public")).toBe("true");
     expect(trigger().textContent).toBe("Sharing");
@@ -282,7 +282,7 @@ describe("who can open an artifact", () => {
         expect(document.querySelector('[data-testid="share-url"]')?.textContent).toBe(linkAfter ? shareUrl : undefined);
         expect(badge().textContent).toBe(
           linkAfter
-            ? to === "private" ? "Private + public link" : "Organization + public link"
+            ? to === "private" ? "Public link" : "Organization + public link"
             : to === "private" ? "Private" : "Organization shared"
         );
         expect(radio(0).textContent).toBe(linkAfter ? "PrivateOnly you, plus anyone with the public link" : "PrivateOnly you");
@@ -499,7 +499,7 @@ describe("who can open an artifact", () => {
     await click(publicLink());
     expect(document.querySelector('[role="alert"]')?.textContent).toBe("Try again later.");
     expect(linkOn()).toBe(true);
-    expect(badge().textContent).toBe("Private + public link");
+    expect(badge().textContent).toBe("Public link");
   });
 
   it("makes an organization artifact private from the row menu and updates everything", async () => {
@@ -520,7 +520,7 @@ describe("who can open an artifact", () => {
     await click(dialogButton("Make private"));
     expect(methods).toEqual(['PATCH {"accessType":"private"}']);
     expect(document.querySelector('[role="dialog"]')).toBeNull();
-    expect(badge().textContent).toBe("Private + public link");
+    expect(badge().textContent).toBe("Public password protected link");
     expect(badge().getAttribute("data-access")).toBe("private");
     expect(trigger().textContent).toContain("Sharing");
     expect(toast.success).toHaveBeenCalledWith("Made private", { description: "The public link still works." });
@@ -637,6 +637,68 @@ describe("who can open an artifact", () => {
     expect(badge().getAttribute("data-access")).toBe("org_shared");
   });
 
+  it.each([
+    [false, "Public link"],
+    [true, "Public password protected link"]
+  ])("keeps one button icon and names the link in the badge, with password %s", (passwordProtected, label) => {
+    const share = { ...open, passwordProtected };
+    render(
+      <ViewerScreen
+        state={{ status: "ready", artifact: artifact({ shared: true, passwordProtected }), organization, owner: true, share }}
+      />
+    );
+    expect(badge().textContent).toBe(label);
+    expect(trigger().querySelector("svg")?.classList.contains("lucide-link-2")).toBe(true);
+  });
+
+  it.each([
+    [false, "anyone with the direct link can open it."],
+    [true, "anyone with the direct link and its password can open it."]
+  ])("explains a private artifact's public link in a tooltip, with password %s", async (passwordProtected, ending) => {
+    card(artifact({ shared: true, passwordProtected }));
+    expect(badge().tabIndex).toBe(0);
+    expect(badge().classList.contains("decoration-dotted")).toBe(true);
+    await click(badge());
+    expect(one('[role="tooltip"]').textContent).toBe(
+      `People in your organization can't open this artifact with their Factrove login. Only you or ${ending}`
+    );
+  });
+
+  it("says in a tooltip that only the creator can open a private artifact", async () => {
+    card(artifact());
+    expect(badge().textContent).toBe("Private");
+    expect(badge().tabIndex).toBe(0);
+    expect(badge().classList.contains("decoration-dotted")).toBe(true);
+    await click(badge());
+    expect(one('[role="tooltip"]').textContent).toBe("Only you can open this artifact.");
+  });
+
+  it.each([
+    { accessType: "org_shared", shared: false },
+    { accessType: "org_shared", shared: true }
+  ] as const)("has no badge tooltip for $accessType with shared $shared", async (access) => {
+    card(artifact(access));
+    expect(badge().tabIndex).toBe(-1);
+    expect(badge().classList.contains("decoration-dotted")).toBe(false);
+    await click(badge());
+    expect(document.querySelector('[role="tooltip"]')).toBeNull();
+  });
+
+  it("does not show a tooltip by itself when a pressed organization badge becomes private", async () => {
+    shareApi(closed, "org_shared");
+    card(artifact({ accessType: "org_shared" }));
+    await click(badge());
+    await click(trigger());
+    await click(radio(0));
+    expect(badge().textContent).toBe("Private");
+    expect(document.querySelector('[role="tooltip"]')).toBeNull();
+  });
+
+  it("keeps naming the organization when its link has a password", () => {
+    card(artifact({ accessType: "org_shared", shared: true, passwordProtected: true }), false);
+    expect(badge().textContent).toBe("Organization + password link");
+  });
+
   it("keeps the viewer badge and Share button together", async () => {
     const api = shareApi();
     render(<ViewerScreen state={{ status: "ready", artifact: artifact(), organization, owner: true, share: closed }} />);
@@ -644,7 +706,7 @@ describe("who can open an artifact", () => {
     await click(trigger());
     expect(api.methods).toEqual([]);
     await click(publicLink());
-    expect(badge().textContent).toBe("Private + public link");
+    expect(badge().textContent).toBe("Public link");
     expect(trigger().textContent).toBe("Sharing");
     await click(publicLink());
     expect(badge().textContent).toBe("Private");
@@ -654,6 +716,6 @@ describe("who can open an artifact", () => {
   it("keeps the viewer badge static for a reader", () => {
     render(<ViewerScreen state={{ status: "ready", artifact: artifact({ shared: true }), organization, owner: false, share: null }} />);
     expect(badge().tagName).toBe("SPAN");
-    expect(badge().textContent).toBe("Private + public link");
+    expect(badge().textContent).toBe("Public link");
   });
 });

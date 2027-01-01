@@ -64,6 +64,7 @@ export function ViewerScreen({ state }: { state: ViewerModel }) {
               accessType={accessType}
               artifactType={artifactType}
               shared={share ? share.shared : changed?.shared ?? state.artifact.shared}
+              passwordProtected={share ? share.passwordProtected : changed?.passwordProtected ?? state.artifact.passwordProtected}
               projectId={projectId}
               projectName={projectNameFor(projects, projectId)}
             />
@@ -130,6 +131,7 @@ function ViewerFacts({
   accessType,
   artifactType,
   shared,
+  passwordProtected,
   projectId,
   projectName
 }: {
@@ -137,6 +139,7 @@ function ViewerFacts({
   accessType: AccessType;
   artifactType: ArtifactType;
   shared: boolean;
+  passwordProtected: boolean;
   projectId: string | null;
   projectName: string | null;
 }) {
@@ -151,6 +154,7 @@ function ViewerFacts({
         artifactId={artifact.id}
         accessType={accessType}
         shared={shared}
+        passwordProtected={passwordProtected}
         className="inline-flex h-5 shrink-0 items-center rounded-md bg-lilac px-1.5 text-xs font-medium text-ink focus-visible:outline-2 focus-visible:outline-solid focus-visible:-outline-offset-2 focus-visible:outline-peri-d"
       />
       <ProjectBadge projectId={projectId} projectName={projectName} />

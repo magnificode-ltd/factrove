@@ -162,7 +162,7 @@ describe("moving rows between the My artifacts lists", () => {
     expect(privateNames()).toEqual(["Plan"]);
     expect(document.getElementById("org-shared")).toBeNull();
     expect(toggle()).toBeNull();
-    expect(row(firstId)?.textContent).toContain("Private + public link");
+    expect(row(firstId)?.textContent).toContain("Public link");
     expect(toast.success).toHaveBeenCalledWith("Made private", { description: "The public link still works." });
     expect(document.activeElement).toBe(document.getElementById(`artifact-access-${firstId}`));
   });
