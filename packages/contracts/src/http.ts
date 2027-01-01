@@ -141,7 +141,7 @@ export const signInEmailRequestSchema = z.object({
 
 export type HttpMethod = "get" | "post" | "put" | "patch" | "delete";
 export type HttpSecurity = "none" | "sessionOrApiKey" | "sessionOrApiKeyOrContentGrant" | "owner" | "session";
-export type ResponseContentType = "application/json" | "text/html" | "text/markdown";
+export type ResponseContentType = "application/json" | "application/pdf" | "text/html" | "text/markdown";
 
 export type HeaderParameter = {
   name: string;
@@ -1184,6 +1184,54 @@ export const httpOperations: HttpOperation[] = [
     }
   },
   {
+    operationId: "exportArtifactPdf",
+    method: "get",
+    path: "/api/v1/artifacts/{id}/export.pdf",
+    tags: ["Artifacts"],
+    summary: "Export artifact as PDF",
+    description:
+      "Session cookie or API key only. Authorization matches `GET /api/v1/artifacts/{id}/content` without a content grant: missing, unreadable, or unauthenticated callers get the same `404 ARTIFACT_NOT_FOUND`. Stored Markdown is rendered directly. Stored HTML is converted to Markdown first and then rendered. The PDF draws the artifact name as a title and the text line by line, with headings bold and fenced code blocks in Courier. Images become alt text or `[image]`; the API never fetches remote URLs or reads local files from artifact content. The response is `application/pdf` with an attachment filename derived from the artifact name (characters outside `[A-Za-z0-9._-]` become underscores, fallback `artifact.pdf`) and `Cache-Control: private, no-store`. Stored content larger than the Markdown input limit is `413 CONTENT_TOO_LARGE`. A stored format other than `text/html` or `text/markdown` is `415 UNSUPPORTED_FILE_TYPE`. HTML conversion or PDF page, output-size, render-time, memory, or complexity limits are `422 CONTENT_TOO_COMPLEX`. A full PDF render pool is `503 RENDER_UNAVAILABLE`.",
+    security: "sessionOrApiKey",
+    pathParameters: [artifactIdParam],
+    responses: {
+      "200": {
+        description: "PDF bytes rendered from the artifact.",
+        contentTypes: ["application/pdf"],
+        headers: [
+          {
+            name: "Content-Disposition",
+            description: "`attachment` with a filename derived from the artifact name. Characters outside `[A-Za-z0-9._-]` are replaced with underscores and the fallback is `artifact.pdf`."
+          },
+          {
+            name: "Cache-Control",
+            description: "`private, no-store`."
+          }
+        ]
+      },
+      "400": { description: "Stored content is not valid UTF-8. Code `INVALID_REQUEST`.", schemaName: "ApiError" },
+      "404": {
+        description: "Unknown or unreadable artifact, including missing or invalid credentials. Code `ARTIFACT_NOT_FOUND`.",
+        schemaName: "ApiError"
+      },
+      "413": {
+        description: "Stored content exceeds the Markdown input limit. Code `CONTENT_TOO_LARGE`.",
+        schemaName: "ApiError"
+      },
+      "415": {
+        description: "The stored artifact format is not `text/html` or `text/markdown`. Code `UNSUPPORTED_FILE_TYPE`.",
+        schemaName: "ApiError"
+      },
+      "422": {
+        description: "HTML conversion or PDF export exceeded its time, memory, page, output-size, or complexity limit. Code `CONTENT_TOO_COMPLEX`.",
+        schemaName: "ApiError"
+      },
+      "503": {
+        description: "Object storage failed (`STORAGE_UNAVAILABLE`), HTML-to-Markdown conversion is busy (`CONVERSION_UNAVAILABLE`), or PDF rendering is busy (`RENDER_UNAVAILABLE`). None of these set Retry-After.",
+        schemaName: "ApiError"
+      }
+    }
+  },
+  {
     operationId: "getArtifactShare",
     method: "get",
     path: "/api/v1/artifacts/{id}/share",
@@ -1991,7 +2039,7 @@ export const httpOperations: HttpOperation[] = [
     tags: ["Billing"],
     summary: "Preview a subscription plan change",
     description:
-      "Session cookie only. An API key is rejected. Only an owner of the current organization can call it. The body is `{ \"plan\", \"interval\", \"extraSeats\" }` and nothing else. Returns `amountDueNow` in minor units, `currency`, and `nextBilledAt`, which is null when there is no next billing date. This route does not write. Cookie writes require an allowed Origin. This route is unpublished and is not part of the public OpenAPI reference.",
+      "Session cookie only. An API key is rejected. Only an owner of the current organization can call it. The body is `{ \"plan\", \"interval\", \"extraSeats\" }` and nothing else. Returns `amountDueNow` in minor units, `currency`, and `nextBilledAt`, which is null when there is no next billing date. With `extensions=v2`, also returns credits. With `extensions=v3`, also returns credits and `nextRecurringTotal` in minor units, tax included, when the provider preview includes a recurring total. This route does not write. Cookie writes require an allowed Origin. This route is unpublished and is not part of the public OpenAPI reference.",
     security: "session",
     published: false,
     requestBody: {

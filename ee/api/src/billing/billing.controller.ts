@@ -1142,11 +1142,14 @@ export class BillingController {
           amountDueNow: preview.amountDueNow,
           currency: preview.currency,
           nextBilledAt: preview.nextBilledAt === null ? null : preview.nextBilledAt.toISOString(),
-          ...(extensions === "v2"
+          ...(extensions === "v2" || extensions === "v3"
             ? {
                 creditToBalance: preview.creditToBalance,
                 creditKind: preview.creditKind,
                 ...(preview.prorationCredit === undefined ? {} : { prorationCredit: preview.prorationCredit }),
+                ...(extensions === "v3" && preview.nextRecurringTotal !== undefined
+                  ? { nextRecurringTotal: preview.nextRecurringTotal }
+                  : {}),
               }
             : {}),
         };

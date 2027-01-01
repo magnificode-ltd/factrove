@@ -159,6 +159,11 @@ Compose reads `.env.docker` only when you pass `--env-file .env.docker`. A varia
 | `MARKDOWN_RENDER_WORKER_MEMORY_MB` | no | Render worker old generation. Default `256`, clamped to 64–512 |
 | `MARKDOWN_RENDER_CONCURRENCY` | no | Render workers at once. Default `2`, clamped to 1–4 |
 | `MARKDOWN_RENDER_QUEUE` | no | Renders that may wait. Default `2`, clamped to 0–8. A full queue is `503 RENDER_UNAVAILABLE` |
+| `PDF_RENDER_TIMEOUT_MS` | no | PDF export render time. Default `10000`, clamped to 250–60000. The worker is terminated |
+| `PDF_RENDER_MAX_OUTPUT_BYTES` | no | PDF output cap. Default `20971520`, clamped to 1024–33554432 |
+| `PDF_RENDER_WORKER_MEMORY_MB` | no | PDF render worker old generation. Default `256`, clamped to 64–512 |
+| `PDF_RENDER_CONCURRENCY` | no | PDF render workers at once. Default `2`, clamped to 1–4 |
+| `PDF_RENDER_QUEUE` | no | PDF renders that may wait. Default `2`, clamped to 0–8. A full queue is `503 RENDER_UNAVAILABLE` |
 | `HTML_VIEWER_REWRITE_TIMEOUT_MS` | no | Viewer HTML rewrite time. Default `2000`, clamped to 250–60000. The worker is terminated |
 | `HTML_VIEWER_REWRITE_WORKER_MEMORY_MB` | no | Viewer HTML rewrite worker old generation. Default `128`, clamped to 64–512 |
 | `HTML_VIEWER_REWRITE_CONCURRENCY` | no | Viewer HTML rewrites at once. Default `2`, clamped to 1–4 |
@@ -606,6 +611,7 @@ Edit `apps/api/.env`. The API loads that file on startup and keeps variables tha
 | `AWS_PROFILE` | Used by the AWS SDK default chain when both keys are unset |
 | `MARKDOWN_CONVERSION_CONCURRENCY`, `MARKDOWN_CONVERSION_QUEUE` | Same clamps as the Compose table |
 | `MARKDOWN_RENDER_TIMEOUT_MS`, `MARKDOWN_RENDER_MAX_OUTPUT_BYTES`, `MARKDOWN_RENDER_WORKER_MEMORY_MB`, `MARKDOWN_RENDER_CONCURRENCY`, `MARKDOWN_RENDER_QUEUE` | Same clamps as the Compose table. Separate from HTML-to-Markdown conversion |
+| `PDF_RENDER_TIMEOUT_MS`, `PDF_RENDER_MAX_OUTPUT_BYTES`, `PDF_RENDER_WORKER_MEMORY_MB`, `PDF_RENDER_CONCURRENCY`, `PDF_RENDER_QUEUE` | Same clamps as the Compose table. Bounds PDF export rendering |
 | `HTML_VIEWER_REWRITE_TIMEOUT_MS`, `HTML_VIEWER_REWRITE_WORKER_MEMORY_MB`, `HTML_VIEWER_REWRITE_CONCURRENCY`, `HTML_VIEWER_REWRITE_QUEUE` | Same clamps as the Compose table. `presentation=viewer` only. A document nested deeper than 100, or with more than 100,000 elements, is `422 CONTENT_TOO_COMPLEX` |
 
 `BASE_URL` is read by `pnpm db:seed` and by auth schema generation. The API process uses `API_PUBLIC_ORIGIN` instead.

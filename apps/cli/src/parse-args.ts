@@ -42,6 +42,13 @@ export type GetInvocation = CommandOptions & {
   format: ContentFormat | null;
 };
 
+export type ExportInvocation = CommandOptions & {
+  kind: "export";
+  id: string;
+  pdf: true;
+  outputFile: string | null;
+};
+
 export type ConfigureInvocation = {
   kind: "configure";
   profile: string;
@@ -98,6 +105,7 @@ export type VersionInvocation = {
 export type CliInvocation =
   | UploadInvocation
   | GetInvocation
+  | ExportInvocation
   | ShareInvocation
   | ListInvocation
   | RenameInvocation
@@ -117,6 +125,8 @@ const OPTIONS_WITH_VALUES = new Set([
   "--type",
   "--format",
   "--output",
+  "-o",
+  "--output-file",
   "--profile",
   "--view",
 ]);
@@ -151,6 +161,8 @@ export function parseCliArgs(argv: readonly string[], env: NodeJS.ProcessEnv = p
   let name: string | undefined;
   let artifactType: ArtifactType | undefined;
   let view: ArtifactListView | undefined;
+  let pdf = false;
+  let outputFile: string | undefined;
   let yes = false;
   let force = false;
 
@@ -210,6 +222,28 @@ export function parseCliArgs(argv: readonly string[], env: NodeJS.ProcessEnv = p
         throw new CliError("INVALID_INPUT", "--force was provided more than once.");
       }
       force = true;
+      continue;
+    }
+    if (arg === "--pdf") {
+      if (pdf) {
+        throw new CliError("INVALID_INPUT", "--pdf was provided more than once.");
+      }
+      pdf = true;
+      continue;
+    }
+    if (
+      arg === "-o"
+      || arg.startsWith("-o=")
+      || arg === "--output-file"
+      || arg.startsWith("--output-file=")
+    ) {
+      const inline = arg.includes("=");
+      const name = arg.startsWith("--output-file") ? "--output-file" : "-o";
+      const value = readOutputFileOptionValue(argv, arg, name, index);
+      if (!inline) {
+        index += 1;
+      }
+      outputFile = assignOnce(outputFile, value, "Output file option");
       continue;
     }
     if (arg === "--type" || arg.startsWith("--type=")) {
@@ -372,6 +406,13 @@ export function parseCliArgs(argv: readonly string[], env: NodeJS.ProcessEnv = p
     profile,
     profileExplicit: profileFlag !== undefined,
   };
+
+  if (outputFile !== undefined && command !== "artifact") {
+    throw new CliError("INVALID_INPUT", "The -o/--output-file option is only valid for the artifact export command.");
+  }
+  if (pdf && command !== "artifact") {
+    throw new CliError("INVALID_INPUT", "--pdf is only valid for the artifact export command.");
+  }
 
   if (command === "configure") {
     if (args.length > 0) {
@@ -579,6 +620,40 @@ export function parseCliArgs(argv: readonly string[], env: NodeJS.ProcessEnv = p
       ...options,
     };
   }
+  if (command === "artifact") {
+    if (access !== undefined) {
+      throw new CliError("INVALID_INPUT", "--access is only valid for the upload command.");
+    }
+    if (format !== undefined) {
+      throw new CliError("INVALID_INPUT", "--format is only valid for the get command.");
+    }
+    if (revoke !== undefined) {
+      throw new CliError("INVALID_INPUT", "--revoke is only valid for the share command.");
+    }
+    const subcommand = args[0];
+    if (subcommand !== "export") {
+      throw new CliError(
+        "INVALID_INPUT",
+        subcommand === undefined
+          ? "Missing artifact command. Run: factrove artifact export <id> --pdf"
+          : `Unknown artifact command '${subcommand}'. Run: factrove artifact export <id> --pdf`,
+      );
+    }
+    const id = args[1];
+    if (id === undefined) {
+      throw new CliError("INVALID_INPUT", "Missing artifact id. Run: factrove artifact export <id> --pdf");
+    }
+    if (args.length > 2) {
+      throw new CliError("INVALID_INPUT", "Unexpected extra arguments.");
+    }
+    if (!ARTIFACT_ID.test(id)) {
+      throw new CliError("INVALID_INPUT", "Artifact id must be a UUID.");
+    }
+    if (!pdf) {
+      throw new CliError("INVALID_INPUT", "Missing --pdf. Run: factrove artifact export <id> --pdf [-o <file>]");
+    }
+    return { kind: "export", id, pdf: true, outputFile: outputFile ?? null, ...options };
+  }
   throw new CliError("INVALID_INPUT", `Unknown command '${command}'. Run: factrove --help`);
 }
 
@@ -696,10 +771,14 @@ function requestedHelp(argv: readonly string[]): HelpInvocation | undefined {
   if (!sawHelp) {
     return undefined;
   }
-  const command = positionals[0];
+  let command = positionals[0];
+  if (command === "artifact" && (positionals[1] === undefined || positionals[1] === "export")) {
+    command = "export";
+  }
   if (
     command === "upload"
     || command === "get"
+    || command === "export"
     || command === "share"
     || command === "list"
     || command === "rename"
@@ -727,6 +806,19 @@ function readOption(argv: readonly string[], arg: string, name: string, index: n
     throw new CliError("INVALID_INPUT", `Missing value for ${name}.`);
   }
   return value;
+}
+
+function readOutputFileOptionValue(argv: readonly string[], arg: string, name: string, index: number): string {
+  const inlinePrefix = `${name}=`;
+  const raw = arg.startsWith(inlinePrefix) ? arg.slice(inlinePrefix.length) : argv[index + 1];
+  if (
+    raw === undefined
+    || raw.trim().length === 0
+    || (!arg.startsWith(inlinePrefix) && raw.startsWith("-") && raw !== "-")
+  ) {
+    throw new CliError("INVALID_INPUT", `Missing value for ${name}.`);
+  }
+  return raw;
 }
 
 function parseArtifactType(value: string): ArtifactType {

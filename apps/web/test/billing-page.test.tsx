@@ -46,7 +46,7 @@ vi.mock("@/api/client", () => ({
 
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 
-import BillingPage from "../src/app/(browse)/billing/page";
+import BillingPage from "../src/app/(browse)/billing/billing-client";
 
 const originalLocation = window.location;
 let assignSpy: ReturnType<typeof vi.fn>;
@@ -458,6 +458,8 @@ it("renders trial billing with offered plans, interval toggle, and checkout flow
   await renderBillingPage(billingProps("owner"));
 
   expect(container.textContent).toContain("Trial");
+  expect(container.textContent).toContain("Your free trial ends in 14 days.");
+  expect(container.textContent).not.toContain("Choose a plan in Billing.");
   expect(container.textContent).toContain("Cobalt Starter");
   expect(container.textContent).toContain("€17.00");
   expect(container.textContent).toContain("Amber Guild");
@@ -1189,13 +1191,65 @@ it("keeps a manually selected plans interval during an in-page refresh", async (
   expect(container.textContent).not.toContain("Checkout completed");
 });
 
-it("clears the checkout banner after the refreshed subscription is active", async () => {
+it("clears the checkout banner as soon as the subscription is active", async () => {
   setCheckoutCompleted();
+  getCheckoutConfirmation.mockResolvedValue({ kind: "purchase", confirmed: false });
   mockEnabledBilling({ subscription: activeProviderSubscription });
+  const replaceState = vi.spyOn(window.history, "replaceState");
 
   await renderBillingPage(billingProps("owner"));
 
   expect(container.textContent).not.toContain("Checkout completed");
+  expect(container.textContent).toContain("Active");
+  expect(container.textContent).toContain("Cobalt Starter Monthly");
+  expect(
+    replaceState.mock.calls.some(
+      ([, , url]) =>
+        typeof url === "string" &&
+        !url.includes("checkout") &&
+        !url.includes("_ptxn"),
+    ),
+  ).toBe(true);
+});
+
+it("shows the loading state instead of a blank page while checkout loading fails", async () => {
+  setCheckoutCompleted();
+  mockEnabledBilling({ subscription: null });
+  vi.mocked(getBillingSubscription).mockRejectedValueOnce(new Error("network"));
+
+  await renderBillingPage(billingProps("owner"));
+
+  expect(container.textContent).toContain("Action failed. Try again.");
+  const skeletonCards = [
+    ...container.querySelectorAll('[data-slot="card"]'),
+  ].filter((card) => card.querySelector('[data-slot="skeleton"]') !== null);
+  expect(skeletonCards).toHaveLength(3);
+});
+
+it("lays out the checkout notice message and controls in one aligned row", async () => {
+  setCheckoutCompleted();
+  getCheckoutConfirmation.mockResolvedValue({ kind: "purchase", confirmed: false });
+  mockEnabledBilling({ subscription: null });
+
+  await renderBillingPage(billingProps("owner"));
+
+  const notice = container.querySelector('[role="alert"]');
+  expect(notice).toBeTruthy();
+  const description = notice?.querySelector('[data-slot="alert-description"]');
+  const row = description?.parentElement;
+  expect(row?.className).toContain("col-span-full");
+  expect(row?.className).toContain("flex");
+  expect(row?.className).toContain("flex-wrap");
+  expect(row?.className).toContain("items-center");
+  expect(row?.className).toContain("gap-x-3");
+  expect(row?.className).toContain("gap-y-2");
+  expect(description?.className).toContain("min-w-0");
+  expect(description?.className).toContain("flex-1");
+  expect(row?.children[0]).toBe(description);
+  expect(row?.children[1]?.textContent?.trim()).toBe("Refresh");
+  expect(row?.children[2]?.getAttribute("aria-label")).toBe(
+    "Dismiss checkout notice",
+  );
 });
 
 it("does not confirm an ID-less checkout return from a tab-wide stored transaction id", async () => {
@@ -2048,6 +2102,86 @@ it("shows applied proration credit separately from balance credit in the change 
   expect(dialog?.textContent).toContain("Credit to balance: $2.02");
 });
 
+it("shows a loading indicator while the change preview loads", async () => {
+  mockEnabledBilling({ subscription: activeProviderSubscription });
+  const preview = deferred<{
+    amountDueNow: number;
+    creditToBalance?: number;
+    creditKind?: "balance" | "proration";
+    prorationCredit?: number;
+    nextRecurringTotal?: number;
+    currency: string;
+    nextBilledAt: string | null;
+  }>();
+  vi.mocked(previewPlanChange).mockImplementationOnce(() => preview.promise);
+
+  await renderBillingPage(billingProps("owner"));
+  planButtonByText("Change to this plan", "Amber Guild")?.click();
+  await flush();
+
+  const dialog = document.querySelector('[role="dialog"]');
+  expect(dialog?.textContent).toContain("Loading preview…");
+  expect(dialog?.querySelector('[role="status"][aria-busy="true"]')?.textContent).toBe(
+    "Loading preview…",
+  );
+  expect(dialogButtonByText("Preview change")?.hasAttribute("disabled")).toBe(true);
+  expect(dialogButtonByText("Confirm change")?.hasAttribute("disabled")).toBe(true);
+
+  preview.resolve({
+    amountDueNow: 1088,
+    creditKind: "proration",
+    prorationCredit: 1089,
+    currency: "USD",
+    nextBilledAt: null,
+  });
+  await flush();
+
+  expect(dialog?.textContent).not.toContain("Loading preview…");
+  expect(dialog?.textContent).toContain("Amount due now: $10.88");
+});
+
+it("shows the tax-inclusive next recurring total from the preview", async () => {
+  mockEnabledBilling({ subscription: activeProviderSubscription });
+  vi.mocked(previewPlanChange).mockResolvedValueOnce({
+    amountDueNow: 1088,
+    creditKind: "proration",
+    prorationCredit: 1089,
+    nextRecurringTotal: 2178,
+    currency: "USD",
+    nextBilledAt: "2027-02-01T00:00:00.000Z",
+  });
+
+  await renderBillingPage(billingProps("owner"));
+  planButtonByText("Change to this plan", "Amber Guild")?.click();
+  await flush();
+
+  const dialog = document.querySelector('[role="dialog"]');
+  expect(dialog?.textContent).toContain("Amount due now: $10.88");
+  expect(dialog?.textContent).toContain("Proration credit: $10.89");
+  expect(dialog?.textContent).toContain(
+    "Next recurring total including tax: $21.78 / month",
+  );
+});
+
+it("labels the plan recurring total before tax when the preview omits it", async () => {
+  mockEnabledBilling({ subscription: activeProviderSubscription });
+  vi.mocked(previewPlanChange).mockResolvedValueOnce({
+    amountDueNow: 1500,
+    creditToBalance: 0,
+    currency: "EUR",
+    nextBilledAt: null,
+  });
+
+  await renderBillingPage(billingProps("owner"));
+  planButtonByText("Change to this plan", "Amber Guild")?.click();
+  await flush();
+
+  const dialog = document.querySelector('[role="dialog"]');
+  expect(dialog?.textContent).toContain(
+    "Recurring total before tax: €63.00 / month",
+  );
+});
+
 it("renders complimentary grant billing with a Subscribe button", async () => {
   mockEnabledBilling({
     subscription: {
@@ -2081,7 +2215,7 @@ it("renders suspended organization billing with a Subscribe button", async () =>
   expect(buttonByText("Subscribe")).toBeTruthy();
 });
 
-it("shows members an owner-only notice instead of the billing page", async () => {
+it("shows members the standard not-found page without billing calls", async () => {
   mockEnabledBilling({
     callerRole: "member",
     canManage: false,
@@ -2090,11 +2224,14 @@ it("shows members an owner-only notice instead of the billing page", async () =>
 
   await renderBillingPage(billingProps("member"));
 
-  expect(container.textContent).toContain(
-    "Only an organization owner can view billing.",
-  );
+  expect(container.textContent).toContain("This page wandered off.");
+  expect(container.textContent).not.toContain("Billing is for owners");
+  expect(container.textContent).not.toContain("Only an organization owner");
+  expect(container.textContent).not.toContain("owners only");
   expect(container.textContent).not.toContain("Current plan");
   expect(container.textContent).not.toContain("Plans");
+  expect(getBillingSubscription).not.toHaveBeenCalled();
+  expect(listOfferedPlans).not.toHaveBeenCalled();
   const labels = buttonLabels();
   expect(labels).not.toContain("Subscribe");
   expect(labels).not.toContain("Manage Subscription");
@@ -2229,7 +2366,7 @@ it("renders Page not found for an initial entitlements 401 when billing is disab
   expect(listOfferedPlans).not.toHaveBeenCalled();
 });
 
-it("tells suspended members to ask an owner, without billing details", async () => {
+it("shows suspended members the standard not-found page without billing calls", async () => {
   mockEnabledBilling({
     status: "suspended",
     banner: { text: "Organization suspended" },
@@ -2241,9 +2378,12 @@ it("tells suspended members to ask an owner, without billing details", async () 
 
   await renderBillingPage(billingProps("member", "suspended"));
 
-  expect(container.textContent).toContain(
-    "Access to this organization is suspended. Ask an organization owner",
-  );
+  expect(container.textContent).toContain("This page wandered off.");
+  expect(container.textContent).not.toContain("Billing is for owners");
+  expect(container.textContent).not.toContain("Only an organization owner");
+  expect(container.textContent).not.toContain("owners only");
+  expect(getBillingSubscription).not.toHaveBeenCalled();
+  expect(listOfferedPlans).not.toHaveBeenCalled();
 
   const labels = buttonLabels();
   expect(labels).not.toContain("Subscribe");
@@ -2251,7 +2391,7 @@ it("tells suspended members to ask an owner, without billing details", async () 
   expect(labels).not.toContain("Change plan or seats");
 });
 
-it("replaces the billing page with the owner-only notice when previewing a plan change is forbidden", async () => {
+it("replaces the billing page with the standard not-found page when previewing a plan change is forbidden", async () => {
   mockEnabledBilling({
     subscription: activeProviderSubscription,
     canManage: true,
@@ -2296,9 +2436,10 @@ it("replaces the billing page with the owner-only notice when previewing a plan 
   expect(labels).not.toContain("Change plan or seats");
   expect(labels).not.toContain("Change to this plan");
   expect(labels).not.toContain("Adjust seats");
-  expect(container.textContent).toContain(
-    "Only an organization owner can view billing.",
-  );
+  expect(container.textContent).toContain("This page wandered off.");
+  expect(container.textContent).not.toContain("Billing is for owners");
+  expect(container.textContent).not.toContain("Only an organization owner");
+  expect(container.textContent).not.toContain("owners only");
 });
 
 it("keeps an owner's page and shows the reason when an action is refused", async () => {
@@ -2761,7 +2902,7 @@ it("does not offer to cancel right after a completed checkout", async () => {
   expect(hasButton("Cancel checkout")).toBe(false);
 });
 
-it("shows the owner-only notice when the server refuses billing data", async () => {
+it("shows the standard not-found page for members without calling billing data", async () => {
   mockEnabledBilling({ callerRole: "member" });
   vi.mocked(getBillingSubscription).mockRejectedValue(
     forbiddenError("Only an owner can manage billing."),
@@ -2769,9 +2910,12 @@ it("shows the owner-only notice when the server refuses billing data", async () 
 
   await renderBillingPage(billingProps("member"));
 
-  expect(container.textContent).toContain(
-    "Only an organization owner can view billing.",
-  );
+  expect(container.textContent).toContain("This page wandered off.");
+  expect(container.textContent).not.toContain("Billing is for owners");
+  expect(container.textContent).not.toContain("Only an organization owner");
+  expect(container.textContent).not.toContain("owners only");
   expect(container.textContent).not.toContain("Plans");
+  expect(getBillingSubscription).not.toHaveBeenCalled();
+  expect(listOfferedPlans).not.toHaveBeenCalled();
   expect(buttonLabels()).not.toContain("Retry");
 });

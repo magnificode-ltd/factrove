@@ -735,7 +735,9 @@ export class PaddleProvider implements BillingProvider {
     const immediate = asRecord(data.immediate_transaction);
     const next = asRecord(data.next_transaction);
     const immediateTotals = asRecord(asRecord(immediate?.details)?.totals);
+    const recurringTotals = asRecord(asRecord(data.recurring_transaction_details)?.totals);
     const grandTotal = stringField(immediateTotals, "grand_total");
+    const recurringTotal = stringField(recurringTotals, "total");
     const updateSummary = asRecord(data.update_summary);
     const summaryResult = asRecord(updateSummary?.result);
     const summaryCredit = asRecord(updateSummary?.credit);
@@ -774,6 +776,9 @@ export class PaddleProvider implements BillingProvider {
     const parsedBalanceCredit = creditToBalance !== null && /^\d+$/.test(creditToBalance)
       ? Number.parseInt(creditToBalance, 10)
       : 0;
+    const parsedNextRecurringTotal = recurringTotal !== null && /^-?\d+$/.test(recurringTotal)
+      ? Number.parseInt(recurringTotal, 10)
+      : undefined;
     const hasBalanceCredit = parsedBalanceCredit > 0;
     const creditAmount = hasBalanceCredit ? parsedBalanceCredit : prorationCredit;
     const currency =
@@ -788,6 +793,7 @@ export class PaddleProvider implements BillingProvider {
       stringField(data, "next_billed_at");
     return {
       amountDueNow,
+      ...(parsedNextRecurringTotal === undefined ? {} : { nextRecurringTotal: parsedNextRecurringTotal }),
       creditToBalance: creditAmount,
       creditKind: hasBalanceCredit ? "balance" : "proration",
       ...(prorationCredit > 0 ? { prorationCredit } : {}),

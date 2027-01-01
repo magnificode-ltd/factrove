@@ -443,7 +443,11 @@ describe("library project filtering", () => {
     expect(listbox?.className).toContain("max-h-[min(var(--radix-select-content-available-height),calc(100dvh-2rem))]!");
     expect(listbox?.querySelector('[data-slot="select-separator"]')).not.toBeNull();
 
-    const group = listbox?.querySelector<HTMLElement>('[role="group"]');
+    const [scopeGroup, group] = [...(listbox?.querySelectorAll<HTMLElement>('[role="group"]') ?? [])];
+    expect(scopeGroup?.getAttribute("aria-label")).toBe("Library scope");
+    expect(scopeGroup?.hasAttribute("aria-labelledby")).toBe(false);
+    expect([...(scopeGroup?.querySelectorAll('[role="option"]') ?? [])].map((option) => option.textContent?.trim()))
+      .toEqual(["All projects", "Unlinked"]);
     const label = group?.querySelector<HTMLElement>('[data-slot="select-label"]');
     expect(label?.textContent?.trim()).toBe("Projects");
     expect(group?.getAttribute("aria-labelledby")).toBe(label?.id);
@@ -473,10 +477,26 @@ describe("library project filtering", () => {
     expect(alphaOption.className).toContain("*:[span]:last:break-words");
     expect(alphaOption.className).toContain("*:[span]:last:wrap-anywhere");
     expect(alphaOption.className).not.toContain("truncate");
-    expect(alphaOption.className).toContain("data-[highlighted]:outline-2");
-    expect(alphaOption.className).toContain("data-[highlighted]:outline-solid");
-    expect(alphaOption.className).toContain("data-[highlighted]:outline-offset-2");
-    expect(alphaOption.className).toContain("data-[highlighted]:outline-peri-d");
+    expect(alphaOption.className).toContain("in-data-keyboard:focus:outline-2");
+    expect(alphaOption.className).toContain("in-data-keyboard:focus:-outline-offset-2");
+    expect(alphaOption.className).not.toContain("data-[highlighted]:outline");
+    expect(label?.className).not.toContain("outline");
+  });
+
+  it("marks the open list for the focus outline only while the keyboard is in use", async () => {
+    const container = await renderFilterControl();
+    await openFilterSelect(container);
+    const listbox = document.querySelector<HTMLElement>('[role="listbox"]');
+    if (!listbox) throw new Error("project filter listbox missing");
+    expect(listbox.hasAttribute("data-keyboard")).toBe(false);
+    await act(async () => {
+      listbox.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    });
+    expect(listbox.hasAttribute("data-keyboard")).toBe(true);
+    await act(async () => {
+      listbox.dispatchEvent(new PointerEvent("pointermove", { pointerType: "mouse", bubbles: true }));
+    });
+    expect(listbox.hasAttribute("data-keyboard")).toBe(false);
   });
 
   it("does not navigate when typing on the closed filter trigger", async () => {

@@ -3,13 +3,23 @@ export function focusAfterCheckoutNoticeDismissal(target: HTMLElement | null): v
 }
 
 export function checkoutReturnConfirmed(input: {
-  hasConfirmedReturnTransaction: boolean;
+  hasReturnTransaction: boolean;
   hasOpenCheckout: boolean;
   isActiveProviderSubscription: boolean;
 }): boolean {
   return input.isActiveProviderSubscription &&
     !input.hasOpenCheckout &&
-    input.hasConfirmedReturnTransaction;
+    input.hasReturnTransaction;
+}
+
+export function billingPageBannerText(
+  text: string | null | undefined,
+): string | null {
+  if (text == null) {
+    return null;
+  }
+  const trimmed = text.replace(/\s*Choose a plan in Billing\.?\s*$/i, "").trim();
+  return trimmed.length > 0 ? trimmed : null;
 }
 
 export function checkoutPollDue(input: {

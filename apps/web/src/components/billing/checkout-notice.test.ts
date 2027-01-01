@@ -1,6 +1,7 @@
 /** @vitest-environment happy-dom */
 import { describe, expect, it } from "vitest";
 import {
+  billingPageBannerText,
   checkoutPollDue,
   checkoutReturnConfirmed,
   focusAfterCheckoutNoticeDismissal,
@@ -32,44 +33,57 @@ describe("checkout notice dismissal", () => {
     heading.remove();
   });
 
-  it("requires a confirmed return transaction before clearing the notice", () => {
+  it("requires a transaction tied to the checkout return before clearing the notice", () => {
     expect(checkoutReturnConfirmed({
-      hasConfirmedReturnTransaction: false,
+      hasReturnTransaction: false,
       hasOpenCheckout: false,
       isActiveProviderSubscription: true,
     })).toBe(false);
   });
 
-  it("does not treat unrelated subscription activity as confirmation", () => {
+  it("clears the notice as soon as the provider subscription is active", () => {
     expect(checkoutReturnConfirmed({
-      hasConfirmedReturnTransaction: false,
-      hasOpenCheckout: false,
-      isActiveProviderSubscription: true,
-    })).toBe(false);
-  });
-
-  it("does not treat a stale already-active recovery row as checkout confirmation", () => {
-    expect(checkoutReturnConfirmed({
-      hasConfirmedReturnTransaction: false,
-      hasOpenCheckout: true,
-      isActiveProviderSubscription: true,
-    })).toBe(false);
-  });
-
-  it("confirms an active recovery subscription after its transaction is confirmed", () => {
-    expect(checkoutReturnConfirmed({
-      hasConfirmedReturnTransaction: true,
+      hasReturnTransaction: true,
       hasOpenCheckout: false,
       isActiveProviderSubscription: true,
     })).toBe(true);
   });
 
+  it("does not clear the notice while an open checkout remains", () => {
+    expect(checkoutReturnConfirmed({
+      hasReturnTransaction: true,
+      hasOpenCheckout: true,
+      isActiveProviderSubscription: true,
+    })).toBe(false);
+  });
+
   it("does not confirm a transaction for an inactive provider subscription", () => {
     expect(checkoutReturnConfirmed({
-      hasConfirmedReturnTransaction: true,
+      hasReturnTransaction: true,
       hasOpenCheckout: false,
       isActiveProviderSubscription: false,
     })).toBe(false);
+  });
+});
+
+describe("billing page banner", () => {
+  it("drops the call to action that points to the current billing page", () => {
+    expect(
+      billingPageBannerText(
+        "Your free trial ends in 14 days. Choose a plan in Billing.",
+      ),
+    ).toBe("Your free trial ends in 14 days.");
+    expect(
+      billingPageBannerText(
+        "Your free Team access ends in 30 days. Choose a plan in Billing.",
+      ),
+    ).toBe("Your free Team access ends in 30 days.");
+  });
+
+  it("keeps other banner text unchanged", () => {
+    expect(billingPageBannerText("Access suspended")).toBe("Access suspended");
+    expect(billingPageBannerText(null)).toBeNull();
+    expect(billingPageBannerText("")).toBeNull();
   });
 });
 

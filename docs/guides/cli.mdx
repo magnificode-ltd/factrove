@@ -3,7 +3,7 @@ title: CLI
 description: Commands, flags, config precedence, and how Factrove differs from aws s3.
 ---
 
-The commands are `upload`, `list`, `get`, `share`, `rename`, `update`, `delete`, and `configure`. Run `factrove --help` for the short list, and `factrove <command> --help` for that command's flags. `factrove --version` and `factrove -v` print the CLI version. The generated pages reprint those help texts word for word, then list flags the help text omits.
+The commands are `upload`, `list`, `get`, `artifact export <id> --pdf`, `share`, `rename`, `update`, `delete`, and `configure`. Run `factrove --help` for the short list, and `factrove <command> --help` for that command's flags. `factrove --version` and `factrove -v` print the CLI version. The generated pages reprint those help texts word for word, then list flags the help text omits.
 
 ## Install
 
@@ -35,6 +35,7 @@ A coding agent should fetch `tech_spec` artifacts as context. That type is for s
 artifact_id=$(factrove upload ./page.html --type tech_spec)
 factrove list --type tech_spec --json
 factrove get "$artifact_id" --format markdown > artifact.md
+factrove artifact export "$artifact_id" --pdf -o report.pdf
 factrove rename "$artifact_id" --name "X launch calendar"
 factrove update "$artifact_id" --type tech_spec
 factrove upload ./page.html --artifactId "$artifact_id"
@@ -55,6 +56,7 @@ factrove upload ./hey.html --artifactId "$artifact_id"
 factrove list --json
 factrove list --type tech_spec
 factrove get "$artifact_id" --format markdown
+factrove artifact export "$artifact_id" --pdf
 factrove share "$artifact_id" --password
 factrove rename "$artifact_id" --name "X launch calendar"
 factrove update "$artifact_id" --type tech_spec
@@ -75,6 +77,8 @@ From a checkout of this repository, contributors run the same flags as `pnpm fac
 `upload <file> --artifactId <id>` replaces that artifact's content and prints the same id. The API keeps the current access, the current name, and the current share token, so an existing public link serves the new HTML. Pass `--name` with `--artifactId` to set a new name in that same replace. Omit `--name` and the current name stays, including null. Pass `--type` with `--artifactId` to set the type in that same replace. Omit `--type` and the current type stays. `--access` together with `--artifactId` is an error. A replace writes a new object and points the artifact at it. Another replace of the same revision receives `409 CONTENT_CONFLICT` and does not change the name. A replace that returns `500` because the database acknowledgement was lost can still land the new HTML and, when `--name` was sent, the new name together. Factrove currently exposes only the current content. Replacement provides no version-history or undo interface and normally removes the previous object. A replace can rarely return `500` after the new object is already committed. GET the artifact before retrying.
 
 `get <id>` prints the artifact's stored bytes when `--format` is omitted: HTML for an HTML artifact, Markdown for a Markdown artifact. `--format markdown` on an HTML artifact asks the API to convert the stored HTML on the way out. That Markdown is not saved. The conversion does not run JavaScript and drops scripts, styles, SVG, and MathML. `--format html` on a Markdown artifact asks the API to render sanitized HTML. Limits and errors are in [Markdown conversion](/concepts#markdown-conversion) and [Stored markdown](/concepts#stored-markdown). `--json` prints `{ format, mediaType, content }` on one line.
+
+`artifact export <id> --pdf` downloads the artifact rendered as a PDF. Without `-o` or `--output-file`, it writes in the current directory using the `Content-Disposition` filename only when it matches the safe `.pdf` pattern, and otherwise writes `<id>.pdf`. `-o <file>` and `--output-file <file>` choose a destination; `-o -` writes the PDF bytes to stdout. Plain success prints `Saved <file> (<n> bytes)`, and `--json` prints one `{"id":...,"file":...,"bytes":...}` line. An existing file is overwritten, and a directory target is refused. Errors use the API's normal JSON, including `404 ARTIFACT_NOT_FOUND`, `413 CONTENT_TOO_LARGE`, `415 UNSUPPORTED_FILE_TYPE`, `422 CONTENT_TOO_COMPLEX`, and `503 RENDER_UNAVAILABLE`.
 
 `list` prints the caller's artifacts, one per line: the id, the type (`tech_spec` or `general`), the stored format (`html` or `markdown`), `private` or `org_shared`, then the library name. factrove 0.1.1 printed the id, type, access, and name, without the stored format. A null name uses `{id}.html` or `{id}.md`. An empty list prints nothing. `--view org` lists organization-shared artifacts in the caller's current organization, and is an empty list when the caller has no current organization. `--type tech_spec` or `--type general` keeps only that type. Omit `--type` to list every type. A coding agent that needs context should run `list --type tech_spec` and leave `general` artifacts out. `--json` prints the `{ items }` envelope on one line. Each item includes `type`.
 

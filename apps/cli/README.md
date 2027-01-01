@@ -2,7 +2,7 @@
 
 Share HTML artifacts with humans. Reuse artifact context for future agents.
 
-Command-line client for [Factrove](https://github.com/magnificode-ltd/factrove). `factrove` and `ftrv` are the same program. The CLI uploads HTML and Markdown files, lists artifacts, prints content, and manages public links. Markdown uploads need factrove 0.1.2 or later. An upload can set `--type tech_spec`. The default type is `general`. `tech_spec` is for specs, design docs, and plans a coding agent should read as context. `general` usually should not be fetched for that. `list` prints the type and can filter with `--type`. A coding agent should use `list --type tech_spec`. `update <id> --type <type>` changes the type of an existing artifact. It talks to an HTTP API. It does not open a database or object storage itself.
+Command-line client for [Factrove](https://github.com/magnificode-ltd/factrove). `factrove` and `ftrv` are the same program. The CLI uploads HTML and Markdown files, lists artifacts, prints content, exports PDFs with `factrove artifact export <id> --pdf`, and manages public links. Markdown uploads need factrove 0.1.2 or later. An upload can set `--type tech_spec`. The default type is `general`. `tech_spec` is for specs, design docs, and plans a coding agent should read as context. `general` usually should not be fetched for that. `list` prints the type and can filter with `--type`. A coding agent should use `list --type tech_spec`. `update <id> --type <type>` changes the type of an existing artifact. It talks to an HTTP API. It does not open a database or object storage itself.
 
 ## Install
 

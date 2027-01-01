@@ -81,6 +81,7 @@
               "cli-reference/help",
               "cli-reference/upload",
               "cli-reference/get",
+              "cli-reference/export",
               "cli-reference/share",
               "cli-reference/list",
               "cli-reference/rename",

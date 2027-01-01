@@ -149,6 +149,19 @@ export class ArtifactsController {
     return sendOpenedContent(response, opened, this.artifacts.framingOrigins(), presentation === "viewer");
   }
 
+  @Get(":id/export.pdf")
+  async exportPdf(
+    @Req() request: HeaderRequest,
+    @Param("id") id: string,
+    @Res({ passthrough: true }) response: HeaderResponse,
+  ): Promise<StreamableFile> {
+    const exported = await this.artifacts.exportPdf(request, parseArtifactId(id));
+    response.setHeader("Content-Type", "application/pdf");
+    response.setHeader("Content-Disposition", `attachment; filename="${exported.filename}"`);
+    response.setHeader("Cache-Control", "private, no-store");
+    return new StreamableFile(exported.pdf, { type: "application/pdf" });
+  }
+
   @Get(":id/share")
   async shareState(@Req() request: HeaderRequest, @Param("id") id: string): Promise<ShareEnvelope> {
     const share = await this.artifacts.shareState(request, parseArtifactId(id));

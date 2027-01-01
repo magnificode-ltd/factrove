@@ -126,7 +126,7 @@ describe("viewer bar", () => {
     expect(container.textContent).not.toContain("Share with Local Organization");
 
     await openMenu(container);
-    expect(itemNames()).toEqual(["Rename", "Change type", "Copy ID", "View raw", "Download", "Share with Local Organization", "Docs", "Source code", "Delete"]);
+    expect(itemNames()).toEqual(["Rename", "Change type", "Copy ID", "View raw", "Download", "Export PDF", "Share with Local Organization", "Docs", "Source code", "Delete"]);
     const items = [...document.querySelectorAll('[role="menuitem"]')];
     expect(items.at(-1)?.className).toContain("text-destructive");
     expect(document.querySelectorAll('[role="separator"]')).toHaveLength(1);
@@ -139,14 +139,14 @@ describe("viewer bar", () => {
       screen({ owner: true, accessType: "org_shared" })
     );
     await openMenu(shared);
-    expect(itemNames()).toEqual(["Rename", "Change type", "Copy ID", "View raw", "Download", "Make private", "Docs", "Source code", "Delete"]);
+    expect(itemNames()).toEqual(["Rename", "Change type", "Copy ID", "View raw", "Download", "Export PDF", "Make private", "Docs", "Source code", "Delete"]);
 
     act(() => {
       root?.unmount();
     });
     const reader = render(screen({ owner: false }));
     await openMenu(reader);
-    expect(itemNames()).toEqual(["Copy ID", "View raw", "Download", "Docs", "Source code"]);
+    expect(itemNames()).toEqual(["Copy ID", "View raw", "Download", "Export PDF", "Docs", "Source code"]);
     expect(document.querySelectorAll('[role="separator"]')).toHaveLength(0);
 
     act(() => {
@@ -154,6 +154,6 @@ describe("viewer bar", () => {
     });
     const noOrg = render(screen({ owner: true, organization: null }));
     await openMenu(noOrg);
-    expect(itemNames()).toEqual(["Rename", "Change type", "Copy ID", "View raw", "Download", "Docs", "Source code", "Delete"]);
+    expect(itemNames()).toEqual(["Rename", "Change type", "Copy ID", "View raw", "Download", "Export PDF", "Docs", "Source code", "Delete"]);
   });
 });
