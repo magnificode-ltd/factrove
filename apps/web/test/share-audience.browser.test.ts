@@ -81,7 +81,7 @@ describe("sharing audience in a browser", () => {
           await popover.getByTestId("share-url").waitFor();
           await expectFocused(publicLink);
           expect(await writes(page)).toEqual(["POST"]);
-          expect(await badge.innerText()).toBe("Private + public link");
+          expect(await badge.innerText()).toBe("Public link");
           await expectInside(page, popover, width);
           await saveShot(page, `${view}-${width}-public.png`);
 
@@ -90,6 +90,14 @@ describe("sharing audience in a browser", () => {
           const sharing = page.getByRole("button", { name: "Sharing", exact: true });
           await expectFocused(sharing);
           expect(await badge.evaluate((element) => element.tagName)).toBe("SPAN");
+
+          await badge.hover();
+          const badgeTip = page.getByRole("tooltip");
+          await expect.poll(() => badgeTip.textContent()).toContain("Only you or anyone with the direct link can open it.");
+          await saveShot(page, `${view}-${width}-badge-help.png`);
+          // In steps, because Radix closes on a move after the one that leaves the badge.
+          await page.mouse.move(0, 0, { steps: 5 });
+          await expect.poll(() => badgeTip.count()).toBe(0);
 
           await sharing.click();
           await popover.waitFor();
@@ -116,7 +124,7 @@ describe("sharing audience in a browser", () => {
           await expect.poll(() => badge.innerText()).toBe("Organization + public link");
           await expect.poll(() => publicLink.getAttribute("aria-disabled")).toBeNull();
           await privateOption.click();
-          await expect.poll(() => badge.innerText()).toBe("Private + public link");
+          await expect.poll(() => badge.innerText()).toBe("Public link");
           await expect.poll(() => publicLink.getAttribute("aria-disabled")).toBeNull();
           expect(await privateOption.innerText()).toContain("plus anyone with the public link");
           expect(await popover.getByTestId("share-url").count()).toBe(1);
