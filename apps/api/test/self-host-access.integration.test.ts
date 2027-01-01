@@ -329,10 +329,14 @@ describe("self-host access", () => {
 
   describe("with nothing set", () => {
     it("lets the first person create the organization and nobody after", async () => {
-      expect(await (await get(defaults, "/api/v1/sign-in-options")).json()).toEqual({ google: true, password: true, automaticJoin: false });
+      expect(await (await get(defaults, "/api/v1/sign-in-options")).json()).toEqual({ google: true, password: true, automaticJoin: false, organizationCreation: true });
+      // The seeded local organization is there and does not close creation.
+      expect(await prisma.organization.findMany({ select: { id: true } })).toEqual([{ id: "local-org" }]);
       const first = await passwordSignUp(defaults, "first@example.com");
       const second = await passwordSignUp(defaults, "second@example.com");
       expect((await createOrganization(defaults, first)).status).toBe(201);
+      // The next request sees it, with no restart and nothing cached.
+      expect(await (await get(defaults, "/api/v1/sign-in-options")).json()).toMatchObject({ organizationCreation: false });
       const refused = await createOrganization(defaults, second, "Second");
       expect(refused.status).toBe(403);
       expect(await errorCode(refused)).toBe("ORGANIZATION_CREATION_CLOSED");
@@ -343,9 +347,10 @@ describe("self-host access", () => {
 
   describe("with several organizations allowed", () => {
     it("offers both methods and does not close creation or join anyone", async () => {
-      expect(await (await get(open, "/api/v1/sign-in-options")).json()).toEqual({ google: true, password: true, automaticJoin: false });
+      expect(await (await get(open, "/api/v1/sign-in-options")).json()).toEqual({ google: true, password: true, automaticJoin: false, organizationCreation: true });
       const first = await passwordSignUp(open, "first@example.com");
       expect((await createOrganization(open, first)).status).toBe(201);
+      expect(await (await get(open, "/api/v1/sign-in-options")).json()).toMatchObject({ organizationCreation: true });
       const consumer = await google(open, identity("someone@gmail.com", undefined));
       expect(consumer.error).toBeNull();
       expect(consumer.authorize.searchParams.has("hd")).toBe(false);
@@ -358,7 +363,7 @@ describe("self-host access", () => {
 
   describe("with passwords off", () => {
     it("reports it without naming the domains", async () => {
-      expect(await (await get(company, "/api/v1/sign-in-options")).json()).toEqual({ google: true, password: false, automaticJoin: true });
+      expect(await (await get(company, "/api/v1/sign-in-options")).json()).toEqual({ google: true, password: false, automaticJoin: true, organizationCreation: true });
     });
 
     it("refuses every password route while sessions and API keys keep working", async () => {

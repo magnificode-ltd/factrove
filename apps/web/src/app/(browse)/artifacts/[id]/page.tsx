@@ -1,6 +1,8 @@
 import { redirect } from "next/navigation";
 import { createRequestClient } from "@/api/server-client";
 import { pendingInvitationPath } from "@/auth/pending-invitation";
+import { offersSignUp } from "@/auth/sign-in-options";
+import { serverSignInOptions } from "@/auth/sign-in-options-layout";
 import { loadArtifact } from "@/viewer/load-artifact";
 import { ViewerScreen } from "@/viewer/viewer-screen";
 
@@ -15,5 +17,6 @@ export default async function ArtifactPage({ params }: { params: Promise<{ id: s
   if (state.status === "suspended" && state.redirectTo) {
     redirect(state.redirectTo);
   }
-  return <ViewerScreen state={state} />;
+  const signUpOffered = state.status !== "signed-out" || offersSignUp(await serverSignInOptions());
+  return <ViewerScreen state={state} signUpOffered={signUpOffered} />;
 }

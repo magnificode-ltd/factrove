@@ -24,7 +24,9 @@ export function AuthScreen({
           </section>
           <Card className="bg-white shadow-[0_28px_70px_-36px_color-mix(in_srgb,var(--ink)_45%,transparent)]">
             <CardContent className="grid gap-6">{children}</CardContent>
-            <div className="px-(--card-spacing) pb-(--card-spacing) text-sm text-muted-foreground">{footer}</div>
+            {footer ? (
+              <div className="px-(--card-spacing) pb-(--card-spacing) text-sm text-muted-foreground">{footer}</div>
+            ) : null}
           </Card>
         </main>
       </div>

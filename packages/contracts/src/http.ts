@@ -367,7 +367,7 @@ export const httpOperations: HttpOperation[] = [
     tags: ["Auth"],
     summary: "Return the sign-in methods",
     description:
-      "No credentials. `google` is true when Google sign-in is on: the API process has both GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET, and AUTH_ALLOWED_METHODS is unset or lists google. `password` is false when AUTH_ALLOWED_METHODS leaves password out. `automaticJoin` is true when SINGLE_ORGANIZATION is true and GOOGLE_ALLOWED_DOMAINS is set. The allowed domains are not returned.",
+      "No credentials. `google` is true when Google sign-in is on: the API process has both GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET, and AUTH_ALLOWED_METHODS is unset or lists google. `password` is false when AUTH_ALLOWED_METHODS leaves password out. `automaticJoin` is true when SINGLE_ORGANIZATION is true and GOOGLE_ALLOWED_DOMAINS is set. `organizationCreation` is false when SINGLE_ORGANIZATION is true and an organization exists. The seeded `local` organization does not count. The allowed domains are not returned.",
     security: "none",
     responses: {
       "200": {

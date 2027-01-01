@@ -16,7 +16,7 @@ import { projectNameFor } from "@/projects/format";
 import type { ViewerModel } from "@/viewer/load-artifact";
 import { ViewerMenu } from "@/viewer/viewer-menu";
 
-export function ViewerScreen({ state }: { state: ViewerModel }) {
+export function ViewerScreen({ state, signUpOffered = true }: { state: ViewerModel; signUpOffered?: boolean }) {
   const initialAccess = state.status === "ready" ? state.artifact.accessType : "private";
   const [accessType, setAccessType] = useState<AccessType>(initialAccess);
   const [name, setName] = useState<string | null>(state.status === "ready" ? state.artifact.name : null);
@@ -43,7 +43,7 @@ export function ViewerScreen({ state }: { state: ViewerModel }) {
     );
   }
   if (state.status === "signed-out") {
-    return <SignInGate message={state.message} returnTo={state.returnTo} />;
+    return <SignInGate message={state.message} returnTo={state.returnTo} signUpOffered={signUpOffered} />;
   }
   const title =
     state.status === "ready"

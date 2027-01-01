@@ -206,6 +206,7 @@ If someone else named the organization first, limit who can reach the server, th
 These rules apply while the server keeps one organization:
 
 - Organizations that already exist stay. If there is any, nobody can create another. The `local-org` fixture from `pnpm db:seed` does not count.
+- Once creation is closed, the web app stops showing **Create account**. The sign-in page reached from an invitation still offers it while passwords are on. This only hides the links: `/signup` still works.
 - People join automatically only when `SINGLE_ORGANIZATION` is on, `GOOGLE_ALLOWED_DOMAINS` is set, and exactly one organization exists. With more than one, nobody joins and owners send invitations.
 - Only a Google sign-in makes a session eligible. A password session does not join, even on an account with Google linked. A person who was already signed in when you turned this on joins at their next Google sign-in.
 - Joining automatically removes the account's password and any unused password reset, and signs out every other session of that account. Someone else may have registered the address with a password before its owner arrived. Where passwords are on, **Forgot password** sets a new one. Accepting an invitation yourself does not do this.

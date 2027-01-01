@@ -9,6 +9,7 @@ import {
   type SignInOptions,
 } from "@factrove/contracts";
 import { ActorService } from "../auth/actor.service.js";
+import { CreateFirstOrganizationService } from "../auth/create-first-organization.js";
 import { API_CONFIG, automaticJoinEnabled, type ApiConfig } from "../services/api-config.js";
 
 type HeaderRequest = {
@@ -20,6 +21,7 @@ export class ContextController {
   constructor(
     @Inject(ActorService) private readonly actors: ActorService,
     @Inject(API_CONFIG) private readonly config: ApiConfig,
+    @Inject(CreateFirstOrganizationService) private readonly organizations: CreateFirstOrganizationService,
   ) {}
 
   @Get("health")
@@ -29,11 +31,13 @@ export class ContextController {
 
   // Public. The web app asks before sign-in which methods to offer.
   @Get("sign-in-options")
-  signInOptions(): SignInOptions {
+  async signInOptions(): Promise<SignInOptions> {
     return signInOptionsSchema.parse({
       google: this.config.google !== null,
       password: this.config.passwordSignIn !== false,
       automaticJoin: automaticJoinEnabled(this.config),
+      // The methods come from configuration, so they are still answered when the database is not.
+      organizationCreation: await this.organizations.creationOpen().catch(() => true),
     });
   }
 

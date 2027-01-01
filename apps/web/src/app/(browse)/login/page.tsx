@@ -8,7 +8,8 @@ import { GoogleSignIn, OAuthErrorNotice, SignInOptionsUnavailable } from "@/comp
 import { Button } from "@/components/ui/button";
 import { authClient } from "@/auth/client";
 import { parseAuthError, type AuthFieldErrors } from "@/auth/form-errors";
-import { authPageHref, safeNextPath } from "@/auth/return-path";
+import { authPageHref, invitationReturnPath, safeNextPath } from "@/auth/return-path";
+import { offersSignUp } from "@/auth/sign-in-options";
 import { useSignInOptions } from "@/auth/sign-in-options-context";
 
 export default function LoginPage() {
@@ -27,6 +28,21 @@ function LoginForm() {
   const [pending, setPending] = useState(false);
   const { options, failed } = useSignInOptions();
   const passwordSignIn = options?.password !== false;
+  // An invited person may need an account even when no one else can use a new one.
+  const invited = invitationReturnPath(next) !== null;
+  const footer = passwordSignIn && (invited || offersSignUp(options)) ? (
+    <>
+      New here?{" "}
+      <a className="font-semibold text-foreground underline-offset-4 hover:underline" href={authPageHref("signup", next)}>
+        Create an account
+      </a>
+    </>
+  ) : !passwordSignIn && (invited || options?.organizationCreation || options?.automaticJoin) ? (
+    "New here? Continuing with Google creates your account."
+  ) : options?.automaticJoin && options.google ? null : (
+    // Automatic joining makes a Google account usable, so nothing above says an invitation is needed.
+    "New here? Ask an owner to invite you."
+  );
 
   async function onSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -69,14 +85,7 @@ function LoginForm() {
     <AuthScreen
       title="Sign in"
       lede="Sign in to your Factrove library."
-      footer={passwordSignIn ? (
-        <>
-          New here?{" "}
-          <a className="font-semibold text-foreground underline-offset-4 hover:underline" href={authPageHref("signup", next)}>
-            Create an account
-          </a>
-        </>
-      ) : "New here? Continuing with Google creates your account."}
+      footer={footer}
     >
       <OAuthErrorNotice code={params.get("error")} passwordSignIn={passwordSignIn} />
       {passwordSignIn ? <form className="grid gap-5" onSubmit={onSubmit} noValidate>
