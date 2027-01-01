@@ -174,6 +174,7 @@ export function ArtifactCard({
               artifactId={artifact.id}
               accessType={accessType}
               shared={share.shared}
+              passwordProtected={share.passwordProtected}
               variant={accessType === "private" && !share.shared ? "secondary" : "default"}
               className="ft-access h-6 focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-peri-d"
             />

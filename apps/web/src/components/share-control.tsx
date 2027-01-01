@@ -173,7 +173,7 @@ export function ShareControl({
               className={cn(dense ? "h-8" : "h-10", "sm:min-w-28", primary || share.shared ? "" : "bg-white")}
               aria-controls={panelId}
             >
-              {share.passwordProtected ? <LockKeyhole aria-hidden="true" /> : <Link2 aria-hidden="true" />}
+              <Link2 aria-hidden="true" />
               {shareToggleLabel(pending, share.shared)}
               {share.passwordProtected ? <span className="sr-only">, password protected</span> : null}
             </Button>
