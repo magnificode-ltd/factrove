@@ -10,6 +10,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 const query = vi.hoisted(() => ({ value: "" }));
 const signUpEmail = vi.fn();
 
+vi.mock("@/auth/sign-in-options", () => ({
+  googleSignInEnabled: () => Promise.resolve(false),
+}));
+
 vi.mock("next/navigation", () => ({
   useSearchParams: () => new URLSearchParams(query.value),
 }));

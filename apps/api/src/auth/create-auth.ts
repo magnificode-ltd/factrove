@@ -63,6 +63,8 @@ export type CreateAuthInput = {
   // Unset skips the signup check. Sign-in and password reset never use it.
   turnstileSecret?: string | null;
   turnstileFetch?: typeof fetch;
+  // Unset leaves Google sign-in off.
+  google?: { clientId: string; clientSecret: string } | null;
   // Unset skips the check. Called before an organization API key is created.
   organizationAccess?: (organizationId: string) => Promise<"active" | "suspended">;
 };
@@ -154,6 +156,35 @@ export function createAuth(input: CreateAuthInput): FactroveAuth {
           });
       },
     },
+    // Implicit account linking keeps Better Auth's defaults on purpose. Google must
+    // report a verified email, and the local email must already be verified. Do not
+    // add google to trustedProviders or set requireLocalEmailVerified to false:
+    // someone could register another person's address first and keep a password
+    // on the account that person later reaches through Google.
+    ...(input.google
+      ? {
+          socialProviders: {
+            google: {
+              clientId: input.google.clientId,
+              clientSecret: input.google.clientSecret,
+              includeGrantedScopes: false,
+              // Without this, Google can silently reuse the account someone is trying to change.
+              prompt: "select_account",
+            },
+          },
+          // A password reset does not remove a linked Google identity. An account created
+          // from an unverified address would stay open to its creator after the owner
+          // of that address recovers it, so that identity is refused.
+          user: {
+            validateUserInfo: ({ user, source }) =>
+              source.method === "oauth" && user.emailVerified !== true
+                ? { error: "email_not_verified" }
+                : undefined,
+          },
+          // A callback that cannot read its own state has no per-request error URL.
+          onAPIError: { errorURL: new URL("/login", input.webOrigin).toString() },
+        }
+      : {}),
     telemetry: { enabled: false },
     rateLimit: {
       enabled: true,
@@ -162,6 +193,8 @@ export function createAuth(input: CreateAuthInput): FactroveAuth {
       customRules: {
         "/sign-in/email": { window: 60, max: 10 },
         "/sign-up/email": { window: 60, max: 10 },
+        // Without a rule, Better Auth allows 3 sign-in requests per 10 seconds.
+        "/sign-in/social": { window: 60, max: 10 },
         "/request-password-reset": {
           window: PASSWORD_RESET_REQUEST_WINDOW_SECONDS,
           max: PASSWORD_RESET_REQUEST_MAX,
@@ -194,6 +227,15 @@ export function createAuth(input: CreateAuthInput): FactroveAuth {
     // Account creation sends the welcome email. It is not an organization invite.
     // The address is stored in lower case and a plus tag is kept (name+tag@host).
     databaseHooks: {
+      // Factrove does not call Google APIs, so provider tokens are never stored.
+      account: {
+        create: {
+          before: async (account) => ({ data: withoutProviderTokens(account) }),
+        },
+        update: {
+          before: async (account) => ({ data: withoutProviderTokens(account) }),
+        },
+      },
       session: {
         create: {
           // A user with exactly one membership signs in to that organization.
@@ -235,6 +277,7 @@ export function createAuth(input: CreateAuthInput): FactroveAuth {
     hooks: {
       before: createAuthMiddleware(async (ctx) => {
         rejectClosedOrganizationAction(ctx.path);
+        rejectExtendedSocialRequest(ctx.path, ctx.body);
         if (isEmailSignUp(ctx.path)) {
           await enforceSignupTurnstile({
             secret: input.turnstileSecret ?? null,
@@ -327,6 +370,39 @@ export function createAuth(input: CreateAuthInput): FactroveAuth {
     handler: (request) => keyRequest.run({ lifetimeDefaulted: false }, () => auth.handler(request)),
     api: auth.api,
   };
+}
+
+const PROVIDER_TOKEN_FIELDS = [
+  "accessToken",
+  "refreshToken",
+  "idToken",
+  "accessTokenExpiresAt",
+  "refreshTokenExpiresAt",
+] as const;
+
+function withoutProviderTokens<T extends object>(account: T): T {
+  const data = { ...account } as Record<string, unknown>;
+  for (const field of PROVIDER_TOKEN_FIELDS) {
+    if (data[field] !== undefined) {
+      data[field] = null;
+    }
+  }
+  return data as T;
+}
+
+// Only the redirect flow with the basic openid, email, and profile scopes is used.
+// A caller cannot widen the scopes, add authorization parameters, or post a token.
+function rejectExtendedSocialRequest(path: string | undefined, body: unknown): void {
+  if (path !== "/sign-in/social" && path !== "/link-social") {
+    return;
+  }
+  if (typeof body !== "object" || body === null) {
+    return;
+  }
+  const extended = ["scopes", "additionalParams", "idToken"].some((field) => field in body);
+  if (extended) {
+    throw new APIError("BAD_REQUEST", { message: "This sign-in option is not available." });
+  }
 }
 
 function activeOrganizationIdFrom(value: unknown): string | null {

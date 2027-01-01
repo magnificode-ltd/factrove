@@ -442,6 +442,8 @@ describe("local runtime", () => {
     assert.match(compose, /POSTHOG_HOST: \$\{POSTHOG_HOST:-https:\/\/us\.i\.posthog\.com\}/);
     assert.match(compose, /TURNSTILE_SITE_KEY: \$\{TURNSTILE_SITE_KEY:-\}/);
     assert.match(compose, /TURNSTILE_SECRET_KEY: \$\{TURNSTILE_SECRET_KEY:-\}/);
+    assert.match(compose, /GOOGLE_CLIENT_ID: \$\{GOOGLE_CLIENT_ID:-\}/);
+    assert.match(compose, /GOOGLE_CLIENT_SECRET: \$\{GOOGLE_CLIENT_SECRET:-\}/);
     assert.match(compose, /FACTROVE_MCP_ENABLED: \$\{FACTROVE_MCP_ENABLED:-\}/);
     assert.equal(compose.includes("phc_"), false);
     const apiExample = readFileSync(join(repoRoot, "apps/api/.env.example"), "utf8");
@@ -451,6 +453,8 @@ describe("local runtime", () => {
     assert.match(apiExample, /^# POSTHOG_HOST=https:\/\/us\.i\.posthog\.com$/m);
     assert.match(apiExample, /^# TURNSTILE_SITE_KEY=$/m);
     assert.match(apiExample, /^# TURNSTILE_SECRET_KEY=$/m);
+    assert.match(apiExample, /^# GOOGLE_CLIENT_ID=$/m);
+    assert.match(apiExample, /^# GOOGLE_CLIENT_SECRET=$/m);
     for (const line of apiExample.split("\n")) {
       if (line.includes("phc_") && !line.trimStart().startsWith("#")) {
         assert.fail(`apps/api/.env.example sets a PostHog key: ${line}`);

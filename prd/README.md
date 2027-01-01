@@ -6,7 +6,7 @@
 | --- | --- |
 | [artifacts.md](artifacts.md) | HTML artifacts, the library, the viewer, replace, rename, and delete |
 | [sharing.md](sharing.md) | Public links and optional link passwords |
-| [auth.md](auth.md) | Email and password sessions |
+| [auth.md](auth.md) | Email and password sessions, and optional Google sign-in |
 | [organizations.md](organizations.md) | The first organization and membership |
 | [entitlements.md](entitlements.md) | Organization access, limits, and the default that allows every action |
 | [api-keys.md](api-keys.md) | Organization API keys |

@@ -31,6 +31,7 @@ const config: ApiConfig = {
   trustedProxies: [],
   shareTokenKey: null,
   turnstileSecret: null,
+  google: null,
   mcpEnabled: true,
   apiKeyRateLimitPerMinute: LIMIT,
   emailTransport: "log",

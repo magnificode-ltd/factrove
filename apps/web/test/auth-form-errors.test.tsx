@@ -13,6 +13,10 @@ const signInEmail = vi.fn();
 const requestPasswordReset = vi.fn();
 const resetPassword = vi.fn();
 
+vi.mock("@/auth/sign-in-options", () => ({
+  googleSignInEnabled: () => Promise.resolve(false),
+}));
+
 vi.mock("next/navigation", () => ({
   useSearchParams: () => new URLSearchParams(query.value),
 }));
