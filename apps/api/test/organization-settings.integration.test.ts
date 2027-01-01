@@ -4,14 +4,12 @@ import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import type { INestApplication } from "@nestjs/common";
-import { Logger } from "@nestjs/common";
 import { Test } from "@nestjs/testing";
 import { PrismaClient } from "@prisma/client";
 import { Client } from "pg";
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { AppModule } from "../src/app.module.js";
 import { configureHttpApp } from "../src/configure-http-app.js";
-import { API_KEY_SHORTENED_PURPOSE } from "../src/mail/api-key-shortened-email.js";
 import { EMAIL_SENDER, type EmailSender, type OutboundEmail } from "../src/mail/email-sender.js";
 import { API_CONFIG, type ApiConfig } from "../src/services/api-config.js";
 import { BLOB_STORE } from "../src/storage/blob-store.js";
@@ -50,21 +48,9 @@ const config: ApiConfig = {
 };
 
 const sent: OutboundEmail[] = [];
-let failSend = false;
-// While set, a send for this feature does not resolve.
-let holdSend: Promise<void> | null = null;
 const sender: EmailSender = {
   async send(message) {
-    if (failSend && message.purpose === API_KEY_SHORTENED_PURPOSE) {
-      throw new Error(`mailbox rejected ${message.to}`);
-    }
-    if (holdSend && message.purpose === API_KEY_SHORTENED_PURPOSE) {
-      await holdSend;
-    }
-    // Signup sends its own verification mail through the same sender.
-    if (message.purpose === API_KEY_SHORTENED_PURPOSE) {
-      sent.push(message);
-    }
+    sent.push(message);
   },
 };
 
@@ -129,12 +115,6 @@ describe("organization settings: API key lifetime limit", () => {
     } else {
       process.env.DATABASE_URL = previousDatabaseUrl;
     }
-  });
-
-  beforeEach(() => {
-    sent.length = 0;
-    failSend = false;
-    holdSend = null;
   });
 
   it("lets any member read, and only an owner with a browser session change, the settings", async () => {
@@ -350,82 +330,16 @@ describe("organization settings: API key lifetime limit", () => {
     }
   });
 
-  it("emails each current creator once with their shortened key names", async () => {
-    const ada = await owner("mail");
-    const bea = await addMember(ada, "Bea Mail");
-    const gone = await addMember(ada, "Gone Mail");
-    const first = await createKey(ada.cookie, "ada-one", null);
-    await createKey(ada.cookie, "ada-two", DAYS_365);
-    await createKey(ada.cookie, "ada-short", DAYS_30);
-    const beaKey = await create(bea.cookie, { name: "bea-one", expiresIn: null });
-    await create(gone.cookie, { name: "gone-one", expiresIn: null });
-    await prisma.member.deleteMany({ where: { userId: gone.userId } });
-
-    expect((await setLimit(ada, DAYS_90)).shortenedApiKeys).toBe(4);
-    await vi.waitFor(() => expect(sent).toHaveLength(2));
-    expect(sent.map((message) => message.to).sort()).toEqual([ada.email, bea.email].sort());
-    const toAda = sent.find((message) => message.to === ada.email);
-    expect(toAda?.text).toContain("ada-one");
-    expect(toAda?.text).toContain("ada-two");
-    expect(toAda?.text).not.toContain("ada-short");
-    expect(toAda?.text).not.toContain("bea-one");
-    expect(toAda?.text).toContain("limited API keys to 90 days");
-    expect(toAda?.text).toContain(`${ORIGIN}/account/api-keys`);
-    const toBea = sent.find((message) => message.to === bea.email);
-    expect(toBea?.text).toContain("bea-one");
-    expect(toBea?.text).not.toContain("ada-one");
-    const stored = await prisma.apikey.findMany({ where: { referenceId: ada.organizationId } });
-    for (const message of sent) {
-      expect(`${message.text}${message.html}`).not.toContain(first.secret);
-      expect(`${message.text}${message.html}`).not.toContain(beaKey.body.key);
-      for (const row of stored) {
-        expect(`${message.text}${message.html}`).not.toContain(row.key);
-      }
-    }
-
+  it("sends no mail when saving a limit shortens a key", async () => {
+    const ada = await owner("no-mail");
+    const key = await createKey(ada.cookie, "cli", null);
+    // Signup sends its own mail through the same sender.
+    await vi.waitFor(() => expect(sent.some((message) => message.to === ada.email)).toBe(true));
     sent.length = 0;
-    await setLimit(ada, DAYS_90);
-    await setLimit(ada, DAYS_365);
-    await setLimit(ada, null);
-    expect(sent).toEqual([]);
-  });
-
-  it("keeps the saved limit when mail fails, and logs no personal data", async () => {
-    const ada = await owner("mail-failure");
-    const key = await createKey(ada.cookie, "secret-project-name", null);
-    failSend = true;
-    const logged = vi.spyOn(Logger.prototype, "error").mockImplementation(() => undefined);
-    try {
-      const saved = await call("PATCH", "/organization/settings", ada.cookie, { apiKeyMaxExpiresIn: DAYS_30 });
-      expect(saved.status).toBe(200);
-      expect(saved.body.shortenedApiKeys).toBe(1);
-      const lines = await vi.waitFor(() => {
-        const text = logged.mock.calls.map((args) => args.join(" ")).join("\n");
-        expect(text).toContain(`API key expiry change failed for organization ${ada.organizationId} user ${ada.userId}.`);
-        return text;
-      });
-      expect(lines).not.toContain(ada.email);
-      expect(lines).not.toContain(ada.name);
-      expect(lines).not.toContain("secret-project-name");
-    } finally {
-      logged.mockRestore();
-    }
-    expect(await storedLimit(ada.organizationId)).toBe(DAYS_30);
+    expect((await setLimit(ada, DAYS_30)).shortenedApiKeys).toBe(1);
     expectNear(await storedExpiry(key.id), DAYS_30);
-  });
-
-  it("answers the save while the mail provider has not", async () => {
-    const ada = await owner("slow-mail");
-    await createKey(ada.cookie, "cli", null);
-    let release = () => {};
-    holdSend = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const saved = await setLimit(ada, DAYS_30);
-    expect(saved.shortenedApiKeys).toBe(1);
+    await new Promise((resolve) => setTimeout(resolve, 100));
     expect(sent).toEqual([]);
-    release();
-    await vi.waitFor(() => expect(sent.map((message) => message.to)).toEqual([ada.email]));
   });
 
   async function signUpPerson(name: string): Promise<Person> {

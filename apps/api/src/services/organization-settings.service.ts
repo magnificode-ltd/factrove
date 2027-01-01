@@ -1,4 +1,4 @@
-import { Inject, Injectable, Logger } from "@nestjs/common";
+import { Inject, Injectable } from "@nestjs/common";
 import {
   ORGANIZATION_SETTINGS_REQUEST_MESSAGE,
   apiKeyMaxExpiresInChoiceSchema,
@@ -16,7 +16,6 @@ import {
   type ShortenableApiKey,
 } from "../database/repositories/organizations.repository.js";
 import { PrismaService } from "../database/index.js";
-import { InviteMailer } from "../mail/invite-mailer.js";
 import { ApiErrorException } from "./api-error.js";
 
 const SESSION_MESSAGE = "Organization settings require a browser session.";
@@ -26,13 +25,10 @@ type SessionActor = ActorWithOrganization & { sessionId: string };
 
 @Injectable()
 export class OrganizationSettingsService {
-  private readonly logger = new Logger(OrganizationSettingsService.name);
-
   constructor(
     @Inject(ActorService) private readonly actors: ActorService,
     @Inject(PrismaService) private readonly prisma: PrismaService,
     @Inject(OrganizationsRepository) private readonly organizations: OrganizationsRepository,
-    @Inject(InviteMailer) private readonly mailer: InviteMailer,
   ) {}
 
   async read(request: HeaderSource): Promise<OrganizationSettings> {
@@ -77,62 +73,25 @@ export class OrganizationSettingsService {
     }
     const proposed = parsed.data.apiKeyMaxExpiresIn;
     const organizationId = actor.organization.id;
-    const result = await this.prisma.$transaction(
+    return this.prisma.$transaction(
       async (tx) => {
         // Lock order: the acting user, the organization, the membership, then
         // API keys. The organization lock also holds back a key insert.
         await this.lockOwner(tx, actor);
         const current = await this.organizations.apiKeyMaxExpiresIn(tx, organizationId) as ApiKeyMaxExpiresIn;
         const next = proposed === undefined ? current : proposed;
-        let shortened: ShortenableApiKey[] = [];
+        let shortenedApiKeys = 0;
         if (next !== current) {
           await this.organizations.setApiKeyMaxExpiresIn(tx, organizationId, next);
           if (shortensKeys(current, next)) {
-            shortened = await this.organizations.shortenApiKeys(tx, organizationId, next);
+            shortenedApiKeys = await this.organizations.shortenApiKeys(tx, organizationId, next);
           }
         }
-        return { settings: { apiKeyMaxExpiresIn: next }, shortened };
+        return { settings: { apiKeyMaxExpiresIn: next }, shortenedApiKeys };
       },
       // Each statement after the organization lock sees keys inserted before it.
       { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted },
     );
-    const maxExpiresIn = result.settings.apiKeyMaxExpiresIn;
-    if (maxExpiresIn !== null) {
-      await this.notifyCreators(actor, maxExpiresIn, result.shortened);
-    }
-    return { settings: result.settings, shortenedApiKeys: result.shortened.length };
-  }
-
-  // Runs after commit and only queues. A failure here does not change the
-  // saved limit or reach the caller.
-  private async notifyCreators(
-    actor: SessionActor,
-    maxExpiresIn: number,
-    shortened: ShortenableApiKey[],
-  ): Promise<void> {
-    if (shortened.length === 0) {
-      return;
-    }
-    const organizationId = actor.organization.id;
-    try {
-      const contacts = await this.organizations.memberContacts(this.prisma, organizationId, creatorIds(shortened));
-      for (const contact of contacts) {
-        const keys = shortened.filter((row) => createdByUserIdFrom(row.metadata) === contact.userId);
-        const expiresAt = keys[0]?.expiresAt;
-        if (!expiresAt) {
-          continue;
-        }
-        this.mailer.queueApiKeyShortened({
-          email: contact.email,
-          organizationName: actor.organization.name,
-          keyNames: keys.map((key) => key.name ?? "API key"),
-          maxDays: maxExpiresIn / (24 * 60 * 60),
-          expiresAt,
-        }, { organizationId, userId: contact.userId });
-      }
-    } catch {
-      this.logger.error(`API key expiry emails failed for organization ${organizationId}.`);
-    }
   }
 
   private async lockOwner(tx: Prisma.TransactionClient, actor: SessionActor): Promise<void> {

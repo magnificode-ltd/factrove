@@ -82,12 +82,6 @@ export type ShortenableApiKey = {
   expiresAt: Date;
 };
 
-export type MemberContact = {
-  userId: string;
-  name: string;
-  email: string;
-};
-
 export type MemberRemovalAuditInput = {
   id: string;
   organizationId: string;
@@ -142,27 +136,13 @@ export class OrganizationsRepository {
     `;
   }
 
-  async shortenApiKeys(db: InvitationDb, organizationId: string, maxExpiresIn: number): Promise<ShortenableApiKey[]> {
-    return db.$queryRaw<ShortenableApiKey[]>`
+  // Returns the number of keys shortened.
+  async shortenApiKeys(db: InvitationDb, organizationId: string, maxExpiresIn: number): Promise<number> {
+    return db.$executeRaw`
       UPDATE apikey
       SET "expiresAt" = ${lifetimeEndSql(maxExpiresIn)},
           "updatedAt" = date_trunc('milliseconds', CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
       WHERE ${overLifetimeSql(organizationId, maxExpiresIn)}
-      RETURNING id, name, metadata, "expiresAt"
-    `;
-  }
-
-  // Only people who are members of this organization now.
-  async memberContacts(db: InvitationDb, organizationId: string, userIds: readonly string[]): Promise<MemberContact[]> {
-    if (userIds.length === 0) {
-      return [];
-    }
-    return db.$queryRaw<MemberContact[]>`
-      SELECT u.id AS "userId", u.name, u.email
-      FROM member AS m
-      JOIN "user" AS u ON u.id = m."userId"
-      WHERE m."organizationId" = ${organizationId}
-        AND m."userId" IN (${Prisma.join([...userIds])})
     `;
   }
 
