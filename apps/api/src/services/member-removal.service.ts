@@ -7,6 +7,7 @@ import {
   type MemberRemovalResult,
 } from "@factrove/contracts";
 import { Prisma } from "@prisma/client";
+import { normalizeInvitationEmail } from "../auth/invitation-token.js";
 import { ActorService, type HeaderSource } from "../auth/actor.service.js";
 import {
   OrganizationsRepository,
@@ -256,6 +257,11 @@ export class MemberRemovalService {
       throw new ApiErrorException(409, "MEMBER_CHANGED", CHANGED_MESSAGE);
     }
     await this.organizations.invalidateMemberApiKeys(tx, actor.organization.id, target.userId, target.id);
+    // Written whatever the sign-in settings are, so turning automatic joining on later
+    // does not readmit someone removed before that.
+    await this.organizations.blockJoin(tx, actor.organization.id, target.userId);
+    // An invitation sent before the removal must not bring them back.
+    await this.organizations.cancelInvitationsFor(tx, actor.organization.id, normalizeInvitationEmail(target.email));
     return {
       auditId,
       organizationId: actor.organization.id,

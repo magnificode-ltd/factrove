@@ -28,6 +28,16 @@ export function CreateOrganizationForm() {
       await createWebClient().createOrganization(name);
       window.location.assign("/");
     } catch (caught) {
+      // Another person created the organization first, or this account already joined it.
+      // The next page says what to do.
+      if (caught instanceof FactroveApiError && caught.code === "ORGANIZATION_EXISTS") {
+        window.location.assign("/");
+        return;
+      }
+      if (caught instanceof FactroveApiError && caught.code === "ORGANIZATION_CREATION_CLOSED") {
+        window.location.assign("/onboarding");
+        return;
+      }
       setPending(false);
       const failure = organizationFailure(caught);
       setFieldErrors(failure.fields);

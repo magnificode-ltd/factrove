@@ -17,7 +17,6 @@ import {
 } from "@factrove/contracts";
 import { Prisma } from "@prisma/client";
 import {
-  consumeInvitation,
   createInvitationToken,
   expireStalePendingInvitations,
   hashInvitationToken,
@@ -28,6 +27,7 @@ import {
 } from "../auth/invitation-token.js";
 import { readAssignedClientIp } from "../auth/client-ip.js";
 import { ActorService, type ActorWithOrganization, type HeaderSource } from "../auth/actor.service.js";
+import { INVALID_INVITATION_MESSAGE, OrganizationJoinService } from "../auth/organization-join.service.js";
 import { OrganizationsRepository, type InvitationRecord } from "../database/repositories/organizations.repository.js";
 import { PrismaService } from "../database/index.js";
 import { InviteMailer } from "../mail/invite-mailer.js";
@@ -43,7 +43,6 @@ const ALREADY_MEMBER_MESSAGE = "That person is already a member of this organiza
 const PENDING_MESSAGE = "An invitation for this email is already pending.";
 const CLOSED_MESSAGE = "Send a new invitation.";
 const NOT_FOUND_MESSAGE = "Invitation was not found.";
-const INVALID_MESSAGE = "This invitation link is not valid.";
 const MISMATCH_MESSAGE = "Sign in with the invited email address.";
 const VERIFICATION_MESSAGE = "Confirm your email address before joining this organization.";
 const EXISTS_MESSAGE = "You already belong to an organization.";
@@ -70,6 +69,7 @@ export class OrganizationMembershipService {
     @Inject(InviteMailer) private readonly mailer: InviteMailer,
     @Inject(API_CONFIG) private readonly config: ApiConfig,
     @Inject(ENTITLEMENTS) private readonly entitlements: Entitlements,
+    @Inject(OrganizationJoinService) private readonly joins: OrganizationJoinService,
   ) {}
 
   async list(request: HeaderSource, query: { limit?: string; cursor?: string }): Promise<InvitationList> {
@@ -201,6 +201,9 @@ export class OrganizationMembershipService {
       }
       await this.entitlements.assert(actor.organization.id, "members.invite", tx, { invitationId: row.id });
       const email = normalizeInvitationEmail(row.email);
+      if (await this.organizations.emailHasMembership(tx, actor.organization.id, email)) {
+        throw new ApiErrorException(409, "ALREADY_MEMBER", ALREADY_MEMBER_MESSAGE);
+      }
       await this.rejectCooldown(tx, actor.organization.id, email);
       if (await this.organizations.pendingId(tx, actor.organization.id, email, row.id)) {
         throw new ApiErrorException(409, "INVITATION_PENDING", PENDING_MESSAGE);
@@ -248,7 +251,7 @@ export class OrganizationMembershipService {
     const token = readInvitationToken(body);
     const preview = await this.organizations.previewByHash(this.prisma, hashInvitationToken(token));
     if (!preview) {
-      throw new ApiErrorException(404, "INVITATION_INVALID", INVALID_MESSAGE);
+      throw new ApiErrorException(404, "INVITATION_INVALID", INVALID_INVITATION_MESSAGE);
     }
     return {
       organization: { name: preview.organizationName },
@@ -271,7 +274,7 @@ export class OrganizationMembershipService {
     const token = readInvitationToken(body);
     const invitationId = await this.organizations.findIdByHash(this.prisma, hashInvitationToken(token));
     if (invitationId === null) {
-      throw new ApiErrorException(404, "INVITATION_INVALID", INVALID_MESSAGE);
+      throw new ApiErrorException(404, "INVITATION_INVALID", INVALID_INVITATION_MESSAGE);
     }
     return this.prisma.$transaction(async (tx) => {
       // Same first lock as creating an organization: the acting user row.
@@ -283,11 +286,11 @@ export class OrganizationMembershipService {
       // Organization before invitation. A send already holds this row, and the
       // member insert needs it too. Taking the invitation first deadlocks.
       if (!(await this.organizations.lockInvitationOrganization(tx, invitationId))) {
-        throw new ApiErrorException(404, "INVITATION_INVALID", INVALID_MESSAGE);
+        throw new ApiErrorException(404, "INVITATION_INVALID", INVALID_INVITATION_MESSAGE);
       }
       const row = await this.organizations.lockInvitationById(tx, invitationId);
       if (!row || !liveInvitation(row, token)) {
-        throw new ApiErrorException(404, "INVITATION_INVALID", INVALID_MESSAGE);
+        throw new ApiErrorException(404, "INVITATION_INVALID", INVALID_INVITATION_MESSAGE);
       }
       if (!user.emailVerified) {
         throw new ApiErrorException(403, "EMAIL_VERIFICATION_REQUIRED", VERIFICATION_MESSAGE);
@@ -296,35 +299,19 @@ export class OrganizationMembershipService {
         throw new ApiErrorException(403, "INVITATION_EMAIL_MISMATCH", MISMATCH_MESSAGE);
       }
       if (await this.organizations.membershipRole(tx, row.inviterId, row.organizationId) !== "owner") {
-        throw new ApiErrorException(404, "INVITATION_INVALID", INVALID_MESSAGE);
+        throw new ApiErrorException(404, "INVITATION_INVALID", INVALID_INVITATION_MESSAGE);
       }
       if (await this.organizations.membershipCount(tx, actor.user.id) > 0) {
         throw new ApiErrorException(409, "ORGANIZATION_EXISTS", EXISTS_MESSAGE);
       }
-      await this.actors.ensureOrganizationAccessById(row.organizationId, tx);
-      await this.entitlements.assert(row.organizationId, "members.invite", tx, { invitationId: row.id });
-      const organization = await this.organizations.organizationIdentity(tx, row.organizationId);
-      if (!organization) {
-        throw new ApiErrorException(404, "INVITATION_INVALID", INVALID_MESSAGE);
-      }
-      await tx.member.create({
-        data: {
-          id: randomUUID(),
-          organizationId: organization.id,
+      return {
+        organization: await this.joins.admit(tx, {
+          organizationId: row.organizationId,
+          invitationId: row.id,
           userId: actor.user.id,
-          role: "member",
-          createdAt: new Date(),
-        },
-      });
-      const consumed = await consumeInvitation(tx, row.id);
-      if (!consumed) {
-        throw new ApiErrorException(404, "INVITATION_INVALID", INVALID_MESSAGE);
-      }
-      const updated = await this.organizations.activateSession(tx, sessionId, actor.user.id, organization.id);
-      if (updated !== 1) {
-        throw new ApiErrorException(401, "UNAUTHENTICATED", "Sign in to continue.");
-      }
-      return { organization: { id: organization.id, name: organization.name } };
+          sessionId,
+        }),
+      };
     });
   }
 
@@ -469,7 +456,7 @@ function readInvitationToken(body: unknown): string {
     throw new ApiErrorException(400, "INVALID_REQUEST", INVITATION_TOKEN_REQUEST_MESSAGE);
   }
   if (!isInvitationToken(parsed.data.token)) {
-    throw new ApiErrorException(404, "INVITATION_INVALID", INVALID_MESSAGE);
+    throw new ApiErrorException(404, "INVITATION_INVALID", INVALID_INVITATION_MESSAGE);
   }
   return parsed.data.token;
 }

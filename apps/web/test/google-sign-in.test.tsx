@@ -159,7 +159,8 @@ describe("invitation signup with Google", () => {
 });
 
 function answerOptions(body: { google: boolean }) {
-  const request = vi.fn().mockImplementation(async () => Response.json(body));
+  const request = vi.fn().mockImplementation(async () =>
+    Response.json({ password: true, automaticJoin: false, ...body }));
   vi.stubGlobal("fetch", request);
   return request;
 }

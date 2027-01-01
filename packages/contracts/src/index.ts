@@ -423,9 +423,23 @@ export const contextEnvelopeSchema = z.object({
 });
 export const healthEnvelopeSchema = z.object({ status: z.literal("ok") });
 
-// Optional sign-in methods this instance offers. Email and password are always on.
-export const signInOptionsSchema = z.object({ google: z.boolean() });
+// The sign-in methods this instance offers. automaticJoin means a Google sign-in can add a person
+// to the instance's organization, so an invitation link may already be used up.
+export const signInOptionsSchema = z.object({
+  google: z.boolean(),
+  password: z.boolean(),
+  automaticJoin: z.boolean()
+});
 export type SignInOptions = z.infer<typeof signInOptionsSchema>;
+
+// What a signed-in user with no organization can do. join names the organization they can join now.
+export const onboardingStatusSchema = z.object({
+  creation: z.enum(["open", "closed"]),
+  join: z.object({ organization: z.object({ name: z.string() }) }).nullable(),
+  // The Google sign-in is too old to join with. Signing in again makes the join possible.
+  signInAgain: z.boolean()
+});
+export type OnboardingStatus = z.infer<typeof onboardingStatusSchema>;
 
 export type AccessType = z.infer<typeof accessTypeSchema>;
 export type ArtifactType = z.infer<typeof artifactTypeSchema>;

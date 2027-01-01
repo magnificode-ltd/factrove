@@ -6,7 +6,7 @@ People sign in with email and password, or with Google when the instance has it 
 
 ## Current behavior
 
-Better Auth is mounted at `/api/auth` with the official Prisma adapter for PostgreSQL. Email and password are enabled. `requireEmailVerification` is false, and `autoSignIn` is true. Sign-up creates a user and no organization membership. The next step is [organizations.md](organizations.md).
+Better Auth is mounted at `/api/auth` with the official Prisma adapter for PostgreSQL. Email and password are enabled unless `AUTH_ALLOWED_METHODS` leaves out `password`. `requireEmailVerification` is false, and `autoSignIn` is true. Sign-up creates a user and no organization membership. The next step is [organizations.md](organizations.md).
 
 A successful sign-up sends one verification email to the new address. That message also welcomes the person. The link is `WEB_ORIGIN/verify-email?token=...` and lasts one hour. When sign-up started from an invitation, the link also carries `next` set to a same-origin `/invites/accept` path. `/verify-email` returns there after the address is confirmed, and the app does not ask that person to name an organization while that invitation still previews. A leftover path from an invitation that is no longer valid does not follow an ordinary sign-up. An off-site or protocol-relative callback is dropped, and the link stays token-only. Sign-in is allowed before the address is confirmed, and existing accounts are not emailed. Resend is limited to 3 requests per 60 seconds. A resend from the invitation keeps the same return path. A duplicate address does not send another message.
 
@@ -16,7 +16,7 @@ Signup can require a Cloudflare Turnstile token. `TURNSTILE_SECRET_KEY` on the A
 
 ### Google sign-in
 
-`GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` on the API turn it on. Both unset or blank leaves it off. Exactly one set stops startup. The secret is not logged. `GET /api/v1/sign-in-options` is public and returns `{ "google": boolean }`. The web app has no setting of its own: `/login` and `/signup` ask that route and show **Continue with Google** only for `true`. A failed request hides the button.
+`GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` on the API turn it on. Both unset or blank leaves it off. Exactly one set stops startup. The secret is not logged. `GET /api/v1/sign-in-options` is public and returns `{ "google", "password", "automaticJoin" }`, all booleans. It does not list the allowed domains. The web app has no setting of its own: the server layout of `/login`, `/signup`, `/forgot-password`, and `/reset-password` asks that route, so a hidden form is not painted first, and the browser asks again when the server got no answer. If both fail, the email form stays, the Google button is hidden, and the page offers a retry.
 
 The button calls `POST /api/auth/sign-in/social`, limited to 10 requests per 60 seconds per client address. Only the redirect flow with the `openid`, `email`, and `profile` scopes is accepted. A body with `scopes`, `additionalParams`, or `idToken` is `400`, on this route and on `/link-social`. The request sets `prompt=select_account`, so a person can always change Google accounts. Google returns to `API_PUBLIC_ORIGIN/api/auth/callback/google`. The state cookie is `SameSite=Lax`, and the callback is a `GET`, so the cookie-origin check does not apply to it. The return and error URLs are absolute URLs on the web origin and must pass the trusted origins.
 
@@ -28,7 +28,15 @@ A failed callback returns to `/login` or `/signup` with `?error=<code>`. The pag
 
 The access token, refresh token, ID token, and their expiry times are cleared before an account row is written. Factrove does not call Google APIs.
 
-A Google-only user can add a password through forgot password. There is no Google Workspace or email domain restriction.
+A Google-only user can add a password through forgot password, unless passwords are off.
+
+### Allowed methods and domains
+
+`AUTH_ALLOWED_METHODS` is a comma-separated subset of `password` and `google`. Unset or blank keeps password on and Google on when its credentials are set. An unknown value, an empty list, and `google` without credentials stop startup. Without `password`, every route that signs in with, creates, resets, changes, sets, or verifies a password is `403 PASSWORD_SIGN_IN_DISABLED`, including `/delete-user`, and email verification does not sign the person in. Sessions, API keys, and stored password hashes are left alone by the setting itself. An automatic join removes them for that account, see [organizations.md](organizations.md). The web app reads a `sign-in-options` answer without `password` or `automaticJoin`, from an older API during a rolling deploy, as `true` and `false`. A Better Auth upgrade or a new plugin that adds a password route has to add it to that list in `create-auth.ts`.
+
+`GOOGLE_ALLOWED_DOMAINS` is a comma-separated list, lowercased and stored in ASCII form. An invalid entry, or a list while Google is off, stops startup. The check is an exact match against the `hd` claim of the ID token that Google's token endpoint returned, on account creation, every sign-in, and `/link-social`. A missing `hd` is refused whatever the email says. The refusal is `error=domain_not_allowed`. The `hd` authorization parameter (the one domain, or `*` for several) is only a hint, and Better Auth's single-value `hd` option is not used.
+
+With passwords off, an existing account with an unverified email cannot link to Google, and the linking rule is not relaxed. The recovery is the verification link, requested from a session or by `POST /api/auth/send-verification-email`, or an administrator step in the database.
 
 ### Addresses and limits
 

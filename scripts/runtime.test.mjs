@@ -445,6 +445,9 @@ describe("local runtime", () => {
     assert.match(compose, /GOOGLE_CLIENT_ID: \$\{GOOGLE_CLIENT_ID:-\}/);
     assert.match(compose, /GOOGLE_CLIENT_SECRET: \$\{GOOGLE_CLIENT_SECRET:-\}/);
     assert.match(compose, /FACTROVE_MCP_ENABLED: \$\{FACTROVE_MCP_ENABLED:-\}/);
+    assert.match(compose, /AUTH_ALLOWED_METHODS: \$\{AUTH_ALLOWED_METHODS:-\}/);
+    assert.match(compose, /GOOGLE_ALLOWED_DOMAINS: \$\{GOOGLE_ALLOWED_DOMAINS:-\}/);
+    assert.match(compose, /SINGLE_ORGANIZATION: \$\{SINGLE_ORGANIZATION:-\}/);
     assert.equal(compose.includes("phc_"), false);
     const apiExample = readFileSync(join(repoRoot, "apps/api/.env.example"), "utf8");
     assert.match(apiExample, /^# SOURCE_CODE_URL=https:\/\/github\.com\/magnificode-ltd\/factrove$/m);
@@ -455,6 +458,9 @@ describe("local runtime", () => {
     assert.match(apiExample, /^# TURNSTILE_SECRET_KEY=$/m);
     assert.match(apiExample, /^# GOOGLE_CLIENT_ID=$/m);
     assert.match(apiExample, /^# GOOGLE_CLIENT_SECRET=$/m);
+    assert.match(apiExample, /^# AUTH_ALLOWED_METHODS=google$/m);
+    assert.match(apiExample, /^# GOOGLE_ALLOWED_DOMAINS=example\.com$/m);
+    assert.match(apiExample, /^# SINGLE_ORGANIZATION=false$/m);
     for (const line of apiExample.split("\n")) {
       if (line.includes("phc_") && !line.trimStart().startsWith("#")) {
         assert.fail(`apps/api/.env.example sets a PostHog key: ${line}`);

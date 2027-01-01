@@ -18,6 +18,18 @@ export const apiErrorCatalog = [
       "The caller is authenticated and has no organization membership. Product routes and API key create, list, and delete return this until POST /api/v1/onboarding/organization creates the first organization. POST /api/v1/invitations/accept is the authenticated exception: a session with no membership can accept an invitation. Health, public shares, get-session, and sign-out do not return this code."
   },
   {
+    status: 403,
+    code: "ORGANIZATION_CREATION_CLOSED",
+    description:
+      "SINGLE_ORGANIZATION is true and the organization already exists. POST /api/v1/onboarding/organization and POST /api/v1/onboarding/join return this to a signed-in user with no membership who cannot join it. An owner has to invite them."
+  },
+  {
+    status: 403,
+    code: "PASSWORD_SIGN_IN_DISABLED",
+    description:
+      "AUTH_ALLOWED_METHODS leaves password out. Every Better Auth route that signs in with, creates, resets, changes, or verifies a password returns this. Existing sessions and API keys keep working."
+  },
+  {
     status: 409,
     code: "ORGANIZATION_SELECTION_REQUIRED",
     description:

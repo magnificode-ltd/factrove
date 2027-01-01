@@ -1,20 +1,25 @@
-import { signInOptionsSchema } from "@factrove/contracts";
-import { browserApiUrl } from "@/public-config";
+import { signInOptionsSchema, type SignInOptions } from "@factrove/contracts";
 
-// The API is the only place Google sign-in is configured, so the web app asks it.
-// A failed or unexpected answer keeps the button hidden.
-export async function googleSignInEnabled(): Promise<boolean> {
+// The API is the only place sign-in is configured, so the web app asks it.
+// Null means there was no usable answer.
+export async function fetchSignInOptions(baseUrl: string, signal?: AbortSignal): Promise<SignInOptions | null> {
   try {
-    const response = await fetch(`${browserApiUrl()}/api/v1/sign-in-options`, {
+    const response = await fetch(`${baseUrl}/api/v1/sign-in-options`, {
       credentials: "omit",
       cache: "no-store",
+      ...(signal ? { signal } : {}),
     });
     if (!response.ok) {
-      return false;
+      return null;
     }
-    const options = signInOptionsSchema.safeParse(await response.json());
-    return options.success && options.data.google;
+    // An API from before these fields existed, during a rolling deploy, offers passwords
+    // and joins nobody.
+    const body: unknown = await response.json();
+    const options = signInOptionsSchema.safeParse(
+      typeof body === "object" && body !== null ? { password: true, automaticJoin: false, ...body } : body,
+    );
+    return options.success ? options.data : null;
   } catch {
-    return false;
+    return null;
   }
 }

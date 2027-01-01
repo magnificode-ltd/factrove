@@ -5,12 +5,16 @@ import {
   ORGANIZATION_NAME_MESSAGE,
   normalizeOrganizationName,
   type CreateOrganizationResponse,
+  type OnboardingStatus,
 } from "@factrove/contracts";
 import { Prisma } from "@prisma/client";
+import { OrganizationsRepository } from "../database/repositories/organizations.repository.js";
 import { PrismaService } from "../database/index.js";
+import { API_CONFIG, type ApiConfig } from "../services/api-config.js";
 import { ApiErrorException } from "../services/api-error.js";
 import { readAssignedClientIp } from "./client-ip.js";
 import { ActorService, type HeaderSource } from "./actor.service.js";
+import { OrganizationJoinService } from "./organization-join.service.js";
 import { organizationSlugCandidates } from "./organization-slug.js";
 
 type JsonRequest = HeaderSource & {
@@ -19,6 +23,9 @@ type JsonRequest = HeaderSource & {
 
 const WINDOW_MS = 60_000;
 const MAX_ATTEMPTS = 10;
+const CLOSED_MESSAGE = "Ask an owner to invite you.";
+const EXPIRED_MESSAGE = "Continue with Google again to join.";
+const EXISTS_MESSAGE = "You already belong to an organization.";
 
 @Injectable()
 export class CreateFirstOrganizationService {
@@ -27,34 +34,68 @@ export class CreateFirstOrganizationService {
   constructor(
     @Inject(ActorService) private readonly actors: ActorService,
     @Inject(PrismaService) private readonly prisma: PrismaService,
+    @Inject(OrganizationsRepository) private readonly organizations: OrganizationsRepository,
+    @Inject(OrganizationJoinService) private readonly joins: OrganizationJoinService,
+    @Inject(API_CONFIG) private readonly config: ApiConfig,
   ) {}
+
+  async status(request: HeaderSource): Promise<OnboardingStatus> {
+    const { userId, sessionId } = await this.requireSession(request);
+    if (!this.config.singleOrganization || (await this.organizations.realOrganizationIds(this.prisma, 1)).length === 0) {
+      return { creation: "open", join: null, signInAgain: false };
+    }
+    const offer = await this.joins.offer(this.prisma, { userId, sessionId });
+    return {
+      creation: "closed",
+      join: offer?.fresh ? { organization: { name: offer.organization.name } } : null,
+      signInAgain: offer !== null && !offer.fresh,
+    };
+  }
+
+  async join(request: HeaderSource, now = Date.now()): Promise<CreateOrganizationResponse> {
+    this.limit(request, now);
+    const { userId, sessionId } = await this.requireSession(request);
+    const organization = await this.prisma.$transaction(async (tx) => {
+      await this.lockUserWithoutMembership(tx, userId);
+      const joined = await this.joins.joinWithUserLocked(tx, { userId, sessionId });
+      if (!joined) {
+        throw await this.closed(tx, { userId, sessionId });
+      }
+      return joined;
+    });
+    return { organization };
+  }
 
   async create(request: JsonRequest, readBody: () => unknown, now = Date.now()): Promise<CreateOrganizationResponse> {
     this.limit(request, now);
-    const actor = await this.actors.requireActor(request);
-    const sessionId = actor.sessionId;
-    if (actor.via !== "session" || sessionId === null) {
-      throw new ApiErrorException(401, "UNAUTHENTICATED", "Creating an organization requires a browser session.");
-    }
+    const { userId, sessionId } = await this.requireSession(request);
     const name = readOrganizationName(readBody());
     const created = await this.prisma.$transaction(async (tx) => {
-      await tx.$queryRaw`SELECT id FROM "user" WHERE id = ${actor.user.id} FOR UPDATE`;
-      const memberships = await tx.member.count({ where: { userId: actor.user.id } });
-      if (memberships > 0) {
-        throw new ApiErrorException(409, "ORGANIZATION_EXISTS", "You already belong to an organization.");
+      // The advisory lock comes before the user row. Nothing holds a row lock while waiting for it.
+      if (this.config.singleOrganization) {
+        await this.organizations.lockSingleOrganization(tx);
+      }
+      await this.lockUserWithoutMembership(tx, userId);
+      if (this.config.singleOrganization && (await this.organizations.realOrganizationIds(tx, 1)).length > 0) {
+        // Someone else created it first. An eligible person still ends up in it.
+        const joined = await this.joins.joinWithUserLocked(tx, { userId, sessionId });
+        if (joined) {
+          return joined;
+        }
+        throw await this.closed(tx, { userId, sessionId });
       }
       const organization = await insertOrganization(tx, name);
       await tx.member.create({
         data: {
           id: randomUUID(),
           organizationId: organization.id,
-          userId: actor.user.id,
+          userId,
           role: "owner",
           createdAt: new Date(),
         },
       });
       const updated = await tx.session.updateMany({
-        where: { id: sessionId, userId: actor.user.id },
+        where: { id: sessionId, userId },
         data: { activeOrganizationId: organization.id },
       });
       if (updated.count !== 1) {
@@ -63,6 +104,30 @@ export class CreateFirstOrganizationService {
       return organization;
     });
     return { organization: { id: created.id, name: created.name } };
+  }
+
+  private async closed(
+    tx: Prisma.TransactionClient,
+    joiner: { userId: string; sessionId: string },
+  ): Promise<ApiErrorException> {
+    const offer = await this.joins.offer(tx, joiner);
+    const message = offer && !offer.fresh ? EXPIRED_MESSAGE : CLOSED_MESSAGE;
+    return new ApiErrorException(403, "ORGANIZATION_CREATION_CLOSED", message);
+  }
+
+  private async requireSession(request: HeaderSource): Promise<{ userId: string; sessionId: string }> {
+    const actor = await this.actors.requireActor(request);
+    if (actor.via !== "session" || actor.sessionId === null) {
+      throw new ApiErrorException(401, "UNAUTHENTICATED", "Organization setup requires a browser session.");
+    }
+    return { userId: actor.user.id, sessionId: actor.sessionId };
+  }
+
+  private async lockUserWithoutMembership(tx: Prisma.TransactionClient, userId: string): Promise<void> {
+    await this.organizations.lockUser(tx, userId);
+    if (await tx.member.count({ where: { userId } }) > 0) {
+      throw new ApiErrorException(409, "ORGANIZATION_EXISTS", EXISTS_MESSAGE);
+    }
   }
 
   private limit(request: HeaderSource, now: number): void {

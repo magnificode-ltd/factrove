@@ -17,7 +17,8 @@ const api = vi.hoisted(() => ({
   getContext: vi.fn(),
   listArtifacts: vi.fn(),
   getArtifact: vi.fn(),
-  previewInvitation: vi.fn()
+  previewInvitation: vi.fn(),
+  getOnboarding: vi.fn(async () => ({ creation: "open", join: null, signInAgain: false }))
 }));
 const inviteCookie = vi.hoisted(() => ({ value: undefined as string | undefined }));
 

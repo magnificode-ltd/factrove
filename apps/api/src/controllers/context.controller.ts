@@ -9,7 +9,7 @@ import {
   type SignInOptions,
 } from "@factrove/contracts";
 import { ActorService } from "../auth/actor.service.js";
-import { API_CONFIG, type ApiConfig } from "../services/api-config.js";
+import { API_CONFIG, automaticJoinEnabled, type ApiConfig } from "../services/api-config.js";
 
 type HeaderRequest = {
   headers: IncomingHttpHeaders;
@@ -27,10 +27,14 @@ export class ContextController {
     return healthEnvelopeSchema.parse({ status: "ok" });
   }
 
-  // Public. The web app asks before sign-in which optional methods to offer.
+  // Public. The web app asks before sign-in which methods to offer.
   @Get("sign-in-options")
   signInOptions(): SignInOptions {
-    return signInOptionsSchema.parse({ google: this.config.google !== null });
+    return signInOptionsSchema.parse({
+      google: this.config.google !== null,
+      password: this.config.passwordSignIn !== false,
+      automaticJoin: automaticJoinEnabled(this.config),
+    });
   }
 
   @Get("context")

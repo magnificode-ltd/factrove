@@ -6,6 +6,7 @@ import { InviteMailer } from "../mail/invite-mailer.js";
 import { API_CONFIG, type ApiConfig } from "../services/api-config.js";
 import { browserOrigins } from "../sharing/public-origin.js";
 import { createAuth, type FactroveAuth } from "./create-auth.js";
+import { OrganizationJoinService } from "./organization-join.service.js";
 
 @Injectable()
 export class AuthService implements OnModuleInit {
@@ -16,6 +17,7 @@ export class AuthService implements OnModuleInit {
     @Inject(API_CONFIG) private readonly config: ApiConfig,
     @Inject(InviteMailer) private readonly invites: InviteMailer,
     @Inject(ENTITLEMENTS) private readonly entitlements: Entitlements,
+    @Inject(OrganizationJoinService) private readonly joins: OrganizationJoinService,
   ) {}
 
   onModuleInit(): void {
@@ -35,6 +37,10 @@ export class AuthService implements OnModuleInit {
       sendVerificationEmail: (message) => this.invites.sendVerification(message),
       turnstileSecret: this.config.turnstileSecret,
       google: this.config.google,
+      passwordSignIn: this.config.passwordSignIn,
+      googleAllowedDomains: this.config.googleAllowedDomains,
+      onGoogleSignIn: (signIn) => this.joins.afterGoogleSignIn(signIn),
+      confirmPasswordSession: (session) => this.joins.confirmPasswordSession(session),
       organizationAccess: async (organizationId) =>
         entitlementsSchema.parse(await this.entitlements.get(organizationId)).status,
     });

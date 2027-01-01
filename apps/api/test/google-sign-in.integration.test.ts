@@ -195,14 +195,14 @@ describe("Google sign-in", () => {
 
   it("stays off without credentials", async () => {
     const options = await fetch(`${offUrl}/api/v1/sign-in-options`);
-    expect(await options.json()).toEqual({ google: false });
+    expect(await options.json()).toEqual({ google: false, password: true, automaticJoin: false });
     const response = await post(offUrl, "/api/auth/sign-in/social", { provider: "google" });
     expect(response.status).toBe(404);
   });
 
   it("starts the redirect flow with the basic scopes and the API callback", async () => {
     const options = await fetch(`${baseUrl}/api/v1/sign-in-options`, { headers: { origin: WEB_ORIGIN } });
-    expect(await options.json()).toEqual({ google: true });
+    expect(await options.json()).toEqual({ google: true, password: true, automaticJoin: false });
     expect(options.headers.get("access-control-allow-origin")).toBe(WEB_ORIGIN);
 
     const flow = await start();

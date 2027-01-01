@@ -4,11 +4,12 @@ import { Suspense, useState, type FormEvent } from "react";
 import { useSearchParams } from "next/navigation";
 import { AuthField } from "@/components/auth-field";
 import { AuthScreen } from "@/components/auth-screen";
-import { GoogleSignIn, OAuthErrorNotice } from "@/components/google-sign-in";
+import { GoogleSignIn, OAuthErrorNotice, SignInOptionsUnavailable } from "@/components/google-sign-in";
 import { Button } from "@/components/ui/button";
 import { authClient } from "@/auth/client";
 import { parseAuthError, type AuthFieldErrors } from "@/auth/form-errors";
 import { authPageHref, safeNextPath } from "@/auth/return-path";
+import { useSignInOptions } from "@/auth/sign-in-options-context";
 
 export default function LoginPage() {
   return (
@@ -24,6 +25,8 @@ function LoginForm() {
   const [error, setError] = useState<string | null>(null);
   const [fieldErrors, setFieldErrors] = useState<AuthFieldErrors>({});
   const [pending, setPending] = useState(false);
+  const { options, failed } = useSignInOptions();
+  const passwordSignIn = options?.password !== false;
 
   async function onSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -66,17 +69,17 @@ function LoginForm() {
     <AuthScreen
       title="Sign in"
       lede="Sign in to your Factrove library."
-      footer={
+      footer={passwordSignIn ? (
         <>
           New here?{" "}
           <a className="font-semibold text-foreground underline-offset-4 hover:underline" href={authPageHref("signup", next)}>
             Create an account
           </a>
         </>
-      }
+      ) : "New here? Continuing with Google creates your account."}
     >
-      <OAuthErrorNotice code={params.get("error")} />
-      <form className="grid gap-5" onSubmit={onSubmit} noValidate>
+      <OAuthErrorNotice code={params.get("error")} passwordSignIn={passwordSignIn} />
+      {passwordSignIn ? <form className="grid gap-5" onSubmit={onSubmit} noValidate>
         <AuthField id="email" name="email" label="Email" type="email" autoComplete="email" required error={fieldErrors.email} />
         <AuthField
           id="password"
@@ -103,8 +106,14 @@ function LoginForm() {
         <Button className="h-11" type="submit" disabled={pending}>
           Sign in
         </Button>
-      </form>
-      <GoogleSignIn next={next} errorPath={authPageHref("login", next)} />
+      </form> : null}
+      <GoogleSignIn
+        next={next}
+        errorPath={authPageHref("login", next)}
+        enabled={options?.google === true}
+        divider={passwordSignIn}
+      />
+      {failed ? <SignInOptionsUnavailable /> : null}
     </AuthScreen>
   );
 }

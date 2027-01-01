@@ -32,11 +32,13 @@ Self-host Compose is `docker-compose.yml`: PostgreSQL, Garage, a one-shot `migra
 
 `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` are optional and read by the API. Set both to offer Google sign-in, or neither. With only one, the API does not start. See [auth.md](auth.md).
 
+`AUTH_ALLOWED_METHODS`, `GOOGLE_ALLOWED_DOMAINS`, and `SINGLE_ORGANIZATION` are optional and read by the API. Unset changes nothing. See [auth.md](auth.md) and [organizations.md](organizations.md).
+
 `FACTROVE_MCP_ENABLED=true` serves Streamable HTTP MCP at `/mcp`. Any other value, including unset, leaves that path as `404`. See [mcp.md](mcp.md). `API_KEY_RATE_LIMIT_PER_MINUTE` is the number of requests one API key can make per minute on each API process. Unset uses 600. An integer from 1 to 100000. `/api/v1` and `/mcp` share it. A browser session is not counted. A request past the limit is `429 RATE_LIMITED` with `Retry-After`. See [api-keys.md](api-keys.md).
 
 The API binds `HOST` `127.0.0.1` by default. Auth cookie, share-token, email, and proxy settings are in [auth.md](auth.md) and [sharing.md](sharing.md). `BETTER_AUTH_SECRET` is required before the API serves. The committed example is a local placeholder.
 
-`pnpm db:seed` creates `local-user` (`local@example.invalid`, no password, no membership) and `local-org` (slug `local`). That user cannot sign in. `pnpm db:claim-local-artifacts -- --email …` attaches that user's artifacts to an account that already has a password and exactly one organization. See [organizations.md](organizations.md).
+`pnpm db:seed` creates `local-user` (`local@example.invalid`, no password, no membership) and `local-org` (slug `local`). That user cannot sign in. `pnpm db:claim-local-artifacts -- --email …` attaches that user's artifacts to an account that already has a password or a Google sign-in and exactly one organization. See [organizations.md](organizations.md).
 
 The published CLI defaults to `https://api.factrove.app` when no flag, environment variable, profile, or checkout env file sets an origin. A server you run sets its own origin earlier in the precedence in [cli.md](cli.md). Docs may use `factrove.app` as the hosted example. Runtime code, config defaults, env examples, and Compose files do not hardcode a Factrove Cloud web origin, a server-side Cloud API host, or a Cloud support address.
 

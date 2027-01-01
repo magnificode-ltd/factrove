@@ -14,7 +14,7 @@ const requestPasswordReset = vi.fn();
 const resetPassword = vi.fn();
 
 vi.mock("@/auth/sign-in-options", () => ({
-  googleSignInEnabled: () => Promise.resolve(false),
+  fetchSignInOptions: () => Promise.resolve({ google: false, password: true, automaticJoin: false }),
 }));
 
 vi.mock("next/navigation", () => ({

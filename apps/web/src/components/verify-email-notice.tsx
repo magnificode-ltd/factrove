@@ -5,6 +5,8 @@ import { X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { authClient } from "@/auth/client";
 import { invitationReturnPath, readInvitationReturn } from "@/auth/return-path";
+import { fetchSignInOptions } from "@/auth/sign-in-options";
+import { browserApiUrl } from "@/public-config";
 
 const DISMISS_PREFIX = "factrove.verify-dismissed.";
 
@@ -19,6 +21,24 @@ export function VerifyEmailNotice() {
   const [dismissed, setDismissed] = useState(false);
   const [pending, setPending] = useState(false);
   const [note, setNote] = useState<string | null>(null);
+  const [passwordOff, setPasswordOff] = useState(false);
+  const shown = user !== null && !dismissed;
+
+  // With passwords off, confirming the address is what lets Google connect to this account.
+  useEffect(() => {
+    if (!shown) {
+      return;
+    }
+    let cancelled = false;
+    void fetchSignInOptions(browserApiUrl()).then((options) => {
+      if (!cancelled) {
+        setPasswordOff(options?.password === false);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [shown]);
 
   useEffect(() => {
     let cancelled = false;
@@ -92,7 +112,10 @@ export function VerifyEmailNotice() {
     <div role="region" aria-label="Email verification" className="border-b border-border bg-white">
       <div className="mx-auto flex w-full max-w-6xl flex-wrap items-center gap-x-4 gap-y-2 px-5 py-3 sm:px-8">
         <p className="min-w-0 flex-1 text-sm leading-relaxed text-ink">
-          <span className="font-semibold">Verify your email.</span> You can keep using Factrove either way.
+          <span className="font-semibold">Verify your email.</span>{" "}
+          {passwordOff
+            ? "Do it before you sign out. Google sign-in cannot connect to an unconfirmed address."
+            : "You can keep using Factrove either way."}
         </p>
         <div className="flex items-center gap-2">
           <Button type="button" className="h-9" onClick={() => void resend()} disabled={pending}>

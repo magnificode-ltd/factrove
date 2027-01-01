@@ -10,6 +10,7 @@ import {
   contentMediaTypes,
   contextEnvelopeSchema,
   createOrganizationResponseSchema,
+  onboardingStatusSchema,
   entitlementsSchema,
   invitationEnvelopeSchema,
   invitationListSchema,
@@ -42,6 +43,7 @@ import {
   type ContentMediaType,
   type ContextEnvelope,
   type CreateOrganizationResponse,
+  type OnboardingStatus,
   type CreateProjectRequest,
   type EntitlementsResponse,
   type InvitationEnvelope,
@@ -136,6 +138,10 @@ export interface FactroveClient {
   previewPlanChange(body: BillingChangeRequest): Promise<PlanChangePreviewResponse>;
   /** Applies a subscription plan change. Session owner only. */
   changeSubscription(body: BillingChangeRequest): Promise<ChangeSubscriptionResponse>;
+  /** Whether the signed-in user with no organization can create or join one. Session cookie only. */
+  getOnboarding(): Promise<OnboardingStatus>;
+  /** Joins the instance's one organization. Session cookie only. */
+  joinOrganization(): Promise<CreateOrganizationResponse>;
   /** Creates the signed-in user's first organization. Session cookie only. */
   createOrganization(name: string): Promise<CreateOrganizationResponse>;
   /** The current organization's settings. Session only. */
@@ -423,6 +429,8 @@ export function createFactroveClient(options: FactroveClientOptions): FactrovePr
         },
         changeSubscriptionResponseSchema
       ),
+    getOnboarding: () => request("/onboarding", { method: "GET" }, onboardingStatusSchema),
+    joinOrganization: () => request("/onboarding/join", { method: "POST" }, createOrganizationResponseSchema),
     createOrganization: (name) =>
       request(
         "/onboarding/organization",

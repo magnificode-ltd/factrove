@@ -1,4 +1,5 @@
 import { isIP } from "node:net";
+import { domainToASCII } from "node:url";
 import { parse as parsePublicSuffix } from "psl";
 import { readTrustedProxies } from "../auth/client-ip.js";
 import { readTurnstileSecret } from "../auth/turnstile.js";
@@ -33,6 +34,13 @@ export type ApiConfig = {
   turnstileSecret: string | null;
   // Google sign-in. Null leaves it off.
   google: GoogleConfig | null;
+  // False when AUTH_ALLOWED_METHODS leaves password out. The API then refuses every password route.
+  passwordSignIn: boolean;
+  // Google Workspace domains that may sign in with Google, matched against the hd claim.
+  // Null is no restriction.
+  googleAllowedDomains: readonly string[] | null;
+  // One organization for the instance. Its first creation closes the create route.
+  singleOrganization: boolean;
   // Streamable HTTP MCP at /mcp. Off unless FACTROVE_MCP_ENABLED is true.
   mcpEnabled: boolean;
   // Requests authenticated with one API key, per minute, in this process.
@@ -72,6 +80,7 @@ export function readApiConfig(env: NodeJS.ProcessEnv = process.env): ApiConfig {
   const webOrigin = readOrigin(env.WEB_ORIGIN, DEFAULT_WEB_ORIGIN, "WEB_ORIGIN");
   const apiPublicOrigin = readOrigin(env.API_PUBLIC_ORIGIN, DEFAULT_API_ORIGIN, "API_PUBLIC_ORIGIN");
   const publicBaseUrl = readPublicBaseUrl(env.PUBLIC_BASE_URL, webOrigin);
+  const signIn = readSignInConfig(env);
   return {
     host: readHost(env.HOST),
     port: readPort(env.PORT),
@@ -83,7 +92,8 @@ export function readApiConfig(env: NodeJS.ProcessEnv = process.env): ApiConfig {
     trustedProxies: readTrustedProxies(env.TRUSTED_PROXIES),
     shareTokenKey: readShareTokenKey(env.SHARE_TOKEN_KEY),
     turnstileSecret: readTurnstileSecret(env.TURNSTILE_SECRET_KEY),
-    google: readGoogleConfig(env.GOOGLE_CLIENT_ID, env.GOOGLE_CLIENT_SECRET),
+    ...signIn,
+    singleOrganization: readSingleOrganization(env.SINGLE_ORGANIZATION),
     mcpEnabled: readMcpEnabled(env.FACTROVE_MCP_ENABLED),
     apiKeyRateLimitPerMinute: readApiKeyRateLimitPerMinute(env.API_KEY_RATE_LIMIT_PER_MINUTE),
     ...readEmailConfig(env),
@@ -101,6 +111,83 @@ function readGoogleConfig(id: string | undefined, secret: string | undefined): G
     throw new Error("Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET together, or leave both unset.");
   }
   return { clientId, clientSecret };
+}
+
+function readSignInConfig(env: NodeJS.ProcessEnv): Pick<ApiConfig, "google" | "passwordSignIn" | "googleAllowedDomains"> {
+  const credentials = readGoogleConfig(env.GOOGLE_CLIENT_ID, env.GOOGLE_CLIENT_SECRET);
+  const methods = readAllowedMethods(env.AUTH_ALLOWED_METHODS);
+  if (methods?.has("google") && !credentials) {
+    throw new Error("AUTH_ALLOWED_METHODS includes google. Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET, or remove google.");
+  }
+  const google = methods === null || methods.has("google") ? credentials : null;
+  const googleAllowedDomains = readGoogleAllowedDomains(env.GOOGLE_ALLOWED_DOMAINS);
+  if (googleAllowedDomains && !google) {
+    throw new Error("GOOGLE_ALLOWED_DOMAINS needs Google sign-in. Set the Google credentials and allow google, or unset it.");
+  }
+  return { google, passwordSignIn: methods === null || methods.has("password"), googleAllowedDomains };
+}
+
+const SIGN_IN_METHODS = ["password", "google"] as const;
+
+// Null means the variable is unset: password, plus Google when its credentials are set.
+function readAllowedMethods(value: string | undefined): ReadonlySet<string> | null {
+  const raw = value?.trim() ?? "";
+  if (raw.length === 0) {
+    return null;
+  }
+  const methods = listEntries(raw);
+  if (methods.length === 0 || methods.some((method) => !(SIGN_IN_METHODS as readonly string[]).includes(method))) {
+    throw new Error("AUTH_ALLOWED_METHODS must be a comma-separated list of password and google.");
+  }
+  return new Set(methods);
+}
+
+const DOMAIN_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
+function readGoogleAllowedDomains(value: string | undefined): readonly string[] | null {
+  const raw = value?.trim() ?? "";
+  if (raw.length === 0) {
+    return null;
+  }
+  const message = "GOOGLE_ALLOWED_DOMAINS must be a comma-separated list of domains such as example.com.";
+  const domains = listEntries(raw).map((entry) => {
+    // An internationalized name is compared in its ASCII form.
+    const domain = domainToASCII(entry);
+    const labels = domain.split(".");
+    const valid = domain.length <= 253
+      && !/[@/:*\s]/.test(entry)
+      && labels.length >= 2
+      && labels.every((label) => DOMAIN_LABEL.test(label))
+      && /[a-z]/.test(labels[labels.length - 1] ?? "");
+    if (!valid) {
+      throw new Error(message);
+    }
+    return domain;
+  });
+  if (domains.length === 0) {
+    throw new Error(message);
+  }
+  return [...new Set(domains)];
+}
+
+function listEntries(value: string): string[] {
+  return value.split(",").map((entry) => entry.trim().toLowerCase()).filter((entry) => entry.length > 0);
+}
+
+function readSingleOrganization(value: string | undefined): boolean {
+  const raw = value?.trim().toLowerCase() ?? "";
+  if (raw.length === 0 || raw === "false") {
+    return false;
+  }
+  if (raw === "true") {
+    return true;
+  }
+  throw new Error("SINGLE_ORGANIZATION must be true or false.");
+}
+
+// A person signing in with an allowed Google domain can be added to the one organization.
+export function automaticJoinEnabled(config: Pick<ApiConfig, "singleOrganization" | "googleAllowedDomains">): boolean {
+  return config.singleOrganization === true && (config.googleAllowedDomains?.length ?? 0) > 0;
 }
 
 export function readMcpEnabled(value: string | undefined): boolean {

@@ -3,13 +3,12 @@
 import { useEffect, useState } from "react";
 import { authClient } from "@/auth/client";
 import { oauthErrorMessage } from "@/auth/oauth-errors";
-import { googleSignInEnabled } from "@/auth/sign-in-options";
 import { Button } from "@/components/ui/button";
 
 const START_FAILED = "Could not reach Google sign-in. Try again.";
 
-export function OAuthErrorNotice({ code }: { code: string | null }) {
-  const message = oauthErrorMessage(code);
+export function OAuthErrorNotice({ code, passwordSignIn = true }: { code: string | null; passwordSignIn?: boolean }) {
+  const message = oauthErrorMessage(code, passwordSignIn);
   if (!message) {
     return null;
   }
@@ -21,19 +20,17 @@ export function OAuthErrorNotice({ code }: { code: string | null }) {
 }
 
 // next is a safe same-origin path. errorPath is the auth page that started this,
-// so a failure returns there with the same return path.
-export function GoogleSignIn({ next, errorPath }: { next: string; errorPath: string }) {
-  const [enabled, setEnabled] = useState(false);
+// so a failure returns there with the same return path. divider separates it from the email form.
+export function GoogleSignIn({ next, errorPath, enabled, divider }: {
+  next: string;
+  errorPath: string;
+  enabled: boolean;
+  divider: boolean;
+}) {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    let cancelled = false;
-    void googleSignInEnabled().then((value) => {
-      if (!cancelled) {
-        setEnabled(value);
-      }
-    });
     // Coming back from Google with the browser's back button can restore this
     // page as it was left, with the button still pending.
     const restore = (event: PageTransitionEvent) => {
@@ -43,7 +40,6 @@ export function GoogleSignIn({ next, errorPath }: { next: string; errorPath: str
     };
     window.addEventListener("pageshow", restore);
     return () => {
-      cancelled = true;
       window.removeEventListener("pageshow", restore);
     };
   }, []);
@@ -72,11 +68,13 @@ export function GoogleSignIn({ next, errorPath }: { next: string; errorPath: str
 
   return (
     <div className="grid gap-4">
-      <div className="flex items-center gap-3 text-sm text-muted-foreground">
-        <span aria-hidden="true" className="h-px flex-1 bg-border" />
-        or
-        <span aria-hidden="true" className="h-px flex-1 bg-border" />
-      </div>
+      {divider ? (
+        <div className="flex items-center gap-3 text-sm text-muted-foreground">
+          <span aria-hidden="true" className="h-px flex-1 bg-border" />
+          or
+          <span aria-hidden="true" className="h-px flex-1 bg-border" />
+        </div>
+      ) : null}
       <Button
         type="button"
         variant="outline"
@@ -93,6 +91,22 @@ export function GoogleSignIn({ next, errorPath }: { next: string; errorPath: str
         </p>
       ) : null}
     </div>
+  );
+}
+
+// Shown only when neither the server nor the browser could read the sign-in options.
+export function SignInOptionsUnavailable() {
+  return (
+    <p role="status" className="text-sm text-muted-foreground">
+      Could not load every sign-in option.{" "}
+      <button
+        type="button"
+        className="font-semibold text-foreground underline-offset-4 hover:underline"
+        onClick={() => window.location.reload()}
+      >
+        Try again
+      </button>
+    </p>
   );
 }
 

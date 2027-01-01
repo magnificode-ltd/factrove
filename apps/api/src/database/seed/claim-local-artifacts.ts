@@ -42,13 +42,14 @@ export async function claimLocalArtifacts(prisma: PrismaClient, email: string): 
         "The seeded local user has no password. Sign up a real account and pass that email.",
       );
     }
-    const credential = await tx.account.findFirst({
-      where: { userId: user.id, providerId: "credential" },
-      select: { password: true },
+    // A password, or a Google identity. Google sign-in refuses an unverified address.
+    const signIns = await tx.account.findMany({
+      where: { userId: user.id, providerId: { in: ["credential", "google"] } },
+      select: { providerId: true, password: true },
     });
-    if (!credential?.password) {
+    if (!signIns.some((account) => account.providerId === "google" || account.password)) {
       throw new ClaimLocalArtifactsError(
-        "That account cannot sign in. Sign up with email and password, then run this command again.",
+        "That account cannot sign in. Sign in with it in Factrove, then run this command again.",
       );
     }
 
