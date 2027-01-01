@@ -258,6 +258,8 @@ function apiChildEnv() {
   child.WEB_ORIGIN = webOrigin;
   child.API_PUBLIC_ORIGIN = apiOrigin;
   child.PUBLIC_BASE_URL = webOrigin;
+  // The run creates a second organization.
+  child.SINGLE_ORGANIZATION = "false";
   child.BETTER_AUTH_SECRET = "local-only-factrove-auth-secret-change-me";
   return child;
 }

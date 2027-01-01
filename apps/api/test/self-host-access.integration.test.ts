@@ -77,9 +77,9 @@ class TestEntitlements implements Entitlements {
 describe("self-host access configuration", () => {
   const read = (extra: Record<string, string>) => readApiConfig({ ...googleEnv, ...extra });
 
-  it("keeps today's behavior when the settings are unset or blank", () => {
+  it("keeps both methods and one organization when the settings are unset or blank", () => {
     for (const extra of [{}, { AUTH_ALLOWED_METHODS: " ", GOOGLE_ALLOWED_DOMAINS: "", SINGLE_ORGANIZATION: " " }]) {
-      expect(read(extra)).toMatchObject({ passwordSignIn: true, googleAllowedDomains: null, singleOrganization: false });
+      expect(read(extra)).toMatchObject({ passwordSignIn: true, googleAllowedDomains: null, singleOrganization: true });
       expect(read(extra).google).not.toBeNull();
     }
     expect(readApiConfig(baseEnv)).toMatchObject({ passwordSignIn: true, google: null });
@@ -177,7 +177,7 @@ describe("self-host access", () => {
       return realFetch(input, init);
     });
 
-    open = await start(readApiConfig(googleEnv));
+    open = await start(readApiConfig({ ...googleEnv, SINGLE_ORGANIZATION: "false" }));
     const recipe = readApiConfig({
       ...googleEnv,
       AUTH_ALLOWED_METHODS: "google",

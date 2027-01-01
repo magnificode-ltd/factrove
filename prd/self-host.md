@@ -32,7 +32,7 @@ Self-host Compose is `docker-compose.yml`: PostgreSQL, Garage, a one-shot `migra
 
 `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` are optional and read by the API. Set both to offer Google sign-in, or neither. With only one, the API does not start. See [auth.md](auth.md).
 
-`AUTH_ALLOWED_METHODS`, `GOOGLE_ALLOWED_DOMAINS`, and `SINGLE_ORGANIZATION` are optional and read by the API. Unset changes nothing. See [auth.md](auth.md) and [organizations.md](organizations.md).
+`AUTH_ALLOWED_METHODS`, `GOOGLE_ALLOWED_DOMAINS`, and `SINGLE_ORGANIZATION` are optional and read by the API. Unset, sign-in is not limited and `SINGLE_ORGANIZATION` is `true`, because most servers belong to one company. A server for several organizations sets `false`. The default does not depend on `FACTROVE_EE`. See [auth.md](auth.md) and [organizations.md](organizations.md).
 
 `FACTROVE_MCP_ENABLED=true` serves Streamable HTTP MCP at `/mcp`. Any other value, including unset, leaves that path as `404`. See [mcp.md](mcp.md). `API_KEY_RATE_LIMIT_PER_MINUTE` is the number of requests one API key can make per minute on each API process. Unset uses 600. An integer from 1 to 100000. `/api/v1` and `/mcp` share it. A browser session is not counted. A request past the limit is `429 RATE_LIMITED` with `Retry-After`. See [api-keys.md](api-keys.md).
 

@@ -134,7 +134,7 @@ Compose reads `.env.docker` only when you pass `--env-file .env.docker`. A varia
 | `TURNSTILE_SECRET_KEY` | no | Turnstile secret. Unset or empty skips the signup check. When set, a missing or rejected token is `400` `CAPTCHA_FAILED`, and a Siteverify failure is `503` `CAPTCHA_UNAVAILABLE` |
 | `GOOGLE_CLIENT_ID` | no | OAuth client ID for Continue with Google. Set it with `GOOGLE_CLIENT_SECRET`, or leave both unset. See [Sign in with Google](/self-host/configuration#sign-in-with-google) |
 | `GOOGLE_CLIENT_SECRET` | no | Secret for that client. The redirect URI to register is `{API_PUBLIC_ORIGIN}/api/auth/callback/google` |
-| `AUTH_ALLOWED_METHODS`, `GOOGLE_ALLOWED_DOMAINS`, `SINGLE_ORGANIZATION` | no | Limit sign-in methods, Google domains, and organization creation. See [Sign-in and organization limits](/self-host/configuration#sign-in-and-organization-limits) |
+| `AUTH_ALLOWED_METHODS`, `GOOGLE_ALLOWED_DOMAINS`, `SINGLE_ORGANIZATION` | no | Limit sign-in methods, Google domains, and organization creation. `SINGLE_ORGANIZATION` is on unless you set `false`. See [Sign-in and organization limits](/self-host/configuration#sign-in-and-organization-limits) |
 | `FACTROVE_MCP_ENABLED` | no | Set to `true` to serve MCP at `/mcp`. Unset or any other value leaves that path as `404`. See the [MCP server guide](/guides/mcp) |
 | `API_KEY_RATE_LIMIT_PER_MINUTE` | no | Requests one API key can make per minute on each API process. Unset uses 600. An integer from 1 to 100000. `/api/v1` and `/mcp` share it. A browser session is not counted. Past the limit the response is `429` with `Retry-After` |
 | `WEB_PORT` | no | Host port published on `127.0.0.1` for the web app. Default `3000` |
@@ -286,7 +286,7 @@ There is no down migration. `pnpm db:seed` is a host command for local fixture i
 Published ports bind to `127.0.0.1`. A reverse proxy on the same machine is the way to serve HTTPS. Terminate TLS at the proxy. The containers speak HTTP.
 
 <Warning>
-By default, signup stays open. Email and password sign-up is enabled, and `requireEmailVerification` stays false, so a new account can sign in, name an organization, create API keys, and upload before the address is confirmed. By default, anyone who can open `/signup` can do that. To limit sign-in to your company and keep one organization, see [Sign-in and organization limits](/self-host/configuration#sign-in-and-organization-limits). The first signup owns the organization it names. Whoever controls the host and the server secrets administers the server.
+By default, signup stays open. Email and password sign-up is enabled, and `requireEmailVerification` stays false, so a new account can sign in before the address is confirmed. By default, anyone who can open `/signup` can create an account. The first person to name an organization owns it and can create API keys and upload. Nobody can create another unless you set `SINGLE_ORGANIZATION=false`. To limit sign-in to your company, see [Sign-in and organization limits](/self-host/configuration#sign-in-and-organization-limits). Whoever controls the host and the server secrets administers the server.
 
 Before a reverse proxy or a wider port bind lets other people reach this install, limit who can connect:
 
@@ -420,7 +420,7 @@ With the stack up and the origins left on localhost:
     Open `http://localhost:3000/signup` and create an account. Passwords are 8 to 128 characters. Sign-up also signs you in. By default, anyone who can open that page can create an account. See [Sign-in and organization limits](/self-host/configuration#sign-in-and-organization-limits). With passwords off, use **Continue with Google** instead. `requireEmailVerification` stays false, so sign-in does not wait for the confirmation email.
   </Step>
   <Step title="Name the organization">
-    Open `http://localhost:3000/onboarding` and give the organization a name. The signed-in user becomes its owner. That ownership is the organization. Whoever controls the host and the server secrets administers the server. A user who already has an organization is not given a second one. Unless `SINGLE_ORGANIZATION` is `true`, another person who can sign up can create their own organization, then create keys and upload.
+    Open `http://localhost:3000/onboarding` and give the organization a name. The signed-in user becomes its owner. That ownership is the organization. Whoever controls the host and the server secrets administers the server. A user who already has an organization is not given a second one. After that, nobody can create another organization, and you invite people from `/account/members`. With `SINGLE_ORGANIZATION=false`, another person who can sign up can create their own organization, then create keys and upload.
   </Step>
   <Step title="API key and the CLI">
     Create a key at `http://localhost:3000/account/api-keys`. Save a small HTML file and upload it with the published CLI:
@@ -468,6 +468,8 @@ docker compose --env-file .env.docker -f docker-compose.yml -f docker-compose.pu
 `pull` refreshes the API and web images at `FACTROVE_IMAGE_TAG` (default `latest`), and the pinned PostgreSQL and Garage images. To move to a different publish, set `FACTROVE_IMAGE_TAG` to that tag and run the same three commands. `run --rm migrate` applies the migrations in that API image before the new API serves. `up -d` recreates the API and the web app and starts `migrate` again, which runs the same deploy. Both runs are safe to repeat. Keep `BETTER_AUTH_SECRET` and any `SHARE_TOKEN_KEY` stable across the upgrade, or existing sessions and share links stop resolving.
 
 That same `docker compose --env-file .env.docker -f docker-compose.yml -f docker-compose.published.yml run --rm migrate` applies `20261115200000_org_owned_api_keys` when the database still has the older keys. The migration deletes every API key. Create new keys at `/account/api-keys` after it. A first Compose start already applied every migration, before anyone signed up, so there are no keys to delete and the first-run steps do not run a migrate command. A checkout that runs the API with pnpm applies the same SQL with `pnpm db:migrate`.
+
+A server now keeps one organization by default. Organizations that already exist keep working, but after the upgrade nobody can create another, and a new person needs an invitation or [automatic joining](/self-host/configuration#one-organization). To keep the earlier behavior, set `SINGLE_ORGANIZATION=false` in `.env.docker` before `up -d`, or in the API's environment if you run it another way.
 
 A stack built from this checkout upgrades by pulling this repository and rebuilding:
 
@@ -600,7 +602,7 @@ Edit `apps/api/.env`. The API loads that file on startup and keeps variables tha
 | `TURNSTILE_SITE_KEY` | Optional public Turnstile site key. The web process reads it when rendering `/signup`. Unset, empty, or invalid shows no widget and sends no token. `pnpm dev` does not copy it from `apps/api/.env` |
 | `TURNSTILE_SECRET_KEY` | Optional Turnstile secret. The API reads it. Unset or empty skips the check. When set, signup requires a valid token. The API does not log the secret |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | Optional. Set both to offer Continue with Google, or neither. The API reads them. See [Sign in with Google](/self-host/configuration#sign-in-with-google) |
-| `AUTH_ALLOWED_METHODS`, `GOOGLE_ALLOWED_DOMAINS`, `SINGLE_ORGANIZATION` | Optional. The API reads them. See [Sign-in and organization limits](/self-host/configuration#sign-in-and-organization-limits) |
+| `AUTH_ALLOWED_METHODS`, `GOOGLE_ALLOWED_DOMAINS`, `SINGLE_ORGANIZATION` | Optional. The API reads them. `SINGLE_ORGANIZATION` is on unless you set `false`. See [Sign-in and organization limits](/self-host/configuration#sign-in-and-organization-limits) |
 | `FACTROVE_MCP_ENABLED` | Optional. `true` serves MCP at `/mcp`. Unset or any other value leaves that path as `404`. See the [MCP server guide](/guides/mcp) |
 | `API_KEY_RATE_LIMIT_PER_MINUTE` | Optional. Requests one API key can make per minute on each API process. Unset uses 600. An integer from 1 to 100000. `/api/v1` and `/mcp` share it. A browser session is not counted. Past the limit the response is `429` with `Retry-After` |
 | `INTERNAL_API_URL` | Optional origin the Next.js server uses to reach the API. Unset, it follows the browser origin |

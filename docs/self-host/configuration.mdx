@@ -139,13 +139,13 @@ The redirect URI uses the API origin, not the web app origin. Google rejects a U
 
 ## Sign-in and organization limits
 
-Three settings on the API process limit who can sign in and how many organizations the server has. All of them are optional, and with all of them unset nothing changes. Restart the API after a change. The API refuses to start on a value it does not understand. The web app asks the API, so the web process needs no setting of its own.
+Three settings on the API process limit who can sign in and how many organizations the server has. All of them are optional. With all of them unset, every configured sign-in method is on and the server keeps one organization. Restart the API after a change. The API refuses to start on a value it does not understand. The web app asks the API, so the web process needs no setting of its own.
 
 | Variable | Values | Role |
 | --- | --- | --- |
 | `AUTH_ALLOWED_METHODS` | `password`, `google`, or both, comma-separated | Which sign-in methods are on. Unset allows passwords, and Google when its credentials are set. `google` requires both credentials. Without `google`, Google sign-in is off even when they are set |
 | `GOOGLE_ALLOWED_DOMAINS` | Comma-separated domains such as `example.com` | Google sign-in is limited to accounts that Google Workspace hosts for one of these domains. It needs Google sign-in on |
-| `SINGLE_ORGANIZATION` | `true` or `false` | `true` closes organization creation once one organization exists. Unset is `false` |
+| `SINGLE_ORGANIZATION` | `true` or `false` | `true` closes organization creation once one organization exists. Unset is `true`. `false` lets anyone who can sign up create one |
 
 ### Only our company
 
@@ -196,8 +196,10 @@ Use the address in lower case in all five places. An organization membership tha
 
 ### One organization
 
+A server keeps one organization by default. The first person to name it owns it, so sign up yourself right after you start the server. Everyone else needs an invitation, or joins automatically as described below. To let people create their own organizations, set `SINGLE_ORGANIZATION=false` and restart the API.
+
 - Organizations that already exist stay. If there is any, nobody can create another. The `local-org` fixture from `pnpm db:seed` does not count.
-- People join automatically only when `SINGLE_ORGANIZATION` is `true`, `GOOGLE_ALLOWED_DOMAINS` is set, and exactly one organization exists. With more than one, nobody joins and owners send invitations.
+- People join automatically only when `SINGLE_ORGANIZATION` is on, `GOOGLE_ALLOWED_DOMAINS` is set, and exactly one organization exists. With more than one, nobody joins and owners send invitations.
 - Only a Google sign-in makes a session eligible. A password session does not join, even on an account with Google linked. A person who was already signed in when you turned this on joins at their next Google sign-in.
 - Joining automatically removes the account's password and any unused password reset, and signs out every other session of that account. Someone else may have registered the address with a password before its owner arrived. Where passwords are on, **Forgot password** sets a new one. Accepting an invitation yourself does not do this.
 - The Google sign-in has to be less than 24 hours old to join. After that the page asks the person to continue with Google again.

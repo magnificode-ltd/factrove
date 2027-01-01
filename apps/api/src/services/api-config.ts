@@ -174,13 +174,15 @@ function listEntries(value: string): string[] {
   return value.split(",").map((entry) => entry.trim().toLowerCase()).filter((entry) => entry.length > 0);
 }
 
+// On by default, because most servers belong to one company. A server for several
+// organizations sets false.
 function readSingleOrganization(value: string | undefined): boolean {
   const raw = value?.trim().toLowerCase() ?? "";
-  if (raw.length === 0 || raw === "false") {
-    return false;
-  }
-  if (raw === "true") {
+  if (raw.length === 0 || raw === "true") {
     return true;
+  }
+  if (raw === "false") {
+    return false;
   }
   throw new Error("SINGLE_ORGANIZATION must be true or false.");
 }
