@@ -93,7 +93,7 @@ describe("sharing audience in a browser", () => {
 
           await badge.hover();
           const badgeTip = page.getByRole("tooltip");
-          await expect.poll(() => badgeTip.textContent()).toContain("Only you, or people with the link, can open it.");
+          await expect.poll(() => badgeTip.textContent()).toContain("Only you or anyone with the direct link can open it.");
           await saveShot(page, `${view}-${width}-badge-help.png`);
           // In steps, because Radix closes on a move after the one that leaves the badge.
           await page.mouse.move(0, 0, { steps: 5 });

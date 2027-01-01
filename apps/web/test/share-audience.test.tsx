@@ -652,15 +652,15 @@ describe("who can open an artifact", () => {
   });
 
   it.each([
-    [false, "people with the link, can open it."],
-    [true, "people with the link and its password, can open it."]
+    [false, "anyone with the direct link can open it."],
+    [true, "anyone with the direct link and its password can open it."]
   ])("explains a private artifact's public link in a tooltip, with password %s", async (passwordProtected, ending) => {
     card(artifact({ shared: true, passwordProtected }));
     expect(badge().tabIndex).toBe(0);
     expect(badge().classList.contains("decoration-dotted")).toBe(true);
     await click(badge());
     expect(one('[role="tooltip"]').textContent).toBe(
-      `People in your organization can't open this artifact with their Factrove login. Only you, or ${ending}`
+      `People in your organization can't open this artifact with their Factrove login. Only you or ${ending}`
     );
   });
 

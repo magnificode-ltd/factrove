@@ -84,7 +84,7 @@ export function AccessBadge({
 }
 
 function privateLinkHelp(passwordProtected: boolean): string {
-  return `People in your organization can't open this artifact with their Factrove login. Only you, or people with the link${passwordProtected ? " and its password" : ""}, can open it.`;
+  return `People in your organization can't open this artifact with their Factrove login. Only you or anyone with the direct link${passwordProtected ? " and its password" : ""} can open it.`;
 }
 
 /** An organization-shared artifact keeps naming the organization, because its members can open it too. */
