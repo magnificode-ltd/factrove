@@ -51,10 +51,15 @@ const config: ApiConfig = {
 
 const sent: OutboundEmail[] = [];
 let failSend = false;
+// While set, a send for this feature does not resolve.
+let holdSend: Promise<void> | null = null;
 const sender: EmailSender = {
   async send(message) {
     if (failSend && message.purpose === API_KEY_SHORTENED_PURPOSE) {
       throw new Error(`mailbox rejected ${message.to}`);
+    }
+    if (holdSend && message.purpose === API_KEY_SHORTENED_PURPOSE) {
+      await holdSend;
     }
     // Signup sends its own verification mail through the same sender.
     if (message.purpose === API_KEY_SHORTENED_PURPOSE) {
@@ -129,6 +134,7 @@ describe("organization settings: API key lifetime limit", () => {
   beforeEach(() => {
     sent.length = 0;
     failSend = false;
+    holdSend = null;
   });
 
   it("lets any member read, and only an owner with a browser session change, the settings", async () => {
@@ -356,6 +362,7 @@ describe("organization settings: API key lifetime limit", () => {
     await prisma.member.deleteMany({ where: { userId: gone.userId } });
 
     expect((await setLimit(ada, DAYS_90)).shortenedApiKeys).toBe(4);
+    await vi.waitFor(() => expect(sent).toHaveLength(2));
     expect(sent.map((message) => message.to).sort()).toEqual([ada.email, bea.email].sort());
     const toAda = sent.find((message) => message.to === ada.email);
     expect(toAda?.text).toContain("ada-one");
@@ -392,8 +399,11 @@ describe("organization settings: API key lifetime limit", () => {
       const saved = await call("PATCH", "/organization/settings", ada.cookie, { apiKeyMaxExpiresIn: DAYS_30 });
       expect(saved.status).toBe(200);
       expect(saved.body.shortenedApiKeys).toBe(1);
-      const lines = logged.mock.calls.map((args) => args.join(" ")).join("\n");
-      expect(lines).toContain(`organization ${ada.organizationId} user ${ada.userId}`);
+      const lines = await vi.waitFor(() => {
+        const text = logged.mock.calls.map((args) => args.join(" ")).join("\n");
+        expect(text).toContain(`API key expiry change failed for organization ${ada.organizationId} user ${ada.userId}.`);
+        return text;
+      });
       expect(lines).not.toContain(ada.email);
       expect(lines).not.toContain(ada.name);
       expect(lines).not.toContain("secret-project-name");
@@ -402,6 +412,20 @@ describe("organization settings: API key lifetime limit", () => {
     }
     expect(await storedLimit(ada.organizationId)).toBe(DAYS_30);
     expectNear(await storedExpiry(key.id), DAYS_30);
+  });
+
+  it("answers the save while the mail provider has not", async () => {
+    const ada = await owner("slow-mail");
+    await createKey(ada.cookie, "cli", null);
+    let release = () => {};
+    holdSend = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const saved = await setLimit(ada, DAYS_30);
+    expect(saved.shortenedApiKeys).toBe(1);
+    expect(sent).toEqual([]);
+    release();
+    await vi.waitFor(() => expect(sent.map((message) => message.to)).toEqual([ada.email]));
   });
 
   async function signUpPerson(name: string): Promise<Person> {

@@ -151,10 +151,6 @@ async function membershipIdForApiKey(
 }
 
 async function organizationMaxExpiresIn(prisma: PrismaClient, organizationId: string): Promise<number | null> {
-  const organization = prisma.organization as { findUnique?: unknown } | undefined;
-  if (typeof organization?.findUnique !== "function") {
-    return null;
-  }
   const row = await prisma.organization.findUnique({
     where: { id: organizationId },
     select: { apiKeyMaxExpiresIn: true },

@@ -1,6 +1,7 @@
 import { Inject, Injectable, Logger, type OnApplicationShutdown } from "@nestjs/common";
 import { API_CONFIG, type ApiConfig } from "../services/api-config.js";
 import { EMAIL_SENDER, emailPurpose, redactSecrets, type EmailSender, type OutboundEmail } from "./email-sender.js";
+import { buildApiKeyShortenedEmail, type ApiKeyShortenedMessage } from "./api-key-shortened-email.js";
 import { buildInviteEmail, type InviteRecipient } from "./invite-email.js";
 import { buildOrganizationInviteEmail } from "./organization-invite-email.js";
 import { buildPasswordResetEmail } from "./password-reset-email.js";
@@ -12,7 +13,11 @@ export const INVITE_QUEUE_LIMIT = 100;
 export const INVITE_SHUTDOWN_TIMEOUT_MS = 10_000;
 
 type InviteJob = {
-  email: string;
+  // What failure, full queue, and shutdown logs call this send. It is the
+  // address unless the caller gave a label without personal data.
+  logLabel: string;
+  // A provider error can name the address, so a labeled send does not log it.
+  labeled: boolean;
   purpose: string;
   secrets: readonly string[];
   run: () => Promise<void>;
@@ -117,6 +122,19 @@ export class InviteMailer implements OnApplicationShutdown {
     }), secretsInAcceptUrl(acceptUrl));
   }
 
+  // Fire and forget. Its logs carry the organization and user ids only.
+  queueApiKeyShortened(
+    message: Omit<ApiKeyShortenedMessage, "supportEmail" | "siteUrl" | "logoUrl">,
+    ids: { organizationId: string; userId: string },
+  ): void {
+    this.enqueue(buildApiKeyShortenedEmail({
+      ...message,
+      supportEmail: this.config.emailFromAddress,
+      siteUrl: this.config.webOrigin,
+      logoUrl: this.config.emailLogoUrl,
+    }), [], `organization ${ids.organizationId} user ${ids.userId}`);
+  }
+
   async onApplicationShutdown(): Promise<void> {
     const deadline = Date.now() + this.shutdownTimeoutMs;
     while (this.waiting.length > 0 || this.inFlight.size > 0) {
@@ -137,7 +155,7 @@ export class InviteMailer implements OnApplicationShutdown {
     }
     this.closed = true;
     const unfinished = [
-      ...this.waiting.map((job) => job.email),
+      ...this.waiting.map((job) => job.logLabel),
       ...this.inFlight.values(),
     ];
     if (unfinished.length === 0) {
@@ -164,7 +182,7 @@ export class InviteMailer implements OnApplicationShutdown {
       tracked = Promise.resolve()
         .then(() => job.run())
         .then(() => undefined, (error: unknown) => {
-          this.reportFailure(job.email, job.purpose, job.secrets, error);
+          this.reportFailure(job, error);
         })
         .then(() => undefined, () => undefined)
         .finally(() => {
@@ -172,27 +190,29 @@ export class InviteMailer implements OnApplicationShutdown {
           this.inFlight.delete(tracked);
           this.pump();
         });
-      this.inFlight.set(tracked, job.email);
+      this.inFlight.set(tracked, job.logLabel);
     }
   }
 
-  private enqueue(message: OutboundEmail, secrets: readonly string[] = []): boolean {
+  private enqueue(message: OutboundEmail, secrets: readonly string[] = [], label?: string): boolean {
     const email = message.to.trim();
     const purpose = emailPurpose(message);
+    const logLabel = label ?? email;
     if (email.length === 0 || this.closed) {
       return false;
     }
     if (this.waiting.length >= INVITE_QUEUE_LIMIT) {
       logWithoutThrowing(
         (line) => this.logger.warn(line),
-        `${purpose} skipped for ${email}. The send queue is full.`,
+        `${purpose} skipped for ${logLabel}. The send queue is full.`,
       );
       return false;
     }
     // The provider call stays in the background. Signup already returned.
     // An organization invitation uses the boolean and answers 503 when this is full.
     this.waiting.push({
-      email,
+      logLabel,
+      labeled: label !== undefined,
       purpose,
       secrets,
       run: () => this.email.send(message),
@@ -201,8 +221,13 @@ export class InviteMailer implements OnApplicationShutdown {
     return true;
   }
 
-  private reportFailure(email: string, purpose: string, secrets: readonly string[], error: unknown): void {
-    let message = `${purpose} failed for ${email}.`;
+  private reportFailure(job: InviteJob, error: unknown): void {
+    const { logLabel, purpose, secrets } = job;
+    let message = `${purpose} failed for ${logLabel}.`;
+    if (job.labeled) {
+      logWithoutThrowing((line) => this.logger.error(line), message);
+      return;
+    }
     try {
       const detail = error instanceof Error ? error.message : "request failed";
       const redacted = redactSecrets(detail, [
@@ -211,9 +236,9 @@ export class InviteMailer implements OnApplicationShutdown {
         this.config.smtp?.user,
         ...secrets,
       ]).replace(/https?:\/\/\S+/g, "[url]");
-      message = `${purpose} failed for ${email}. ${redacted}`;
+      message = `${purpose} failed for ${logLabel}. ${redacted}`;
     } catch {
-      message = `${purpose} failed for ${email}.`;
+      message = `${purpose} failed for ${logLabel}.`;
     }
     logWithoutThrowing((line) => this.logger.error(line), message);
   }

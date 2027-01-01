@@ -16,14 +16,11 @@ import {
   type ShortenableApiKey,
 } from "../database/repositories/organizations.repository.js";
 import { PrismaService } from "../database/index.js";
-import { buildApiKeyShortenedEmail } from "../mail/api-key-shortened-email.js";
-import { EMAIL_SENDER, type EmailSender } from "../mail/email-sender.js";
-import { API_CONFIG, type ApiConfig } from "./api-config.js";
+import { InviteMailer } from "../mail/invite-mailer.js";
 import { ApiErrorException } from "./api-error.js";
 
 const SESSION_MESSAGE = "Organization settings require a browser session.";
 const OWNER_MESSAGE = "Only an owner can change organization settings.";
-const EMAIL_CONCURRENCY = 4;
 
 type SessionActor = ActorWithOrganization & { sessionId: string };
 
@@ -35,8 +32,7 @@ export class OrganizationSettingsService {
     @Inject(ActorService) private readonly actors: ActorService,
     @Inject(PrismaService) private readonly prisma: PrismaService,
     @Inject(OrganizationsRepository) private readonly organizations: OrganizationsRepository,
-    @Inject(EMAIL_SENDER) private readonly email: EmailSender,
-    @Inject(API_CONFIG) private readonly config: ApiConfig,
+    @Inject(InviteMailer) private readonly mailer: InviteMailer,
   ) {}
 
   async read(request: HeaderSource): Promise<OrganizationSettings> {
@@ -107,7 +103,8 @@ export class OrganizationSettingsService {
     return { settings: result.settings, shortenedApiKeys: result.shortened.length };
   }
 
-  // Runs after commit. A failure here does not change the saved limit.
+  // Runs after commit and only queues. A failure here does not change the
+  // saved limit or reach the caller.
   private async notifyCreators(
     actor: SessionActor,
     maxExpiresIn: number,
@@ -119,29 +116,19 @@ export class OrganizationSettingsService {
     const organizationId = actor.organization.id;
     try {
       const contacts = await this.organizations.memberContacts(this.prisma, organizationId, creatorIds(shortened));
-      for (let start = 0; start < contacts.length; start += EMAIL_CONCURRENCY) {
-        await Promise.all(contacts.slice(start, start + EMAIL_CONCURRENCY).map(async (contact) => {
-          const keys = shortened.filter((row) => createdByUserIdFrom(row.metadata) === contact.userId);
-          const expiresAt = keys[0]?.expiresAt;
-          if (!expiresAt) {
-            return;
-          }
-          try {
-            await this.email.send(buildApiKeyShortenedEmail({
-              email: contact.email,
-              organizationName: actor.organization.name,
-              keyNames: keys.map((key) => key.name ?? "API key"),
-              maxDays: maxExpiresIn / (24 * 60 * 60),
-              expiresAt,
-              supportEmail: this.config.emailFromAddress,
-              siteUrl: this.config.webOrigin,
-              logoUrl: this.config.emailLogoUrl,
-            }));
-          } catch {
-            // The provider error can name the address, so it is not logged.
-            this.logger.error(`API key expiry email failed for organization ${organizationId} user ${contact.userId}.`);
-          }
-        }));
+      for (const contact of contacts) {
+        const keys = shortened.filter((row) => createdByUserIdFrom(row.metadata) === contact.userId);
+        const expiresAt = keys[0]?.expiresAt;
+        if (!expiresAt) {
+          continue;
+        }
+        this.mailer.queueApiKeyShortened({
+          email: contact.email,
+          organizationName: actor.organization.name,
+          keyNames: keys.map((key) => key.name ?? "API key"),
+          maxDays: maxExpiresIn / (24 * 60 * 60),
+          expiresAt,
+        }, { organizationId, userId: contact.userId });
       }
     } catch {
       this.logger.error(`API key expiry emails failed for organization ${organizationId}.`);

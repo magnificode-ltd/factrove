@@ -7,7 +7,7 @@ export const API_KEY_SHORTENED_PURPOSE = "API key expiry change";
 const SUBJECT = "Your API key expiry changed";
 const REASON = "You received this email because you created API keys whose expiry changed.";
 
-export function buildApiKeyShortenedEmail(input: {
+export type ApiKeyShortenedMessage = {
   email: string;
   organizationName: string;
   keyNames: readonly string[];
@@ -16,7 +16,9 @@ export function buildApiKeyShortenedEmail(input: {
   supportEmail: string;
   siteUrl: string;
   logoUrl?: string | null;
-}): OutboundEmail {
+};
+
+export function buildApiKeyShortenedEmail(input: ApiKeyShortenedMessage): OutboundEmail {
   const organizationName = oneLine(input.organizationName) || "your organization";
   const supportEmail = input.supportEmail.trim();
   const siteUrl = input.siteUrl.trim();
