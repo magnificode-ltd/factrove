@@ -664,8 +664,17 @@ describe("who can open an artifact", () => {
     );
   });
 
+  it("says in a tooltip that only the creator can open a private artifact", async () => {
+    card(artifact());
+    expect(badge().textContent).toBe("Private");
+    expect(badge().tabIndex).toBe(0);
+    expect(badge().classList.contains("decoration-dotted")).toBe(true);
+    await click(badge());
+    expect(one('[role="tooltip"]').textContent).toBe("Only you can open this artifact.");
+  });
+
   it.each([
-    { accessType: "private", shared: false },
+    { accessType: "org_shared", shared: false },
     { accessType: "org_shared", shared: true }
   ] as const)("has no badge tooltip for $accessType with shared $shared", async (access) => {
     card(artifact(access));

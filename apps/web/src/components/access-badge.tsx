@@ -9,7 +9,7 @@ import { cn } from "@/lib/utils";
 
 /**
  * Who can open the artifact right now, as text. The id is a focus target after the
- * organization access changes. A private artifact with a public link explains itself in a tooltip.
+ * organization access changes. A private artifact says who can open it in a tooltip.
  */
 export function AccessBadge({
   artifactId,
@@ -29,7 +29,7 @@ export function AccessBadge({
   className: string;
 }) {
   const [open, setOpen] = useState(false);
-  const help = shared && accessType === "private" ? privateLinkHelp(passwordProtected) : null;
+  const help = accessType === "private" ? privateHelp(shared, passwordProtected) : null;
   // Above the row link, so the pointer reaches the badge. The dotted underline says there is help to read.
   const classes = cn(className, help && "pointer-events-auto relative z-10 cursor-help underline decoration-dotted decoration-1 underline-offset-[3px]");
   const element = (
@@ -83,7 +83,8 @@ export function AccessBadge({
   );
 }
 
-function privateLinkHelp(passwordProtected: boolean): string {
+function privateHelp(shared: boolean, passwordProtected: boolean): string {
+  if (!shared) return "Only you can open this artifact.";
   return `People in your organization can't open this artifact with their Factrove login. Only you or anyone with the direct link${passwordProtected ? " and its password" : ""} can open it.`;
 }
 
