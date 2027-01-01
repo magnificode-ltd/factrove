@@ -64,6 +64,8 @@ function lazyClient(config: CliConfigService): FactroveClient {
     createPortalSession: () => resolve().createPortalSession(),
     previewPlanChange: (body) => resolve().previewPlanChange(body),
     changeSubscription: (body) => resolve().changeSubscription(body),
+    getOnboarding: () => resolve().getOnboarding(),
+    joinOrganization: () => resolve().joinOrganization(),
     createOrganization: (name) => resolve().createOrganization(name),
     getOrganizationSettings: () => resolve().getOrganizationSettings(),
     updateOrganizationSettings: (body) => resolve().updateOrganizationSettings(body),

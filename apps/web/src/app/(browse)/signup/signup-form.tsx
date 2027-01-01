@@ -4,13 +4,14 @@ import { useEffect, useState, type FormEvent } from "react";
 import { useSearchParams } from "next/navigation";
 import { AuthField } from "@/components/auth-field";
 import { AuthScreen } from "@/components/auth-screen";
-import { GoogleSignIn, OAuthErrorNotice } from "@/components/google-sign-in";
+import { GoogleSignIn, OAuthErrorNotice, SignInOptionsUnavailable } from "@/components/google-sign-in";
 import { TurnstileWidget } from "@/components/turnstile-widget";
 import { Button } from "@/components/ui/button";
 import { AUTH_PASSWORD_MAX_LENGTH, AUTH_PASSWORD_MIN_LENGTH, invitationEmailSchema } from "@factrove/contracts";
 import { authClient } from "@/auth/client";
 import { parseAuthError, type AuthError, type AuthFieldErrors, type ParsedAuthError } from "@/auth/form-errors";
 import { invitationReturnPath, forgetInvitationReturn, rememberInvitationReturn, authPageHref, safeNextPath } from "@/auth/return-path";
+import { useSignInOptions } from "@/auth/sign-in-options-context";
 
 const CAPTCHA_FAILED_MESSAGE = "Complete the check and try again.";
 const CAPTCHA_UNAVAILABLE_MESSAGE = "The signup check could not be completed. Try again.";
@@ -26,6 +27,8 @@ export function SignupForm({ siteKey }: { siteKey?: string }) {
   const [pending, setPending] = useState(false);
   const [token, setToken] = useState<string | null>(null);
   const [resetKey, setResetKey] = useState(0);
+  const { options, failed } = useSignInOptions();
+  const passwordSignIn = options?.password !== false;
 
   useEffect(() => {
     if (inviteNext) {
@@ -104,8 +107,8 @@ export function SignupForm({ siteKey }: { siteKey?: string }) {
         </>
       }
     >
-      <OAuthErrorNotice code={params.get("error")} />
-      <form className="grid gap-5" onSubmit={onSubmit} noValidate>
+      <OAuthErrorNotice code={params.get("error")} passwordSignIn={passwordSignIn} />
+      {passwordSignIn ? <form className="grid gap-5" onSubmit={onSubmit} noValidate>
         <AuthField id="name" name="name" label="Name" autoComplete="name" required error={fieldErrors.name} />
         <AuthField
           id="email"
@@ -143,8 +146,14 @@ export function SignupForm({ siteKey }: { siteKey?: string }) {
         <Button className="h-11" type="submit" disabled={pending}>
           Create account
         </Button>
-      </form>
-      <GoogleSignIn next={next} errorPath={signupErrorPath(next, emailDefault)} />
+      </form> : null}
+      <GoogleSignIn
+        next={next}
+        errorPath={signupErrorPath(next, emailDefault)}
+        enabled={options?.google === true}
+        divider={passwordSignIn}
+      />
+      {failed ? <SignInOptionsUnavailable /> : null}
     </AuthScreen>
   );
 }

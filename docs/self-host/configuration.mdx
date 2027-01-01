@@ -130,12 +130,90 @@ The redirect URI uses the API origin, not the web app origin. Google rejects a U
 
 ### Accounts
 
-- A new person who uses Google gets an account with a verified email and no password. They name an organization next, or join the one that invited them. No sign-up email is sent.
+- A new person who uses Google gets an account with a verified email and no password. The first person names the organization. Others join by invitation or [automatically](#one-organization). [Sign-in and organization limits](#sign-in-and-organization-limits) can change that. No sign-up email is sent.
 - Google must report the email as verified. Otherwise sign-in is refused and no account is created.
 - Someone who already has a password account with that email is linked to Google only when Google reports the email as verified and the Factrove account's email is already confirmed. Otherwise the app asks them to sign in with their password and confirm the address first.
-- A person without a password can set one with **Forgot password**. `db:claim-local-artifacts` needs an account that has a password.
-- Any Google account can sign up. There is no Google Workspace or email domain rule. The signup check below does not apply to Google sign-up.
+- A person without a password can set one with **Forgot password**, unless passwords are off. `db:claim-local-artifacts` needs an account with a password or a Google sign-in.
+- Without `GOOGLE_ALLOWED_DOMAINS`, any Google account can sign up. The [signup check](#signup-check) does not apply to Google sign-up.
 - Factrove does not call Google APIs and does not store Google's tokens.
+
+## Sign-in and organization limits
+
+Three settings on the API process limit who can sign in and how many organizations the server has. All of them are optional. With all of them unset, every configured sign-in method is on and the server keeps one organization. Restart the API after a change. The API refuses to start on a value it does not understand. The web app asks the API, so the web process needs no setting of its own.
+
+| Variable | Values | Role |
+| --- | --- | --- |
+| `AUTH_ALLOWED_METHODS` | `password`, `google`, or both, comma-separated | Which sign-in methods are on. Unset allows passwords, and Google when its credentials are set. `google` requires both credentials. Without `google`, Google sign-in is off even when they are set |
+| `GOOGLE_ALLOWED_DOMAINS` | Comma-separated domains such as `example.com` | Google sign-in is limited to accounts that Google Workspace hosts for one of these domains. It needs Google sign-in on |
+| `SINGLE_ORGANIZATION` | `true` or `false` | `true` closes organization creation once one organization exists. Unset is `true`. `false` lets anyone who can sign up create one |
+
+### Only our company
+
+This recipe allows only Google accounts from your company, turns passwords off, and puts everyone in one organization.
+
+1. [Create the Google client](#create-the-google-client).
+2. Set these on the API process:
+
+```bash
+GOOGLE_CLIENT_ID=your-client-id
+GOOGLE_CLIENT_SECRET=your-client-secret
+AUTH_ALLOWED_METHODS=google
+GOOGLE_ALLOWED_DOMAINS=example.com
+SINGLE_ORGANIZATION=true
+```
+
+3. Restart the API.
+4. **Sign in yourself right away** and name the organization. The first person to submit that form owns it, and anyone in the allowed domains can be that person.
+
+Everyone else who continues with Google then joins that organization as a member. Someone who signed in before the organization existed is offered a **Join** button.
+
+Disabling a person in Google stops new Google sign-ins only. It does not end their Factrove sessions, and it does not revoke the organization's API keys, including keys they created or copied. Remove them on `/account/members`, which ends their access and invalidates the keys they created, and revoke any shared key they know.
+
+### Allowed domains
+
+- The check uses the hosted domain (`hd`) that Google puts in the sign-in token, not the text of the email address. A personal Google account that uses a company address has no hosted domain and is refused.
+- Each domain is matched exactly. List subdomains separately.
+- It applies to new accounts, to every later Google sign-in, and to linking. Sessions that already exist are not ended when you add or change the list.
+- If passwords are also allowed, the list limits only Google sign-in. Anyone can still sign up with a password.
+
+### Passwords off
+
+- The API refuses password sign-in, sign-up, reset, change, and set. Turning passwords off keeps stored passwords, so allowing `password` again brings them back, except those an [automatic join](#one-organization) removed. Existing sessions and API keys keep working.
+- Invitations still work, but an invited person has to be able to sign in with Google, so an address outside the allowed domains cannot accept.
+- An account that signed up with a password and never confirmed its email cannot be connected to Google. That protects the owner of the address from whoever registered it. The person can use **Resend** on the verify notice while still signed in, and open the link. Otherwise, after you have checked who the account belongs to, run the SQL below against the database. It confirms the address, revokes the API keys that account created, ends its sessions, and removes its password and unused password resets.
+
+```sql
+begin;
+delete from apikey where position((select id from "user" where email = 'person@example.com') in metadata) > 0;
+delete from session where "userId" = (select id from "user" where email = 'person@example.com');
+delete from account where "providerId" = 'credential' and "userId" = (select id from "user" where email = 'person@example.com');
+delete from verification where value = (select id from "user" where email = 'person@example.com');
+update "user" set "emailVerified" = true where email = 'person@example.com';
+commit;
+```
+
+Use the address in lower case in all five places. An organization membership that account already has is kept, so check `/account/members` afterwards. Confirm addresses before you turn passwords off to avoid this.
+
+### One organization
+
+A server keeps one organization by default. The first person to name it owns it, so sign up yourself right after you start the server. Everyone else needs an invitation, or joins automatically as described below. To let people create their own organizations, set `SINGLE_ORGANIZATION=false` and restart the API. On Compose, run `up -d` again after you edit `.env.docker`, because a plain restart keeps the old value.
+
+If someone else named the organization first, limit who can reach the server, then choose one:
+
+1. On a new server that holds nothing you need, [remove the install with its volumes](/self-host/deploy#removing-an-install) and start again. That deletes all of its data.
+2. Otherwise set `SINGLE_ORGANIZATION=false`, apply it as above, and create your own organization. If your account already joined the other one, its owner has to remove you first, or use a different account. You can then set it back. The other organization still exists, so nobody joins automatically and you invite people instead.
+
+These rules apply while the server keeps one organization:
+
+- Organizations that already exist stay. If there is any, nobody can create another. The `local-org` fixture from `pnpm db:seed` does not count.
+- People join automatically only when `SINGLE_ORGANIZATION` is on, `GOOGLE_ALLOWED_DOMAINS` is set, and exactly one organization exists. With more than one, nobody joins and owners send invitations.
+- Only a Google sign-in makes a session eligible. A password session does not join, even on an account with Google linked. A person who was already signed in when you turned this on joins at their next Google sign-in.
+- Joining automatically removes the account's password and any unused password reset, and signs out every other session of that account. Someone else may have registered the address with a password before its owner arrived. Where passwords are on, **Forgot password** sets a new one. Accepting an invitation yourself does not do this.
+- The Google sign-in has to be less than 24 hours old to join. After that the page asks the person to continue with Google again.
+- Joining respects the member limit and a suspended organization. The person stays signed in without an organization.
+- A pending invitation for the same address is marked accepted when that person joins.
+- Someone an owner removed does not join again by signing in. Removal also cancels the invitations already sent to their address. Send them a new invitation, and they join when they accept it. Removals are recorded whether or not these settings are on, and the upgrade records earlier removals from the removal audit, except for accounts that have since been deleted or have joined again. Deleting a user row from the database also deletes that record.
+- Without automatic joining, people who are not in the organization see **Ask an owner to invite you**.
 
 ## MCP endpoint
 

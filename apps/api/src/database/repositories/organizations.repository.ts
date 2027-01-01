@@ -2,6 +2,7 @@ import { Injectable } from "@nestjs/common";
 import { Prisma } from "@prisma/client";
 import { createdByMemberIdFrom, createdByUserIdFrom } from "../../auth/api-key-scope.js";
 import type { InvitationDb } from "../../auth/invitation-token.js";
+import { localOrganizationFixture } from "../seed/seed-local-identities.js";
 
 export type LockedUser = {
   id: string;
@@ -865,6 +866,107 @@ export class OrganizationsRepository {
         AND "organizationId" = ${organizationId}
         AND role <> 'owner'
     `;
+  }
+
+  // The seeded local organization is a fixture, not one a person created.
+  async realOrganizationIds(db: InvitationDb, limit: number): Promise<string[]> {
+    const rows = await db.$queryRaw<Array<{ id: string }>>`
+      SELECT id FROM organization WHERE id <> ${localOrganizationFixture.id} ORDER BY id LIMIT ${limit}
+    `;
+    return rows.map((row) => row.id);
+  }
+
+  // Serializes first-organization creation across API processes until the transaction ends.
+  // It is taken before any row lock, and nothing takes it while holding one.
+  async lockSingleOrganization(db: InvitationDb): Promise<void> {
+    await db.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended('factrove:single-organization', 0))`;
+  }
+
+  // fresh is by the database clock. An older sign-in no longer makes the session eligible.
+  async googleSignIn(db: InvitationDb, sessionId: string): Promise<{ domain: string; fresh: boolean } | null> {
+    const rows = await db.$queryRaw<Array<{ hosted_domain: string; fresh: boolean }>>`
+      SELECT hosted_domain, created_at > CURRENT_TIMESTAMP - INTERVAL '24 hours' AS fresh
+      FROM google_sign_in
+      WHERE session_id = ${sessionId}
+    `;
+    const row = rows[0];
+    return row ? { domain: row.hosted_domain, fresh: row.fresh } : null;
+  }
+
+  // Everything that could reach the account without this Google session: the password,
+  // the other sessions, and any unused password reset. The caller holds the user row.
+  async removeEarlierAccess(db: InvitationDb, userId: string, keptSessionId: string): Promise<void> {
+    await db.$executeRaw`DELETE FROM account WHERE "userId" = ${userId} AND "providerId" = 'credential'`;
+    await db.$executeRaw`DELETE FROM session WHERE "userId" = ${userId} AND id <> ${keptSessionId}`;
+    await db.$executeRaw`DELETE FROM verification WHERE value = ${userId}`;
+  }
+
+  async hasPassword(db: InvitationDb, userId: string): Promise<boolean> {
+    const rows = await db.$queryRaw<Array<{ id: string }>>`
+      SELECT id FROM account WHERE "userId" = ${userId} AND "providerId" = 'credential'
+    `;
+    return rows.length > 0;
+  }
+
+  async deleteSession(db: InvitationDb, sessionId: string): Promise<void> {
+    await db.$executeRaw`DELETE FROM session WHERE id = ${sessionId}`;
+  }
+
+  // Expired rows too, because they can be resent. The caller holds the organization row.
+  async cancelInvitationsFor(db: InvitationDb, organizationId: string, email: string): Promise<void> {
+    await db.$executeRaw`
+      UPDATE invitation
+      SET status = 'canceled', "tokenHash" = NULL
+      WHERE "organizationId" = ${organizationId}
+        AND lower(email) = ${email}
+        AND status IN ('pending', 'expired')
+    `;
+  }
+
+  async recordGoogleSignIn(db: InvitationDb, sessionId: string, hostedDomain: string): Promise<void> {
+    await db.$executeRaw`
+      INSERT INTO google_sign_in (session_id, hosted_domain)
+      VALUES (${sessionId}, ${hostedDomain})
+      ON CONFLICT (session_id) DO UPDATE SET hosted_domain = EXCLUDED.hosted_domain
+    `;
+  }
+
+  async joinIsBlocked(db: InvitationDb, organizationId: string, userId: string): Promise<boolean> {
+    const rows = await db.$queryRaw<Array<{ user_id: string }>>`
+      SELECT user_id FROM organization_join_block
+      WHERE organization_id = ${organizationId} AND user_id = ${userId}
+    `;
+    return rows.length > 0;
+  }
+
+  async blockJoin(db: InvitationDb, organizationId: string, userId: string): Promise<void> {
+    await db.$executeRaw`
+      INSERT INTO organization_join_block (organization_id, user_id)
+      VALUES (${organizationId}, ${userId})
+      ON CONFLICT (organization_id, user_id) DO NOTHING
+    `;
+  }
+
+  async unblockJoin(db: InvitationDb, organizationId: string, userId: string): Promise<void> {
+    await db.$executeRaw`
+      DELETE FROM organization_join_block
+      WHERE organization_id = ${organizationId} AND user_id = ${userId}
+    `;
+  }
+
+  // The caller holds the organization row, which invitation writes also take first.
+  async lockLivePendingInvitationId(db: InvitationDb, organizationId: string, email: string): Promise<string | null> {
+    const rows = await db.$queryRaw<Array<{ id: string }>>`
+      SELECT id
+      FROM invitation
+      WHERE "organizationId" = ${organizationId}
+        AND lower(email) = ${email}
+        AND status = 'pending'
+        AND role = 'member'
+        AND "expiresAt" > (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
+      FOR UPDATE
+    `;
+    return rows[0]?.id ?? null;
   }
 
   async insertMemberRemovalAudit(db: InvitationDb, input: MemberRemovalAuditInput): Promise<void> {

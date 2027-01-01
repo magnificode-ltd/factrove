@@ -7,6 +7,8 @@ import type { InvitationPreview } from "@factrove/contracts";
 import { createWebClient } from "@/api/client";
 import { authClient } from "@/auth/client";
 import { authPageHref, forgetInvitationReturn, invitationCookieMaxAge, rememberInvitationReturn } from "@/auth/return-path";
+import { fetchSignInOptions } from "@/auth/sign-in-options";
+import { browserApiUrl } from "@/public-config";
 import { AuthScreen } from "@/components/auth-screen";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -62,6 +64,57 @@ export function AcceptInvite({ token }: { token: string | null }) {
   const [sessionLoaded, setSessionLoaded] = useState(false);
   const [note, setNote] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
+  const [memberOf, setMemberOf] = useState<string | null>(null);
+
+  // The signed-in account's own organization, shown when the invitation is for another address.
+  const [ownOrganization, setOwnOrganization] = useState<string | null>(null);
+  const otherAddress = state.kind === "ready" && session !== null && !sameEmail(session.email, state.preview.email);
+
+  useEffect(() => {
+    if (!otherAddress) {
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      try {
+        const context = await createWebClient().getContext();
+        if (!cancelled) {
+          setOwnOrganization(context.organization?.name ?? null);
+        }
+      } catch {
+        // No organization to report.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [otherAddress]);
+
+  // With automatic joining, the Google sign-in that returns here may already have used up the
+  // invitation. Say so instead of calling the link broken.
+  useEffect(() => {
+    if (state.kind !== "invalid") {
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      try {
+        const context = await createWebClient().getContext();
+        if (!context.organization) {
+          return;
+        }
+        const options = await fetchSignInOptions(browserApiUrl());
+        if (!cancelled && options?.automaticJoin) {
+          setMemberOf(context.organization.name);
+        }
+      } catch {
+        // Signed out, or no organization. The link is reported as not valid.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [state.kind]);
 
   useEffect(() => {
     let cancelled = false;
@@ -116,6 +169,20 @@ export function AcceptInvite({ token }: { token: string | null }) {
     return (
       <AuthScreen title="Invitation" lede="Checking this invitation." footer="Factrove">
         <Skeleton className="h-11 w-full" />
+      </AuthScreen>
+    );
+  }
+
+  if (state.kind === "invalid" && memberOf !== null) {
+    return (
+      <AuthScreen
+        title={`You are in ${memberOf}`}
+        lede="There is nothing left to accept."
+        footer="Factrove"
+      >
+        <Button asChild className="h-11">
+          <a href="/" onClick={leaveInvitation}>Go to the library</a>
+        </Button>
       </AuthScreen>
     );
   }
@@ -189,7 +256,19 @@ export function AcceptInvite({ token }: { token: string | null }) {
   );
 
   if (session) {
-    if (!sameEmail(session.email, preview.email)) {
+    if (!sameEmail(session.email, preview.email) && ownOrganization !== null) {
+      action = (
+        <div className="grid gap-3">
+          <p className="text-sm text-muted-foreground">
+            You are signed in as {session.email} and already belong to {ownOrganization}. This invitation is for{" "}
+            {preview.email}.
+          </p>
+          <Button asChild className="h-11">
+            <a href="/" onClick={leaveInvitation}>Go to the library</a>
+          </Button>
+        </div>
+      );
+    } else if (!sameEmail(session.email, preview.email)) {
       action = (
         <div className="grid gap-3">
           <p className="text-sm text-muted-foreground">

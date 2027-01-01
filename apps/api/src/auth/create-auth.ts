@@ -65,6 +65,14 @@ export type CreateAuthInput = {
   turnstileFetch?: typeof fetch;
   // Unset leaves Google sign-in off.
   google?: { clientId: string; clientSecret: string } | null;
+  // False refuses every password route. Unset leaves password sign-in on.
+  passwordSignIn?: boolean;
+  // Google hosted domains that may sign in. Unset or null is no restriction.
+  googleAllowedDomains?: readonly string[] | null;
+  // Runs after a Google sign-in with an allowed domain creates a session.
+  onGoogleSignIn?: (signIn: { userId: string; sessionId: string; hostedDomain: string }) => Promise<void>;
+  // Runs after a password created a session. False refuses it.
+  confirmPasswordSession?: (session: { userId: string; sessionId: string }) => Promise<boolean>;
   // Unset skips the check. Called before an organization API key is created.
   organizationAccess?: (organizationId: string) => Promise<"active" | "suspended">;
 };
@@ -85,8 +93,11 @@ export type FactroveAuth = {
 
 export function createAuth(input: CreateAuthInput): FactroveAuth {
   const gate: { api?: FactroveAuth["api"] } = {};
-  // Carries, from the request hook to the insert, whether expiresIn was omitted.
-  const keyRequest = new AsyncLocalStorage<{ lifetimeDefaulted: boolean }>();
+  // Per request. Carries, from the request hook to the insert, whether expiresIn was omitted,
+  // and, from Google's validated profile to the after hook, the hosted domain.
+  const keyRequest = new AsyncLocalStorage<{ lifetimeDefaulted: boolean; googleHostedDomain: string | null }>();
+  const passwordSignIn = input.passwordSignIn !== false;
+  const allowedDomains = input.google ? input.googleAllowedDomains ?? null : null;
   const auth = betterAuth({
     baseURL: input.baseURL,
     secret: input.secret,
@@ -101,7 +112,7 @@ export function createAuth(input: CreateAuthInput): FactroveAuth {
     // The organization plugin owns session.activeOrganizationId (input: false).
     // Membership is checked when the session is read; a stored id the user does not belong to is ignored.
     emailAndPassword: {
-      enabled: true,
+      enabled: passwordSignIn,
       requireEmailVerification: false,
       autoSignIn: true,
       minPasswordLength: AUTH_PASSWORD_MIN_LENGTH,
@@ -136,7 +147,8 @@ export function createAuth(input: CreateAuthInput): FactroveAuth {
     },
     emailVerification: {
       sendOnSignUp: true,
-      autoSignInAfterVerification: true,
+      // With passwords off, a link in an email must not be a second way to sign in.
+      autoSignInAfterVerification: passwordSignIn,
       expiresIn: EMAIL_VERIFICATION_EXPIRES_IN_SECONDS,
       sendVerificationEmail: async ({ user, token, url }) => {
         const verifyUrl = emailVerificationUrl(input.webOrigin, token, invitationCallbackPath(url));
@@ -170,16 +182,40 @@ export function createAuth(input: CreateAuthInput): FactroveAuth {
               includeGrantedScopes: false,
               // Without this, Google can silently reuse the account someone is trying to change.
               prompt: "select_account",
+              // A hint for Google's account chooser only. The hd claim is checked below, and
+              // Better Auth's own hd option is not used because it takes a single domain.
+              ...(allowedDomains
+                ? { authorizationEndpoint: googleAuthorizationEndpoint(allowedDomains) }
+                : {}),
             },
           },
           // A password reset does not remove a linked Google identity. An account created
           // from an unverified address would stay open to its creator after the owner
           // of that address recovers it, so that identity is refused.
+          // This runs for a new user, every later Google sign-in, and /link-social.
           user: {
-            validateUserInfo: ({ user, source }) =>
-              source.method === "oauth" && user.emailVerified !== true
-                ? { error: "email_not_verified" }
-                : undefined,
+            validateUserInfo: ({ user, source }) => {
+              if (source.method !== "oauth") {
+                return undefined;
+              }
+              if (user.emailVerified !== true) {
+                return { error: "email_not_verified" };
+              }
+              if (!allowedDomains) {
+                return undefined;
+              }
+              // The profile is the ID token Google's token endpoint returned to this server.
+              // The email suffix is not evidence: a consumer account can use a company address.
+              const domain = hostedDomain(source.oauth?.profile);
+              if (domain === null || !allowedDomains.includes(domain)) {
+                return { error: GOOGLE_DOMAIN_NOT_ALLOWED };
+              }
+              const store = keyRequest.getStore();
+              if (store) {
+                store.googleHostedDomain = domain;
+              }
+              return undefined;
+            },
           },
           // A callback that cannot read its own state has no per-request error URL.
           onAPIError: { errorURL: new URL("/login", input.webOrigin).toString() },
@@ -275,8 +311,43 @@ export function createAuth(input: CreateAuthInput): FactroveAuth {
       },
     },
     hooks: {
+      // Only the OAuth callback creates a session from Google. Linking creates none, so a
+      // password session is never reported here.
+      after: createAuthMiddleware(async (ctx) => {
+        const fromPassword = ctx.context.newSession;
+        if (fromPassword && PASSWORD_SESSION_PATHS.has(ctx.path) && input.confirmPasswordSession) {
+          const confirmed = await input.confirmPasswordSession({
+            userId: fromPassword.user.id,
+            sessionId: fromPassword.session.id,
+          });
+          if (!confirmed) {
+            throw new APIError("UNAUTHORIZED", {
+              message: "Invalid email or password",
+              code: "INVALID_EMAIL_OR_PASSWORD",
+            });
+          }
+        }
+        const domain = keyRequest.getStore()?.googleHostedDomain;
+        const created = ctx.context.newSession;
+        if (ctx.path !== "/callback/:id" || !domain || !created || !input.onGoogleSignIn) {
+          return;
+        }
+        try {
+          await input.onGoogleSignIn({
+            userId: created.user.id,
+            sessionId: created.session.id,
+            hostedDomain: domain,
+          });
+        } catch (error) {
+          // The person stays signed in. Onboarding shows what stopped the join.
+          logAuthFailure("Joining the organization failed", created.user.email, error);
+        }
+      }),
       before: createAuthMiddleware(async (ctx) => {
         rejectClosedOrganizationAction(ctx.path);
+        if (!passwordSignIn) {
+          rejectPasswordRoute(ctx.path);
+        }
         rejectExtendedSocialRequest(ctx.path, ctx.body);
         if (isEmailSignUp(ctx.path)) {
           await enforceSignupTurnstile({
@@ -367,7 +438,10 @@ export function createAuth(input: CreateAuthInput): FactroveAuth {
   }) as unknown as FactroveAuth;
   gate.api = auth.api;
   return {
-    handler: (request) => keyRequest.run({ lifetimeDefaulted: false }, () => auth.handler(request)),
+    handler: (request) => keyRequest.run(
+      { lifetimeDefaulted: false, googleHostedDomain: null },
+      () => auth.handler(request),
+    ),
     api: auth.api,
   };
 }
@@ -403,6 +477,49 @@ function rejectExtendedSocialRequest(path: string | undefined, body: unknown): v
   if (extended) {
     throw new APIError("BAD_REQUEST", { message: "This sign-in option is not available." });
   }
+}
+
+export const GOOGLE_DOMAIN_NOT_ALLOWED = "domain_not_allowed";
+
+// The routes that create a session on the strength of a password.
+const PASSWORD_SESSION_PATHS: ReadonlySet<string> = new Set(["/sign-in/email", "/sign-up/email", "/change-password"]);
+
+// Every Better Auth route that signs in with, creates, resets, changes, or verifies a password.
+// These are endpoint patterns, so the spelling of a request URL does not matter.
+const PASSWORD_PATHS: ReadonlySet<string> = new Set([
+  "/sign-in/email",
+  "/sign-up/email",
+  "/request-password-reset",
+  "/reset-password",
+  "/reset-password/:token",
+  "/change-password",
+  "/set-password",
+  "/verify-password",
+  // Deletion is not enabled. It also accepts a password.
+  "/delete-user",
+]);
+
+function rejectPasswordRoute(path: string | undefined): void {
+  if (path !== undefined && PASSWORD_PATHS.has(path)) {
+    throw new APIError("FORBIDDEN", {
+      message: "Password sign-in is turned off on this server.",
+      code: "PASSWORD_SIGN_IN_DISABLED",
+    });
+  }
+}
+
+function hostedDomain(profile: unknown): string | null {
+  if (typeof profile !== "object" || profile === null || !("hd" in profile)) {
+    return null;
+  }
+  return typeof profile.hd === "string" && profile.hd.length > 0 ? profile.hd.toLowerCase() : null;
+}
+
+function googleAuthorizationEndpoint(domains: readonly string[]): string {
+  const url = new URL("https://accounts.google.com/o/oauth2/v2/auth");
+  // "*" asks for any Google Workspace account when several domains are allowed.
+  url.searchParams.set("hd", domains.length === 1 ? domains[0] ?? "*" : "*");
+  return url.toString();
 }
 
 function activeOrganizationIdFrom(value: unknown): string | null {

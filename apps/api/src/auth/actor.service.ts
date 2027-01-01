@@ -1,10 +1,11 @@
 import type { IncomingHttpHeaders } from "node:http";
 import { Inject, Injectable } from "@nestjs/common";
-import { entitlementsSchema, type ContextEnvelope, type EntitlementsResponse } from "@factrove/contracts";
+import type { ContextEnvelope, EntitlementsResponse } from "@factrove/contracts";
 import { fromNodeHeaders } from "better-auth/node";
 import type { Prisma } from "@prisma/client";
 import { PrismaService } from "../database/index.js";
 import { ENTITLEMENTS, type Entitlements } from "../entitlements/entitlements.js";
+import { ensureOrganizationActive, readOrganizationAccess } from "../entitlements/organization-access.js";
 import { ApiErrorException } from "../services/api-error.js";
 import { createdByMemberIdFrom, createdByUserIdFrom } from "./api-key-scope.js";
 import { ApiKeyRateLimiter } from "./api-key-rate-limit.js";
@@ -89,24 +90,11 @@ export class ActorService {
   }
 
   async organizationAccess(organizationId: string, tx?: Prisma.TransactionClient): Promise<EntitlementsResponse> {
-    let response: unknown;
-    try {
-      response = await this.entitlements.get(organizationId, tx);
-    } catch {
-      throw new ApiErrorException(503, "ACCESS_CHECK_UNAVAILABLE", "Organization access could not be checked. Try again.");
-    }
-    const parsed = entitlementsSchema.safeParse(response);
-    if (!parsed.success) {
-      throw new ApiErrorException(503, "ACCESS_CHECK_UNAVAILABLE", "Organization access could not be checked. Try again.");
-    }
-    return parsed.data;
+    return readOrganizationAccess(this.entitlements, organizationId, tx);
   }
 
   async ensureOrganizationAccessById(organizationId: string, tx?: Prisma.TransactionClient): Promise<void> {
-    const response = await this.organizationAccess(organizationId, tx);
-    if (response.status === "suspended") {
-      throw new ApiErrorException(403, "ACCESS_SUSPENDED", "Access to this organization is suspended.");
-    }
+    await ensureOrganizationActive(this.entitlements, organizationId, tx);
   }
 
   async publicShareNotice(organizationId: string): Promise<string | null> {

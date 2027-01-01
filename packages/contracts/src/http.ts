@@ -33,6 +33,7 @@ import {
   createShareRequestSchema,
   healthEnvelopeSchema,
   signInOptionsSchema,
+  onboardingStatusSchema,
   ARTIFACT_TYPE_MESSAGE,
   RENAME_ARTIFACT_REQUEST_MESSAGE,
   UPDATE_ARTIFACT_ACCESS_REQUEST_MESSAGE,
@@ -306,6 +307,7 @@ export const namedSchemas: Record<string, z.ZodType> = {
   ContextEnvelope: contextEnvelopeSchema,
   HealthEnvelope: healthEnvelopeSchema,
   SignInOptions: signInOptionsSchema,
+  OnboardingStatus: onboardingStatusSchema,
   ShareEnvelope: shareEnvelopeSchema,
   CreateShareRequest: createShareRequestSchema,
   UpdateArtifactAccessRequest: updateArtifactAccessRequestSchema,
@@ -363,13 +365,13 @@ export const httpOperations: HttpOperation[] = [
     method: "get",
     path: "/api/v1/sign-in-options",
     tags: ["Auth"],
-    summary: "Return the optional sign-in methods",
+    summary: "Return the sign-in methods",
     description:
-      "No credentials. `google` is true when the API process has both GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET. Email and password sign-in is always available. The web app shows Continue with Google only when this is true.",
+      "No credentials. `google` is true when Google sign-in is on: the API process has both GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET, and AUTH_ALLOWED_METHODS is unset or lists google. `password` is false when AUTH_ALLOWED_METHODS leaves password out. `automaticJoin` is true when SINGLE_ORGANIZATION is true and GOOGLE_ALLOWED_DOMAINS is set. The allowed domains are not returned.",
     security: "none",
     responses: {
       "200": {
-        description: "The optional sign-in methods.",
+        description: "The sign-in methods.",
         schema: signInOptionsSchema,
         schemaName: "SignInOptions"
       }
@@ -434,13 +436,67 @@ export const httpOperations: HttpOperation[] = [
     }
   },
   {
+    operationId: "getOnboarding",
+    method: "get",
+    path: "/api/v1/onboarding",
+    tags: ["Auth"],
+    summary: "Return what a signed-in user with no organization can do",
+    description:
+      "Session cookie only. An API key is rejected. `creation` is `closed` when SINGLE_ORGANIZATION is true, the default, and an organization exists. The seeded `local` organization does not count. `join` names that organization when this session can join it: it was created by a Google sign-in with an allowed hosted domain, the user has no membership and was not removed from it, and exactly one organization exists. The Google sign-in has to be less than 24 hours old; `signInAgain` is true when only its age stands in the way.",
+    security: "session",
+    responses: {
+      "200": {
+        description: "Whether an organization can be created or joined.",
+        schema: onboardingStatusSchema,
+        schemaName: "OnboardingStatus"
+      },
+      "401": {
+        description: "No session, or the caller sent an API key. Code `UNAUTHENTICATED`.",
+        schemaName: "ApiError"
+      }
+    }
+  },
+  {
+    operationId: "joinOrganization",
+    method: "post",
+    path: "/api/v1/onboarding/join",
+    tags: ["Auth"],
+    summary: "Join the instance's organization",
+    description:
+      "Session cookie only. An API key is rejected. There is no body. The caller joins the one organization as a member under the same conditions as the `join` field of `GET /api/v1/onboarding`. A matching pending invitation is consumed. Joining removes the account's password and unused password resets, and ends every other session. The member limit and suspension apply as they do to invitation accept. Cookie writes require an allowed Origin. Shares the create route's limit of 10 requests per 60 seconds per client address.",
+    security: "session",
+    responses: {
+      "201": {
+        description: "The caller joined.",
+        schema: createOrganizationResponseSchema,
+        schemaName: "CreateOrganizationResponse"
+      },
+      "401": {
+        description: "No session, or the caller sent an API key. Code `UNAUTHENTICATED`.",
+        schemaName: "ApiError"
+      },
+      "403": {
+        description: "The caller cannot join (`ORGANIZATION_CREATION_CLOSED`), the organization is suspended (`ACCESS_SUSPENDED`) or full (`LIMIT_REACHED`), or the cookie Origin is not allowed (`FORBIDDEN`).",
+        schemaName: "ApiError"
+      },
+      "409": {
+        description: "The user already has an organization. Code `ORGANIZATION_EXISTS`.",
+        schemaName: "ApiError"
+      },
+      "429": {
+        description: "Too many attempts from this client address. Code `RATE_LIMITED`.",
+        schemaName: "ApiError"
+      }
+    }
+  },
+  {
     operationId: "createOrganization",
     method: "post",
     path: "/api/v1/onboarding/organization",
     tags: ["Auth"],
     summary: "Create the signed-in user's first organization",
     description:
-      "Session cookie only. An API key is rejected. The body is `{ \"name\" }` and nothing else. The name is NFC-normalized, then rejected when it contains U+0000–U+001F, U+007F–U+009F, U+2028, or U+2029 before trimming, or when the trimmed value is not 1 to 80 Unicode code points. The server generates a unique slug. The user becomes the owner and the session's active organization is set to the new organization. A user who already has a membership gets 409 and no second organization. Cookie writes require an allowed Origin. Limited to 10 requests per 60 seconds per client address.",
+      "Session cookie only. An API key is rejected. The body is `{ \"name\" }` and nothing else. The name is NFC-normalized, then rejected when it contains U+0000–U+001F, U+007F–U+009F, U+2028, or U+2029 before trimming, or when the trimmed value is not 1 to 80 Unicode code points. The server generates a unique slug. The user becomes the owner and the session's active organization is set to the new organization. A user who already has a membership gets 409 and no second organization. With SINGLE_ORGANIZATION true, once an organization exists this creates nothing: a caller who can join it joins it and receives it with 201, and anyone else gets 403 ORGANIZATION_CREATION_CLOSED. Cookie writes require an allowed Origin. Limited to 10 requests per 60 seconds per client address.",
     security: "session",
     requestBody: {
       contentType: "application/json",
@@ -464,7 +520,7 @@ export const httpOperations: HttpOperation[] = [
         schemaName: "ApiError"
       },
       "403": {
-        description: "The cookie Origin or Referer is not allowed. Code `FORBIDDEN`.",
+        description: "The cookie Origin or Referer is not allowed (`FORBIDDEN`). With SINGLE_ORGANIZATION true and an existing organization, a caller who cannot join it gets `ORGANIZATION_CREATION_CLOSED`, and one who can may get `ACCESS_SUSPENDED` or `LIMIT_REACHED`.",
         schemaName: "ApiError"
       },
       "409": {

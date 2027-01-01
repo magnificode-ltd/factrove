@@ -13,6 +13,10 @@ const getSession = vi.fn();
 const sendVerificationEmail = vi.fn();
 const verifyEmail = vi.fn();
 
+vi.mock("@/auth/sign-in-options", () => ({
+  fetchSignInOptions: () => Promise.resolve({ google: false, password: true, automaticJoin: false }),
+}));
+
 vi.mock("@/auth/client", () => ({
   authClient: {
     getSession: () => getSession(),

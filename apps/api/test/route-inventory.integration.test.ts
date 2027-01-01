@@ -122,6 +122,9 @@ const EXEMPT = new Set([
   "GET /api/v1/sign-in-options",
   "GET /api/v1/entitlements",
   "POST /api/v1/onboarding/organization",
+  // for a session without an organization. join checks the target organization's access itself.
+  "GET /api/v1/onboarding",
+  "POST /api/v1/onboarding/join",
   "POST /api/v1/invitations/preview",
 ]);
 

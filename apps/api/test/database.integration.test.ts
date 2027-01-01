@@ -169,6 +169,7 @@ describe("PostgreSQL artifact persistence", () => {
       "20261228120000_add_customer_ownership",
       "20261228130000_subscription_pending_recovery_transaction",
       "20270101000000_organization_api_key_max_expires_in",
+      "20270102000000_self_host_access",
     ]);
   });
 
@@ -328,10 +329,12 @@ describe("PostgreSQL artifact persistence", () => {
       "billing_grant_run",
       "billing_notice",
       "billing_verified_history",
+      "google_sign_in",
       "invitation",
       "member",
       "member_removal_audit",
       "organization",
+      "organization_join_block",
       "project",
       "session",
       "subscription",
