@@ -36,6 +36,7 @@ const config: ApiConfig = {
   trustedProxies: [],
   shareTokenKey: null,
   turnstileSecret: null,
+  google: null,
   mcpEnabled: true,
   apiKeyRateLimitPerMinute: 100_000,
   emailTransport: "log",
@@ -118,6 +119,7 @@ function listRoutes(app: INestApplication): string[] {
 // plus /api/auth/* other than api-key/create, not enumerated here.
 const EXEMPT = new Set([
   "GET /api/v1/health",
+  "GET /api/v1/sign-in-options",
   "GET /api/v1/entitlements",
   "POST /api/v1/onboarding/organization",
   "POST /api/v1/invitations/preview",

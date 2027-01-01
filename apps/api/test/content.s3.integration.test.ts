@@ -69,6 +69,7 @@ describe.skipIf(!enabled)("S3 content round trip", () => {
       trustedProxies: [],
       shareTokenKey: null,
       turnstileSecret: null,
+      google: null,
       mcpEnabled: false,
       apiKeyRateLimitPerMinute: 100_000,
       emailTransport: "log",

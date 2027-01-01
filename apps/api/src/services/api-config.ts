@@ -31,10 +31,17 @@ export type ApiConfig = {
   smtp: SmtpConfig | null;
   // Cloudflare Turnstile secret. Null skips signup verification.
   turnstileSecret: string | null;
+  // Google sign-in. Null leaves it off.
+  google: GoogleConfig | null;
   // Streamable HTTP MCP at /mcp. Off unless FACTROVE_MCP_ENABLED is true.
   mcpEnabled: boolean;
   // Requests authenticated with one API key, per minute, in this process.
   apiKeyRateLimitPerMinute: number;
+};
+
+export type GoogleConfig = {
+  clientId: string;
+  clientSecret: string;
 };
 
 export type EmailTransport = "log" | "smtp" | "brevo";
@@ -76,10 +83,24 @@ export function readApiConfig(env: NodeJS.ProcessEnv = process.env): ApiConfig {
     trustedProxies: readTrustedProxies(env.TRUSTED_PROXIES),
     shareTokenKey: readShareTokenKey(env.SHARE_TOKEN_KEY),
     turnstileSecret: readTurnstileSecret(env.TURNSTILE_SECRET_KEY),
+    google: readGoogleConfig(env.GOOGLE_CLIENT_ID, env.GOOGLE_CLIENT_SECRET),
     mcpEnabled: readMcpEnabled(env.FACTROVE_MCP_ENABLED),
     apiKeyRateLimitPerMinute: readApiKeyRateLimitPerMinute(env.API_KEY_RATE_LIMIT_PER_MINUTE),
     ...readEmailConfig(env),
   };
+}
+
+// Both blank keeps Google sign-in off. The message never includes either value.
+function readGoogleConfig(id: string | undefined, secret: string | undefined): GoogleConfig | null {
+  const clientId = id?.trim() ?? "";
+  const clientSecret = secret?.trim() ?? "";
+  if (clientId.length === 0 && clientSecret.length === 0) {
+    return null;
+  }
+  if (clientId.length === 0 || clientSecret.length === 0) {
+    throw new Error("Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET together, or leave both unset.");
+  }
+  return { clientId, clientSecret };
 }
 
 export function readMcpEnabled(value: string | undefined): boolean {

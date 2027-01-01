@@ -35,6 +35,7 @@ const config: ApiConfig = {
   trustedProxies: ["127.0.0.1"],
   shareTokenKey: "member-removal-share-token-key-32",
   turnstileSecret: null,
+  google: null,
   mcpEnabled: false,
   apiKeyRateLimitPerMinute: 100_000,
   emailTransport: "log",

@@ -4,6 +4,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import { useSearchParams } from "next/navigation";
 import { AuthField } from "@/components/auth-field";
 import { AuthScreen } from "@/components/auth-screen";
+import { GoogleSignIn, OAuthErrorNotice } from "@/components/google-sign-in";
 import { TurnstileWidget } from "@/components/turnstile-widget";
 import { Button } from "@/components/ui/button";
 import { AUTH_PASSWORD_MAX_LENGTH, AUTH_PASSWORD_MIN_LENGTH, invitationEmailSchema } from "@factrove/contracts";
@@ -103,6 +104,7 @@ export function SignupForm({ siteKey }: { siteKey?: string }) {
         </>
       }
     >
+      <OAuthErrorNotice code={params.get("error")} />
       <form className="grid gap-5" onSubmit={onSubmit} noValidate>
         <AuthField id="name" name="name" label="Name" autoComplete="name" required error={fieldErrors.name} />
         <AuthField
@@ -142,8 +144,18 @@ export function SignupForm({ siteKey }: { siteKey?: string }) {
           Create account
         </Button>
       </form>
+      <GoogleSignIn next={next} errorPath={signupErrorPath(next, emailDefault)} />
     </AuthScreen>
   );
+}
+
+// Keeps the invited address filled in when Google sends the person back.
+function signupErrorPath(next: string, email: string): string {
+  const path = authPageHref("signup", next);
+  if (!email) {
+    return path;
+  }
+  return `${path}${path.includes("?") ? "&" : "?"}email=${encodeURIComponent(email)}`;
 }
 
 function signupFailure(error: AuthError): ParsedAuthError {

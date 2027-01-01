@@ -132,6 +132,8 @@ Compose reads `.env.docker` only when you pass `--env-file .env.docker`. A varia
 | `POSTHOG_HOST` | no | PostHog API host. Default `https://us.i.posthog.com`. An absolute `http` or `https` origin. Read when a page is rendered. Used only when `POSTHOG_KEY` is a public project key |
 | `TURNSTILE_SITE_KEY` | no | Public Turnstile site key for the signup form. Unset, empty, or invalid shows no widget. Read when `/signup` is rendered |
 | `TURNSTILE_SECRET_KEY` | no | Turnstile secret. Unset or empty skips the signup check. When set, a missing or rejected token is `400` `CAPTCHA_FAILED`, and a Siteverify failure is `503` `CAPTCHA_UNAVAILABLE` |
+| `GOOGLE_CLIENT_ID` | no | OAuth client ID for Continue with Google. Set it with `GOOGLE_CLIENT_SECRET`, or leave both unset. See [Sign in with Google](/self-host/configuration#sign-in-with-google) |
+| `GOOGLE_CLIENT_SECRET` | no | Secret for that client. The redirect URI to register is `{API_PUBLIC_ORIGIN}/api/auth/callback/google` |
 | `FACTROVE_MCP_ENABLED` | no | Set to `true` to serve MCP at `/mcp`. Unset or any other value leaves that path as `404`. See the [MCP server guide](/guides/mcp) |
 | `API_KEY_RATE_LIMIT_PER_MINUTE` | no | Requests one API key can make per minute on each API process. Unset uses 600. An integer from 1 to 100000. `/api/v1` and `/mcp` share it. A browser session is not counted. Past the limit the response is `429` with `Retry-After` |
 | `WEB_PORT` | no | Host port published on `127.0.0.1` for the web app. Default `3000` |
@@ -596,6 +598,7 @@ Edit `apps/api/.env`. The API loads that file on startup and keeps variables tha
 | `POSTHOG_HOST` | Optional PostHog API host. Default `https://us.i.posthog.com`. An absolute `http` or `https` origin. The web process reads it when rendering a page. Used only when `POSTHOG_KEY` is a public project key |
 | `TURNSTILE_SITE_KEY` | Optional public Turnstile site key. The web process reads it when rendering `/signup`. Unset, empty, or invalid shows no widget and sends no token. `pnpm dev` does not copy it from `apps/api/.env` |
 | `TURNSTILE_SECRET_KEY` | Optional Turnstile secret. The API reads it. Unset or empty skips the check. When set, signup requires a valid token. The API does not log the secret |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | Optional. Set both to offer Continue with Google, or neither. The API reads them. See [Sign in with Google](/self-host/configuration#sign-in-with-google) |
 | `FACTROVE_MCP_ENABLED` | Optional. `true` serves MCP at `/mcp`. Unset or any other value leaves that path as `404`. See the [MCP server guide](/guides/mcp) |
 | `API_KEY_RATE_LIMIT_PER_MINUTE` | Optional. Requests one API key can make per minute on each API process. Unset uses 600. An integer from 1 to 100000. `/api/v1` and `/mcp` share it. A browser session is not counted. Past the limit the response is `429` with `Retry-After` |
 | `INTERNAL_API_URL` | Optional origin the Next.js server uses to reach the API. Unset, it follows the browser origin |

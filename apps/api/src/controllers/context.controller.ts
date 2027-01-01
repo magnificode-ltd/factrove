@@ -1,7 +1,15 @@
 import type { IncomingHttpHeaders } from "node:http";
 import { Controller, Get, Inject, Req } from "@nestjs/common";
-import { contextEnvelopeSchema, healthEnvelopeSchema, type ContextEnvelope, type HealthEnvelope } from "@factrove/contracts";
+import {
+  contextEnvelopeSchema,
+  healthEnvelopeSchema,
+  signInOptionsSchema,
+  type ContextEnvelope,
+  type HealthEnvelope,
+  type SignInOptions,
+} from "@factrove/contracts";
 import { ActorService } from "../auth/actor.service.js";
+import { API_CONFIG, type ApiConfig } from "../services/api-config.js";
 
 type HeaderRequest = {
   headers: IncomingHttpHeaders;
@@ -9,11 +17,20 @@ type HeaderRequest = {
 
 @Controller()
 export class ContextController {
-  constructor(@Inject(ActorService) private readonly actors: ActorService) {}
+  constructor(
+    @Inject(ActorService) private readonly actors: ActorService,
+    @Inject(API_CONFIG) private readonly config: ApiConfig,
+  ) {}
 
   @Get("health")
   health(): HealthEnvelope {
     return healthEnvelopeSchema.parse({ status: "ok" });
+  }
+
+  // Public. The web app asks before sign-in which optional methods to offer.
+  @Get("sign-in-options")
+  signInOptions(): SignInOptions {
+    return signInOptionsSchema.parse({ google: this.config.google !== null });
   }
 
   @Get("context")

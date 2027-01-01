@@ -34,6 +34,7 @@ export class AuthService implements OnModuleInit {
       sendPasswordResetEmail: (message) => this.invites.sendPasswordReset(message),
       sendVerificationEmail: (message) => this.invites.sendVerification(message),
       turnstileSecret: this.config.turnstileSecret,
+      google: this.config.google,
       organizationAccess: async (organizationId) =>
         entitlementsSchema.parse(await this.entitlements.get(organizationId)).status,
     });

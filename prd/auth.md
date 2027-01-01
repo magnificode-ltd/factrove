@@ -2,7 +2,7 @@
 
 ## Purpose
 
-People sign in with email and password. The browser session is the credential for the web app. Agents and scripts use an API key, specified in [api-keys.md](api-keys.md). There is no SSO and no CLI login command.
+People sign in with email and password, or with Google when the instance has it configured. The browser session is the credential for the web app. Agents and scripts use an API key, specified in [api-keys.md](api-keys.md). There is no SAML or organization SSO and no CLI login command.
 
 ## Current behavior
 
@@ -13,6 +13,24 @@ A successful sign-up sends one verification email to the new address. That messa
 Forgot password sends one reset email when the address exists. The link is `WEB_ORIGIN/reset-password?token=...` and lasts one hour. The web confirmation is the same when the address is missing. The new password is 8 to 128 characters and must not be a common password. A successful reset deletes every existing session for that account. Requesting a reset is limited to 3 per 60 seconds. Submitting a reset is limited to 10 per 60 seconds. The sender is not awaited, so a slow provider does not change the response time between an address that exists and one that does not. The stored verification identifier is a hash of `reset-password:` plus the token, so `verification.identifier` does not contain the token. Migration `20261122120000_delete_plaintext_password_reset_tokens` deletes older plaintext reset-password rows, and those links stop working.
 
 Signup can require a Cloudflare Turnstile token. `TURNSTILE_SECRET_KEY` on the API turns the check on. Unset or blank skips it, and a `turnstileToken` in the body is ignored. When the secret is set, `POST /api/auth/sign-up/email` reads that field and posts `secret`, `response`, and `remoteip` to `https://challenges.cloudflare.com/turnstile/v0/siteverify`. `remoteip` is the client address already stored in `x-factrove-client-ip`, and it is omitted when that address is missing. The call times out after 5 seconds and does not follow redirects. A missing, blank, oversized, or rejected token is `400` with code `CAPTCHA_FAILED`. A timeout, a network error, a non-JSON body, an HTTP error, or Siteverify `internal-error` is `503` with code `CAPTCHA_UNAVAILABLE` and `Retry-After: 1`. The secret is not logged. Sign-in, password reset, and invitation accept do not call Siteverify. An invitation that creates an account uses this same signup route, so the token is required there too when the secret is set. `TURNSTILE_SITE_KEY` is the public site key. The web process reads it when it renders `/signup`. Unset or invalid, the form does not show a widget and does not send a token.
+
+### Google sign-in
+
+`GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` on the API turn it on. Both unset or blank leaves it off. Exactly one set stops startup. The secret is not logged. `GET /api/v1/sign-in-options` is public and returns `{ "google": boolean }`. The web app has no setting of its own: `/login` and `/signup` ask that route and show **Continue with Google** only for `true`. A failed request hides the button.
+
+The button calls `POST /api/auth/sign-in/social`, limited to 10 requests per 60 seconds per client address. Only the redirect flow with the `openid`, `email`, and `profile` scopes is accepted. A body with `scopes`, `additionalParams`, or `idToken` is `400`, on this route and on `/link-social`. The request sets `prompt=select_account`, so a person can always change Google accounts. Google returns to `API_PUBLIC_ORIGIN/api/auth/callback/google`. The state cookie is `SameSite=Lax`, and the callback is a `GET`, so the cookie-origin check does not apply to it. The return and error URLs are absolute URLs on the web origin and must pass the trusted origins.
+
+A Google identity whose email Google reports as unverified is refused with `error=email_not_verified`, and no user or account is created. A password reset does not remove a linked Google identity, so accepting one would leave the account open to whoever created it. A new Google account has a verified email, no password, and no organization. It gets no sign-up email. It then follows [organizations.md](organizations.md), and a sign-up that started from an invitation returns to `/invites/accept` with its token.
+
+A Google identity is linked to an existing account with the same email only when Google reports the email as verified and the local account's `emailVerified` is true. Otherwise the callback returns `error=account_not_linked` and changes nothing. This is Better Auth's default. Google is not a trusted provider, and `requireLocalEmailVerified` stays on, so that an account someone registered with another person's address is never joined to that person's Google identity. `/link-social` has no web UI. It links only for a signed-in user whose own email matches a verified Google email, and it does not require the local email to be verified.
+
+A failed callback returns to `/login` or `/signup` with `?error=<code>`. The page shows a fixed message for the code and never the query text. A cancelled consent screen (`access_denied`) shows nothing. A callback whose state cannot be read goes to `WEB_ORIGIN/login`.
+
+The access token, refresh token, ID token, and their expiry times are cleared before an account row is written. Factrove does not call Google APIs.
+
+A Google-only user can add a password through forgot password. There is no Google Workspace or email domain restriction.
+
+### Addresses and limits
 
 The stored address is lower case and keeps a plus tag. Sign-in and sign-up allow 10 requests per 60 seconds in every environment. Before routing, the API deletes any incoming `x-factrove-client-ip` and sets that header from the socket address. Public paths are classified from the URL pathname, so an absolute-form request target is included. Better Auth reads only that header. When the peer matches `TRUSTED_PROXIES` (comma-separated IP addresses or CIDR ranges), the header is the right-most untrusted hop of `X-Forwarded-For`. Any other peer is the client, and `X-Forwarded-For` is ignored. Leave `TRUSTED_PROXIES` unset when clients connect directly.
 
@@ -27,6 +45,8 @@ A write that authenticates with a session cookie requires `Origin` to be `WEB_OR
 Product routes accept the session cookie or `Authorization: Bearer`. They do not accept `x-api-key` as a credential. A present `Authorization` or `x-api-key` header disables the content grant. `GET /api/v1/health` is public. `GET /api/v1/context` returns the signed-in user and the current organization, or null when the caller has none.
 
 ## Decisions
+
+Turnstile protects email sign-up only. Google sign-up does not use it, and relies on Google's own account checks.
 
 The welcome email is a welcome email. It is not an organization invitation. There is no organization-member invite route.
 

@@ -374,6 +374,10 @@ export const contextEnvelopeSchema = z.object({
 });
 export const healthEnvelopeSchema = z.object({ status: z.literal("ok") });
 
+// Optional sign-in methods this instance offers. Email and password are always on.
+export const signInOptionsSchema = z.object({ google: z.boolean() });
+export type SignInOptions = z.infer<typeof signInOptionsSchema>;
+
 export type AccessType = z.infer<typeof accessTypeSchema>;
 export type ArtifactType = z.infer<typeof artifactTypeSchema>;
 export type ArtifactView = z.infer<typeof artifactViewSchema>;

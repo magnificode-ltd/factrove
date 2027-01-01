@@ -108,6 +108,35 @@ With the secret set, a missing or rejected token is `400` and code `CAPTCHA_FAIL
 
 Cloudflare publishes test keys that work on any host. Site key `1x00000000000000000000AA` with secret `1x0000000000000000000000000000000AA` always passes. Site key `2x00000000000000000000AB` with secret `2x0000000000000000000000000000000AA` always fails. Do not use test keys on a server other people can reach.
 
+## Sign in with Google
+
+Google sign-in is off unless you set it up. With both variables unset or blank, people sign in with email and password only. Set both on the API process and restart it. With only one set, the API refuses to start. The web app asks the API whether Google is on, so the web process needs no setting of its own.
+
+| Variable | Required | Role |
+| --- | --- | --- |
+| `GOOGLE_CLIENT_ID` | no | OAuth client ID from Google Cloud Console |
+| `GOOGLE_CLIENT_SECRET` | no | Secret for that client. The API does not log it |
+
+### Create the Google client
+
+1. In [Google Cloud Console](https://console.cloud.google.com/), select or create a project.
+2. Open **Google Auth Platform** and fill in the app name and support email. Choose the **External** audience, or **Internal** if only your own Google Workspace should be able to use the client. While an external app is in testing, only the test users you list can sign in. Publish it to let anyone in.
+3. Under **Data Access**, no scopes beyond `openid`, `email`, and `profile` are needed.
+4. Under **Clients**, create a client of type **Web application**.
+5. Add one authorized redirect URI: your `API_PUBLIC_ORIGIN` followed by `/api/auth/callback/google`. For a local install that is `http://localhost:3001/api/auth/callback/google`. For an API at `https://api.example.com` it is `https://api.example.com/api/auth/callback/google`.
+6. Copy the client ID and secret into `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`, in `apps/api/.env` or in `.env.docker` for Compose.
+
+The redirect URI uses the API origin, not the web app origin. Google rejects a URI that does not match exactly and shows `redirect_uri_mismatch`.
+
+### Accounts
+
+- A new person who uses Google gets an account with a verified email and no password. They name an organization next, or join the one that invited them. No sign-up email is sent.
+- Google must report the email as verified. Otherwise sign-in is refused and no account is created.
+- Someone who already has a password account with that email is linked to Google only when Google reports the email as verified and the Factrove account's email is already confirmed. Otherwise the app asks them to sign in with their password and confirm the address first.
+- A person without a password can set one with **Forgot password**. `db:claim-local-artifacts` needs an account that has a password.
+- Any Google account can sign up. There is no Google Workspace or email domain rule. The signup check below does not apply to Google sign-up.
+- Factrove does not call Google APIs and does not store Google's tokens.
+
 ## MCP endpoint
 
 `/mcp` is off unless the API process has `FACTROVE_MCP_ENABLED=true`. Any other value, including empty, leaves the path as `404`. Restart the API after changing it. The [MCP server guide](/guides/mcp) covers the API key, the clients, and the tools.

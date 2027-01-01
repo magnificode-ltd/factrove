@@ -4,6 +4,7 @@ import { Suspense, useState, type FormEvent } from "react";
 import { useSearchParams } from "next/navigation";
 import { AuthField } from "@/components/auth-field";
 import { AuthScreen } from "@/components/auth-screen";
+import { GoogleSignIn, OAuthErrorNotice } from "@/components/google-sign-in";
 import { Button } from "@/components/ui/button";
 import { authClient } from "@/auth/client";
 import { parseAuthError, type AuthFieldErrors } from "@/auth/form-errors";
@@ -18,7 +19,8 @@ export default function LoginPage() {
 }
 
 function LoginForm() {
-  const next = safeNextPath(useSearchParams().get("next"));
+  const params = useSearchParams();
+  const next = safeNextPath(params.get("next"));
   const [error, setError] = useState<string | null>(null);
   const [fieldErrors, setFieldErrors] = useState<AuthFieldErrors>({});
   const [pending, setPending] = useState(false);
@@ -73,6 +75,7 @@ function LoginForm() {
         </>
       }
     >
+      <OAuthErrorNotice code={params.get("error")} />
       <form className="grid gap-5" onSubmit={onSubmit} noValidate>
         <AuthField id="email" name="email" label="Email" type="email" autoComplete="email" required error={fieldErrors.email} />
         <AuthField
@@ -101,6 +104,7 @@ function LoginForm() {
           Sign in
         </Button>
       </form>
+      <GoogleSignIn next={next} errorPath={authPageHref("login", next)} />
     </AuthScreen>
   );
 }

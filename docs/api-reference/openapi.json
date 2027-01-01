@@ -73,6 +73,29 @@
         }
       }
     },
+    "/api/v1/sign-in-options": {
+      "get": {
+        "operationId": "getSignInOptions",
+        "tags": [
+          "Auth"
+        ],
+        "summary": "Return the optional sign-in methods",
+        "description": "No credentials. `google` is true when the API process has both GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET. Email and password sign-in is always available. The web app shows Continue with Google only when this is true.",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "The optional sign-in methods.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SignInOptions"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/context": {
       "get": {
         "operationId": "getContext",
@@ -5833,6 +5856,18 @@
         },
         "required": [
           "status"
+        ],
+        "additionalProperties": false
+      },
+      "SignInOptions": {
+        "type": "object",
+        "properties": {
+          "google": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "google"
         ],
         "additionalProperties": false
       },

@@ -13,6 +13,8 @@ type AuthCall = {
 export type FactroveAuthClient = {
   signIn: {
     email: (input: { email: string; password: string }) => Promise<AuthCall>;
+    // A successful call sends the browser to the provider.
+    social: (input: { provider: "google"; callbackURL: string; errorCallbackURL: string }) => Promise<AuthCall>;
   };
   signUp: {
     email: (input: {
@@ -64,6 +66,7 @@ function client(): FactroveAuthClient {
 export const authClient: FactroveAuthClient = {
   signIn: {
     email: (input) => client().signIn.email(input),
+    social: (input) => client().signIn.social(input),
   },
   signUp: {
     email: (input) => client().signUp.email(input),

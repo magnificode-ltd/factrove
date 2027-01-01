@@ -32,6 +32,7 @@ import {
   contextEnvelopeSchema,
   createShareRequestSchema,
   healthEnvelopeSchema,
+  signInOptionsSchema,
   ARTIFACT_TYPE_MESSAGE,
   RENAME_ARTIFACT_REQUEST_MESSAGE,
   UPDATE_ARTIFACT_ACCESS_REQUEST_MESSAGE,
@@ -299,6 +300,7 @@ export const namedSchemas: Record<string, z.ZodType> = {
   UpdateArtifactProjectRequest: updateArtifactProjectRequestSchema,
   ContextEnvelope: contextEnvelopeSchema,
   HealthEnvelope: healthEnvelopeSchema,
+  SignInOptions: signInOptionsSchema,
   ShareEnvelope: shareEnvelopeSchema,
   CreateShareRequest: createShareRequestSchema,
   UpdateArtifactAccessRequest: updateArtifactAccessRequestSchema,
@@ -344,6 +346,23 @@ export const httpOperations: HttpOperation[] = [
         description: "The API is initialized.",
         schema: healthEnvelopeSchema,
         schemaName: "HealthEnvelope"
+      }
+    }
+  },
+  {
+    operationId: "getSignInOptions",
+    method: "get",
+    path: "/api/v1/sign-in-options",
+    tags: ["Auth"],
+    summary: "Return the optional sign-in methods",
+    description:
+      "No credentials. `google` is true when the API process has both GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET. Email and password sign-in is always available. The web app shows Continue with Google only when this is true.",
+    security: "none",
+    responses: {
+      "200": {
+        description: "The optional sign-in methods.",
+        schema: signInOptionsSchema,
+        schemaName: "SignInOptions"
       }
     }
   },
