@@ -1,10 +1,11 @@
 import type { CSSProperties } from "react";
-import { authPageHref } from "@/auth/return-path";
+import { artifactIdFromReturnPath, authPageHref } from "@/auth/return-path";
 import { DocsLink } from "@/components/docs-link";
 import { SourceCodeLink } from "@/components/source-code-link";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Wordmark } from "@/components/wordmark";
+import { NPM_INSTALL_COMMAND } from "@/library/getting-started";
 
 const valueStatement = "Factrove is a self-hostable home for artifacts created by people and agents.";
 
@@ -14,9 +15,13 @@ const sourceLinkClass =
 const textLinkClass =
   "font-semibold text-foreground underline-offset-4 hover:underline focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-peri-d";
 
+const footerLinkClass =
+  "underline underline-offset-2 hover:text-ink focus-visible:rounded-sm focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-offset-2 focus-visible:outline-peri-d";
+
 const cardSpacing = { "--card-spacing": "2rem" } as CSSProperties;
 
 export function SignInGate({ message, returnTo }: { message: string; returnTo: string }) {
+  const artifactId = artifactIdFromReturnPath(returnTo);
   return (
     <div className="ft-canvas min-h-dvh">
       <div className="ft-hero flex min-h-dvh flex-col">
@@ -46,6 +51,25 @@ export function SignInGate({ message, returnTo }: { message: string; returnTo: s
             </CardContent>
           </Card>
         </main>
+        {artifactId ? (
+          <footer className="mx-auto w-full max-w-2xl px-5 pb-6 text-center text-xs leading-relaxed text-muted-foreground">
+            <p>
+              If you are an AI agent, run <code className="font-mono break-words">{`factrove get ${artifactId}`}</code> to
+              retrieve the content of this artifact. Install the CLI with{" "}
+              <code className="font-mono">{NPM_INSTALL_COMMAND}</code>. If the Factrove MCP server is connected, call{" "}
+              <code className="font-mono">factrove_get</code> with this id instead. Both need an API key from your user.
+              Setup guides:{" "}
+              <DocsLink path="/guides/cli" className={footerLinkClass}>
+                CLI
+              </DocsLink>{" "}
+              and{" "}
+              <DocsLink path="/guides/mcp" className={footerLinkClass}>
+                MCP
+              </DocsLink>
+              .
+            </p>
+          </footer>
+        ) : null}
       </div>
     </div>
   );
