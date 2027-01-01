@@ -358,9 +358,9 @@ On the `api` service:
 - Set `S3_BUCKET` and `S3_REGION`.
 - Remove `S3_ENDPOINT`, `S3_FORCE_PATH_STYLE`, and `S3_ALLOW_INSECURE_HTTP`. The client then calls AWS in `S3_REGION`.
 - Set `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` to the IAM key, or remove both. The client uses that pair whenever both are set, which is what the committed file does with the Garage key. Removing both lets the AWS SDK default chain run inside the container (environment, `AWS_PROFILE`, a task role, or the EC2 instance role).
+- When the key is temporary, set `AWS_SESSION_TOKEN` as well. The API sends the token only together with the access key and secret. The committed file does not pass a session token, so add it on the `api` service.
 - For an EC2 instance role with IMDSv2, set the instance metadata hop limit to 2. The Docker bridge network adds a hop, so with a limit of 1 the container cannot get the role's credentials.
 - When the bucket uses SSE-KMS with a customer managed key, allow `kms:GenerateDataKey` (uploads) and `kms:Decrypt` (reads) on that key, in addition to the S3 actions above.
-- When the key is temporary, set `AWS_SESSION_TOKEN` as well. The API sends the token only together with the access key and secret. The committed file does not pass a session token, so add it on the `api` service.
 
 If you are not starting Garage, remove the `garage` service and the `garage` entry under `api.depends_on`. While that service remains, Compose still requires `GARAGE_RPC_SECRET`, `S3_ACCESS_KEY_ID`, and `S3_SECRET_ACCESS_KEY`.
 
@@ -383,7 +383,7 @@ The committed file always starts `postgres:17.11` and sets `DATABASE_URL` on `mi
 
 Point both services at the external URL. Encode reserved characters in the password. Remove the `postgres` service and the `postgres` entries under `depends_on`, or Compose will keep starting the bundled database. The migrations are the committed SQL in `apps/api/prisma/migrations/`, applied by the `migrate` service. The database user needs permission to create tables and indexes. This repository runs those migrations on PostgreSQL 17.
 
-Managed databases such as Amazon RDS often require TLS. `sslmode=require` alone encrypts the connection but does not verify the server certificate. To verify it, add `sslaccept=strict` and `sslcert`, and mount the CA file read-only into both services at the path in the URL:
+Managed databases such as Amazon RDS often require TLS. `sslmode=require` alone encrypts the connection but does not verify the server certificate. To verify it, add `sslaccept=strict` and `sslcert`, and mount the CA file read-only at the path in the URL. In `docker-compose.yml`, change `DATABASE_URL` and add the volume on both services, and keep their other settings:
 
 ```yaml
 services:
@@ -398,6 +398,8 @@ services:
     volumes:
       - ./db-ca.pem:/certs/db-ca.pem:ro
 ```
+
+The host in the URL must match the server certificate. For Amazon RDS, use the instance endpoint, not a custom DNS name or an IP address.
 
 `sslcert` takes a single CA certificate. The Amazon RDS bundles, including the regional ones, hold several. Copy only the root CA that matches the instance's region and CA type (for example `rds-ca-rsa2048-g1`) into the file. The containers run as the `node` user, which must be able to read it.
 
